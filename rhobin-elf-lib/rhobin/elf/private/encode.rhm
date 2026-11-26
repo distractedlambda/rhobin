@@ -51,15 +51,16 @@ fun align_up(n :: Nat, alignment :: Nat) :: Nat:
 // rather than by keys in a hash table: Racket CS hashes only part of a long
 // string, so names with long common prefixes, like C++ symbols, would collide.
 class StringTableBuilder(
-  // UTF-8 encodings of the added strings, most recent first, with `#false`
-  // for the empty string.
-  mutable pending :: PairList,
+  // UTF-8 encodings of the added strings, by ID, with `#false` for the empty
+  // string, followed by unused slots.
+  mutable strs :: Array,
   mutable count :: Nat,
+  mutable nonempty :: Nat,
   mutable offsets :: Array,
   mutable content :: Bytes,
 ):
   constructor ():
-    super(PairList[], 0, Array(), #"\0")
+    super(Array.make(16, #false), 0, 0, Array(), #"\0")
 
   // Adds a string, returning the ID to look up its offset with.
   method add(str :: String, what :: String) :: Nat:
@@ -68,24 +69,25 @@ class StringTableBuilder(
       | #false
       | utf8_without_nul(str)
           || fail(what +& " name contains a NUL character", error.val(~label: "name", str))
-    pending := PairList.cons(bstr, pending)
     def id = count
+    when id .= strs.length()
+    | def bigger = Array.make(2 * id, #false)
+      bigger.copy_from(0, strs)
+      strs := bigger
+    strs[id] := bstr
     count := id + 1
+    when bstr | nonempty := nonempty + 1
     id
 
   // Lays out the table, after which `offset` is available.
   method finish() :: Void:
     def n = count
-    def strs = Array.make(n, #false)
-    for values(lst :~ PairList = pending) (id in 0 .. n):
-      strs[n - 1 - id] := lst.first
-      lst.rest
-    pending := PairList[]
+    def strs = this.strs
     // Sorting by reversed contents, descending, places each string that is a
     // suffix of another after the longest string it is a suffix of, with only
     // other such suffixes (including copies of itself) in between.
     def ids:
-      for Array (id in 0 .. n):
+      for Array.of_length(nonempty) (id in 0 .. n):
         skip_when !strs[id]
         id
     sort_by_suffix(ids, strs, 0, ids.length(), 0)
@@ -278,8 +280,8 @@ fun encode(
   def word_size = if wide | 8 | 4
   def word_bits = word_size * 8
   // Arrays, rather than lists, for constant-time indexing.
-  def sections :: Array = for Array (s in section_list): s
-  def n = sections.length()
+  def n = section_list.length()
+  def sections :: Array = for Array.of_length(n) (s in section_list): s
 
   // Integer writes in the object's byte order and, for words, class.
   fun put_u16(buf :~ Bytes, pos, x) :~ Void:
@@ -313,7 +315,7 @@ fun encode(
   //----------------------------------------------------------------------------
   // String tables, by section index (`#false` for other sections).
   def string_tables :: Array:
-    for Array (s in sections):
+    for Array.of_length(n) (s in sections):
       s is_a StringTableSection && StringTableBuilder()
 
   def name_table :: maybe(StringTableBuilder):
@@ -502,13 +504,13 @@ fun encode(
   // Symbol tables first, since they add to string tables and determine the
   // contents of extended-index sections.
   def symbol_tables :: Array:
-    for Array (s in sections, i in 0 ..):
+    for Array.of_length(n) (s in sections, i in 0 ..):
       match s
       | st :: SymbolTableSection: encode_symbol_table(i, st)
       | ~else: #false
 
   def encoded :: Array:
-    for Array (s in sections, i in 0 ..):
+    for Array.of_length(n) (s in sections, i in 0 ..):
       match s
       | _ :: SymbolTableSection: symbol_tables[i]
       | t :: StringTableSection:

@@ -145,7 +145,8 @@ fun decode(bstr :: Bytes, make_object :: Function):
       check_span(e_shoff, shnum * entsize, "section header table")
       values(
         // (If `shnum` is 0, there are no headers at all.)
-        for Array (i in 1 .. math.max(shnum, 1)): read_shdr(e_shoff + i * entsize),
+        for Array.of_length(math.max(shnum - 1, 0)) (i in 1 .. math.max(shnum, 1)):
+          read_shdr(e_shoff + i * entsize),
         if e_shstrndx .= 0xFFFF | null_hdr.link | e_shstrndx)
   def n = shdrs.length()
 
@@ -310,7 +311,7 @@ fun decode(bstr :: Bytes, make_object :: Function):
   def standard_relocations = !(wide && machine == #'mips)
 
   def sections :: Array:
-    for Array (h :~ Shdr in shdrs, elf_index in 1 ..):
+    for Array.of_length(n) (h :~ Shdr in shdrs, elf_index in 1 ..):
       def name = section_name(h)
       def flags = section_flags(h.flags)
       def type = h.type

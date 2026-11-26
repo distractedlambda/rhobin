@@ -86,7 +86,7 @@ defn.macro 'coded_flags $(name :: Identifier) (
    fun $decode(n :~ Nat) :~ Set:
      for Set (i in 0 .. bits.length(n)):
        def bit = 1 bits.(<<) i
-       skip_when (n bits.and bit) == 0
+       skip_when (n bits.and bit) .= 0
        match bit
        | $val: #'$alt
        | ...
