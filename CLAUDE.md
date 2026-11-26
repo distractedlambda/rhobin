@@ -21,6 +21,7 @@ rhobin/
       info.rkt                 ; registers rhobin.scrbl (multi-page)
       rhobin.scrbl             ; top-level manual; one included section per library
     tests/                     ; *.rhm test modules (raco test)
+    bench/                     ; benchmark suites, one per library, and their harness
 rhobin-<name>-lib/
   info.rkt                     ; package deps
   rhobin/
@@ -50,6 +51,26 @@ rhobin-<name>-lib/
   - Because every package shares the `rhobin` collection, the checker attributes `rhobin/<name>`
     modules to the `rhobin` package itself. It therefore reports `rhobin`'s dependencies on the
     `rhobin-*-lib` packages as unused, and wouldn't notice them missing; keep them in `deps`.
+
+## Benchmarking
+
+`rhobin/rhobin/bench/` holds a benchmark suite per library (`<name>.rhm`, exporting `benchmarks`
+and running them from its `main` submodule), `main.rhm` to run them all, and `harness.rhm`, which
+times them. Pass `--help` for the flags; the usual loop around an optimization is:
+
+```
+raco make -v rhobin/rhobin/bench/main.rhm
+racket rhobin/rhobin/bench/main.rhm --save before.tsv
+# edit, then rebuild with raco make
+racket rhobin/rhobin/bench/main.rhm --compare before.tsv
+```
+
+`--compare` reports time and allocation ratios. `--filter <regexp>` selects benchmarks, `--time
+<secs>` sets the time spent on each, and `--runs <n>` keeps the best of several measurements, which
+helps on a busy machine. `--profile` runs them under the sampling profiler instead, listing the
+functions with the most self time (`--profile-graph` for the full call graph). Benchmarks build
+their inputs synthetically (or take them from test fixtures), so they need no external files. Keep
+result files out of the repository: timings are particular to a machine.
 
 ## Conventions
 

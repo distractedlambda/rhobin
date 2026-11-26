@@ -1,0 +1,16 @@
+#lang rhombus/static
+
+// Every library's benchmark suite, run together; pass `--help` for the flags.
+
+import:
+  "harness.rhm" open
+  "elf.rhm" as elf
+  "macho.rhm" as macho
+
+export:
+  benchmarks
+
+def benchmarks :: List.of(Benchmark) = elf.benchmarks ++ macho.benchmarks
+
+module main:
+  run_main(benchmarks)
