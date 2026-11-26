@@ -16,6 +16,7 @@ export:
   immutable_subbytes
   find_byte
   has_nul
+  nul_terminated_string
 
 // A list of `n` elements, where the `i`th is `make(i)`, which are made in order
 // of `i`. Filling an array and converting it is several times faster than
@@ -59,3 +60,23 @@ fun find_byte(bstr :~ Bytes, byte :~ Int, start :~ Int, end :~ Int) :~ maybe(Int
 
 fun has_nul(bstr :~ Bytes) :~ Boolean:
   find_byte(bstr, 0, 0, bstr.length()) && #true
+
+// The string decoded from `bstr` from `start` up to the first NUL before
+// `end`, as by `utf8_string`, or `#false` if there is no such NUL.
+fun nul_terminated_string(bstr :~ Bytes, start :~ Int, end :~ Int) :~ maybe(String):
+  // Finds the NUL, and checks whether the bytes before it are ASCII, which
+  // decode faster as Latin-1 (to the same characters).
+  def limit :~ Fixnum = math.min(end, bstr.length())
+  recur loop(i :~ Fixnum = start, bits :~ Fixnum = 0):
+    cond
+    | i fx.(>=) limit: #false
+    | ~else:
+        def b = rkt.#{bytes-ref}(bstr, i)
+        cond
+        | b fx.(!=) 0: loop(i fx.(+) 1, bits fx.bits.or b)
+        | bits fx.(<) 128:
+            // The string is fresh and is not shared, so it can be made
+            // immutable in place.
+            unsafe.#{unsafe-string->immutable-string!}(
+              rkt.#{bytes->string/latin-1}(bstr, #false, start, i))
+        | ~else: utf8_string(bstr, start, i)

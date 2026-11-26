@@ -36,12 +36,10 @@ fun string_at(table :~ Bytes, offset :~ Int, what :~ String) :~ String:
       what +& " name offset is outside the string table",
       error.val(~label: "offset", offset),
       error.val(~label: "string table size", len))
-  match find_byte(table, 0, offset, len)
-  | end :: Int: utf8_string(table, offset, end)
-  | ~else:
-      fail(
-        what +& " name is not NUL-terminated",
-        error.val(~label: "offset", offset))
+  nul_terminated_string(table, offset, len)
+    || fail(
+         what +& " name is not NUL-terminated",
+         error.val(~label: "offset", offset))
 
 // A load command's type, position, and size.
 class Raw(cmd :~ Int, pos :~ Int, size :~ Int)
