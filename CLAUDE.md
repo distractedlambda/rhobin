@@ -40,8 +40,8 @@ rhobin-<name>-lib/
 
 ## Building and testing
 
-Racket and Rhombus are built from git in this VM (see the global CLAUDE.md). `racket`/`raco` live
-in `~/repos/racket/racket/bin`, which non-interactive shells may not have on `PATH`.
+Racket and Rhombus are built from git in this VM (see the global CLAUDE.md), and `racket`/`raco`
+are on `PATH`.
 
 - Install (once per new package), linked so edits are live: `raco pkg install --auto rhobin/`
   (list `rhobin-*-lib/` packages before `rhobin/`).
