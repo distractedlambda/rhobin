@@ -6,13 +6,14 @@ import:
   rhobin/elf
   "common.rhm" open
 
-def fixtures = ["hello-x86_64.o",
-                "hello-aarch64.o",
-                "hello-aarch64-gcc.o",
-                "hello-i386.o",
-                "hello-ppc64.o",
-                "hello-mips.o",
-                "inline-x86_64.o"]
+def fixtures = [
+  "hello-x86_64.o",
+  "hello-aarch64.o",
+  "hello-aarch64-gcc.o",
+  "hello-i386.o",
+  "hello-ppc64.o",
+  "hello-mips.o",
+  "inline-x86_64.o"]
 
 check:
   for all (name in fixtures):

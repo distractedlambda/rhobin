@@ -38,10 +38,12 @@ check:
 def base = elf.Object(~machine: #'x86_64)
 
 fun with_symbols(symbols :: List.of(elf.Symbol)) :: elf.Object:
-  base with (section_names = 0,
-             sections = [elf.StringTableSection(~name: ".strtab"),
-                         elf.RawSection(~name: ".text"),
-                         elf.SymbolTableSection(~name: ".symtab", ~string_table: 0, ~symbols: symbols)])
+  base with (
+    section_names = 0,
+    sections = [
+      elf.StringTableSection(~name: ".strtab"),
+      elf.RawSection(~name: ".text"),
+      elf.SymbolTableSection(~name: ".symtab", ~string_table: 0, ~symbols: symbols)])
 
 check with_symbols([elf.Symbol(~name: "ok", ~section: 1)]).to_bytes() is_a Bytes ~is #true
 check:
@@ -82,12 +84,15 @@ check:
 block:
   def symbols = [elf.Symbol(~name: "s")]
   fun with_relocations(relocs :: List.of(elf.Relocation), ~rela: rela = #true) :: elf.Object:
-    base with (section_names = 0,
-               sections = [elf.StringTableSection(~name: ".strtab"),
-                           elf.RawSection(~name: ".text"),
-                           elf.SymbolTableSection(~name: ".symtab", ~string_table: 0, ~symbols: symbols),
-                           elf.RelocationSection(~name: ".rela.text", ~symbol_table: 2, ~target: 1,
-                                                 ~rela: rela, ~relocations: relocs)])
+    base with (
+      section_names = 0,
+      sections = [
+        elf.StringTableSection(~name: ".strtab"),
+        elf.RawSection(~name: ".text"),
+        elf.SymbolTableSection(~name: ".symtab", ~string_table: 0, ~symbols: symbols),
+        elf.RelocationSection(
+          ~name: ".rela.text", ~symbol_table: 2, ~target: 1,
+          ~rela: rela, ~relocations: relocs)])
   check with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~symbol: 0)]).to_bytes() is_a Bytes ~is #true
   check:
     with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~symbol: 1)]).to_bytes()

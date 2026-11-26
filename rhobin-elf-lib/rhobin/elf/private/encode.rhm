@@ -15,14 +15,16 @@ fun fail(msg :: String, detail, ...):
 
 fun check_uint(n :: Int, width :: Nat, what :: String) :: Void:
   unless 0 <= n && n < (1 bits.(<<) width)
-  | fail(what +& " does not fit in " +& width +& " unsigned bits",
-         error.val(~label: "value", n))
+  | fail(
+      what +& " does not fit in " +& width +& " unsigned bits",
+      error.val(~label: "value", n))
 
 fun check_sint(n :: Int, width :: Nat, what :: String) :: Void:
   def half = 1 bits.(<<) (width - 1)
   unless -half <= n && n < half
-  | fail(what +& " does not fit in " +& width +& " signed bits",
-         error.val(~label: "value", n))
+  | fail(
+      what +& " does not fit in " +& width +& " signed bits",
+      error.val(~label: "value", n))
 
 fun align_up(n :: Nat, alignment :: Nat) :: Nat:
   if alignment <= 1
@@ -57,9 +59,11 @@ class Writer(buf :: MutableBytes, big :: Boolean, wide :: Boolean):
 // Accumulates a string table's contents. Each distinct string is stored once,
 // and a string that is a suffix of another shares its storage, as in tables
 // produced by LLVM and GNU tools.
-class StringTableBuilder(strings :: MutableMap,
-                         mutable offsets :: Map,
-                         mutable content :: Bytes):
+class StringTableBuilder(
+  strings :: MutableMap,
+  mutable offsets :: Map,
+  mutable content :: Bytes,
+):
   constructor ():
     super(MutableMap{}, {}, #"\0")
 
@@ -99,22 +103,25 @@ class StringTableBuilder(strings :: MutableMap,
 
 // A section's header fields and contents, ready to be laid out. Contents are
 // `#false` for a section that occupies no space in the file.
-class Encoded(type :: Nat,
-              link :: Nat,
-              info :: Nat,
-              entsize :: Nat,
-              size :: Nat,
-              content :: maybe(Bytes))
+class Encoded(
+  type :: Nat,
+  link :: Nat,
+  info :: Nat,
+  entsize :: Nat,
+  size :: Nat,
+  content :: maybe(Bytes))
 
 //==============================================================================
-fun encode(~cls: cls :: Class,
-           ~byte_order: byte_order :: ByteOrder,
-           ~os_abi: os_abi :: OsAbi,
-           ~abi_version: abi_version :: Byte,
-           ~machine: machine :: Machine,
-           ~flags: e_flags :: Nat,
-           ~sections: sections :: List.of(Section),
-           ~section_names: section_names :: maybe(Nat)) :: Bytes:
+fun encode(
+  ~cls: cls :: Class,
+  ~byte_order: byte_order :: ByteOrder,
+  ~os_abi: os_abi :: OsAbi,
+  ~abi_version: abi_version :: Byte,
+  ~machine: machine :: Machine,
+  ~flags: e_flags :: Nat,
+  ~sections: sections :: List.of(Section),
+  ~section_names: section_names :: maybe(Nat),
+) :: Bytes:
   def wide = cls == #'elf64
   def big = byte_order == #'big
   def word_size = if wide | 8 | 4
@@ -127,9 +134,10 @@ fun encode(~cls: cls :: Class,
   // the null section).
   fun section_ref(i :: Nat, what :: String) :: Nat:
     unless i < n
-    | fail(what +& " refers to a nonexistent section",
-           error.val(~label: "index", i),
-           error.val(~label: "section count", n))
+    | fail(
+        what +& " refers to a nonexistent section",
+        error.val(~label: "index", i),
+        error.val(~label: "section count", n))
     i + 1
 
   fun symbol_table_ref(i :: Nat, what :: String) :: SymbolTableSection:
@@ -163,8 +171,9 @@ fun encode(~cls: cls :: Class,
   fun symbol_strings(s :: SymbolTableSection) :: StringTableBuilder:
     section_ref(s.string_table, "symbol table's string_table")
     string_tables.get(s.string_table, #false)
-      || fail("symbol table's string_table does not refer to a string table",
-              error.val(~label: "index", s.string_table))
+      || fail(
+           "symbol table's string_table does not refer to a string table",
+           error.val(~label: "index", s.string_table))
 
   for (s in sections):
     match s
@@ -188,8 +197,9 @@ fun encode(~cls: cls :: Class,
     | x :: SymbolIndexSection:
         symbol_table_ref(x.symbol_table, "SymbolIndexSection")
         when index_sections.has_key(x.symbol_table)
-        | fail("symbol table has more than one SymbolIndexSection",
-               error.val(~label: "symbol table", x.symbol_table))
+        | fail(
+            "symbol table has more than one SymbolIndexSection",
+            error.val(~label: "symbol table", x.symbol_table))
         index_sections[x.symbol_table] := i
     | ~else: #void
 
@@ -229,13 +239,15 @@ fun encode(~cls: cls :: Class,
                     x[k] := elf_index
                     0xFFFF
                 | ~else:
-                    fail("symbol table needs a SymbolIndexSection for extended section indices",
-                         error.val(~label: "symbol table", i))
+                    fail(
+                      "symbol table needs a SymbolIndexSection for extended section indices",
+                      error.val(~label: "symbol table", i))
       check_uint(sym.value, word_bits, "symbol value")
       check_uint(sym.size, word_bits, "symbol size")
       unless (sym.other bits.and 0x3) == 0
-      | fail("symbol's other field includes visibility bits",
-             error.val(~label: "other", sym.other))
+      | fail(
+          "symbol's other field includes visibility bits",
+          error.val(~label: "other", sym.other))
       def st_name = strings.offset(sym.name)
       def st_info = (binding bits.(<<) 4) bits.or encode_symbol_type(sym.type)
       def st_other = sym.other bits.or encode_symbol_visibility(sym.visibility)
@@ -253,8 +265,9 @@ fun encode(~cls: cls :: Class,
         w.u8(p + 12, st_info)
         w.u8(p + 13, st_other)
         w.u16(p + 14, shndx)
-    Encoded(2, section_ref(s.string_table, "symbol table"), locals + 1, entsize,
-            buf.length(), buf)
+    Encoded(
+      2, section_ref(s.string_table, "symbol table"), locals + 1, entsize,
+      buf.length(), buf)
 
   fun encode_relocations(s :: RelocationSection) :: Encoded:
     def symbols = symbol_table_ref(s.symbol_table, "relocation section's symbol_table").symbols.length()
@@ -266,9 +279,10 @@ fun encode(~cls: cls :: Class,
         match rel.symbol
         | j :: Nat:
             unless j < symbols
-            | fail("relocation refers to a nonexistent symbol",
-                   error.val(~label: "symbol", j),
-                   error.val(~label: "symbol count", symbols))
+            | fail(
+                "relocation refers to a nonexistent symbol",
+                error.val(~label: "symbol", j),
+                error.val(~label: "symbol count", symbols))
             j + 1
         | ~else: 0
       check_uint(rel.offset, word_bits, "relocation offset")
@@ -277,33 +291,37 @@ fun encode(~cls: cls :: Class,
       if s.rela
       | check_sint(rel.addend, word_bits, "relocation addend")
       | unless rel.addend == 0
-        | fail("relocation in a section without addends has a nonzero addend",
-               error.val(~label: "addend", rel.addend))
+        | fail(
+            "relocation in a section without addends has a nonzero addend",
+            error.val(~label: "addend", rel.addend))
       def p = k * entsize
       w.word(p, rel.offset)
       w.word(p + word_size, (sym bits.(<<) (if wide | 32 | 8)) bits.or rel.type)
       when s.rela
       | w.sword(p + 2 * word_size, rel.addend)
-    Encoded(if s.rela | 4 | 9,
-            section_ref(s.symbol_table, "relocation section"),
-            section_ref(s.target, "relocation section's target"),
-            entsize,
-            buf.length(),
-            buf)
+    Encoded(
+      if s.rela | 4 | 9,
+      section_ref(s.symbol_table, "relocation section"),
+      section_ref(s.target, "relocation section's target"),
+      entsize,
+      buf.length(),
+      buf)
 
   fun encode_group(s :: GroupSection) :: Encoded:
     def symbols = symbol_table_ref(s.symbol_table, "section group's symbol_table").symbols.length()
     unless s.signature < symbols
-    | fail("section group's signature refers to a nonexistent symbol",
-           error.val(~label: "signature", s.signature),
-           error.val(~label: "symbol count", symbols))
+    | fail(
+        "section group's signature refers to a nonexistent symbol",
+        error.val(~label: "signature", s.signature),
+        error.val(~label: "symbol count", symbols))
     def buf = Bytes.make(4 * (s.members.length() + 1))
     def w = Writer(buf, big, wide)
     w.u32(0, if s.comdat | 1 | 0)
     for (m in s.members, k in 1 ..):
       w.u32(4 * k, section_ref(m, "section group member"))
-    Encoded(17, section_ref(s.symbol_table, "section group"), s.signature + 1, 4,
-            buf.length(), buf)
+    Encoded(
+      17, section_ref(s.symbol_table, "section group"), s.signature + 1, 4,
+      buf.length(), buf)
 
   fun encode_symbol_indices(s :: SymbolIndexSection) :: Encoded:
     def indices :: Array = extended_indices[s.symbol_table]
@@ -333,14 +351,15 @@ fun encode(~cls: cls :: Class,
       | nb :: NoBitsSection: Encoded(8, 0, 0, 0, nb.size, #false)
       | raw :: RawSection:
           check_uint(raw.entry_size, word_bits, "section entry size")
-          Encoded(encode_section_type(raw.type),
-                  match raw.link
-                  | j :: Nat: section_ref(j, "section link")
-                  | ~else: 0,
-                  raw.info,
-                  raw.entry_size,
-                  raw.content.length(),
-                  raw.content)
+          Encoded(
+            encode_section_type(raw.type),
+            match raw.link
+            | j :: Nat: section_ref(j, "section link")
+            | ~else: 0,
+            raw.info,
+            raw.entry_size,
+            raw.content.length(),
+            raw.content)
 
   //----------------------------------------------------------------------------
   // Layout: ELF header, section contents in order, then section headers.
@@ -350,9 +369,10 @@ fun encode(~cls: cls :: Class,
   def (offsets :: List.of(Nat), end_of_contents :: Nat):
     for values(offsets :: List = [], offset = ehsize) (s in sections, e in encoded):
       unless s.alignment == 0 || (s.alignment bits.and (s.alignment - 1)) == 0
-      | fail("section alignment is not a power of two",
-             error.val(~label: "name", s.name),
-             error.val(~label: "alignment", s.alignment))
+      | fail(
+          "section alignment is not a power of two",
+          error.val(~label: "name", s.name),
+          error.val(~label: "alignment", s.alignment))
       def start = align_up(offset, s.alignment)
       values(offsets.add(start), if e.content | start + e.size | start)
   def shoff = if n == 0 | 0 | align_up(end_of_contents, word_size)
@@ -381,9 +401,11 @@ fun encode(~cls: cls :: Class,
   w.u16(flags_pos + 12, if shnum < 0xFF00 | shnum | 0)
   w.u16(flags_pos + 14, if shstrndx < 0xFF00 | shstrndx | 0xFFFF)
 
-  fun write_shdr(pos :: Nat, name :: Nat, type :: Nat, flags :: Nat, addr :: Nat,
-                 offset :: Nat, size :: Nat, link :: Nat, info :: Nat,
-                 align :: Nat, entsize :: Nat) :: Void:
+  fun write_shdr(
+    pos :: Nat, name :: Nat, type :: Nat, flags :: Nat, addr :: Nat,
+    offset :: Nat, size :: Nat, link :: Nat, info :: Nat,
+    align :: Nat, entsize :: Nat,
+  ) :: Void:
     w.u32(pos, name)
     w.u32(pos + 4, type)
     if wide
@@ -407,18 +429,20 @@ fun encode(~cls: cls :: Class,
   when n > 0
   | // The null section header holds the section count and section-name table
     // index when they don't fit in the ELF header.
-    write_shdr(shoff, 0, 0, 0, 0, 0,
-               if shnum < 0xFF00 | 0 | shnum,
-               if shstrndx < 0xFF00 | 0 | shstrndx,
-               0, 0, 0)
+    write_shdr(
+      shoff, 0, 0, 0, 0, 0,
+      if shnum < 0xFF00 | 0 | shnum,
+      if shstrndx < 0xFF00 | 0 | shstrndx,
+      0, 0, 0)
     for (s in sections, e in encoded, offset in offsets, name in name_offsets, i in 1 ..):
       def flags = encode_section_flags(s.flags)
       check_uint(flags, word_bits, "section flags")
       check_uint(s.address, word_bits, "section address")
       check_uint(s.alignment, word_bits, "section alignment")
       check_uint(e.size, word_bits, "section size")
-      write_shdr(shoff + i * shentsize, name, e.type, flags, s.address, offset,
-                 e.size, e.link, e.info, s.alignment, e.entsize)
+      write_shdr(
+        shoff + i * shentsize, name, e.type, flags, s.address, offset,
+        e.size, e.link, e.info, s.alignment, e.entsize)
       match e.content
       | content :: Bytes: buf.copy_from(offset, content)
       | ~else: #void

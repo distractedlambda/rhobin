@@ -12,10 +12,12 @@ fun u16(bstr :: Bytes, pos :: Nat, ~big: big = #false) :: Nat:
 
 // An AArch64 object defining `answer`, which returns 42, and `answer_ptr`,
 // which points to it.
-fun make_answer_object(~cls: cls :: elf.Class = #'elf64,
-                       ~byte_order: byte_order :: elf.ByteOrder = #'little,
-                       // R_AARCH64_ABS64, or R_AARCH64_P32_ABS32 for ILP32
-                       ~abs_reloc: abs_reloc :: Nat = if cls == #'elf64 | 257 | 1) :: elf.Object:
+fun make_answer_object(
+  ~cls: cls :: elf.Class = #'elf64,
+  ~byte_order: byte_order :: elf.ByteOrder = #'little,
+  // R_AARCH64_ABS64, or R_AARCH64_P32_ABS32 for ILP32
+  ~abs_reloc: abs_reloc :: Nat = if cls == #'elf64 | 257 | 1,
+) :: elf.Object:
   elf.Object(
     ~cls: cls,
     ~byte_order: byte_order,
@@ -23,34 +25,33 @@ fun make_answer_object(~cls: cls :: elf.Class = #'elf64,
     ~section_names: 0,
     ~sections: [
       elf.StringTableSection(~name: ".strtab"),
-      elf.RawSection(~name: ".text",
-                     ~flags: {#'alloc, #'execinstr},
-                     ~alignment: 4,
-                     // mov w0, #42; ret
-                     ~content: #"\x40\x05\x80\x52\xC0\x03\x5F\xD6"),
-      elf.RawSection(~name: ".data",
-                     ~flags: {#'alloc, #'write},
-                     ~alignment: 8,
-                     ~content: Bytes.make(8).snapshot()),
-      elf.RelocationSection(~name: ".rela.data",
-                            ~flags: {#'info_link},
-                            ~alignment: 8,
-                            ~symbol_table: 4,
-                            ~target: 2,
-                            ~relocations: [
-                              elf.Relocation(~offset: 0, ~type: abs_reloc, ~symbol: 1)
-                            ]),
-      elf.SymbolTableSection(~name: ".symtab",
-                             ~alignment: 8,
-                             ~string_table: 0,
-                             ~symbols: [
-                               elf.Symbol(~name: "answer.c", ~type: #'file, ~section: #'absolute),
-                               elf.Symbol(~name: "answer", ~type: #'func, ~binding: #'global,
-                                          ~section: 1, ~size: 8),
-                               elf.Symbol(~name: "answer_ptr", ~type: #'object, ~binding: #'global,
-                                          ~section: 2, ~size: 8)
-                             ])
-    ])
+      elf.RawSection(
+        ~name: ".text",
+        ~flags: {#'alloc, #'execinstr},
+        ~alignment: 4,
+        // mov w0, #42; ret
+        ~content: #"\x40\x05\x80\x52\xC0\x03\x5F\xD6"),
+      elf.RawSection(
+        ~name: ".data",
+        ~flags: {#'alloc, #'write},
+        ~alignment: 8,
+        ~content: Bytes.make(8).snapshot()),
+      elf.RelocationSection(
+        ~name: ".rela.data",
+        ~flags: {#'info_link},
+        ~alignment: 8,
+        ~symbol_table: 4,
+        ~target: 2,
+        ~relocations: [elf.Relocation(~offset: 0, ~type: abs_reloc, ~symbol: 1)]),
+      elf.SymbolTableSection(
+        ~name: ".symtab",
+        ~alignment: 8,
+        ~string_table: 0,
+        ~symbols: [
+          elf.Symbol(~name: "answer.c", ~type: #'file, ~section: #'absolute),
+          elf.Symbol(~name: "answer", ~type: #'func, ~binding: #'global, ~section: 1, ~size: 8),
+          elf.Symbol(
+            ~name: "answer_ptr", ~type: #'object, ~binding: #'global, ~section: 2, ~size: 8)])])
 
 def answer_object = make_answer_object()
 
@@ -79,13 +80,15 @@ check:
 // String tables share storage between a string and its suffixes.
 block:
   def obj:
-    elf.Object(~machine: #'x86_64,
-               ~section_names: 0,
-               ~sections: [elf.StringTableSection(~name: ".strtab"),
-                           elf.RawSection(~name: ".rela.text"),
-                           elf.RawSection(~name: ".text"),
-                           elf.RawSection(~name: "text"),
-                           elf.RawSection(~name: ".text")])
+    elf.Object(
+      ~machine: #'x86_64,
+      ~section_names: 0,
+      ~sections: [
+        elf.StringTableSection(~name: ".strtab"),
+        elf.RawSection(~name: ".rela.text"),
+        elf.RawSection(~name: ".text"),
+        elf.RawSection(~name: "text"),
+        elf.RawSection(~name: ".text")])
   check round_trips(obj) ~is #true
   // The table follows the ELF header.
   check obj.to_bytes().subbytes(64, 84) ~is_now #"\0.rela.text\0.strtab\0"
@@ -93,38 +96,41 @@ block:
 // Values without symbolic names are preserved.
 block:
   def obj:
-    elf.Object(~machine: 9999,
-               ~os_abi: 97,
-               ~abi_version: 3,
-               ~flags: 0xDEADBEEF,
-               ~section_names: 0,
-               ~sections: [
-                 elf.StringTableSection(~name: ".strtab"),
-                 elf.RawSection(~name: ".custom",
-                                ~type: 0x70000001,
-                                ~flags: {#'alloc, 0x10000000},
-                                ~link: 2,
-                                ~info: 12345,
-                                ~entry_size: 16,
-                                ~alignment: 0,
-                                ~address: 0x1000,
-                                ~content: #"abc"),
-                 elf.SymbolTableSection(~name: ".symtab",
-                                        ~string_table: 0,
-                                        ~symbols: [
-                                          elf.Symbol(~name: "lcommon",
-                                                     ~binding: #'global,
-                                                     ~type: 13,
-                                                     ~visibility: #'protected,
-                                                     ~other: 0x80,
-                                                     ~section: elf.ReservedSection(0xFF02)),
-                                          elf.Symbol(~name: "unique",
-                                                     ~binding: #'gnu_unique,
-                                                     ~type: #'gnu_ifunc,
-                                                     ~section: 1)
-                                        ]),
-                 elf.NoBitsSection(~name: ".tbss", ~flags: {#'alloc, #'write, #'tls}, ~size: 100)
-               ])
+    elf.Object(
+      ~machine: 9999,
+      ~os_abi: 97,
+      ~abi_version: 3,
+      ~flags: 0xDEADBEEF,
+      ~section_names: 0,
+      ~sections: [
+        elf.StringTableSection(~name: ".strtab"),
+        elf.RawSection(
+          ~name: ".custom",
+          ~type: 0x70000001,
+          ~flags: {#'alloc, 0x10000000},
+          ~link: 2,
+          ~info: 12345,
+          ~entry_size: 16,
+          ~alignment: 0,
+          ~address: 0x1000,
+          ~content: #"abc"),
+        elf.SymbolTableSection(
+          ~name: ".symtab",
+          ~string_table: 0,
+          ~symbols: [
+            elf.Symbol(
+              ~name: "lcommon",
+              ~binding: #'global,
+              ~type: 13,
+              ~visibility: #'protected,
+              ~other: 0x80,
+              ~section: elf.ReservedSection(0xFF02)),
+            elf.Symbol(
+              ~name: "unique",
+              ~binding: #'gnu_unique,
+              ~type: #'gnu_ifunc,
+              ~section: 1)]),
+        elf.NoBitsSection(~name: ".tbss", ~flags: {#'alloc, #'write, #'tls}, ~size: 100)])
   check round_trips(obj) ~is #true
   // Numbers with symbolic names decode to the names.
   check elf.Object.from_bytes((obj with (machine = 62, os_abi = 3)).to_bytes()).machine ~is #'x86_64
@@ -147,17 +153,18 @@ block:
   def strtab = count
   def symtab = count + 1
   def make_symtab = fun (section :: Nat):
-    elf.SymbolTableSection(~name: ".symtab",
-                           ~string_table: strtab,
-                           ~symbols: [elf.Symbol(~name: "low", ~section: 5),
-                                      elf.Symbol(~name: "high", ~section: section)])
+    elf.SymbolTableSection(
+      ~name: ".symtab",
+      ~string_table: strtab,
+      ~symbols: [elf.Symbol(~name: "low", ~section: 5), elf.Symbol(~name: "high", ~section: section)])
   def obj:
-    elf.Object(~machine: #'x86_64,
-               ~section_names: strtab,
-               ~sections: filler ++ [elf.StringTableSection(~name: ".strtab"),
-                                     make_symtab(count - 1),
-                                     elf.SymbolIndexSection(~name: ".symtab_shndx",
-                                                            ~symbol_table: symtab)])
+    elf.Object(
+      ~machine: #'x86_64,
+      ~section_names: strtab,
+      ~sections: filler ++ [
+        elf.StringTableSection(~name: ".strtab"),
+        make_symtab(count - 1),
+        elf.SymbolIndexSection(~name: ".symtab_shndx", ~symbol_table: symtab)])
   def bstr = obj.to_bytes()
   check u16(bstr, 60) ~is 0 // e_shnum
   check u16(bstr, 62) ~is 0xFFFF // e_shstrndx = SHN_XINDEX
@@ -165,10 +172,10 @@ block:
   check elf.Object.from_bytes(bstr).to_bytes() ~is_now bstr
 
   // Without the SymbolIndexSection, only a symbol in a high section is a problem.
-  def without_index = obj with (sections = filler ++ [elf.StringTableSection(~name: ".strtab"),
-                                                      make_symtab(0)])
+  def without_index:
+    obj with (sections = filler ++ [elf.StringTableSection(~name: ".strtab"), make_symtab(0)])
   check elf.Object.from_bytes(without_index.to_bytes()) ~is without_index
   check:
-    (without_index with (sections = filler ++ [elf.StringTableSection(~name: ".strtab"),
-                                               make_symtab(count - 1)])).to_bytes()
+    def sections = filler ++ [elf.StringTableSection(~name: ".strtab"), make_symtab(count - 1)]
+    (without_index with (sections = sections)).to_bytes()
     ~throws "symbol table needs a SymbolIndexSection"

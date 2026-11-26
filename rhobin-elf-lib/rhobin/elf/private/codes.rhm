@@ -36,9 +36,11 @@ export:
 //==============================================================================
 // An enumeration whose symbols name some of the values satisfying `fallback`;
 // other values satisfying `fallback` stand for themselves.
-defn.macro 'coded_enum $(name :: Identifier) ($(encode :: Identifier),
-                                              $(decode :: Identifier),
-                                              $(fallback :: Group)):
+defn.macro 'coded_enum $(name :: Identifier) (
+              $(encode :: Identifier),
+              $(decode :: Identifier),
+              $(fallback :: Group),
+            ):
               $(alt :: Identifier) = $(val :: Int)
               ...':
   'enum $name
@@ -59,8 +61,10 @@ defn.macro 'coded_enum $(name :: Identifier) ($(encode :: Identifier),
      | _: n'
 
 // Like `coded_enum`, but for single-bit flags, which are combined into sets.
-defn.macro 'coded_flags $(name :: Identifier) ($(encode :: Identifier),
-                                               $(decode :: Identifier)):
+defn.macro 'coded_flags $(name :: Identifier) (
+              $(encode :: Identifier),
+              $(decode :: Identifier),
+            ):
               $(alt :: Identifier) = $(val :: Int)
               ...':
   'enum $name
@@ -70,10 +74,11 @@ defn.macro 'coded_flags $(name :: Identifier) ($(encode :: Identifier),
 
    fun $encode(flags :: Set.of($name)) :: Int:
      for values(acc = 0) (flag in flags):
-       acc bits.or (match flag
-                    | #'$alt: $val
-                    | ...
-                    | n :~ Int: n)
+       acc bits.or (
+         match flag
+         | #'$alt: $val
+         | ...
+         | n :~ Int: n)
 
    fun $decode(n :: Nat) :: Set.of($name):
      for Set (i in 0 .. bits.length(n)):

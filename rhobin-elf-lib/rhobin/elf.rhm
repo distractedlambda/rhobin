@@ -32,14 +32,16 @@ export:
 
 annot.delayed_declare AnObject
 
-class Object(~cls: cls :: Class = #'elf64,
-             ~byte_order: byte_order :: ByteOrder = #'little,
-             ~os_abi: os_abi :: OsAbi = #'none,
-             ~abi_version: abi_version :: Byte = 0,
-             ~machine: machine :: Machine,
-             ~flags: flags :: Int.in(0, 0xFFFFFFFF) = 0,
-             ~sections: sections :: List.of(Section) = [],
-             ~section_names: section_names :: maybe(Nat) = #false):
+class Object(
+  ~cls: cls :: Class = #'elf64,
+  ~byte_order: byte_order :: ByteOrder = #'little,
+  ~os_abi: os_abi :: OsAbi = #'none,
+  ~abi_version: abi_version :: Byte = 0,
+  ~machine: machine :: Machine,
+  ~flags: flags :: Int.in(0, 0xFFFFFFFF) = 0,
+  ~sections: sections :: List.of(Section) = [],
+  ~section_names: section_names :: maybe(Nat) = #false,
+):
   export:
     read
     from_bytes
@@ -57,13 +59,14 @@ class Object(~cls: cls :: Class = #'elf64,
     #void
 
   method to_bytes() :: Bytes:
-    encode(~cls: cls,
-           ~byte_order: byte_order,
-           ~os_abi: os_abi,
-           ~abi_version: abi_version,
-           ~machine: machine,
-           ~flags: flags,
-           ~sections: sections,
-           ~section_names: section_names)
+    encode(
+      ~cls: cls,
+      ~byte_order: byte_order,
+      ~os_abi: os_abi,
+      ~abi_version: abi_version,
+      ~machine: machine,
+      ~flags: flags,
+      ~sections: sections,
+      ~section_names: section_names)
 
 annot.delayed_complete AnObject: Object

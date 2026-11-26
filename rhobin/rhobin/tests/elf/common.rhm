@@ -54,6 +54,6 @@ fun round_trips(obj :: elf.Object) :: Boolean:
   def obj2 = elf.Object.from_bytes(bstr)
   def out = Port.Output.open_bytes()
   obj2.write(out)
-  (obj2 == obj
-     && out.get_bytes() is_now bstr
-     && elf.Object.read(Port.Input.open_bytes(bstr)) == obj)
+  obj2 == obj
+    && out.get_bytes() is_now bstr
+    && elf.Object.read(Port.Input.open_bytes(bstr)) == obj

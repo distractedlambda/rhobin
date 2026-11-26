@@ -79,14 +79,15 @@ The following are not supported:
 @section(~tag: "elf-object"){Objects}
 
 @doc(
-  class elf.Object(~cls: cls :: elf.Class = #'elf64,
-                   ~byte_order: byte_order :: elf.ByteOrder = #'little,
-                   ~os_abi: os_abi :: elf.OsAbi = #'none,
-                   ~abi_version: abi_version :: Byte = 0,
-                   ~machine: machine :: elf.Machine,
-                   ~flags: flags :: Int.in(0, 0xFFFFFFFF) = 0,
-                   ~sections: sections :: List.of(elf.Section) = [],
-                   ~section_names: section_names :: maybe(Nat) = #false)
+  class elf.Object(
+    ~cls: cls :: elf.Class = #'elf64,
+    ~byte_order: byte_order :: elf.ByteOrder = #'little,
+    ~os_abi: os_abi :: elf.OsAbi = #'none,
+    ~abi_version: abi_version :: Byte = 0,
+    ~machine: machine :: elf.Machine,
+    ~flags: flags :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~sections: sections :: List.of(elf.Section) = [],
+    ~section_names: section_names :: maybe(Nat) = #false)
 ){
 
  Represents an ELF relocatable object file.
@@ -114,23 +115,23 @@ The following are not supported:
         ~section_names: 0,
         ~sections: [
           elf.StringTableSection(~name: ".strtab"),
-          elf.RawSection(~name: ".text",
-                         ~flags: {#'alloc, #'execinstr},
-                         ~alignment: 4,
-                         // mov w0, #42; ret
-                         ~content: #"\x40\x05\x80\x52\xC0\x03\x5F\xD6"),
+          elf.RawSection(
+            ~name: ".text",
+            ~flags: {#'alloc, #'execinstr},
+            ~alignment: 4,
+            // mov w0, #42; ret
+            ~content: #"\x40\x05\x80\x52\xC0\x03\x5F\xD6"),
           elf.SymbolTableSection(
             ~name: ".symtab",
             ~alignment: 8,
             ~string_table: 0,
-            ~symbols: [elf.Symbol(~name: "answer",
-                                  ~type: #'func,
-                                  ~binding: #'global,
-                                  ~size: 8,
-                                  ~section: 1)]
-          )
-        ]
-      )
+            ~symbols: [
+              elf.Symbol(
+                ~name: "answer",
+                ~type: #'func,
+                ~binding: #'global,
+                ~size: 8,
+                ~section: 1)])])
   ~repl:
     def bstr = obj.to_bytes()
     bstr.length()
@@ -194,10 +195,12 @@ The following are not supported:
 @section(~tag: "elf-sections"){Sections}
 
 @doc(
-  class elf.Section(~name: name :: String = "",
-                    ~flags: flags :: Set.of(elf.SectionFlag) = Set{},
-                    ~address: address :: Nat = 0,
-                    ~alignment: alignment :: Nat = 1):
+  class elf.Section(
+    ~name: name :: String = "",
+    ~flags: flags :: Set.of(elf.SectionFlag) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: Nat = 1,
+  ):
     nonfinal
   property (sec :: elf.Section).section_type :: elf.SectionType
 ){
@@ -218,11 +221,13 @@ The following are not supported:
 }
 
 @doc(
-  class elf.RawSection(~type: type :: elf.SectionType = #'progbits,
-                       ~content: content :: ImmutableBytes = #"",
-                       ~link: link :: maybe(Nat) = #false,
-                       ~info: info :: Int.in(0, 0xFFFFFFFF) = 0,
-                       ~entry_size: entry_size :: Nat = 0):
+  class elf.RawSection(
+    ~type: type :: elf.SectionType = #'progbits,
+    ~content: content :: ImmutableBytes = #"",
+    ~link: link :: maybe(Nat) = #false,
+    ~info: info :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~entry_size: entry_size :: Nat = 0,
+  ):
     extends elf.Section
 ){
 
@@ -266,8 +271,10 @@ The following are not supported:
 }
 
 @doc(
-  class elf.SymbolTableSection(~string_table: string_table :: Nat,
-                               ~symbols: symbols :: List.of(elf.Symbol) = []):
+  class elf.SymbolTableSection(
+    ~string_table: string_table :: Nat,
+    ~symbols: symbols :: List.of(elf.Symbol) = [],
+  ):
     extends elf.Section
 ){
 
@@ -295,10 +302,12 @@ The following are not supported:
 }
 
 @doc(
-  class elf.RelocationSection(~symbol_table: symbol_table :: Nat,
-                              ~target: target :: Nat,
-                              ~rela: rela :: Boolean = #true,
-                              ~relocations: relocations :: List.of(elf.Relocation) = []):
+  class elf.RelocationSection(
+    ~symbol_table: symbol_table :: Nat,
+    ~target: target :: Nat,
+    ~rela: rela :: Boolean = #true,
+    ~relocations: relocations :: List.of(elf.Relocation) = [],
+  ):
     extends elf.Section
 ){
 
@@ -318,10 +327,12 @@ The following are not supported:
 }
 
 @doc(
-  class elf.GroupSection(~symbol_table: symbol_table :: Nat,
-                         ~signature: signature :: Nat,
-                         ~comdat: comdat :: Boolean = #true,
-                         ~members: members :: List.of(Nat) = []):
+  class elf.GroupSection(
+    ~symbol_table: symbol_table :: Nat,
+    ~signature: signature :: Nat,
+    ~comdat: comdat :: Boolean = #true,
+    ~members: members :: List.of(Nat) = [],
+  ):
     extends elf.Section
 ){
 
@@ -338,14 +349,15 @@ The following are not supported:
 @section(~tag: "elf-symbols"){Symbols and Relocations}
 
 @doc(
-  class elf.Symbol(~name: name :: String = "",
-                   ~value: value :: Nat = 0,
-                   ~size: size :: Nat = 0,
-                   ~type: type :: elf.SymbolType = #'notype,
-                   ~binding: binding :: elf.SymbolBinding = #'local,
-                   ~visibility: visibility :: elf.SymbolVisibility = #'default,
-                   ~other: other :: Byte = 0,
-                   ~section: section :: elf.SymbolSection = #'undefined)
+  class elf.Symbol(
+    ~name: name :: String = "",
+    ~value: value :: Nat = 0,
+    ~size: size :: Nat = 0,
+    ~type: type :: elf.SymbolType = #'notype,
+    ~binding: binding :: elf.SymbolBinding = #'local,
+    ~visibility: visibility :: elf.SymbolVisibility = #'default,
+    ~other: other :: Byte = 0,
+    ~section: section :: elf.SymbolSection = #'undefined)
 ){
 
  A symbol in an @rhombus(elf.SymbolTableSection, ~class).
@@ -393,10 +405,11 @@ The following are not supported:
 }
 
 @doc(
-  class elf.Relocation(~offset: offset :: Nat,
-                       ~type: type :: Nat,
-                       ~symbol: symbol :: maybe(Nat) = #false,
-                       ~addend: addend :: Int = 0)
+  class elf.Relocation(
+    ~offset: offset :: Nat,
+    ~type: type :: Nat,
+    ~symbol: symbol :: maybe(Nat) = #false,
+    ~addend: addend :: Int = 0)
 ){
 
  A relocation in an @rhombus(elf.RelocationSection, ~class): an
