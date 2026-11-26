@@ -2,7 +2,11 @@
 
 import:
   lib("racket/base.rkt") as rkt
+  lib("racket/treelist.rkt") as rkt_treelist
+  lib("racket/unsafe/ops.rkt") as unsafe
+  rhombus/fixnum as fx
   "codes.rhm" open
+  "ints.rhm" open
   "model.rhm" open
 
 export:
@@ -14,77 +18,48 @@ fun fail(msg :: String, detail, ...):
   error(~who: who, msg, detail, ...)
 
 //==============================================================================
-class Reader(bstr :: Bytes, big :: Boolean, wide :: Boolean):
-  method check_span(offset :: Nat, size :: Nat, what :: String) :: Void:
-    unless offset + size <= bstr.length()
-    | fail(
-        what +& " extends past the end of the file",
-        error.val(~label: "offset", offset),
-        error.val(~label: "size", size),
-        error.val(~label: "file size", bstr.length()))
-
-  method u8(pos :: Nat) :: Byte:
-    bstr[pos]
-
-  method u16(pos :: Nat) :: Nat:
-    rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 2)
-
-  method u32(pos :: Nat) :: Nat:
-    rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 4)
-
-  method u64(pos :: Nat) :: Nat:
-    rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 8)
-
-  // An address, offset, or size, whose width depends on the ELF class.
-  method word(pos :: Nat) :: Nat:
-    if wide | u64(pos) | u32(pos)
-
-  method sword(pos :: Nat) :: Int:
-    rkt.#{integer-bytes->integer}(bstr, #true, big, pos, pos + (if wide | 8 | 4))
-
-  property word_size :: Nat:
-    if wide | 8 | 4
-
 // A section header, as stored in the file.
 class Shdr(
-  name :: Nat,
-  type :: Nat,
-  flags :: Nat,
-  addr :: Nat,
-  offset :: Nat,
-  size :: Nat,
-  link :: Nat,
-  info :: Nat,
-  align :: Nat,
-  entsize :: Nat)
+  name :~ Nat,
+  type :~ Nat,
+  flags :~ Nat,
+  addr :~ Nat,
+  offset :~ Nat,
+  size :~ Nat,
+  link :~ Nat,
+  info :~ Nat,
+  align :~ Nat,
+  entsize :~ Nat)
 
-fun read_shdr(r :: Reader, pos :: Nat) :: Shdr:
-  if r.wide
-  | Shdr(
-      r.u32(pos), r.u32(pos + 4), r.u64(pos + 8), r.u64(pos + 16),
-      r.u64(pos + 24), r.u64(pos + 32), r.u32(pos + 40), r.u32(pos + 44),
-      r.u64(pos + 48), r.u64(pos + 56))
-  | Shdr(
-      r.u32(pos), r.u32(pos + 4), r.u32(pos + 8), r.u32(pos + 12),
-      r.u32(pos + 16), r.u32(pos + 20), r.u32(pos + 24), r.u32(pos + 28),
-      r.u32(pos + 32), r.u32(pos + 36))
-
-fun string_at(table :: Bytes, offset :: Nat, what :: String) :: String:
-  def len = table.length()
+// The string at `offset` in a string table. Converting ASCII as Latin-1 is
+// faster than converting it as UTF-8, with the same result.
+fun string_at(table :~ Bytes, offset :~ Nat, what :~ String) :~ String:
+  def len :~ Fixnum = table.length()
   unless offset < len
   | fail(
       what +& " name offset is outside its string table",
       error.val(~label: "offset", offset),
       error.val(~label: "string table size", len))
-  fun find_end(i :: Nat) :: Nat:
-    cond
-    | i == len:
-        fail(
-          what +& " name is not NUL-terminated",
-          error.val(~label: "offset", offset))
-    | table[i] == 0: i
-    | ~else: find_end(i + 1)
-  table.utf8_string(Char"�", offset, find_end(offset))
+  // Finds the end, along with the bitwise or of the string's bytes.
+  recur find_end(i :~ Fixnum = offset, bits :~ Fixnum = 0):
+    if i fx.(==) len
+    | fail(
+        what +& " name is not NUL-terminated",
+        error.val(~label: "offset", offset))
+    | // In bounds, since offset <= i < len.
+      def b :~ Fixnum = unsafe.#{unsafe-bytes-ref}(table, i)
+      if b fx.(==) 0
+      | // The string is fresh, so it can be made immutable in place.
+        unsafe.#{unsafe-string->immutable-string!}(
+          if bits < 128
+          | rkt.#{bytes->string/latin-1}(table, #false, offset, i)
+          | rkt.#{bytes->string/utf-8}(table, Char"�", offset, i))
+      | find_end(i fx.(+) 1, bits fx.bits.or b)
+
+// A list of the elements of an array, which is quicker to build than a list
+// that grows one element at a time.
+fun array_to_list(arr :~ Array) :~ List:
+  rkt_treelist.#{vector->treelist}(arr)
 
 //==============================================================================
 fun decode(bstr :: Bytes, make_object :: Function):
@@ -96,52 +71,87 @@ fun decode(bstr :: Bytes, make_object :: Function):
   def byte_order :: ByteOrder:
     decode_byte_order(bstr[5])
       || fail("unsupported ELF data encoding", error.val(~label: "EI_DATA", bstr[5]))
-  unless bstr[6] == 1
+  unless bstr[6] .= 1
   | fail("unsupported ELF version", error.val(~label: "EI_VERSION", bstr[6]))
   def wide = cls == #'elf64
-  def r = Reader(bstr, byte_order == #'big, wide)
-  r.check_span(0, if wide | 64 | 52, "ELF header")
+  def file_size = bstr.length()
 
-  def e_type = r.u16(16)
-  unless e_type == 1
+  // Every read is preceded by a `check_span` that covers it.
+  fun check_span(offset :~ Nat, size :~ Nat, what :~ String) :~ Void:
+    unless offset + size <= file_size
+    | fail(
+        what +& " extends past the end of the file",
+        error.val(~label: "offset", offset),
+        error.val(~label: "size", size),
+        error.val(~label: "file size", file_size))
+  fun u8(pos) :~ Nat:
+    bstr[pos]
+  fun u16(pos) :~ Nat:
+    u16_ref(bstr, pos, byte_order)
+  fun u32(pos) :~ Nat:
+    u32_ref(bstr, pos, byte_order)
+  fun u64(pos) :~ Nat:
+    u64_ref(bstr, pos, byte_order)
+  // An address, offset, or size, whose width depends on the ELF class.
+  fun word(pos) :~ Nat:
+    if wide | u64_ref(bstr, pos, byte_order) | u32_ref(bstr, pos, byte_order)
+  fun sword(pos) :~ Int:
+    if wide | s64_ref(bstr, pos, byte_order) | s32_ref(bstr, pos, byte_order)
+  def word_size = if wide | 8 | 4
+
+  check_span(0, if wide | 64 | 52, "ELF header")
+
+  def e_type = u16(16)
+  unless e_type .= 1
   | fail("not a relocatable object file", error.val(~label: "e_type", e_type))
-  def machine = decode_machine(r.u16(18))
-  unless r.u32(20) == 1
-  | fail("unsupported ELF version", error.val(~label: "e_version", r.u32(20)))
+  def machine = decode_machine(u16(18))
+  unless u32(20) .= 1
+  | fail("unsupported ELF version", error.val(~label: "e_version", u32(20)))
   // Later fields' positions depend on the width of e_entry, e_phoff, and e_shoff.
   def flags_pos = if wide | 48 | 36
-  def e_shoff = r.word(flags_pos - r.word_size)
-  def e_flags = r.u32(flags_pos)
-  def e_phnum = r.u16(flags_pos + 8)
-  def e_shentsize = r.u16(flags_pos + 10)
-  def e_shnum = r.u16(flags_pos + 12)
-  def e_shstrndx = r.u16(flags_pos + 14)
-  unless e_phnum == 0
+  def e_shoff = word(flags_pos - word_size)
+  def e_flags = u32(flags_pos)
+  def e_phnum = u16(flags_pos + 8)
+  def e_shentsize = u16(flags_pos + 10)
+  def e_shnum = u16(flags_pos + 12)
+  def e_shstrndx = u16(flags_pos + 14)
+  unless e_phnum .= 0
   | fail("relocatable object has program headers", error.val(~label: "e_phnum", e_phnum))
 
-  // All section headers, including the null one at index 0, and the index of
-  // the section-name string table.
-  def (headers :: List.of(Shdr), shstrndx :: Nat):
-    if e_shoff == 0
-    | unless e_shnum == 0
+  fun read_shdr(pos :~ Nat) :~ Shdr:
+    if wide
+    | Shdr(
+        u32(pos), u32(pos + 4), u64(pos + 8), u64(pos + 16),
+        u64(pos + 24), u64(pos + 32), u32(pos + 40), u32(pos + 44),
+        u64(pos + 48), u64(pos + 56))
+    | Shdr(
+        u32(pos), u32(pos + 4), u32(pos + 8), u32(pos + 12),
+        u32(pos + 16), u32(pos + 20), u32(pos + 24), u32(pos + 28),
+        u32(pos + 32), u32(pos + 36))
+
+  // All section headers except the null one at index 0, and the index of the
+  // section-name string table.
+  def (shdrs :: Array, shstrndx :: Nat):
+    if e_shoff .= 0
+    | unless e_shnum .= 0
       | fail("section header table has no offset", error.val(~label: "e_shnum", e_shnum))
-      values([], 0)
+      values(Array(), 0)
     | def entsize = (if wide | 64 | 40)
-      unless e_shentsize == entsize
+      unless e_shentsize .= entsize
       | fail("unexpected section header size", error.val(~label: "e_shentsize", e_shentsize))
-      r.check_span(e_shoff, entsize, "section header table")
-      def null_hdr = read_shdr(r, e_shoff)
-      def shnum = if e_shnum == 0 | null_hdr.size | e_shnum
-      r.check_span(e_shoff, shnum * entsize, "section header table")
+      check_span(e_shoff, entsize, "section header table")
+      def null_hdr = read_shdr(e_shoff)
+      def shnum = if e_shnum .= 0 | null_hdr.size | e_shnum
+      check_span(e_shoff, shnum * entsize, "section header table")
       values(
-        for List (i in 0 .. shnum): read_shdr(r, e_shoff + i * entsize),
-        if e_shstrndx == 0xFFFF | null_hdr.link | e_shstrndx)
-  def shdrs :: List.of(Shdr) = if headers.is_empty() | [] | headers.drop(1)
+        // (If `shnum` is 0, there are no headers at all.)
+        for Array (i in 1 .. math.max(shnum, 1)): read_shdr(e_shoff + i * entsize),
+        if e_shstrndx .= 0xFFFF | null_hdr.link | e_shstrndx)
   def n = shdrs.length()
 
   // Converts an ELF section index (counting the null section) to an index in
   // the decoded section list.
-  fun section_ref(elf_index :: Nat, what :: String) :: Nat:
+  fun section_ref(elf_index :~ Nat, what :~ String) :~ Nat:
     unless 1 <= elf_index && elf_index <= n
     | fail(
         "invalid section index in " +& what,
@@ -149,41 +159,41 @@ fun decode(bstr :: Bytes, make_object :: Function):
         error.val(~label: "section count", n + 1))
     elf_index - 1
 
-  fun hdr(elf_index :: Nat) :: Shdr:
+  fun hdr(elf_index :~ Nat) :~ Shdr:
     shdrs[elf_index - 1]
 
-  fun has_type(elf_index :: Nat, type :: Nat) :: Boolean:
-    1 <= elf_index && elf_index <= n && hdr(elf_index).type == type
+  fun has_type(elf_index :~ Nat, type :~ Nat) :~ Boolean:
+    1 <= elf_index && elf_index <= n && hdr(elf_index).type .= type
 
-  fun content(h :: Shdr, what :: String) :: Bytes:
-    r.check_span(h.offset, h.size, what +& " contents")
+  fun content(h :~ Shdr, what :~ String) :~ Bytes:
+    check_span(h.offset, h.size, what +& " contents")
     bstr.subbytes(h.offset, h.offset + h.size)
 
   // Returns the number of fixed-size entries in a table section, after checking
   // its entry size and bounds.
-  fun entry_count(h :: Shdr, entsize :: Nat, what :: String) :: Nat:
-    unless h.entsize == entsize
+  fun entry_count(h :~ Shdr, entsize :~ Nat, what :~ String) :~ Nat:
+    unless h.entsize .= entsize
     | fail("unexpected " +& what +& " entry size", error.val(~label: "sh_entsize", h.entsize))
-    unless h.size mod entsize == 0
+    unless h.size mod entsize .= 0
     | fail(
         what +& " size is not a multiple of its entry size",
         error.val(~label: "sh_size", h.size))
-    r.check_span(h.offset, h.size, what)
+    check_span(h.offset, h.size, what)
     h.size div entsize
 
   def symbol_entry_size = if wide | 24 | 16
 
   // Number of entries in a symbol table, including the null symbol.
-  fun symbol_count(elf_index :: Nat) :: Nat:
+  fun symbol_count(elf_index :~ Nat) :~ Nat:
     entry_count(hdr(elf_index), symbol_entry_size, "symbol table")
 
   //----------------------------------------------------------------------------
   def section_names :: maybe(Nat):
     cond
-    | shstrndx == 0: #false
+    | shstrndx .= 0: #false
     | ~else:
         def i = section_ref(shstrndx, "e_shstrndx")
-        unless hdr(shstrndx).type == 3
+        unless hdr(shstrndx).type .= 3
         | fail(
             "section-name table is not a string table",
             error.val(~label: "e_shstrndx", shstrndx))
@@ -191,66 +201,76 @@ fun decode(bstr :: Bytes, make_object :: Function):
   def name_table :: maybe(Bytes):
     section_names && content(hdr(shstrndx), "section-name table")
 
-  fun section_name(h :: Shdr) :: String:
+  fun section_name(h :~ Shdr) :~ String:
     match name_table
     | table :: Bytes: string_at(table, h.name, "section")
     | ~else:
-        unless h.name == 0
+        unless h.name .= 0
         | fail("section has a name but the object has no section-name table")
         ""
 
   // String tables whose contents are fully determined by section and symbol
-  // names, so they're decoded as `StringTableSection`s.
-  def string_tables :: MutableMap = MutableMap{}
+  // names, so they're decoded as `StringTableSection`s, by ELF index.
+  def string_tables = Array.make(n + 1, #false)
   when section_names
   | string_tables[shstrndx] := name_table
-  for (h in shdrs):
-    skip_when h.type != 2
+  for (h :~ Shdr in shdrs):
+    skip_when h.type .!= 2
     unless has_type(h.link, 3)
     | fail("symbol table's link is not a string table", error.val(~label: "sh_link", h.link))
-    unless string_tables.has_key(h.link)
+    unless string_tables[h.link]
     | string_tables[h.link] := content(hdr(h.link), "string table")
 
-  // Extended-index sections, keyed by the ELF index of their symbol table.
-  def index_tables :: MutableMap = MutableMap{}
-  for (h in shdrs):
-    skip_when h.type != 18 || !has_type(h.link, 2)
-    when index_tables.has_key(h.link)
+  // Extended-index sections, by the ELF index of their symbol table.
+  def index_tables = Array.make(n + 1, #false)
+  for (h :~ Shdr in shdrs):
+    skip_when h.type .!= 18 || !has_type(h.link, 2)
+    when index_tables[h.link]
     | fail(
         "symbol table has more than one extended-index section",
         error.val(~label: "symbol table", h.link))
     index_tables[h.link] := h
+
+  // Section flags, by their encoding, since many sections share them.
+  def flag_sets :: MutableMap = MutableMap{}
+  fun section_flags(n :~ Nat) :~ Set:
+    flag_sets.get(n, #false)
+      || (block:
+            def flags = decode_section_flags(n)
+            flag_sets[n] := flags
+            flags)
 
   //----------------------------------------------------------------------------
   fun decode_symbols(elf_index :: Nat) :: List.of(Symbol):
     def h = hdr(elf_index)
     def count = symbol_count(elf_index)
     def strings :: Bytes = string_tables[h.link]
-    def index_table :: maybe(Shdr) = index_tables.get(elf_index, #false)
+    def index_table :: maybe(Shdr) = index_tables[elf_index]
     match index_table
     | x :: Shdr:
         unless x.size >= count * 4
         | fail("extended-index section is smaller than its symbol table")
-        r.check_span(x.offset, count * 4, "extended-index section")
+        check_span(x.offset, count * 4, "extended-index section")
     | ~else: #void
-    for List (k in 1 .. count):
+    def symbols = Array.make(count - 1, #false)
+    for (k :~ Nat in 1 .. count):
       def p = h.offset + k * symbol_entry_size
-      def (st_name, st_info, st_other, st_shndx, st_value, st_size):
+      def (st_name, st_info :~ Nat, st_other :~ Nat, st_shndx :~ Nat, st_value, st_size):
         if wide
-        | values(r.u32(p), r.u8(p + 4), r.u8(p + 5), r.u16(p + 6), r.u64(p + 8), r.u64(p + 16))
-        | values(r.u32(p), r.u8(p + 12), r.u8(p + 13), r.u16(p + 14), r.u32(p + 4), r.u32(p + 8))
+        | values(u32(p), u8(p + 4), u8(p + 5), u16(p + 6), u64(p + 8), u64(p + 16))
+        | values(u32(p), u8(p + 12), u8(p + 13), u16(p + 14), u32(p + 4), u32(p + 8))
       def section :: SymbolSection:
-        match st_shndx
-        | 0: #'undefined
-        | 0xFFF1: #'absolute
-        | 0xFFF2: #'common
-        | 0xFFFF:
+        cond
+        | st_shndx .= 0: #'undefined
+        | st_shndx < 0xFF00: section_ref(st_shndx, "symbol section index")
+        | st_shndx .= 0xFFF1: #'absolute
+        | st_shndx .= 0xFFF2: #'common
+        | st_shndx .= 0xFFFF:
             match index_table
-            | x :: Shdr: section_ref(r.u32(x.offset + k * 4), "extended symbol section index")
+            | x :: Shdr: section_ref(u32(x.offset + k * 4), "extended symbol section index")
             | ~else: fail("symbol has an extended section index, but there is no SHT_SYMTAB_SHNDX section")
-        | i :: Int.in(0xFF00 ..): ReservedSection(i)
-        | i: section_ref(i, "symbol section index")
-      Symbol(
+        | ~else: ReservedSection(st_shndx)
+      symbols[k - 1] := Symbol(
         ~name: string_at(strings, st_name, "symbol"),
         ~value: st_value,
         ~size: st_size,
@@ -259,77 +279,86 @@ fun decode(bstr :: Bytes, make_object :: Function):
         ~visibility: decode_symbol_visibility(st_other bits.and 0x3),
         ~other: st_other bits.and 0xFC,
         ~section: section)
+    array_to_list(symbols)
 
   fun decode_relocations(h :: Shdr, rela :: Boolean) :: List.of(Relocation):
-    def w = r.word_size
+    def w = word_size
     def entsize = (if rela | 3 | 2) * w
     def count = entry_count(h, entsize, "relocation table")
     def symbols = symbol_count(h.link)
-    for List (k in 0 .. count):
+    def type_bits = if wide | 32 | 8
+    def type_mask = if wide | 0xFFFFFFFF | 0xFF
+    def relocations = Array.make(count, #false)
+    for (k :~ Nat in 0 .. count):
       def p = h.offset + k * entsize
-      def info = r.word(p + w)
-      def sym = info bits.(>>) (if wide | 32 | 8)
+      def info = word(p + w)
+      def sym = info bits.(>>) type_bits
       unless sym < symbols
       | fail(
           "relocation's symbol index is out of range",
           error.val(~label: "symbol index", sym),
           error.val(~label: "symbol count", symbols))
-      Relocation(
-        ~offset: r.word(p),
-        ~type: info bits.and (if wide | 0xFFFFFFFF | 0xFF),
-        ~symbol: if sym == 0 | #false | sym - 1,
-        ~addend: if rela | r.sword(p + 2 * w) | 0)
+      relocations[k] := Relocation(
+        ~offset: word(p),
+        ~type: info bits.and type_mask,
+        ~symbol: if sym .= 0 | #false | sym - 1,
+        ~addend: if rela | sword(p + 2 * w) | 0)
+    array_to_list(relocations)
 
   // MIPS64 uses a nonstandard relocation format, so its relocation sections
   // are left raw.
   def standard_relocations = !(wide && machine == #'mips)
 
-  def sections :: List.of(Section):
-    for List (h in shdrs, elf_index in 1 ..):
+  def sections :: Array:
+    for Array (h :~ Shdr in shdrs, elf_index in 1 ..):
       def name = section_name(h)
-      def flags = decode_section_flags(h.flags)
+      def flags = section_flags(h.flags)
+      def type = h.type
       cond
-      | h.type == 2:
+      | type .= 2:
           SymbolTableSection(
             ~name: name, ~flags: flags, ~address: h.addr, ~alignment: h.align,
             ~string_table: section_ref(h.link, "symbol table link"),
             ~symbols: decode_symbols(elf_index))
-      | h.type == 3 && string_tables.has_key(elf_index):
+      | type .= 3 && string_tables[elf_index]:
           StringTableSection(~name: name, ~flags: flags, ~address: h.addr, ~alignment: h.align)
-      | h.type == 8:
+      | type .= 8:
           NoBitsSection(
             ~name: name, ~flags: flags, ~address: h.addr, ~alignment: h.align,
             ~size: h.size)
-      | h.type == 18 && has_type(h.link, 2):
+      | type .= 18 && has_type(h.link, 2):
           SymbolIndexSection(
             ~name: name, ~flags: flags, ~address: h.addr, ~alignment: h.align,
             ~symbol_table: section_ref(h.link, "extended-index section link"))
-      | (h.type == 4 || h.type == 9) && standard_relocations
+      | (type .= 4 || type .= 9) && standard_relocations
           && has_type(h.link, 2) && 1 <= h.info && h.info <= n:
           RelocationSection(
             ~name: name, ~flags: flags, ~address: h.addr, ~alignment: h.align,
             ~symbol_table: section_ref(h.link, "relocation section link"),
             ~target: section_ref(h.info, "relocation section info"),
-            ~rela: h.type == 4,
-            ~relocations: decode_relocations(h, h.type == 4))
-      | h.type == 17 && has_type(h.link, 2) && h.entsize == 4
-          && h.size >= 4 && h.size mod 4 == 0
+            ~rela: type .= 4,
+            ~relocations: decode_relocations(h, type .= 4))
+      | type .= 17 && has_type(h.link, 2) && h.entsize .= 4
+          && h.size >= 4 && h.size mod 4 .= 0
           && 1 <= h.info && h.info < symbol_count(h.link):
-          r.check_span(h.offset, h.size, "section group")
+          check_span(h.offset, h.size, "section group")
+          def members = Array.make(h.size div 4 - 1, #false)
+          for (k :~ Nat in 1 .. h.size div 4):
+            members[k - 1] := section_ref(u32(h.offset + k * 4), "section group")
           GroupSection(
             ~name: name, ~flags: flags, ~address: h.addr, ~alignment: h.align,
             ~symbol_table: section_ref(h.link, "section group link"),
             ~signature: h.info - 1,
-            ~comdat: (r.u32(h.offset) bits.and 1) != 0,
-            ~members:
-              for List (k in 1 .. h.size div 4):
-                section_ref(r.u32(h.offset + k * 4), "section group"))
+            ~comdat: (u32(h.offset) bits.and 1) .!= 0,
+            ~members: array_to_list(members))
       | ~else:
           RawSection(
             ~name: name, ~flags: flags, ~address: h.addr, ~alignment: h.align,
-            ~type: decode_section_type(h.type),
-            ~content: content(h, "section").snapshot(),
-            ~link: if h.link == 0 | #false | section_ref(h.link, "section link"),
+            ~type: decode_section_type(type),
+            // The contents are a fresh copy, so they can be made immutable in
+            // place.
+            ~content: unsafe.#{unsafe-bytes->immutable-bytes!}(content(h, "section")),
+            ~link: if h.link .= 0 | #false | section_ref(h.link, "section link"),
             ~info: h.info,
             ~entry_size: h.entsize)
 
@@ -340,5 +369,5 @@ fun decode(bstr :: Bytes, make_object :: Function):
     ~abi_version: bstr[8],
     ~machine: machine,
     ~flags: e_flags,
-    ~sections: sections,
+    ~sections: array_to_list(sections),
     ~section_names: section_names)
