@@ -2,12 +2,12 @@
 
 import:
   lib("racket/base.rkt") as rkt
-  lib("racket/unsafe/ops.rkt") as unsafe
-  rhombus/fixnum as fx
   "codes.rhm" open
   "layout.rhm" open
   "model.rhm" open
-  "util.rhm" open
+  rhobin/common/binary open
+  rhobin/common/list open
+  rhobin/common/string_table open
 
 export:
   encode
@@ -41,122 +41,9 @@ fun align_up(n :~ Int, alignment :~ Int) :~ Int:
 
 fun check_name(str :~ String, what :~ String) :~ Bytes:
   def bstr = str.utf8_bytes()
-  when has_nul(bstr)
+  when find_byte(bstr, 0, 0, bstr.length())
   | fail(what +& " name contains a NUL character", error.val(~label: "name", str))
   bstr
-
-//==============================================================================
-// Writing integers. These are called once per field, so they avoid method
-// dispatch and annotation checks; `integer->integer-bytes` checks its
-// arguments.
-
-fun put_u8(buf :~ MutableBytes, pos :~ Int, n :~ Int) :~ Void:
-  buf[pos] := n
-
-fun put_u16(buf :~ MutableBytes, big :~ Boolean, pos :~ Int, n :~ Int) :~ Void:
-  rkt.#{integer->integer-bytes}(n, 2, #false, big, buf, pos)
-  #void
-
-fun put_u32(buf :~ MutableBytes, big :~ Boolean, pos :~ Int, n :~ Int) :~ Void:
-  rkt.#{integer->integer-bytes}(n, 4, #false, big, buf, pos)
-  #void
-
-fun put_u64(buf :~ MutableBytes, big :~ Boolean, pos :~ Int, n :~ Int) :~ Void:
-  rkt.#{integer->integer-bytes}(n, 8, #false, big, buf, pos)
-  #void
-
-// An address or size, whose width depends on the object's class.
-fun put_word(buf :~ MutableBytes, big :~ Boolean, wide :~ Boolean, pos :~ Int, n :~ Int) :~ Void:
-  if wide | put_u64(buf, big, pos, n) | put_u32(buf, big, pos, n)
-
-//==============================================================================
-// String tables.
-
-// A string table's entry: a string's encoding, and its reversal as a Latin-1
-// string (whose characters are the bytes of the encoding), by which entries
-// are sorted. Chez Scheme compares strings several times faster than Racket
-// CS compares byte strings.
-class StringEntry(bstr :~ Bytes, key :~ String)
-
-// The entry for `str`, or `#false` if `str` contains a NUL character.
-fun string_entry(str :~ String) :~ maybe(StringEntry):
-  // Handles the common case of an ASCII string, whose characters are the
-  // bytes of its encoding, without encoding it separately.
-  def len :~ Fixnum = str.length()
-  def bstr = Bytes.make(len)
-  def key = rkt.#{make-string}(len)
-  recur loop(i :~ Fixnum = 0):
-    cond
-    | i fx.(==) len: StringEntry(bstr, key)
-    | ~else:
-        // Both `i` and `len - 1 - i` are within `str`, `bstr`, and `key`,
-        // which have the same length.
-        def j = (len fx.(-) i) fx.(-) 1
-        def ch = unsafe.#{unsafe-string-ref}(str, j)
-        def c = rkt.#{char->integer}(ch)
-        cond
-        | c fx.(==) 0: #false
-        | c fx.(<) 128:
-            unsafe.#{unsafe-bytes-set!}(bstr, j, c)
-            unsafe.#{unsafe-string-set!}(key, i, ch)
-            loop(i fx.(+) 1)
-        | ~else: encoded_string_entry(str)
-
-fun encoded_string_entry(str :~ String) :~ maybe(StringEntry):
-  def bstr = str.utf8_bytes()
-  def len :~ Fixnum = bstr.length()
-  def key = rkt.#{make-string}(len)
-  recur loop(i :~ Fixnum = 0):
-    cond
-    | i fx.(==) len: StringEntry(bstr, key)
-    | ~else:
-        // Both `i` and `len - 1 - i` are within `bstr` and `key`, which have
-        // the same length.
-        def b = unsafe.#{unsafe-bytes-ref}(bstr, (len fx.(-) i) fx.(-) 1)
-        if b fx.(==) 0
-        | #false
-        | unsafe.#{unsafe-string-set!}(key, i, rkt.#{integer->char}(b))
-          loop(i fx.(+) 1)
-
-// Whether `b` is a suffix of `a`.
-fun is_suffix(a :~ Bytes, b :~ Bytes) :~ Boolean:
-  def alen = a.length()
-  def blen = b.length()
-  blen <= alen && rkt.#{bytes=?}(rkt.subbytes(a, alen - blen, alen), b)
-
-// Lays out a string table that holds `entries`, each of which is a
-// `StringEntry` or `#false` for none, with its size padded to a multiple of
-// `alignment`. Each distinct string is stored once, and a string that is a
-// suffix of another shares its storage. Returns the table's contents and the
-// offset of each of `entries` in it (0 for none or an empty string).
-fun layout_strings(entries :~ Array, alignment :~ Int) :~ values(Bytes, Array):
-  // Sorting by reversed contents, descending, places each string that is a
-  // suffix of another after the longest string it is a suffix of, with only
-  // other such suffixes (including equal strings) in between. Sorting
-  // avoids hashing the strings, which can be slow: Racket hashes only a
-  // prefix of a long string, and symbol names often share long prefixes.
-  def indices :~ PairList:
-    for values(indices = PairList[]) (i in 0 .. entries.length()):
-      match entries[i]
-      | e :: StringEntry when e.bstr.length() > 0: Pair(i, indices)
-      | ~else: indices
-  def sorted :~ PairList:
-    rkt.sort(indices, rkt.#{string>?}, ~key: fun (i): (entries[i] :~ StringEntry).key)
-  def offsets = Array.make(entries.length(), 0)
-  // The indices of the strings that are stored, and the size of the table.
-  def (stored :~ PairList, size :~ Int, _, _):
-    for values(stored = PairList[], size = 1, prev :~ Bytes = #"", end = 0) (i :~ Int in sorted):
-      def bstr = (entries[i] :~ StringEntry).bstr
-      def len = bstr.length()
-      if is_suffix(prev, bstr)
-      | offsets[i] := end - len
-        values(stored, size, prev, end)
-      | offsets[i] := size
-        values(Pair(i, stored), size + len + 1, bstr, size + len)
-  def content = Bytes.make(align_up(size, alignment))
-  for (i :~ Int in stored):
-    content.copy_from(offsets[i], (entries[i] :~ StringEntry).bstr)
-  values(content, offsets)
 
 //==============================================================================
 // The arguments are the fields of an `Object`, which have already been
@@ -173,6 +60,9 @@ fun encode(
   def big = byte_order == #'big
   def pointer_size = if wide | 8 | 4
   def word_bits = pointer_size * 8
+  // Writes an address or size, whose width depends on the object's class.
+  fun word_set(buf :~ MutableBytes, pos :~ Int, n :~ Int) :~ Void:
+    if wide | u64_set(buf, pos, n, big) | u32_set(buf, pos, n, big)
 
   def header_flags = encode_header_flags(flags)
   check_uint(header_flags, 32, "header flags")
@@ -272,12 +162,13 @@ fun encode(
   // The string table and the symbol table. The string table holds each
   // symbol's name (at index `2 * k` of `names` for symbol `k`) and the name of
   // its alias target, if any (at index `2 * k + 1`).
-  def names = Array.make(2 * nsyms, #false)
+  def strings = StringTableBuilder()
+  def name_ids = Array.make(2 * nsyms, 0)
   fun add_name(i :~ Int, str :~ String, what :~ String) :~ Void:
-    names[i] := (string_entry(str)
-                   || fail(
-                        what +& " name contains a NUL character",
-                        error.val(~label: "name", str)))
+    name_ids[i] := (strings.add(str)
+                      || fail(
+                           what +& " name contains a NUL character",
+                           error.val(~label: "name", str)))
   for (sym in symbols, k in 0 ..):
     match sym
     | s :: Symbol:
@@ -287,7 +178,9 @@ fun encode(
         | ~else: #void
     | st :: Stab: add_name(2 * k, st.name, "stab")
     | ~else: fail("unsupported kind of symbol-table entry", error.val(~label: "entry", sym))
-  def (string_table :~ Bytes, string_offsets :~ Array) = layout_strings(names, pointer_size)
+  def string_table = strings.finish(~alignment: pointer_size)
+  fun name_offset(i :~ Int) :~ Int:
+    strings.offset(name_ids[i])
 
   def nlist_size = if wide | 16 | 12
   def symbol_table :~ Bytes:
@@ -321,7 +214,7 @@ fun encode(
                       "symbol with an Alias section has a nonzero value",
                       error.val(~label: "name", s.name),
                       error.val(~label: "value", s.value))
-                  values(0xA, 0, string_offsets[2 * k + 1])
+                  values(0xA, 0, name_offset(2 * k + 1))
             values(
               kind bits.or (if s.external | 0x01 | 0) bits.or (if s.private_external | 0x10 | 0),
               n_sect,
@@ -330,11 +223,11 @@ fun encode(
         | st :: Stab:
             values(encode_stab_type(st.type), st.section_number, st.description, st.value)
       check_uint(n_value, word_bits, "symbol value")
-      put_u32(buf, big, p, string_offsets[2 * k])
-      put_u8(buf, p + 4, n_type)
-      put_u8(buf, p + 5, n_sect)
-      put_u16(buf, big, p + 6, n_desc)
-      put_word(buf, big, wide, p + 8, n_value)
+      u32_set(buf, p, name_offset(2 * k), big)
+      buf[p + 4] := n_type
+      buf[p + 5] := n_sect
+      u16_set(buf, p + 6, n_desc, big)
+      word_set(buf, p + 8, n_value)
     buf
 
   //----------------------------------------------------------------------------
@@ -363,8 +256,8 @@ fun encode(
               high bits.or (r.length bits.(<<) 5) bits.or (ext bits.(<<) 4) bits.or r.type
             | def low = r.symbol_number bits.or (pc bits.(<<) 24) bits.or (r.length bits.(<<) 25)
               low bits.or (ext bits.(<<) 27) bits.or (r.type bits.(<<) 28)
-          put_u32(buf, big, p, r.offset)
-          put_u32(buf, big, p + 4, info)
+          u32_set(buf, p, r.offset, big)
+          u32_set(buf, p + 4, info, big)
       | r :: ScatteredRelocation:
           when x86_64
           | fail("x86-64 objects cannot have scattered relocations")
@@ -372,8 +265,8 @@ fun encode(
           def pc = if r.pc_relative | 1 | 0
           def high = 0x80000000 bits.or (pc bits.(<<) 30) bits.or (r.length bits.(<<) 28)
           def info = high bits.or (r.type bits.(<<) 24) bits.or r.offset
-          put_u32(buf, big, p, info)
-          put_u32(buf, big, p + 4, r.value)
+          u32_set(buf, p, info, big)
+          u32_set(buf, p + 4, r.value, big)
       | ~else: fail("unsupported kind of relocation", error.val(~label: "relocation", rel))
     buf
 
@@ -472,9 +365,9 @@ fun encode(
   //----------------------------------------------------------------------------
   def buf = Bytes.make(total)
   fun u32(pos :~ Int, n :~ Int) :~ Void:
-    put_u32(buf, big, pos, n)
+    u32_set(buf, pos, n, big)
   fun word(pos :~ Int, n :~ Int) :~ Void:
-    put_word(buf, big, wide, pos, n)
+    word_set(buf, pos, n)
   fun version(pos :~ Int, v :~ Version) :~ Void:
     u32(pos, (v.major bits.(<<) 16) bits.or (v.minor bits.(<<) 8) bits.or v.patch)
   // A fixed-size, NUL-padded name.

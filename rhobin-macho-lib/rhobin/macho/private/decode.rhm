@@ -5,7 +5,8 @@ import:
   "codes.rhm" open
   "layout.rhm" open
   "model.rhm" open
-  "util.rhm" open
+  rhobin/common/binary open
+  rhobin/common/list open
 
 export:
   decode
@@ -15,19 +16,9 @@ def who = "macho.Object.from_bytes"
 fun fail(msg :: String, detail, ...):
   error(~who: who, msg, detail, ...)
 
-//==============================================================================
-// Reading integers. These are called once per field, so they avoid method
-// dispatch and annotation checks; `integer-bytes->integer` checks its
-// arguments.
-
-fun read_u16(bstr :~ Bytes, big :~ Boolean, pos :~ Int) :~ Int:
-  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 2)
-
-fun read_u32(bstr :~ Bytes, big :~ Boolean, pos :~ Int) :~ Int:
-  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 4)
-
-fun read_u64(bstr :~ Bytes, big :~ Boolean, pos :~ Int) :~ Int:
-  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 8)
+// An immutable copy of a range of `bstr`.
+fun immutable_subbytes(bstr :~ Bytes, start :~ Int, end :~ Int) :~ ImmutableBytes:
+  rkt.#{bytes->immutable-bytes}(rkt.subbytes(bstr, start, end))
 
 fun string_at(table :~ Bytes, offset :~ Int, what :~ String) :~ String:
   def len = table.length()
@@ -88,12 +79,12 @@ fun decode(bstr :: Bytes, make_object :: Function):
   fun u8(pos :~ Int) :~ Int:
     bstr[pos]
   fun u16(pos :~ Int) :~ Int:
-    read_u16(bstr, big, pos)
+    u16_ref(bstr, pos, big)
   fun u32(pos :~ Int) :~ Int:
-    read_u32(bstr, big, pos)
+    u32_ref(bstr, pos, big)
   // An address or size, whose width depends on the object's class.
   fun word(pos :~ Int) :~ Int:
-    if wide | read_u64(bstr, big, pos) | read_u32(bstr, big, pos)
+    if wide | u64_ref(bstr, pos, big) | u32_ref(bstr, pos, big)
   fun version(pos :~ Int) :~ Version:
     def n = u32(pos)
     Version(n bits.(>>) 16, (n bits.(>>) 8) bits.and 0xFF, n bits.and 0xFF)
