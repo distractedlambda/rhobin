@@ -84,7 +84,7 @@ fun string_at(table :: Bytes, offset :: Nat, what :: String) :: String:
 fun decode(bstr :: Bytes, make_object :: Function):
   unless bstr.length() >= 16 && bstr.subbytes(0, 4).snapshot() == #"\x7FELF"
   | fail("not an ELF file")
-  def class :: Class:
+  def cls :: Class:
     decode_class(bstr[4])
       || fail("unsupported ELF class", error.val(~label: "EI_CLASS", bstr[4]))
   def byte_order :: ByteOrder:
@@ -92,7 +92,7 @@ fun decode(bstr :: Bytes, make_object :: Function):
       || fail("unsupported ELF data encoding", error.val(~label: "EI_DATA", bstr[5]))
   unless bstr[6] == 1
   | fail("unsupported ELF version", error.val(~label: "EI_VERSION", bstr[6]))
-  def wide = class == #'elf64
+  def wide = cls == #'elf64
   def r = Reader(bstr, byte_order == #'big, wide)
   r.check_span(0, if wide | 64 | 52, "ELF header")
 
@@ -312,7 +312,7 @@ fun decode(bstr :: Bytes, make_object :: Function):
                      ~info: h.info,
                      ~entry_size: h.entsize)
 
-  make_object(~class: class,
+  make_object(~cls: cls,
               ~byte_order: byte_order,
               ~os_abi: decode_os_abi(bstr[7]),
               ~abi_version: bstr[8],

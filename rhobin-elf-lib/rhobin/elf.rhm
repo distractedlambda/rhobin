@@ -32,7 +32,7 @@ export:
 
 annot.delayed_declare AnObject
 
-class Object(~class: class :: Class = #'elf64,
+class Object(~cls: cls :: Class = #'elf64,
              ~byte_order: byte_order :: ByteOrder = #'little,
              ~os_abi: os_abi :: OsAbi = #'none,
              ~abi_version: abi_version :: Byte = 0,
@@ -57,7 +57,7 @@ class Object(~class: class :: Class = #'elf64,
     #void
 
   method to_bytes() :: Bytes:
-    encode(~class: class,
+    encode(~cls: cls,
            ~byte_order: byte_order,
            ~os_abi: os_abi,
            ~abi_version: abi_version,

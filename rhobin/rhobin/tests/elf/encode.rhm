@@ -12,12 +12,12 @@ fun u16(bstr :: Bytes, pos :: Nat, ~big: big = #false) :: Nat:
 
 // An AArch64 object defining `answer`, which returns 42, and `answer_ptr`,
 // which points to it.
-fun make_answer_object(~class: class :: elf.Class = #'elf64,
+fun make_answer_object(~cls: cls :: elf.Class = #'elf64,
                        ~byte_order: byte_order :: elf.ByteOrder = #'little,
                        // R_AARCH64_ABS64, or R_AARCH64_P32_ABS32 for ILP32
-                       ~abs_reloc: abs_reloc :: Nat = if class == #'elf64 | 257 | 1) :: elf.Object:
+                       ~abs_reloc: abs_reloc :: Nat = if cls == #'elf64 | 257 | 1) :: elf.Object:
   elf.Object(
-    ~class: class,
+    ~cls: cls,
     ~byte_order: byte_order,
     ~machine: #'aarch64,
     ~section_names: 0,
@@ -67,13 +67,13 @@ block:
   check u16(bstr, 62) ~is 1 // e_shstrndx
 
 // The same object as 32-bit and big-endian.
-check round_trips(make_answer_object(~class: #'elf32)) ~is #true
+check round_trips(make_answer_object(~cls: #'elf32)) ~is #true
 check round_trips(make_answer_object(~byte_order: #'big)) ~is #true
-check round_trips(make_answer_object(~class: #'elf32, ~byte_order: #'big)) ~is #true
+check round_trips(make_answer_object(~cls: #'elf32, ~byte_order: #'big)) ~is #true
 check u16(make_answer_object(~byte_order: #'big).to_bytes(), 18, ~big: #true) ~is 183
 // ELF32 relocation types have only 8 bits.
 check:
-  make_answer_object(~class: #'elf32, ~abs_reloc: 257).to_bytes()
+  make_answer_object(~cls: #'elf32, ~abs_reloc: 257).to_bytes()
   ~throws "relocation type does not fit in 8 unsigned bits"
 
 // String tables share storage between a string and its suffixes.
@@ -135,8 +135,8 @@ block:
   def obj = elf.Object(~machine: #'riscv)
   check round_trips(obj) ~is #true
   check obj.to_bytes().length() ~is 64
-  check round_trips(obj with (class = #'elf32)) ~is #true
-  check (obj with (class = #'elf32)).to_bytes().length() ~is 52
+  check round_trips(obj with (cls = #'elf32)) ~is #true
+  check (obj with (cls = #'elf32)).to_bytes().length() ~is 52
 
 //==============================================================================
 // More than SHN_LORESERVE sections: the section count, section-name table

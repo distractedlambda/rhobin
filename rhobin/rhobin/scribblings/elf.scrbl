@@ -79,7 +79,7 @@ The following are not supported:
 @section(~tag: "elf-object"){Objects}
 
 @doc(
-  class elf.Object(~class: class :: elf.Class = #'elf64,
+  class elf.Object(~cls: cls :: elf.Class = #'elf64,
                    ~byte_order: byte_order :: elf.ByteOrder = #'little,
                    ~os_abi: os_abi :: elf.OsAbi = #'none,
                    ~abi_version: abi_version :: Byte = 0,
@@ -91,7 +91,7 @@ The following are not supported:
 
  Represents an ELF relocatable object file.
 
- The @rhombus(class) and @rhombus(byte_order) determine the file's
+ The @rhombus(cls) and @rhombus(byte_order) determine the file's
  encoding: 32-bit or 64-bit, and little-endian or big-endian. The
  @rhombus(os_abi), @rhombus(abi_version), @rhombus(machine), and
  @rhombus(flags) correspond to the ELF header's @tt{EI_OSABI},
@@ -135,7 +135,7 @@ The following are not supported:
     def bstr = obj.to_bytes()
     bstr.length()
     elf.Object.from_bytes(bstr) == obj
-    (obj with (class = #'elf32)).to_bytes().length()
+    (obj with (cls = #'elf32)).to_bytes().length()
 )
 
 }
@@ -186,7 +186,7 @@ The following are not supported:
  Encoding reports an error if @rhombus(obj) is inconsistent, such as when
  a reference to a section or symbol is out of range or refers to the wrong
  kind of section, when a value does not fit in its field (which may
- depend on @rhombus(elf.Object.class)), when a local symbol follows a
+ depend on @rhombus(elf.Object.cls)), when a local symbol follows a
  non-local one, or when a name contains a NUL character.
 
 }

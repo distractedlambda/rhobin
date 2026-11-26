@@ -57,7 +57,7 @@ check:
   with_symbols([elf.Symbol(~name: "a\0b")]).to_bytes()
   ~throws "symbol name contains a NUL character"
 check:
-  (with_symbols([elf.Symbol(~name: "big", ~value: 1 bits.(<<) 32)]) with (class = #'elf32)).to_bytes()
+  (with_symbols([elf.Symbol(~name: "big", ~value: 1 bits.(<<) 32)]) with (cls = #'elf32)).to_bytes()
   ~throws "symbol value does not fit in 32 unsigned bits"
 
 check:
@@ -96,7 +96,7 @@ block:
     with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~addend: 4)], ~rela: #false).to_bytes()
     ~throws "nonzero addend"
   check:
-    (with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~addend: 1 bits.(<<) 31)]) with (class = #'elf32)).to_bytes()
+    (with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~addend: 1 bits.(<<) 31)]) with (cls = #'elf32)).to_bytes()
     ~throws "relocation addend does not fit in 32 signed bits"
   check:
     (base with (sections = [elf.RelocationSection(~symbol_table: 0, ~target: 0)])).to_bytes()

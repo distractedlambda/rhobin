@@ -34,7 +34,7 @@ check:
 // and symbol names.
 block:
   def obj = load("hello-x86_64.o")
-  check obj.class ~is #'elf64
+  check obj.cls ~is #'elf64
   check obj.byte_order ~is #'little
   check obj.machine ~is #'x86_64
   check obj.flags ~is 0
@@ -109,7 +109,7 @@ block:
 // A 32-bit object with relocations that have implicit addends.
 block:
   def obj = load("hello-i386.o")
-  check obj.class ~is #'elf32
+  check obj.cls ~is #'elf32
   check obj.machine ~is #'x86
   match find_section(obj, ".rel.text")
   | s :: elf.RelocationSection:
@@ -121,14 +121,14 @@ block:
 // Big-endian objects, 64-bit and 32-bit.
 block:
   def obj = load("hello-ppc64.o")
-  check obj.class ~is #'elf64
+  check obj.cls ~is #'elf64
   check obj.byte_order ~is #'big
   check obj.machine ~is #'ppc64
   check find_symbol(obj, "answer").binding ~is #'global
 
 block:
   def obj = load("hello-mips.o")
-  check obj.class ~is #'elf32
+  check obj.cls ~is #'elf32
   check obj.byte_order ~is #'big
   check obj.machine ~is #'mips
   check obj.flags != 0 ~is #true // ABI and ISA flags

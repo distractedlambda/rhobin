@@ -107,7 +107,7 @@ class Encoded(type :: Nat,
               content :: maybe(Bytes))
 
 //==============================================================================
-fun encode(~class: class :: Class,
+fun encode(~cls: cls :: Class,
            ~byte_order: byte_order :: ByteOrder,
            ~os_abi: os_abi :: OsAbi,
            ~abi_version: abi_version :: Byte,
@@ -115,7 +115,7 @@ fun encode(~class: class :: Class,
            ~flags: e_flags :: Nat,
            ~sections: sections :: List.of(Section),
            ~section_names: section_names :: maybe(Nat)) :: Bytes:
-  def wide = class == #'elf64
+  def wide = cls == #'elf64
   def big = byte_order == #'big
   def word_size = if wide | 8 | 4
   def word_bits = word_size * 8
@@ -364,7 +364,7 @@ fun encode(~class: class :: Class,
 
   // ELF header.
   buf.copy_from(0, #"\x7FELF")
-  w.u8(4, encode_class(class))
+  w.u8(4, encode_class(cls))
   w.u8(5, encode_byte_order(byte_order))
   w.u8(6, 1)
   w.u8(7, encode_os_abi(os_abi))
