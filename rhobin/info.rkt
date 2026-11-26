@@ -4,7 +4,8 @@
 
 (define deps
   '("base"
-    "rhobin-elf-lib"))
+    "rhobin-elf-lib"
+    "rhobin-macho-lib"))
 
 (define build-deps
   '("rhombus"

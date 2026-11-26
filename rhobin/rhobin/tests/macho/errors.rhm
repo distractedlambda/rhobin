@@ -1,0 +1,162 @@
+#lang rhombus/static
+
+// Malformed input and objects that can't be encoded.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhobin/macho
+  "common.rhm" open
+
+def hello = fixture_bytes("hello-arm64.o")
+
+fun patched(bstr :: Bytes, pos :: Nat, byte :: Byte) :: Bytes:
+  def copy = bstr.copy()
+  copy[pos] := byte
+  copy
+
+fun u32(bstr :: Bytes, pos :: Nat) :: Nat:
+  rkt.#{integer-bytes->integer}(bstr, #false, #false, pos, pos + 4)
+
+//==============================================================================
+// Decoding.
+
+check macho.Object.from_bytes(#"") ~throws "not a Mach-O file"
+check macho.Object.from_bytes(#"\xCA\xFE\xBA\xBE\x00\x00\x00\x02") ~throws "not a Mach-O file"
+check macho.Object.from_bytes(hello.subbytes(0, 20)) ~throws "Mach-O header extends past the end of the file"
+check macho.Object.from_bytes(patched(hello, 12, 2)) ~throws "not a relocatable object file"
+check macho.Object.from_bytes(hello.subbytes(0, hello.length() - 1)) ~throws "extends past the end of the file"
+check macho.Object.from_bytes(patched(hello, 16, hello[16] + 1)) ~throws "load command extends past sizeofcmds"
+check macho.Object.from_bytes(patched(hello, 36, hello[36] + 2)) ~throws "load command size is not a positive multiple of 4"
+check macho.Object.from_bytes(patched(hello, 32, 0x1)) ~throws "32-bit segment command in a 64-bit object"
+check macho.Object.read(Port.Input.open_bytes(#"\xCF\xFA\xED")) ~throws "not a Mach-O file"
+
+// LC_DYSYMTAB, the last command, claims one more local symbol than there is.
+check:
+  def nlocalsym = 32 + u32(hello, 20) - 80 + 12
+  macho.Object.from_bytes(patched(hello, nlocalsym, hello[nlocalsym] + 1))
+  ~throws "LC_DYSYMTAB's symbol ranges do not match the symbol table"
+
+//==============================================================================
+// Encoding.
+
+def base = macho.Object(~cpu_type: #'arm64)
+
+fun with_sections(sections :: List.of(macho.Section), & more :: List.of(macho.Command)) :: macho.Object:
+  base with (commands = [macho.SegmentCommand(~sections: sections)] ++ more)
+
+fun with_symbols(symbols :: List.of(macho.SymbolEntry), ~dynamic: dynamic = #true) :: macho.Object:
+  with_sections(
+    [macho.ContentSection(~segment: "__TEXT", ~name: "__text")],
+    macho.SymbolTableCommand(~symbols: symbols),
+    & (if dynamic | [macho.DynamicSymbolTableCommand()] | []))
+
+check with_symbols([macho.Symbol(~name: "ok", ~section: 0)]).to_bytes() is_a Bytes ~is #true
+check:
+  with_symbols([macho.Symbol(~name: "g", ~external: #true), macho.Symbol(~name: "l")]).to_bytes()
+  ~throws "symbols are not ordered as locals, defined externals, then undefined externals"
+// The order only matters when there is a dynamic symbol table.
+check:
+  def symbols = [macho.Symbol(~name: "g", ~external: #true), macho.Symbol(~name: "l")]
+  with_symbols(symbols, ~dynamic: #false).to_bytes() is_a Bytes
+  ~is #true
+check:
+  with_symbols([macho.Symbol(~name: "s", ~section: 1)]).to_bytes()
+  ~throws "symbol refers to a nonexistent section"
+check:
+  with_symbols([macho.Symbol(~name: "a\0b")]).to_bytes()
+  ~throws "symbol name contains a NUL character"
+check:
+  with_symbols([macho.Symbol(~name: "a", ~section: macho.Alias("b"), ~value: 1)]).to_bytes()
+  ~throws "symbol with an Alias section has a nonzero value"
+check:
+  (with_symbols([macho.Symbol(~name: "big", ~value: 1 bits.(<<) 32)]) with (cls = #'macho32)).to_bytes()
+  ~throws "symbol value does not fit in 32 unsigned bits"
+check:
+  def sections = for List (i in 0 .. 256): macho.ContentSection(~name: "s" +& i)
+  def symbols = [macho.Symbol(~name: "last", ~section: 255)]
+  with_sections(sections, macho.SymbolTableCommand(~symbols: symbols)).to_bytes()
+  ~throws "symbol's section ordinal does not fit in 8 bits"
+
+check:
+  with_sections([macho.ContentSection(~name: "0123456789abcdefg")]).to_bytes()
+  ~throws "section name is longer than 16 bytes"
+check:
+  with_sections([macho.ContentSection(~segment: "__TEXTλλλλλλλλ")]).to_bytes()
+  ~throws "segment name is longer than 16 bytes"
+check:
+  with_sections([macho.ContentSection(~alignment: 12)]).to_bytes()
+  ~throws "section alignment is not a power of two"
+check:
+  (with_sections([macho.ContentSection(~alignment: 1 bits.(<<) 32)]) with (cls = #'macho32)).to_bytes()
+  ~throws "section alignment exceeds the address size"
+check:
+  with_sections([macho.ContentSection(~type: #'zerofill)]).to_bytes()
+  ~throws "ContentSection has a zero-fill type"
+check:
+  with_sections([macho.ZeroFillSection(~type: #'regular)]).to_bytes()
+  ~throws "ZeroFillSection does not have a zero-fill type"
+check:
+  with_sections([macho.ContentSection(~attributes: {1})]).to_bytes()
+  ~throws "section attribute overlaps the section type"
+
+// Indirect symbols.
+check:
+  with_sections(
+    [macho.ContentSection(~type: #'non_lazy_symbol_pointers, ~content: Bytes.make(16).snapshot(), ~indirect_symbols: [#'local])],
+    macho.DynamicSymbolTableCommand())
+    .to_bytes()
+  ~throws "section's content does not have one entry per indirect symbol"
+check:
+  with_sections(
+    [macho.ContentSection(~type: #'non_lazy_symbol_pointers, ~content: Bytes.make(8).snapshot(), ~indirect_symbols: [0])],
+    macho.DynamicSymbolTableCommand())
+    .to_bytes()
+  ~throws "indirect symbol refers to a nonexistent symbol"
+check:
+  with_sections([macho.ContentSection(~indirect_symbols: [#'local])], macho.DynamicSymbolTableCommand()).to_bytes()
+  ~throws "section has indirect symbols, but its type does not allow them"
+check:
+  with_sections([macho.ContentSection(~type: #'symbol_stubs, ~content: #"\0")], macho.DynamicSymbolTableCommand()).to_bytes()
+  ~throws "symbol stub section has a reserved2 (stub size) of 0"
+check:
+  with_sections([macho.ContentSection(~type: #'non_lazy_symbol_pointers, ~content: Bytes.make(8).snapshot(), ~indirect_symbols: [#'local])])
+    .to_bytes()
+  ~throws "there is no DynamicSymbolTableCommand"
+
+// Relocations.
+check:
+  with_sections([macho.ContentSection(~relocations: [macho.Relocation(~offset: 0, ~type: 0, ~length: 3, ~extern: #true)])]).to_bytes()
+  ~throws "relocation refers to a nonexistent symbol"
+check:
+  with_sections([macho.ContentSection(~relocations: [macho.Relocation(~offset: 1 bits.(<<) 31, ~type: 0, ~length: 3)])]).to_bytes()
+  ~throws "relocation offset does not fit in 31 unsigned bits"
+check:
+  def obj = with_sections([macho.ContentSection(~relocations: [macho.ScatteredRelocation(~offset: 0, ~type: 0, ~length: 2)])])
+  (obj with (cpu_type = #'x86_64)).to_bytes()
+  ~throws "x86-64 objects cannot have scattered relocations"
+check:
+  with_sections([macho.ContentSection(~relocations: [macho.ScatteredRelocation(~offset: 1 bits.(<<) 24, ~type: 0, ~length: 2)])]).to_bytes()
+  ~throws "scattered relocation offset does not fit in 24 unsigned bits"
+
+// Commands.
+check:
+  (base with (commands = [macho.SymbolTableCommand(), macho.SymbolTableCommand()])).to_bytes()
+  ~throws "object has more than one SymbolTableCommand"
+check:
+  (base with (commands = [macho.RawCommand(~type: #'symtab, ~content: Bytes.make(16).snapshot())])).to_bytes()
+  ~throws "RawCommand has a type that is decoded as a different kind of command"
+check:
+  (base with (commands = [macho.RawCommand(~type: #'uuid, ~content: #"abc")])).to_bytes()
+  ~throws "RawCommand's content length is not a multiple of 4"
+check:
+  (base with (commands = [macho.LinkEditDataCommand(~type: #'uuid)])).to_bytes()
+  ~throws "LinkEditDataCommand's type is not a link-edit data command type"
+check:
+  (base with (commands = [macho.Command()])).to_bytes()
+  ~throws "unsupported kind of command"
+check:
+  (base with (commands = [macho.LinkerOptionCommand(~options: ["a\0"])])).to_bytes()
+  ~throws "linker option name contains a NUL character"
+check:
+  (base with (flags = {1 bits.(<<) 32})).to_bytes()
+  ~throws "header flags does not fit in 32 unsigned bits"

@@ -1,0 +1,92 @@
+#lang rhombus/static
+
+// Facts about the Mach-O format that both decoding and encoding rely on.
+
+import:
+  "codes.rhm" open
+  "model.rhm" open
+
+export:
+  symbol_ranges
+  is_zero_fill_type
+  indirect_entry_size
+  LinkEditDataType
+  VersionMinCommandType
+  version_min_platform
+  version_min_command_type
+  is_interpreted_command_type
+
+// The sizes of the local, defined-external, and undefined-external ranges of a
+// symbol table, as recorded in LC_DYSYMTAB, or `#false` if the symbols are not
+// ordered that way. As in LLVM, aliases (N_INDR) count as undefined, since
+// they stand for symbols defined elsewhere.
+fun symbol_ranges(symbols :: List.of(SymbolEntry)) :: maybe(List.of(Nat)):
+  def classes :: List.of(Int):
+    for List (sym in symbols):
+      match sym
+      | s :: Symbol:
+          cond
+          | !s.external: 0
+          | s.section == #'undefined || s.section == #'prebound || s.section is_a Alias: 2
+          | ~else: 1
+      | ~else: 0
+  def ordered:
+    for all (a in classes, b in classes.drop(math.min(1, classes.length()))):
+      a <= b
+  ordered && (for List (c in 0 .. 3): (for List (x in classes): skip_when x != c; x).length())
+
+fun is_zero_fill_type(type :: SectionType) :: Boolean:
+  type == #'zerofill || type == #'gb_zerofill || type == #'thread_local_zerofill
+
+// The size of each entry in a section that has indirect symbols, or `#false`
+// for a section that has none.
+fun indirect_entry_size(type :: SectionType, reserved2 :: Nat, pointer_size :: Nat) :: maybe(Nat):
+  match type
+  | #'non_lazy_symbol_pointers || #'lazy_symbol_pointers || #'lazy_dylib_symbol_pointers
+      || #'thread_local_variable_pointers:
+      pointer_size
+  | #'symbol_stubs: reserved2 > 0 && reserved2
+  | _: #false
+
+// Command types whose layout is that of a linkedit_data_command.
+enum LinkEditDataType
+| code_signature
+| segment_split_info
+| function_starts
+| data_in_code
+| dylib_code_sign_drs
+| linker_optimization_hint
+| dyld_exports_trie
+| dyld_chained_fixups
+| atom_info
+
+enum VersionMinCommandType
+| version_min_macosx
+| version_min_iphoneos
+| version_min_tvos
+| version_min_watchos
+
+fun version_min_platform(type :: VersionMinCommandType) :: VersionMinPlatform:
+  match type
+  | #'version_min_macosx: #'macos
+  | #'version_min_iphoneos: #'ios
+  | #'version_min_tvos: #'tvos
+  | #'version_min_watchos: #'watchos
+
+fun version_min_command_type(platform :: VersionMinPlatform) :: VersionMinCommandType:
+  match platform
+  | #'macos: #'version_min_macosx
+  | #'ios: #'version_min_iphoneos
+  | #'tvos: #'version_min_tvos
+  | #'watchos: #'version_min_watchos
+
+// Whether decoding produces something other than a `RawCommand` for commands
+// of the given type.
+fun is_interpreted_command_type(type :: CommandType) :: Boolean:
+  match type
+  | #'segment || #'segment_64 || #'symtab || #'dysymtab || #'build_version
+      || #'linker_option:
+      #true
+  | _ :: LinkEditDataType: #true
+  | _ :: VersionMinCommandType: #true
+  | _: #false

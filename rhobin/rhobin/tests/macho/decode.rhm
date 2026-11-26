@@ -1,0 +1,223 @@
+#lang rhombus/static
+
+// Decoding objects produced by real toolchains; see fixtures/build.sh.
+
+import:
+  rhobin/macho
+  "common.rhm" open
+
+def fixtures = [
+  "hello-arm64.o",
+  "hello-x86_64.o",
+  "hello-i386.o",
+  "hello-armv7.o",
+  "hello-arm64_32.o",
+  "extras-i386.o"]
+
+check:
+  for all (name in fixtures):
+    round_trips(load(name))
+  ~is #true
+
+// Re-encoding a decoded object preserves section contents, even though file
+// offsets may differ.
+check:
+  for all (name in fixtures):
+    def obj = load(name)
+    def obj2 = macho.Object.from_bytes(obj.to_bytes())
+    for all (s in obj.sections, s2 in obj2.sections):
+      s == s2
+  ~is #true
+
+// Every fixture has one segment command, which holds all of its sections, plus
+// a symbol table and a dynamic symbol table; all of its commands are decoded.
+check:
+  for all (name in fixtures):
+    def obj = load(name)
+    def [seg :: macho.SegmentCommand]:
+      for List (c in obj.commands):
+        skip_when !(c is_a macho.SegmentCommand)
+        c
+    seg.name == "" && seg.max_protection == 7 && seg.initial_protection == 7
+      && (for all (c in obj.commands): !(c is_a macho.RawCommand))
+      && (for any (c in obj.commands): c is_a macho.SymbolTableCommand)
+      && (for any (c in obj.commands): c is_a macho.DynamicSymbolTableCommand)
+  ~is #true
+
+//==============================================================================
+// A 64-bit ARM object, with LC_BUILD_VERSION and linker optimization hints.
+block:
+  def obj = load("hello-arm64.o")
+  check obj.cls ~is #'macho64
+  check obj.byte_order ~is #'little
+  check obj.cpu_type ~is #'arm64
+  check obj.cpu_subtype ~is 0
+  check obj.flags ~is {#'subsections_via_symbols}
+
+  match find_command(obj, fun (c): c is_a macho.BuildVersionCommand)
+  | b :: macho.BuildVersionCommand:
+      check b.platform ~is #'macos
+      check b.min_os ~is macho.Version(13, 0, 0)
+  match find_command(obj, fun (c): c is_a macho.LinkEditDataCommand)
+  | le :: macho.LinkEditDataCommand:
+      check le.type ~is #'linker_optimization_hint
+      check le.content.length() > 0 ~is #true
+
+  def text = section_index(obj, "__TEXT", "__text")
+  match obj.sections[text]
+  | s :: macho.ContentSection:
+      check s.type ~is #'regular
+      check s.section_type ~is #'regular
+      check s.attributes ~is {#'pure_instructions, #'some_instructions}
+      check s.alignment ~is 4
+      check s.content.length() mod 4 ~is 0
+      check s.indirect_symbols ~is []
+      // A call to printf.
+      def printf = symbol_index(obj, "_printf")
+      check:
+        for any (r in s.relocations):
+          match r
+          | r :: macho.Relocation:
+              r.extern && r.symbol_number == printf && r.pc_relative
+                && r.length == 2 && r.type == 2 // ARM64_RELOC_BRANCH26
+          | ~else: #false
+        ~is #true
+
+  match find_section(obj, "__DATA", "__bss")
+  | s :: macho.ZeroFillSection:
+      check s.section_type ~is #'zerofill
+      check s.size >= 4 ~is #true
+  check find_section(obj, "__DATA", "__thread_vars").section_type ~is #'thread_local_variables
+  check find_section(obj, "__TEXT", "__cstring").section_type ~is #'cstring_literals
+
+  block:
+    def sym = find_symbol(obj, "_answer")
+    check sym.section ~is text
+    check sym.external ~is #true
+    check sym.private_external ~is #false
+  check find_symbol(obj, "_counter").external ~is #false
+  check find_symbol(obj, "_printf") ~is macho.Symbol(~name: "_printf", ~external: #true)
+  // A common symbol is undefined, with its size as its value and its alignment
+  // (as a power of two) in bits 8 through 11 of its description.
+  check find_symbol(obj, "_common_var") ~is:
+    macho.Symbol(
+      ~name: "_common_var", ~external: #true, ~value: 4, ~description: 0x200)
+  check obj.sections[find_symbol(obj, "_tls_var").section :~ Nat].name ~is "__thread_vars"
+
+  // Locals precede defined externals, which precede undefined externals.
+  check:
+    def kinds:
+      for List (sym :~ macho.Symbol in obj.symbols):
+        cond
+        | !sym.external: #'local
+        | sym.section == #'undefined: #'undefined
+        | ~else: #'defined
+    def [#'local, ..., #'defined, ..., #'undefined, ...] = kinds
+    #true
+    ~is #true
+
+//==============================================================================
+// x86-64 objects have LC_VERSION_MIN_MACOSX for older OS versions, and no
+// scattered relocations.
+block:
+  def obj = load("hello-x86_64.o")
+  check obj.cls ~is #'macho64
+  check obj.cpu_type ~is #'x86_64
+  check obj.cpu_subtype ~is 3 // CPU_SUBTYPE_X86_64_ALL
+  match find_command(obj, fun (c): c is_a macho.VersionMinCommand)
+  | v :: macho.VersionMinCommand:
+      check v.platform ~is #'macos
+      check v.min_os ~is macho.Version(10, 12)
+      check v.sdk ~is macho.Version(0)
+  match find_section(obj, "__TEXT", "__text")
+  | s :: macho.ContentSection:
+      check (for all (r in s.relocations): r is_a macho.Relocation) ~is #true
+      // A non-external relocation refers to a section by its ordinal.
+      def cstring = section_index(obj, "__TEXT", "__cstring")
+      check:
+        for any (r :~ macho.Relocation in s.relocations):
+          !r.extern && r.symbol_number == cstring + 1
+        ~is #true
+  check find_section(obj, "__TEXT", "__eh_frame").section_type ~is #'coalesced
+
+//==============================================================================
+// 32-bit objects, with scattered relocations and an indirect symbol table.
+block:
+  def obj = load("hello-i386.o")
+  check obj.cls ~is #'macho32
+  check obj.cpu_type ~is #'x86
+  match find_section(obj, "__TEXT", "__text")
+  | s :: macho.ContentSection:
+      check (for any (r in s.relocations): r is_a macho.ScatteredRelocation) ~is #true
+      check (for any (r in s.relocations): r is_a macho.Relocation) ~is #true
+  match find_section(obj, "__IMPORT", "__pointers")
+  | s :: macho.ContentSection:
+      check s.type ~is #'non_lazy_symbol_pointers
+      check s.indirect_symbols ~is [symbol_index(obj, "_ext_var")]
+      check s.content.length() ~is 4
+
+block:
+  def obj = load("hello-armv7.o")
+  check obj.cls ~is #'macho32
+  check obj.cpu_type ~is #'arm
+  check obj.cpu_subtype ~is 9 // CPU_SUBTYPE_ARM_V7
+  match find_command(obj, fun (c): c is_a macho.VersionMinCommand)
+  | v :: macho.VersionMinCommand:
+      check v.platform ~is #'ios
+      check v.min_os ~is macho.Version(9)
+  match find_section(obj, "__DATA", "__nl_symbol_ptr")
+  | s :: macho.ContentSection:
+      check s.indirect_symbols ~is [symbol_index(obj, "_ext_var")]
+
+// ARM64_32 uses 32-bit structures with a 64-bit instruction set.
+block:
+  def obj = load("hello-arm64_32.o")
+  check obj.cls ~is #'macho32
+  check obj.cpu_type ~is #'arm64_32
+  match find_command(obj, fun (c): c is_a macho.BuildVersionCommand)
+  | b :: macho.BuildVersionCommand:
+      check b.platform ~is #'watchos
+
+//==============================================================================
+// Assembler directives for structures that compilers rarely emit.
+block:
+  def obj = load("extras-i386.o")
+  def options:
+    for List (c in obj.commands):
+      skip_when !(c is_a macho.LinkerOptionCommand)
+      (c :~ macho.LinkerOptionCommand).options
+  check options ~is [["-lz"], ["-framework", "Foundation"]]
+
+  match find_command(obj, fun (c): c is_a macho.LinkEditDataCommand)
+  | le :: macho.LinkEditDataCommand:
+      check le.type ~is #'data_in_code
+      check le.content.length() ~is 8 // one data_in_code_entry
+
+  def g = symbol_index(obj, "_g")
+  match find_section(obj, "__TEXT", "__symbol_stub")
+  | s :: macho.ContentSection:
+      check s.type ~is #'symbol_stubs
+      check s.reserved2 ~is 6 // stub size
+      check s.indirect_symbols ~is [g]
+  match find_section(obj, "__DATA", "__la_symbol_ptr")
+  | s :: macho.ContentSection:
+      check s.type ~is #'lazy_symbol_pointers
+      check s.indirect_symbols ~is [g]
+  match find_section(obj, "__DATA", "__nl_symbol_ptr")
+  | s :: macho.ContentSection:
+      check s.indirect_symbols ~is [#'local, #'local_absolute]
+
+  check find_symbol(obj, "_alias") ~is:
+    macho.Symbol(~name: "_alias", ~section: macho.Alias("_g"), ~external: #true)
+  check find_symbol(obj, "_abs").section ~is #'absolute
+  check find_symbol(obj, "_abs").value ~is 0x1234
+  block:
+    def sym = find_symbol(obj, "_weak")
+    check sym.external ~is #true
+    check sym.private_external ~is #true
+    check sym.description bits.and 0x20 ~is 0x20 // N_NO_DEAD_STRIP
+  match obj.sections[find_symbol(obj, "_big").section :~ Nat]
+  | s :: macho.ZeroFillSection:
+      check s.name ~is "__bigbss"
+      check s.size ~is 4096
+      check s.alignment ~is 16

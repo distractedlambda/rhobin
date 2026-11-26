@@ -1,0 +1,64 @@
+#lang rhombus/static
+
+import:
+  rhobin/macho
+  rhombus/meta open
+  rhombus/runtime_path
+
+export:
+  load
+  fixture_bytes
+  find_section
+  section_index
+  find_symbol
+  symbol_index
+  find_command
+  round_trips
+
+runtime_path.def fixtures: "fixtures"
+
+fun fixture_bytes(name :: String) :: Bytes:
+  def in = Port.Input.open_file(Path.add(fixtures, name))
+  def out = Port.Output.open_bytes()
+  in.copy_to(out)
+  in.close()
+  out.get_bytes()
+
+fun load(name :: String) :: macho.Object:
+  Port.Input.using ~file Path.add(fixtures, name):
+    macho.Object.read()
+
+fun section_index(obj :: macho.Object, segment :: String, name :: String) :: Nat:
+  (for any (s in obj.sections, i in 0 ..): s.segment == segment && s.name == name && i)
+    || error(
+         ~who: "section_index",
+         "no such section",
+         error.val(~label: "segment", segment),
+         error.val(~label: "name", name))
+
+fun find_section(obj :: macho.Object, segment :: String, name :: String) :: macho.Section:
+  obj.sections[section_index(obj, segment, name)]
+
+fun symbol_index(obj :: macho.Object, name :: String) :: Nat:
+  (for any (sym in obj.symbols, i in 0 ..): sym.name == name && i)
+    || error(~who: "symbol_index", "no such symbol", error.val(~label: "name", name))
+
+fun find_symbol(obj :: macho.Object, name :: String) :: macho.Symbol:
+  obj.symbols[symbol_index(obj, name)]
+
+// The object's only command satisfying `pred`.
+fun find_command(obj :: macho.Object, pred :: Function.of_arity(1)) :: macho.Command:
+  def [c] = for List (c in obj.commands): skip_when !pred(c); c
+  c
+
+// Checks that encoding and then decoding produces an equal object, that
+// decoding and re-encoding reproduces the same bytes, and that writing to and
+// reading from ports agrees with converting to and from bytes.
+fun round_trips(obj :: macho.Object) :: Boolean:
+  def bstr = obj.to_bytes()
+  def obj2 = macho.Object.from_bytes(bstr)
+  def out = Port.Output.open_bytes()
+  obj2.write(out)
+  obj2 == obj
+    && out.get_bytes() is_now bstr
+    && macho.Object.read(Port.Input.open_bytes(bstr)) == obj

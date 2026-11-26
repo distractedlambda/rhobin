@@ -1,0 +1,308 @@
+#lang rhombus/static/and_meta
+
+// Enumerations of Mach-O constants, each paired with functions that convert
+// between the enumeration's symbols and the numeric values stored in a file.
+// Numeric values without a name are represented by the number itself.
+
+export:
+  Class
+  ByteOrder
+  CpuType
+  HeaderFlag
+  CommandType
+  SectionType
+  SectionAttribute
+  Platform
+  Tool
+  StabType
+  encode_cpu_type
+  decode_cpu_type
+  encode_header_flags
+  decode_header_flags
+  encode_command_type
+  decode_command_type
+  encode_section_type
+  decode_section_type
+  encode_section_attributes
+  decode_section_attributes
+  encode_platform
+  decode_platform
+  encode_tool
+  decode_tool
+  encode_stab_type
+  decode_stab_type
+
+//==============================================================================
+// An enumeration whose symbols name some of the values satisfying `fallback`;
+// other values satisfying `fallback` stand for themselves.
+defn.macro 'coded_enum $(name :: Identifier) (
+              $(encode :: Identifier),
+              $(decode :: Identifier),
+              $(fallback :: Group),
+            ):
+              $(alt :: Identifier) = $(val :: Int)
+              ...':
+  'enum $name
+   | $alt
+   | ...
+   | ~is_a $fallback
+
+   fun $encode(v :: $name) :: Int:
+     match v
+     | #'$alt: $val
+     | ...
+     | n :~ Int: n
+
+   fun $decode(n :: Int) :: $name:
+     match n
+     | $val: #'$alt
+     | ...
+     | _: n'
+
+// Like `coded_enum`, but for single-bit flags, which are combined into sets.
+defn.macro 'coded_flags $(name :: Identifier) (
+              $(encode :: Identifier),
+              $(decode :: Identifier),
+            ):
+              $(alt :: Identifier) = $(val :: Int)
+              ...':
+  'enum $name
+   | $alt
+   | ...
+   | ~is_a PosInt
+
+   fun $encode(flags :: Set.of($name)) :: Int:
+     for values(acc = 0) (flag in flags):
+       acc bits.or (
+         match flag
+         | #'$alt: $val
+         | ...
+         | n :~ Int: n)
+
+   fun $decode(n :: Nat) :: Set.of($name):
+     for Set (i in 0 .. bits.length(n)):
+       def bit = 1 bits.(<<) i
+       skip_when (n bits.and bit) == 0
+       match bit
+       | $val: #'$alt
+       | ...
+       | _: bit'
+
+//==============================================================================
+// The word size and byte order together determine the magic number, so they
+// have no encoding functions of their own.
+enum Class
+| macho32
+| macho64
+
+enum ByteOrder
+| little
+| big
+
+coded_enum CpuType (encode_cpu_type, decode_cpu_type, Int.in(0, 0xFFFFFFFF)):
+  vax = 1
+  mc680x0 = 6
+  x86 = 7
+  x86_64 = 0x01000007
+  mc98000 = 10
+  hppa = 11
+  arm = 12
+  arm64 = 0x0100000C
+  arm64_32 = 0x0200000C
+  mc88000 = 13
+  sparc = 14
+  i860 = 15
+  powerpc = 18
+  powerpc64 = 0x01000012
+  riscv = 24
+
+coded_flags HeaderFlag (encode_header_flags, decode_header_flags):
+  noundefs = 0x1
+  incrlink = 0x2
+  dyldlink = 0x4
+  bindatload = 0x8
+  prebound = 0x10
+  split_segs = 0x20
+  lazy_init = 0x40
+  twolevel = 0x80
+  force_flat = 0x100
+  nomultidefs = 0x200
+  nofixprebinding = 0x400
+  prebindable = 0x800
+  allmodsbound = 0x1000
+  subsections_via_symbols = 0x2000
+  canonical = 0x4000
+  weak_defines = 0x8000
+  binds_to_weak = 0x10000
+  allow_stack_execution = 0x20000
+  root_safe = 0x40000
+  setuid_safe = 0x80000
+  no_reexported_dylibs = 0x100000
+  pie = 0x200000
+  dead_strippable_dylib = 0x400000
+  has_tlv_descriptors = 0x800000
+  no_heap_execution = 0x1000000
+  app_extension_safe = 0x2000000
+  nlist_outofsync_with_dyldinfo = 0x4000000
+  sim_support = 0x8000000
+  dylib_in_cache = 0x80000000
+
+coded_enum CommandType (encode_command_type, decode_command_type, Int.in(0, 0xFFFFFFFF)):
+  segment = 0x1
+  symtab = 0x2
+  symseg = 0x3
+  thread = 0x4
+  unixthread = 0x5
+  loadfvmlib = 0x6
+  idfvmlib = 0x7
+  ident = 0x8
+  fvmfile = 0x9
+  prepage = 0xA
+  dysymtab = 0xB
+  load_dylib = 0xC
+  id_dylib = 0xD
+  load_dylinker = 0xE
+  id_dylinker = 0xF
+  prebound_dylib = 0x10
+  routines = 0x11
+  sub_framework = 0x12
+  sub_umbrella = 0x13
+  sub_client = 0x14
+  sub_library = 0x15
+  twolevel_hints = 0x16
+  prebind_cksum = 0x17
+  load_weak_dylib = 0x80000018
+  segment_64 = 0x19
+  routines_64 = 0x1A
+  uuid = 0x1B
+  rpath = 0x8000001C
+  code_signature = 0x1D
+  segment_split_info = 0x1E
+  reexport_dylib = 0x8000001F
+  lazy_load_dylib = 0x20
+  encryption_info = 0x21
+  dyld_info = 0x22
+  dyld_info_only = 0x80000022
+  load_upward_dylib = 0x80000023
+  version_min_macosx = 0x24
+  version_min_iphoneos = 0x25
+  function_starts = 0x26
+  dyld_environment = 0x27
+  main = 0x80000028
+  data_in_code = 0x29
+  source_version = 0x2A
+  dylib_code_sign_drs = 0x2B
+  encryption_info_64 = 0x2C
+  linker_option = 0x2D
+  linker_optimization_hint = 0x2E
+  version_min_tvos = 0x2F
+  version_min_watchos = 0x30
+  note = 0x31
+  build_version = 0x32
+  dyld_exports_trie = 0x80000033
+  dyld_chained_fixups = 0x80000034
+  fileset_entry = 0x80000035
+  atom_info = 0x36
+
+coded_enum SectionType (encode_section_type, decode_section_type, Byte):
+  regular = 0x0
+  zerofill = 0x1
+  cstring_literals = 0x2
+  four_byte_literals = 0x3
+  eight_byte_literals = 0x4
+  literal_pointers = 0x5
+  non_lazy_symbol_pointers = 0x6
+  lazy_symbol_pointers = 0x7
+  symbol_stubs = 0x8
+  mod_init_func_pointers = 0x9
+  mod_term_func_pointers = 0xA
+  coalesced = 0xB
+  gb_zerofill = 0xC
+  interposing = 0xD
+  sixteen_byte_literals = 0xE
+  dtrace_dof = 0xF
+  lazy_dylib_symbol_pointers = 0x10
+  thread_local_regular = 0x11
+  thread_local_zerofill = 0x12
+  thread_local_variables = 0x13
+  thread_local_variable_pointers = 0x14
+  thread_local_init_function_pointers = 0x15
+  init_func_offsets = 0x16
+
+// Attributes occupy the high 24 bits of a section's flags; the low 8 bits hold
+// its type.
+coded_flags SectionAttribute (encode_section_attributes, decode_section_attributes):
+  loc_reloc = 0x100
+  ext_reloc = 0x200
+  some_instructions = 0x400
+  debug = 0x02000000
+  self_modifying_code = 0x04000000
+  live_support = 0x08000000
+  no_dead_strip = 0x10000000
+  strip_static_syms = 0x20000000
+  no_toc = 0x40000000
+  pure_instructions = 0x80000000
+
+coded_enum Platform (encode_platform, decode_platform, Int.in(0, 0xFFFFFFFF)):
+  macos = 1
+  ios = 2
+  tvos = 3
+  watchos = 4
+  bridgeos = 5
+  maccatalyst = 6
+  iossimulator = 7
+  tvossimulator = 8
+  watchossimulator = 9
+  driverkit = 10
+  visionos = 11
+  visionossimulator = 12
+  firmware = 13
+  sepos = 14
+
+coded_enum Tool (encode_tool, decode_tool, Int.in(0, 0xFFFFFFFF)):
+  clang = 1
+  swift = 2
+  ld = 3
+  lld = 4
+  metal = 1024
+  airlld = 1025
+  airnt = 1026
+  airnt_plugin = 1027
+  airpack = 1028
+  gpuarchiver = 1031
+  metal_framework = 1032
+
+// Any `n_type` with one of the `N_STAB` bits (0xE0) set is a stab.
+coded_enum StabType (encode_stab_type, decode_stab_type, Int.in(0x20, 0xFF)):
+  gsym = 0x20
+  fname = 0x22
+  fun = 0x24
+  stsym = 0x26
+  lcsym = 0x28
+  bnsym = 0x2E
+  pc = 0x30
+  ast = 0x32
+  opt = 0x3C
+  rsym = 0x40
+  sline = 0x44
+  ensym = 0x4E
+  ssym = 0x60
+  so = 0x64
+  oso = 0x66
+  lib = 0x68
+  lsym = 0x80
+  bincl = 0x82
+  sol = 0x84
+  params = 0x86
+  version = 0x88
+  olevel = 0x8A
+  psym = 0xA0
+  eincl = 0xA2
+  entry = 0xA4
+  lbrac = 0xC0
+  excl = 0xC2
+  rbrac = 0xE0
+  bcomm = 0xE2
+  ecomm = 0xE4
+  ecoml = 0xE8
+  leng = 0xFE

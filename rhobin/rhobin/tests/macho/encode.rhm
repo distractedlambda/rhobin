@@ -1,0 +1,238 @@
+#lang rhombus/static
+
+// Encoding objects built from scratch.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhobin/macho
+  "common.rhm" open
+
+fun u32(bstr :: Bytes, pos :: Nat, ~big: big = #false) :: Nat:
+  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 4)
+
+// An object defining `_answer`, which returns 42 (in AArch64 code), and
+// `_answer_ptr`, which points to it.
+fun make_answer_object(
+  ~cls: cls :: macho.Class = #'macho64,
+  ~byte_order: byte_order :: macho.ByteOrder = #'little,
+) :: macho.Object:
+  def pointer_size = if cls == #'macho64 | 8 | 4
+  macho.Object(
+    ~cls: cls,
+    ~byte_order: byte_order,
+    ~cpu_type: if cls == #'macho64 | #'arm64 | #'arm64_32,
+    ~flags: {#'subsections_via_symbols},
+    ~commands: [
+      macho.SegmentCommand(
+        ~sections: [
+          macho.ContentSection(
+            ~segment: "__TEXT",
+            ~name: "__text",
+            ~attributes: {#'pure_instructions, #'some_instructions},
+            ~alignment: 4,
+            // mov w0, #42; ret
+            ~content: #"\x40\x05\x80\x52\xC0\x03\x5F\xD6"),
+          macho.ContentSection(
+            ~segment: "__DATA",
+            ~name: "__data",
+            ~address: 8,
+            ~alignment: pointer_size,
+            ~content: Bytes.make(pointer_size).snapshot(),
+            ~relocations: [
+              // ARM64_RELOC_UNSIGNED
+              macho.Relocation(
+                ~offset: 0, ~type: 0, ~length: if cls == #'macho64 | 3 | 2,
+                ~extern: #true, ~symbol_number: 1)])]),
+      macho.BuildVersionCommand(
+        ~platform: #'macos,
+        ~min_os: macho.Version(13),
+        ~sdk: macho.Version(14, 2, 1),
+        ~tools: [macho.BuildTool(~tool: #'clang, ~version: macho.Version(1500, 3))]),
+      macho.SymbolTableCommand(
+        ~symbols: [
+          macho.Symbol(~name: "ltmp0", ~section: 0),
+          macho.Symbol(~name: "_answer", ~section: 0, ~external: #true),
+          macho.Symbol(~name: "_answer_ptr", ~section: 1, ~external: #true, ~value: 8)]),
+      macho.DynamicSymbolTableCommand()])
+
+def answer_object = make_answer_object()
+
+check round_trips(answer_object) ~is #true
+
+block:
+  def bstr = answer_object.to_bytes()
+  check u32(bstr, 0) ~is 0xFEEDFACF // MH_MAGIC_64
+  check u32(bstr, 4) ~is 0x0100000C // CPU_TYPE_ARM64
+  check u32(bstr, 12) ~is 1 // MH_OBJECT
+  check u32(bstr, 16) ~is 4 // ncmds
+  check u32(bstr, 24) ~is 0x2000 // MH_SUBSECTIONS_VIA_SYMBOLS
+  check u32(bstr, 32) ~is 0x19 // LC_SEGMENT_64
+  // The __data section's relocation, whose r_info has symbolnum 1, r_length
+  // 3, and r_extern set.
+  def reloff = u32(bstr, 32 + 72 + 80 + 56)
+  check u32(bstr, reloff + 4) ~is 0x0E000001
+  // The dynamic symbol table's ranges: 1 local, 2 defined externals, and no
+  // undefined externals.
+  def dysymtab = 32 + u32(bstr, 20) - 80
+  check u32(bstr, dysymtab) ~is 0xB // LC_DYSYMTAB
+  check (for List (i in 0 .. 6): u32(bstr, dysymtab + 8 + 4 * i)) ~is [0, 1, 1, 2, 3, 0]
+
+// The same object as 32-bit and big-endian.
+check round_trips(make_answer_object(~cls: #'macho32)) ~is #true
+check round_trips(make_answer_object(~byte_order: #'big)) ~is #true
+check round_trips(make_answer_object(~cls: #'macho32, ~byte_order: #'big)) ~is #true
+block:
+  def bstr = make_answer_object(~cls: #'macho32, ~byte_order: #'big).to_bytes()
+  check u32(bstr, 0, ~big: #true) ~is 0xFEEDFACE // MH_MAGIC
+  check u32(bstr, 4, ~big: #true) ~is 0x0200000C // CPU_TYPE_ARM64_32
+  // In big-endian files, r_info's bit fields are in the opposite order:
+  // symbolnum 1, r_length 2, and r_extern set.
+  def reloff = u32(bstr, 28 + 56 + 68 + 48, ~big: #true)
+  check u32(bstr, reloff + 4, ~big: #true) ~is 0x150
+
+// String tables share storage between a string and its suffixes.
+block:
+  def obj:
+    macho.Object(
+      ~cpu_type: #'x86_64,
+      ~commands: [
+        macho.SymbolTableCommand(
+          ~symbols: [
+            macho.Symbol(~name: "_answer"),
+            macho.Symbol(~name: "answer"),
+            macho.Symbol(~name: "_x", ~section: macho.Alias("_answer"))])])
+  check round_trips(obj) ~is #true
+  def bstr = obj.to_bytes()
+  def stroff = u32(bstr, 32 + 16)
+  check u32(bstr, 32 + 20) ~is 16 // strsize, padded to 8 bytes
+  check bstr.subbytes(stroff, stroff + 16) ~is_now #"\0_x\0_answer\0\0\0\0\0"
+
+// Values without symbolic names are preserved.
+block:
+  def obj:
+    macho.Object(
+      ~cpu_type: 9999,
+      ~cpu_subtype: 0x80000002,
+      ~flags: {#'pie, 0x40000000},
+      ~commands: [
+        macho.RawCommand(~type: #'uuid, ~content: Bytes.make(16, 7).snapshot()),
+        macho.RawCommand(~type: 0x12345, ~content: #"abcd"),
+        macho.SegmentCommand(
+          ~name: "__SEG",
+          ~max_protection: 5,
+          ~initial_protection: 1,
+          ~flags: 4,
+          ~sections: [
+            macho.ContentSection(
+              ~segment: "0123456789abcdef",
+              ~name: "0123456789abcdef",
+              ~type: 0x30,
+              ~attributes: {#'debug, 0x800},
+              ~address: 0x1000,
+              ~alignment: 1 bits.(<<) 31,
+              ~reserved2: 99,
+              ~content: #"xyz",
+              ~relocations: [
+                macho.Relocation(~offset: 2, ~type: 15, ~length: 1, ~pc_relative: #true, ~symbol_number: 0xABCDEF),
+                macho.ScatteredRelocation(~offset: 0xFFFFFF, ~type: 1, ~length: 2, ~value: 0xFFFFFFFF)]),
+            macho.ZeroFillSection(~segment: "__DATA", ~name: "__tbss", ~type: #'thread_local_zerofill, ~size: 100)]),
+        macho.BuildVersionCommand(
+          ~platform: 99,
+          ~min_os: macho.Version(0xFFFF, 255, 255),
+          ~tools: [macho.BuildTool(~tool: 77, ~version: macho.Version(1))]),
+        macho.VersionMinCommand(~platform: #'tvos, ~min_os: macho.Version(9), ~sdk: macho.Version(10, 1)),
+        macho.LinkEditDataCommand(~type: #'function_starts, ~content: #"\x01\x02\x03"),
+        macho.LinkerOptionCommand(~options: ["", "-lλ"]),
+        macho.LinkerOptionCommand(),
+        macho.SymbolTableCommand(
+          ~symbols: [
+            macho.Stab(~name: "/tmp/", ~type: #'so),
+            macho.Stab(~name: "odd", ~type: 0x21, ~section_number: 200, ~description: 0xFFFF, ~value: 5),
+            macho.Symbol(~name: "abs", ~section: #'absolute, ~value: 1 bits.(<<) 63),
+            macho.Symbol(~name: "pext", ~section: 1, ~private_external: #true, ~description: 0x1234),
+            macho.Symbol(~name: "ext", ~section: 0, ~external: #true, ~private_external: #true),
+            macho.Symbol(~name: "pbud", ~section: #'prebound, ~external: #true)]),
+        macho.DynamicSymbolTableCommand()])
+  check round_trips(obj) ~is #true
+  def obj2 = macho.Object.from_bytes((obj with (cpu_type = 7)).to_bytes())
+  check obj2.cpu_type ~is #'x86
+  check (obj2.sections[0] :~ macho.ContentSection).relocations[1] is_a macho.ScatteredRelocation ~is #true
+
+// x86-64 objects have no scattered relocations, so the high bit of `r_address`
+// is part of the offset.
+block:
+  def obj:
+    macho.Object(
+      ~cpu_type: #'x86,
+      ~commands: [
+        macho.SegmentCommand(
+          ~sections: [
+            macho.ContentSection(
+              ~relocations: [macho.ScatteredRelocation(~offset: 0, ~type: 0, ~length: 0)])])])
+  def bstr = obj.to_bytes().copy()
+  bstr[7] := 1 // CPU_TYPE_X86 to CPU_TYPE_X86_64
+  check macho.Object.from_bytes(bstr).sections[0] ~is:
+    macho.ContentSection(~relocations: [macho.Relocation(~offset: 0x80000000, ~type: 0, ~length: 0)])
+
+// Symbol-pointer and stub sections have one indirect symbol per entry, laid
+// out in section order.
+block:
+  def obj:
+    macho.Object(
+      ~cpu_type: #'x86_64,
+      ~commands: [
+        macho.SegmentCommand(
+          ~sections: [
+            macho.ContentSection(
+              ~segment: "__TEXT",
+              ~name: "__stubs",
+              ~type: #'symbol_stubs,
+              ~reserved2: 6,
+              ~content: Bytes.make(12).snapshot(),
+              ~indirect_symbols: [1, 0]),
+            macho.ContentSection(
+              ~segment: "__DATA",
+              ~name: "__got",
+              ~type: #'non_lazy_symbol_pointers,
+              ~content: Bytes.make(24).snapshot(),
+              ~indirect_symbols: [0, #'local, #'absolute]),
+            macho.ContentSection(
+              ~segment: "__DATA",
+              ~name: "__la_symbol_ptr",
+              ~type: #'lazy_symbol_pointers,
+              ~indirect_symbols: [])]),
+        macho.SymbolTableCommand(
+          ~symbols: [
+            macho.Symbol(~name: "_f", ~external: #true),
+            macho.Symbol(~name: "_g", ~external: #true)]),
+        macho.DynamicSymbolTableCommand()])
+  check round_trips(obj) ~is #true
+  def bstr = obj.to_bytes()
+  def reserved1s = for List (i in 0 .. 3): u32(bstr, 32 + 72 + 80 * i + 68)
+  check reserved1s ~is [0, 2, 5]
+  def dysymtab = 32 + u32(bstr, 20) - 80
+  def indirectsymoff = u32(bstr, dysymtab + 56)
+  check u32(bstr, dysymtab + 60) ~is 5
+  check (for List (i in 0 .. 5): u32(bstr, indirectsymoff + 4 * i)) ~is [1, 0, 0, 0x80000000, 0x40000000]
+
+// An empty object is just a header.
+block:
+  def obj = macho.Object(~cpu_type: #'arm64)
+  check round_trips(obj) ~is #true
+  check obj.to_bytes().length() ~is 32
+  check round_trips(obj with (cls = #'macho32)) ~is #true
+  check (obj with (cls = #'macho32)).to_bytes().length() ~is 28
+  check obj.sections ~is []
+  check obj.symbols ~is []
+
+// Section references count across segment commands.
+block:
+  def obj:
+    macho.Object(
+      ~cpu_type: #'arm64,
+      ~commands: [
+        macho.SegmentCommand(~sections: [macho.ContentSection(~name: "a")]),
+        macho.SegmentCommand(~sections: [macho.ContentSection(~name: "b"), macho.ZeroFillSection(~name: "c")]),
+        macho.SymbolTableCommand(~symbols: [macho.Symbol(~name: "in_c", ~section: 2)])])
+  check round_trips(obj) ~is #true
+  check (for List (s in obj.sections): s.name) ~is ["a", "b", "c"]
