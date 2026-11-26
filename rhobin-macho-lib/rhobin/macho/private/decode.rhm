@@ -5,6 +5,7 @@ import:
   "codes.rhm" open
   "layout.rhm" open
   "model.rhm" open
+  "util.rhm" open
 
 export:
   decode
@@ -15,78 +16,57 @@ fun fail(msg :: String, detail, ...):
   error(~who: who, msg, detail, ...)
 
 //==============================================================================
-class Reader(bstr :: Bytes, big :: Boolean, wide :: Boolean):
-  method check_span(offset :: Nat, size :: Nat, what :: String) :: Void:
-    unless offset + size <= bstr.length()
-    | fail(
-        what +& " extends past the end of the file",
-        error.val(~label: "offset", offset),
-        error.val(~label: "size", size),
-        error.val(~label: "file size", bstr.length()))
+// Reading integers. These are called once per field, so they avoid method
+// dispatch and annotation checks; `integer-bytes->integer` checks its
+// arguments.
 
-  method u8(pos :: Nat) :: Byte:
-    bstr[pos]
+fun read_u16(bstr :~ Bytes, big :~ Boolean, pos :~ Int) :~ Int:
+  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 2)
 
-  method u16(pos :: Nat) :: Nat:
-    rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 2)
+fun read_u32(bstr :~ Bytes, big :~ Boolean, pos :~ Int) :~ Int:
+  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 4)
 
-  method u32(pos :: Nat) :: Nat:
-    rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 4)
+fun read_u64(bstr :~ Bytes, big :~ Boolean, pos :~ Int) :~ Int:
+  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 8)
 
-  method u64(pos :: Nat) :: Nat:
-    rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 8)
-
-  // An address or size, whose width depends on the object's class.
-  method word(pos :: Nat) :: Nat:
-    if wide | u64(pos) | u32(pos)
-
-  method version(pos :: Nat) :: Version:
-    def n = u32(pos)
-    Version(n bits.(>>) 16, (n bits.(>>) 8) bits.and 0xFF, n bits.and 0xFF)
-
-  // A fixed-size, NUL-padded name.
-  method name(pos :: Nat) :: String:
-    def end = (for any (i in pos .. pos + 16): bstr[i] == 0 && i) || pos + 16
-    bstr.utf8_string(Char"�", pos, end)
-
-fun string_at(table :: Bytes, offset :: Nat, what :: String) :: String:
+fun string_at(table :~ Bytes, offset :~ Int, what :~ String) :~ String:
   def len = table.length()
   unless offset < len
   | fail(
       what +& " name offset is outside the string table",
       error.val(~label: "offset", offset),
       error.val(~label: "string table size", len))
-  fun find_end(i :: Nat) :: Nat:
-    cond
-    | i == len:
-        fail(
-          what +& " name is not NUL-terminated",
-          error.val(~label: "offset", offset))
-    | table[i] == 0: i
-    | ~else: find_end(i + 1)
-  table.utf8_string(Char"�", offset, find_end(offset))
+  match find_byte(table, 0, offset, len)
+  | end :: Int: utf8_string(table, offset, end)
+  | ~else:
+      fail(
+        what +& " name is not NUL-terminated",
+        error.val(~label: "offset", offset))
+
+// A load command's type, position, and size.
+class Raw(cmd :~ Int, pos :~ Int, size :~ Int)
 
 // A section header, as stored in the file.
 class Header(
-  sectname :: String,
-  segname :: String,
-  addr :: Nat,
-  size :: Nat,
-  offset :: Nat,
-  align :: Nat,
-  reloff :: Nat,
-  nreloc :: Nat,
-  flags :: Nat,
-  reserved1 :: Nat,
-  reserved2 :: Nat)
+  sectname :~ String,
+  segname :~ String,
+  addr :~ Int,
+  size :~ Int,
+  offset :~ Int,
+  align :~ Int,
+  reloff :~ Int,
+  nreloc :~ Int,
+  flags :~ Int,
+  reserved1 :~ Int,
+  reserved2 :~ Int)
 
 // A segment command, as stored in the file, with its section headers.
 class Segment(
-  name :: String,
-  maxprot :: Nat,
-  initprot :: Nat,
-  flags :: Nat,
-  headers :: List.of(Header))
+  name :~ String,
+  maxprot :~ Int,
+  initprot :~ Int,
+  flags :~ Int,
+  headers :~ List.of(Header))
 
 //==============================================================================
 fun decode(bstr :: Bytes, make_object :: Function):
@@ -99,45 +79,76 @@ fun decode(bstr :: Bytes, make_object :: Function):
     | 0xCEFAEDFE: values(#false, #false)
     | 0xCFFAEDFE: values(#true, #false)
     | _: fail("not a Mach-O file")
-  def r = Reader(bstr, big, wide)
+  def bstr_length = bstr.length()
+  fun check_span(offset :~ Int, size :~ Int, what :~ String) :~ Void:
+    unless offset + size <= bstr_length
+    | fail(
+        what +& " extends past the end of the file",
+        error.val(~label: "offset", offset),
+        error.val(~label: "size", size),
+        error.val(~label: "file size", bstr_length))
+  fun u8(pos :~ Int) :~ Int:
+    bstr[pos]
+  fun u16(pos :~ Int) :~ Int:
+    read_u16(bstr, big, pos)
+  fun u32(pos :~ Int) :~ Int:
+    read_u32(bstr, big, pos)
+  // An address or size, whose width depends on the object's class.
+  fun word(pos :~ Int) :~ Int:
+    if wide | read_u64(bstr, big, pos) | read_u32(bstr, big, pos)
+  fun version(pos :~ Int) :~ Version:
+    def n = u32(pos)
+    Version(n bits.(>>) 16, (n bits.(>>) 8) bits.and 0xFF, n bits.and 0xFF)
+  // A fixed-size, NUL-padded name.
+  fun name(pos :~ Int) :~ String:
+    utf8_string(bstr, pos, find_byte(bstr, 0, pos, pos + 16) || pos + 16)
+
   def header_size = if wide | 32 | 28
   def pointer_size = if wide | 8 | 4
-  r.check_span(0, header_size, "Mach-O header")
+  check_span(0, header_size, "Mach-O header")
 
-  def cpu_type = decode_cpu_type(r.u32(4))
-  def filetype = r.u32(12)
+  def cpu_type = decode_cpu_type(u32(4))
+  def x86_64 = cpu_type == #'x86_64
+  def filetype = u32(12)
   unless filetype == 1
   | fail("not a relocatable object file", error.val(~label: "filetype", filetype))
-  def ncmds = r.u32(16)
-  def sizeofcmds = r.u32(20)
+  def ncmds = u32(16)
+  def sizeofcmds = u32(20)
   def commands_end = header_size + sizeofcmds
-  r.check_span(header_size, sizeofcmds, "load commands")
+  check_span(header_size, sizeofcmds, "load commands")
 
   // Each load command's type, position, and size.
-  def (raw_commands :: List, _):
-    for values(cmds :: List = [], pos = header_size) (i in 0 .. ncmds):
-      unless pos + 8 <= commands_end
-      | fail("load command extends past sizeofcmds", error.val(~label: "command", i))
-      def cmd = r.u32(pos)
-      def cmdsize = r.u32(pos + 4)
-      unless cmdsize >= 8 && cmdsize mod 4 == 0
-      | fail(
-          "load command size is not a positive multiple of 4",
-          error.val(~label: "command", i),
-          error.val(~label: "cmdsize", cmdsize))
-      unless pos + cmdsize <= commands_end
-      | fail("load command extends past sizeofcmds", error.val(~label: "command", i))
-      values(cmds.add([cmd, pos, cmdsize]), pos + cmdsize)
+  def raw_commands :~ List.of(Raw):
+    def mutable pos :~ Int = header_size
+    // Every command takes at least 8 bytes, so when there are more than this
+    // many, making the last of them fails (and nothing more is allocated).
+    build_list(
+      math.min(ncmds, sizeofcmds div 8 + 1),
+      fun (i :~ Int):
+        unless pos + 8 <= commands_end
+        | fail("load command extends past sizeofcmds", error.val(~label: "command", i))
+        def cmd = u32(pos)
+        def cmdsize = u32(pos + 4)
+        unless cmdsize >= 8 && cmdsize mod 4 == 0
+        | fail(
+            "load command size is not a positive multiple of 4",
+            error.val(~label: "command", i),
+            error.val(~label: "cmdsize", cmdsize))
+        unless pos + cmdsize <= commands_end
+        | fail("load command extends past sizeofcmds", error.val(~label: "command", i))
+        def raw = Raw(cmd, pos, cmdsize)
+        pos := pos + cmdsize
+        raw)
 
-  fun check_size(cmdsize :: Nat, expected :: Nat, what :: String) :: Void:
+  fun check_size(cmdsize :~ Int, expected :~ Int, what :~ String) :~ Void:
     unless cmdsize == expected
     | fail(
         "unexpected " +& what +& " size",
         error.val(~label: "cmdsize", cmdsize),
         error.val(~label: "expected", expected))
 
-  fun the_command(cmd :: Nat, what :: String) :: maybe(List):
-    match (for List (c :~ List in raw_commands): skip_when c[0] != cmd; c)
+  fun the_command(cmd :~ Int, what :~ String) :~ maybe(Raw):
+    match (for List (c in raw_commands): skip_when c.cmd != cmd; c)
     | []: #false
     | [c]: c
     | _: fail("object has more than one " +& what)
@@ -149,47 +160,48 @@ fun decode(bstr :: Bytes, make_object :: Function):
   def section_header_size = if wide | 80 | 68
   def segment_header_size = if wide | 72 | 56
 
-  fun read_segment(pos :: Nat, cmdsize :: Nat) :: Segment:
+  fun read_segment(pos :~ Int, cmdsize :~ Int) :~ Segment:
     when cmdsize < segment_header_size
     | check_size(cmdsize, segment_header_size, "segment command")
-    def nsects = r.u32(pos + segment_header_size - 8)
+    def nsects = u32(pos + segment_header_size - 8)
     check_size(cmdsize, segment_header_size + nsects * section_header_size, "segment command")
     def after_addrs = pos + 24 + 4 * pointer_size
     Segment(
-      r.name(pos + 8),
-      r.u32(after_addrs),
-      r.u32(after_addrs + 4),
-      r.u32(after_addrs + 12),
-      for List (k in 0 .. nsects):
-        def p = pos + segment_header_size + k * section_header_size
-        def q = p + 32 + 2 * pointer_size
-        Header(
-          r.name(p), r.name(p + 16), r.word(p + 32), r.word(p + 32 + pointer_size),
-          r.u32(q), r.u32(q + 4), r.u32(q + 8), r.u32(q + 12), r.u32(q + 16),
-          r.u32(q + 20), r.u32(q + 24)))
+      name(pos + 8),
+      u32(after_addrs),
+      u32(after_addrs + 4),
+      u32(after_addrs + 12),
+      build_list(
+        nsects,
+        fun (k :~ Int):
+          def p = pos + segment_header_size + k * section_header_size
+          def q = p + 32 + 2 * pointer_size
+          Header(
+            name(p), name(p + 16), word(p + 32), word(p + 32 + pointer_size), u32(q),
+            u32(q + 4), u32(q + 8), u32(q + 12), u32(q + 16), u32(q + 20), u32(q + 24))))
 
-  def segments :: Map:
-    for Map (c :~ List in raw_commands):
-      def [cmd, pos, cmdsize] = c
+  // Each load command's segment, or `#false` for other commands.
+  def segments :~ List.of(maybe(Segment)):
+    for List (c in raw_commands):
+      def cmd = c.cmd
       when cmd == 0x1 || cmd == 0x19
       | unless cmd == segment_cmd
         | fail(
             if wide
             | "32-bit segment command in a 64-bit object"
             | "64-bit segment command in a 32-bit object")
-      skip_when cmd != segment_cmd
-      values(pos, read_segment(pos, cmdsize))
-  def headers :: List.of(Header):
-    for values(hs :: List = []) (c :~ List in raw_commands):
-      skip_when !segments.has_key(c[1])
-      hs ++ (segments[c[1]] :~ Segment).headers
-  def nsections = headers.length()
+      cmd == segment_cmd && read_segment(c.pos, c.size)
+  def nsections:
+    for values(n :~ Int = 0) (s in segments):
+      match s
+      | s :: Segment: n + s.headers.length()
+      | ~else: n
 
   // Converts a Mach-O section ordinal to an index into the section list.
-  fun section_ref(ordinal :: Nat, what :: String) :: Nat:
+  fun section_ref(ordinal :~ Int, what :~ Function.of_arity(0)) :~ Int:
     unless 1 <= ordinal && ordinal <= nsections
     | fail(
-        "invalid section ordinal in " +& what,
+        "invalid section ordinal in " +& what(),
         error.val(~label: "ordinal", ordinal),
         error.val(~label: "section count", nsections))
     ordinal - 1
@@ -197,58 +209,61 @@ fun decode(bstr :: Bytes, make_object :: Function):
   //----------------------------------------------------------------------------
   // The symbol table, which relocations and indirect symbols refer to.
   def symtab = the_command(0x2, "LC_SYMTAB")
-  def symbols :: List.of(SymbolEntry):
+  def symbols :~ List.of(SymbolEntry):
     match symtab
-    | [_, pos, cmdsize]:
-        check_size(cmdsize, 24, "LC_SYMTAB")
-        def symoff = r.u32(pos + 8)
-        def nsyms = r.u32(pos + 12)
-        def stroff = r.u32(pos + 16)
-        def strsize = r.u32(pos + 20)
+    | c :: Raw:
+        def pos = c.pos
+        check_size(c.size, 24, "LC_SYMTAB")
+        def symoff = u32(pos + 8)
+        def nsyms = u32(pos + 12)
+        def stroff = u32(pos + 16)
+        def strsize = u32(pos + 20)
         def entsize = if wide | 16 | 12
-        r.check_span(symoff, nsyms * entsize, "symbol table")
-        r.check_span(stroff, strsize, "string table")
+        check_span(symoff, nsyms * entsize, "symbol table")
+        check_span(stroff, strsize, "string table")
         def strings = bstr.subbytes(stroff, stroff + strsize)
-        fun name_at(strx :: Nat) :: String:
+        fun name_at(strx :~ Int) :~ String:
           if strx == 0 | "" | string_at(strings, strx, "symbol")
-        for List (k in 0 .. nsyms):
-          def p = symoff + k * entsize
-          def n_strx = r.u32(p)
-          def n_type = r.u8(p + 4)
-          def n_sect = r.u8(p + 5)
-          def n_desc = r.u16(p + 6)
-          def n_value = r.word(p + 8)
-          def name = name_at(n_strx)
-          cond
-          | (n_type bits.and 0xE0) != 0:
-              Stab(
-                ~name: name,
-                ~type: decode_stab_type(n_type),
-                ~section_number: n_sect,
-                ~description: n_desc,
-                ~value: n_value)
-          | ~else:
-              def kind = n_type bits.and 0x0E
-              unless kind == 0xE || n_sect == 0
-              | fail(
-                  "symbol that is not defined in a section has a section ordinal",
-                  error.val(~label: "name", name),
-                  error.val(~label: "n_sect", n_sect))
-              def section :: SymbolSection:
-                match kind
-                | 0x0: #'undefined
-                | 0x2: #'absolute
-                | 0xC: #'prebound
-                | 0xE: section_ref(n_sect, "symbol " +& name)
-                | 0xA: Alias(name_at(n_value))
-                | _: fail("unsupported symbol type", error.val(~label: "n_type", n_type))
-              Symbol(
-                ~name: name,
-                ~section: section,
-                ~external: (n_type bits.and 0x01) != 0,
-                ~private_external: (n_type bits.and 0x10) != 0,
-                ~description: n_desc,
-                ~value: if kind == 0xA | 0 | n_value)
+        build_list(
+          nsyms,
+          fun (k :~ Int):
+            def p = symoff + k * entsize
+            def n_strx = u32(p)
+            def n_type = u8(p + 4)
+            def n_sect = u8(p + 5)
+            def n_desc = u16(p + 6)
+            def n_value = word(p + 8)
+            def name = name_at(n_strx)
+            cond
+            | (n_type bits.and 0xE0) != 0:
+                Stab(
+                  ~name: name,
+                  ~type: decode_stab_type(n_type),
+                  ~section_number: n_sect,
+                  ~description: n_desc,
+                  ~value: n_value)
+            | ~else:
+                def kind = n_type bits.and 0x0E
+                unless kind == 0xE || n_sect == 0
+                | fail(
+                    "symbol that is not defined in a section has a section ordinal",
+                    error.val(~label: "name", name),
+                    error.val(~label: "n_sect", n_sect))
+                def section:
+                  match kind
+                  | 0x0: #'undefined
+                  | 0x2: #'absolute
+                  | 0xC: #'prebound
+                  | 0xE: section_ref(n_sect, fun (): "symbol " +& name)
+                  | 0xA: Alias(name_at(n_value))
+                  | _: fail("unsupported symbol type", error.val(~label: "n_type", n_type))
+                Symbol(
+                  ~name: name,
+                  ~section: section,
+                  ~external: (n_type bits.and 0x01) != 0,
+                  ~private_external: (n_type bits.and 0x10) != 0,
+                  ~description: n_desc,
+                  ~value: if kind == 0xA | 0 | n_value))
     | ~else: []
   def nsyms = symbols.length()
 
@@ -256,83 +271,90 @@ fun decode(bstr :: Bytes, make_object :: Function):
   // The dynamic symbol table, which must agree with the symbol table's order,
   // and which holds the indirect symbol table.
   def dysymtab = the_command(0xB, "LC_DYSYMTAB")
-  def indirect_table :: maybe(List.of(IndirectSymbol)):
+  def indirect_table :~ maybe(List.of(IndirectSymbol)):
     match dysymtab
-    | [_, pos, cmdsize]:
-        check_size(cmdsize, 80, "LC_DYSYMTAB")
+    | c :: Raw:
+        def pos = c.pos
+        check_size(c.size, 80, "LC_DYSYMTAB")
         def [nlocal, nextdef, nundef]:
           symbol_ranges(symbols)
             || fail("symbols are not ordered as locals, defined externals, then undefined externals")
-        unless r.u32(pos + 8) == 0 && r.u32(pos + 12) == nlocal
-          && r.u32(pos + 16) == nlocal && r.u32(pos + 20) == nextdef
-          && r.u32(pos + 24) == nlocal + nextdef && r.u32(pos + 28) == nundef
+        unless u32(pos + 8) == 0 && u32(pos + 12) == nlocal
+          && u32(pos + 16) == nlocal && u32(pos + 20) == nextdef
+          && u32(pos + 24) == nlocal + nextdef && u32(pos + 28) == nundef
         | fail(
             "LC_DYSYMTAB's symbol ranges do not match the symbol table",
-            error.val(~label: "ilocalsym", r.u32(pos + 8)),
-            error.val(~label: "nlocalsym", r.u32(pos + 12)),
-            error.val(~label: "iextdefsym", r.u32(pos + 16)),
-            error.val(~label: "nextdefsym", r.u32(pos + 20)),
-            error.val(~label: "iundefsym", r.u32(pos + 24)),
-            error.val(~label: "nundefsym", r.u32(pos + 28)))
+            error.val(~label: "ilocalsym", u32(pos + 8)),
+            error.val(~label: "nlocalsym", u32(pos + 12)),
+            error.val(~label: "iextdefsym", u32(pos + 16)),
+            error.val(~label: "nextdefsym", u32(pos + 20)),
+            error.val(~label: "iundefsym", u32(pos + 24)),
+            error.val(~label: "nundefsym", u32(pos + 28)))
         for (field in ["ntoc", "nmodtab", "nextrefsyms", "nextrel", "nlocrel"],
              field_pos in [36, 44, 52, 68, 76]):
-          unless r.u32(pos + field_pos) == 0
+          unless u32(pos + field_pos) == 0
           | fail(
               "unsupported nonempty table in LC_DYSYMTAB",
-              error.val(~label: field, r.u32(pos + field_pos)))
-        def indirectsymoff = r.u32(pos + 56)
-        def nindirectsyms = r.u32(pos + 60)
-        r.check_span(indirectsymoff, nindirectsyms * 4, "indirect symbol table")
-        for List (k in 0 .. nindirectsyms):
-          match r.u32(indirectsymoff + 4 * k)
-          | 0x80000000: #'local
-          | 0x40000000: #'absolute
-          | 0xC0000000: #'local_absolute
-          | i:
-              unless i < nsyms
-              | fail(
-                  "indirect symbol's index is out of range",
-                  error.val(~label: "index", i),
-                  error.val(~label: "symbol count", nsyms))
-              i
+              error.val(~label: field, u32(pos + field_pos)))
+        def indirectsymoff = u32(pos + 56)
+        def nindirectsyms = u32(pos + 60)
+        check_span(indirectsymoff, nindirectsyms * 4, "indirect symbol table")
+        build_list(
+          nindirectsyms,
+          fun (k :~ Int):
+            match u32(indirectsymoff + 4 * k)
+            | 0x80000000: #'local
+            | 0x40000000: #'absolute
+            | 0xC0000000: #'local_absolute
+            | i:
+                unless i < nsyms
+                | fail(
+                    "indirect symbol's index is out of range",
+                    error.val(~label: "index", i),
+                    error.val(~label: "symbol count", nsyms))
+                i)
     | ~else: #false
 
   //----------------------------------------------------------------------------
-  fun decode_relocations(h :: Header) :: List.of(RelocationEntry):
-    r.check_span(h.reloff, h.nreloc * 8, "relocation table")
-    for List (k in 0 .. h.nreloc):
-      def p = h.reloff + 8 * k
-      def word0 = r.u32(p)
-      def word1 = r.u32(p + 4)
-      cond
-      | (word0 bits.and 0x80000000) != 0 && cpu_type != #'x86_64:
-          ScatteredRelocation(
-            ~offset: word0 bits.and 0xFFFFFF,
-            ~type: (word0 bits.(>>) 24) bits.and 0xF,
-            ~length: (word0 bits.(>>) 28) bits.and 0x3,
-            ~pc_relative: (word0 bits.and 0x40000000) != 0,
-            ~value: word1)
-      | ~else:
-          def [symbol_number, pc_relative, length, extern, type]:
-            if big
-            | [word1 bits.(>>) 8, (word1 bits.(>>) 7) bits.and 1, (word1 bits.(>>) 5) bits.and 3,
-               (word1 bits.(>>) 4) bits.and 1, word1 bits.and 0xF]
-            | [word1 bits.and 0xFFFFFF, (word1 bits.(>>) 24) bits.and 1, (word1 bits.(>>) 25) bits.and 3,
-               (word1 bits.(>>) 27) bits.and 1, word1 bits.(>>) 28]
-          when extern == 1 && symbol_number >= nsyms
-          | fail(
-              "relocation's symbol index is out of range",
-              error.val(~label: "symbol index", symbol_number),
-              error.val(~label: "symbol count", nsyms))
-          Relocation(
-            ~offset: word0,
-            ~type: type,
-            ~length: length,
-            ~pc_relative: pc_relative == 1,
-            ~extern: extern == 1,
-            ~symbol_number: symbol_number)
+  fun decode_relocations(h :~ Header) :~ List.of(RelocationEntry):
+    check_span(h.reloff, h.nreloc * 8, "relocation table")
+    def reloff = h.reloff
+    build_list(
+      h.nreloc,
+      fun (k :~ Int):
+        def p = reloff + 8 * k
+        def word0 = u32(p)
+        def word1 = u32(p + 4)
+        cond
+        | (word0 bits.and 0x80000000) != 0 && !x86_64:
+            ScatteredRelocation(
+              ~offset: word0 bits.and 0xFFFFFF,
+              ~type: (word0 bits.(>>) 24) bits.and 0xF,
+              ~length: (word0 bits.(>>) 28) bits.and 0x3,
+              ~pc_relative: (word0 bits.and 0x40000000) != 0,
+              ~value: word1)
+        | ~else:
+            // The bit fields of `r_info` are laid out in the opposite order
+            // in big-endian files.
+            def symbol_number = if big | word1 bits.(>>) 8 | word1 bits.and 0xFFFFFF
+            def pc_relative = if big | (word1 bits.(>>) 7) bits.and 1 | (word1 bits.(>>) 24) bits.and 1
+            def length = if big | (word1 bits.(>>) 5) bits.and 3 | (word1 bits.(>>) 25) bits.and 3
+            def extern = if big | (word1 bits.(>>) 4) bits.and 1 | (word1 bits.(>>) 27) bits.and 1
+            def type = if big | word1 bits.and 0xF | word1 bits.(>>) 28
+            when extern == 1 && symbol_number >= nsyms
+            | fail(
+                "relocation's symbol index is out of range",
+                error.val(~label: "symbol index", symbol_number),
+                error.val(~label: "symbol count", nsyms))
+            Relocation(
+              ~offset: word0,
+              ~type: type,
+              ~length: length,
+              ~pc_relative: pc_relative == 1,
+              ~extern: extern == 1,
+              ~symbol_number: symbol_number))
 
-  fun decode_section(h :: Header) :: Section:
+  fun decode_section(h :~ Header) :~ Section:
     def type = decode_section_type(h.flags bits.and 0xFF)
     def attributes = decode_section_attributes(h.flags bits.and 0xFFFFFF00)
     unless h.align < pointer_size * 8
@@ -349,8 +371,8 @@ fun decode(bstr :: Bytes, make_object :: Function):
         ~address: h.addr, ~alignment: alignment,
         ~type: type,
         ~size: h.size)
-    | r.check_span(h.offset, h.size, "section contents")
-      def indirect_symbols :: List.of(IndirectSymbol):
+    | check_span(h.offset, h.size, "section contents")
+      def indirect_symbols :~ List.of(IndirectSymbol):
         match indirect_entry_size(type, h.reserved2, pointer_size)
         | stride :: PosInt:
             unless h.size mod stride == 0
@@ -383,72 +405,83 @@ fun decode(bstr :: Bytes, make_object :: Function):
         ~segment: h.segname, ~name: h.sectname, ~attributes: attributes,
         ~address: h.addr, ~alignment: alignment,
         ~type: type,
-        ~content: bstr.subbytes(h.offset, h.offset + h.size).snapshot(),
+        ~content: immutable_subbytes(bstr, h.offset, h.offset + h.size),
         ~relocations: decode_relocations(h),
         ~indirect_symbols: indirect_symbols,
         ~reserved2: h.reserved2)
 
   //----------------------------------------------------------------------------
-  def commands :: List.of(Command):
-    for List (c :~ List in raw_commands):
-      def [cmd, pos, cmdsize] = c
-      def content = bstr.subbytes(pos + 8, pos + cmdsize).snapshot()
-      match decode_command_type(cmd)
-      | #'segment || #'segment_64:
-          def s :: Segment = segments[pos]
+  def commands :~ List.of(Command):
+    for List (c in raw_commands, seg in segments):
+      def pos = c.pos
+      def cmdsize = c.size
+      match seg
+      | s :: Segment:
           SegmentCommand(
             ~name: s.name,
-            ~sections: for List (h in s.headers): decode_section(h),
+            ~sections: build_list(s.headers.length(), fun (k :~ Int): decode_section(s.headers[k])),
             ~max_protection: s.maxprot,
             ~initial_protection: s.initprot,
             ~flags: s.flags)
-      | #'symtab: SymbolTableCommand(~symbols: symbols)
-      | #'dysymtab: DynamicSymbolTableCommand()
-      | #'build_version:
-          when cmdsize < 24
-          | check_size(cmdsize, 24, "LC_BUILD_VERSION")
-          def ntools = r.u32(pos + 20)
-          check_size(cmdsize, 24 + 8 * ntools, "LC_BUILD_VERSION")
-          BuildVersionCommand(
-            ~platform: decode_platform(r.u32(pos + 8)),
-            ~min_os: r.version(pos + 12),
-            ~sdk: r.version(pos + 16),
-            ~tools:
-              for List (k in 0 .. ntools):
-                def p = pos + 24 + 8 * k
-                BuildTool(~tool: decode_tool(r.u32(p)), ~version: r.version(p + 4)))
-      | platform_cmd :: VersionMinCommandType:
-          check_size(cmdsize, 16, "version-min command")
-          VersionMinCommand(
-            ~platform: version_min_platform(platform_cmd),
-            ~min_os: r.version(pos + 8),
-            ~sdk: r.version(pos + 12))
-      | #'linker_option:
-          when cmdsize < 12
-          | check_size(cmdsize, 12, "LC_LINKER_OPTION")
-          def count = r.u32(pos + 8)
-          def end = pos + cmdsize
-          def (options, _):
-            for values(options :: List = [], p = pos + 12) (k in 0 .. count):
-              def nul :: Nat:
-                (for any (i in p .. end): bstr[i] == 0 && i)
-                  || fail("LC_LINKER_OPTION has fewer strings than its count")
-              values(options.add(bstr.utf8_string(Char"�", p, nul)), nul + 1)
-          LinkerOptionCommand(~options: options)
-      | type :: LinkEditDataType:
-          check_size(cmdsize, 16, "link-edit data command")
-          def dataoff = r.u32(pos + 8)
-          def datasize = r.u32(pos + 12)
-          r.check_span(dataoff, datasize, "link-edit data")
-          LinkEditDataCommand(
-            ~type: type,
-            ~content: bstr.subbytes(dataoff, dataoff + datasize).snapshot())
-      | type: RawCommand(~type: type, ~content: content)
+      | ~else:
+          match decode_command_type(c.cmd)
+          | #'symtab: SymbolTableCommand(~symbols: symbols)
+          | #'dysymtab: DynamicSymbolTableCommand()
+          | #'build_version:
+              when cmdsize < 24
+              | check_size(cmdsize, 24, "LC_BUILD_VERSION")
+              def ntools = u32(pos + 20)
+              check_size(cmdsize, 24 + 8 * ntools, "LC_BUILD_VERSION")
+              BuildVersionCommand(
+                ~platform: decode_platform(u32(pos + 8)),
+                ~min_os: version(pos + 12),
+                ~sdk: version(pos + 16),
+                ~tools:
+                  build_list(
+                    ntools,
+                    fun (k :~ Int):
+                      def p = pos + 24 + 8 * k
+                      BuildTool(~tool: decode_tool(u32(p)), ~version: version(p + 4))))
+          | platform_cmd :: VersionMinCommandType:
+              check_size(cmdsize, 16, "version-min command")
+              VersionMinCommand(
+                ~platform: version_min_platform(platform_cmd),
+                ~min_os: version(pos + 8),
+                ~sdk: version(pos + 12))
+          | #'linker_option:
+              when cmdsize < 12
+              | check_size(cmdsize, 12, "LC_LINKER_OPTION")
+              def count = u32(pos + 8)
+              def end = pos + cmdsize
+              def mutable p = pos + 12
+              LinkerOptionCommand(
+                ~options:
+                  // Every string takes at least a byte, so when there are
+                  // more than this many, finding the last of them fails.
+                  build_list(
+                    math.min(count, cmdsize - 12 + 1),
+                    fun (k):
+                      def nul :~ Int:
+                        find_byte(bstr, 0, p, end)
+                          || fail("LC_LINKER_OPTION has fewer strings than its count")
+                      def option = utf8_string(bstr, p, nul)
+                      p := nul + 1
+                      option))
+          | type :: LinkEditDataType:
+              check_size(cmdsize, 16, "link-edit data command")
+              def dataoff = u32(pos + 8)
+              def datasize = u32(pos + 12)
+              check_span(dataoff, datasize, "link-edit data")
+              LinkEditDataCommand(
+                ~type: type,
+                ~content: immutable_subbytes(bstr, dataoff, dataoff + datasize))
+          | type:
+              RawCommand(~type: type, ~content: immutable_subbytes(bstr, pos + 8, pos + cmdsize))
 
   make_object(
     ~cls: if wide | #'macho64 | #'macho32,
     ~byte_order: if big | #'big | #'little,
     ~cpu_type: cpu_type,
-    ~cpu_subtype: r.u32(8),
-    ~flags: decode_header_flags(r.u32(24)),
+    ~cpu_subtype: u32(8),
+    ~flags: decode_header_flags(u32(24)),
     ~commands: commands)

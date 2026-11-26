@@ -20,20 +20,19 @@ export:
 // symbol table, as recorded in LC_DYSYMTAB, or `#false` if the symbols are not
 // ordered that way. As in LLVM, aliases (N_INDR) count as undefined, since
 // they stand for symbols defined elsewhere.
-fun symbol_ranges(symbols :: List.of(SymbolEntry)) :: maybe(List.of(Nat)):
-  def classes :: List.of(Int):
-    for List (sym in symbols):
+fun symbol_ranges(symbols :~ List.of(SymbolEntry)) :~ maybe(List.of(Nat)):
+  // Counts the symbols of each range, stopping at the first symbol that
+  // belongs to an earlier range than its predecessor.
+  def (nlocal, nextdef, nundef, ordered):
+    for values(nlocal = 0, nextdef = 0, nundef = 0, ordered = #true) (sym in symbols):
+      break_when !ordered
       match sym
-      | s :: Symbol:
-          cond
-          | !s.external: 0
-          | s.section == #'undefined || s.section == #'prebound || s.section is_a Alias: 2
-          | ~else: 1
-      | ~else: 0
-  def ordered:
-    for all (a in classes, b in classes.drop(math.min(1, classes.length()))):
-      a <= b
-  ordered && (for List (c in 0 .. 3): (for List (x in classes): skip_when x != c; x).length())
+      | s :: Symbol when s.external:
+          if s.section == #'undefined || s.section == #'prebound || s.section is_a Alias
+          | values(nlocal, nextdef, nundef + 1, #true)
+          | values(nlocal, nextdef + 1, nundef, nundef == 0)
+      | ~else: values(nlocal + 1, nextdef, nundef, nextdef == 0 && nundef == 0)
+  ordered && [nlocal, nextdef, nundef]
 
 fun is_zero_fill_type(type :: SectionType) :: Boolean:
   type == #'zerofill || type == #'gb_zerofill || type == #'thread_local_zerofill
