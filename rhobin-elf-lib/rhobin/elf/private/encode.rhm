@@ -5,6 +5,7 @@ import:
   lib("racket/unsafe/ops.rkt") as unsafe
   rhombus/fixnum as fx
   "codes.rhm" open
+  "ints.rhm" open
   "model.rhm" open
 
 export:
@@ -15,15 +16,23 @@ def who = "elf.Object.to_bytes"
 fun fail(msg :: String, detail, ...):
   error(~who: who, msg, detail, ...)
 
-fun check_uint(n :: Int, width :: Nat, what :: String) :: Void:
-  unless 0 <= n && n < (1 bits.(<<) width)
+// Checks run once per symbol, relocation, or section, so they take a fast path
+// for the usual case of a fixnum and a width at which every nonnegative fixnum
+// fits, avoiding the bignum `1 bits.(<<) width`.
+
+fun check_uint(n :~ Int, width :~ Nat, what :~ String) :~ Void:
+  unless (if rkt.#{fixnum?}(n)
+          | n >= 0 && (width >= 61 || (n fx.bits.(>>) width) fx.(==) 0)
+          | 0 <= n && n < (1 bits.(<<) width))
   | fail(
       what +& " does not fit in " +& width +& " unsigned bits",
       error.val(~label: "value", n))
 
-fun check_sint(n :: Int, width :: Nat, what :: String) :: Void:
-  def half = 1 bits.(<<) (width - 1)
-  unless -half <= n && n < half
+fun check_sint(n :~ Int, width :~ Nat, what :~ String) :~ Void:
+  unless (rkt.#{fixnum?}(n) && width >= 62)
+    || (block:
+          def half = 1 bits.(<<) (width - 1)
+          -half <= n && n < half)
   | fail(
       what +& " does not fit in " +& width +& " signed bits",
       error.val(~label: "value", n))
@@ -34,30 +43,6 @@ fun align_up(n :: Nat, alignment :: Nat) :: Nat:
   | ((n + alignment - 1) div alignment) * alignment
 
 //==============================================================================
-class Writer(buf :: MutableBytes, big :: Boolean, wide :: Boolean):
-  method u8(pos :: Nat, n :: Byte) :: Void:
-    buf[pos] := n
-
-  method u16(pos :: Nat, n :: Nat) :: Void:
-    rkt.#{integer->integer-bytes}(n, 2, #false, big, buf, pos)
-    #void
-
-  method u32(pos :: Nat, n :: Nat) :: Void:
-    rkt.#{integer->integer-bytes}(n, 4, #false, big, buf, pos)
-    #void
-
-  method u64(pos :: Nat, n :: Nat) :: Void:
-    rkt.#{integer->integer-bytes}(n, 8, #false, big, buf, pos)
-    #void
-
-  // An address, offset, or size, whose width depends on the ELF class.
-  method word(pos :: Nat, n :: Nat) :: Void:
-    if wide | u64(pos, n) | u32(pos, n)
-
-  method sword(pos :: Nat, n :: Int) :: Void:
-    rkt.#{integer->integer-bytes}(n, if wide | 8 | 4, #true, big, buf, pos)
-    #void
-
 // Accumulates a string table's contents. Each distinct string is stored once,
 // and a string that is a suffix of another shares its storage, as in tables
 // produced by LLVM and GNU tools.
@@ -81,10 +66,8 @@ class StringTableBuilder(
     def bstr :: maybe(Bytes):
       if str.length() .= 0
       | #false
-      | def bstr = str.utf8_bytes()
-        when has_nul(bstr)
-        | fail(what +& " name contains a NUL character", error.val(~label: "name", str))
-        bstr
+      | utf8_without_nul(str)
+          || fail(what +& " name contains a NUL character", error.val(~label: "name", str))
     pending := PairList.cons(bstr, pending)
     def id = count
     count := id + 1
@@ -134,6 +117,26 @@ fun has_nul(bstr :~ Bytes) :~ Boolean:
   recur loop(i :~ Fixnum = 0):
     i < len && (bstr[i] fx.(==) 0 || loop(i fx.(+) 1))
 
+// The UTF-8 encoding of `str`, or `#false` if `str` contains a NUL character.
+// Converting ASCII directly is several times faster than Racket's general
+// conversion followed by a search for NUL.
+fun utf8_without_nul(str :~ String) :~ maybe(Bytes):
+  def len :~ Fixnum = str.length()
+  def bstr = Bytes.make(len)
+  recur loop(i :~ Fixnum = 0):
+    if i fx.(==) len
+    | bstr
+    | // In bounds, since 0 <= i < len.
+      def c :~ Fixnum = rkt.#{char->integer}(unsafe.#{unsafe-string-ref}(str, i))
+      cond
+      | c fx.(==) 0: #false
+      | c < 128:
+          unsafe.#{unsafe-bytes-set!}(bstr, i, c)
+          loop(i fx.(+) 1)
+      | ~else:
+          def utf8 = rkt.#{string->bytes/utf-8}(str)
+          !has_nul(utf8) && utf8
+
 // Whether `a[i]` and `b[j]` are the same, without checking that `i` and `j`
 // are in bounds.
 fun same_byte(a :~ Bytes, i :~ Fixnum, b :~ Bytes, j :~ Fixnum) :~ Boolean:
@@ -162,12 +165,19 @@ fun key_at(bstr :~ Bytes, d :~ Fixnum) :~ Fixnum:
 // Whether the reversal of `a` sorts after that of `b`, given that their last
 // `d` bytes are the same.
 fun is_greater_suffix(a :~ Bytes, b :~ Bytes, d :~ Fixnum) :~ Boolean:
-  def ka = key_at(a, d)
-  def kb = key_at(b, d)
-  cond
-  | ka != kb: ka > kb
-  | ka < 0: #false
-  | ~else: is_greater_suffix(a, b, d fx.(+) 1)
+  def la :~ Fixnum = a.length()
+  def lb :~ Fixnum = b.length()
+  recur loop(k :~ Fixnum = d):
+    cond
+    | k >= la: #false
+    | k >= lb: #true
+    | ~else:
+        // In bounds, since 0 <= k < la and k < lb.
+        def ka :~ Fixnum = unsafe.#{unsafe-bytes-ref}(a, la fx.(-) k fx.(-) 1)
+        def kb :~ Fixnum = unsafe.#{unsafe-bytes-ref}(b, lb fx.(-) k fx.(-) 1)
+        if ka fx.(==) kb
+        | loop(k fx.(+) 1)
+        | ka > kb
 
 // Sorts `ids[lo]` through `ids[hi - 1]` so that the reversals of the strings
 // they identify in `strs` are in descending order, given that the last `d`
@@ -241,12 +251,12 @@ fun common_suffix(ids :~ Array, strs :~ Array, lo :~ Fixnum, hi :~ Fixnum, d :~ 
 // A section's header fields and contents, ready to be laid out. Contents are
 // `#false` for a section that occupies no space in the file.
 class Encoded(
-  type :: Nat,
-  link :: Nat,
-  info :: Nat,
-  entsize :: Nat,
-  size :: Nat,
-  content :: maybe(Bytes))
+  type :~ Nat,
+  link :~ Nat,
+  info :~ Nat,
+  entsize :~ Nat,
+  size :~ Nat,
+  content :~ maybe(Bytes))
 
 //==============================================================================
 fun encode(
@@ -256,88 +266,96 @@ fun encode(
   ~abi_version: abi_version :: Byte,
   ~machine: machine :: Machine,
   ~flags: e_flags :: Nat,
-  ~sections: sections :: List.of(Section),
+  ~sections: section_list :: List.of(Section),
   ~section_names: section_names :: maybe(Nat),
 ) :: Bytes:
   def wide = cls == #'elf64
-  def big = byte_order == #'big
   def word_size = if wide | 8 | 4
   def word_bits = word_size * 8
+  // Arrays, rather than lists, for constant-time indexing.
+  def sections :: Array = for Array (s in section_list): s
   def n = sections.length()
+
+  // Integer writes in the object's byte order and, for words, class.
+  fun put_u16(buf :~ Bytes, pos, x) :~ Void:
+    u16_set(buf, pos, x, byte_order)
+  fun put_u32(buf :~ Bytes, pos, x) :~ Void:
+    u32_set(buf, pos, x, byte_order)
+  fun put_word(buf :~ Bytes, pos, x) :~ Void:
+    if wide | u64_set(buf, pos, x, byte_order) | u32_set(buf, pos, x, byte_order)
+  fun put_sword(buf :~ Bytes, pos, x) :~ Void:
+    if wide | s64_set(buf, pos, x, byte_order) | s32_set(buf, pos, x, byte_order)
 
   check_uint(e_flags, 32, "object flags")
 
+  fun bad_section_ref(i :: Nat, what :: String):
+    fail(
+      what +& " refers to a nonexistent section",
+      error.val(~label: "index", i),
+      error.val(~label: "section count", n))
+
   // Converts an index in the section list to an ELF section index (counting
   // the null section).
-  fun section_ref(i :: Nat, what :: String) :: Nat:
-    unless i < n
-    | fail(
-        what +& " refers to a nonexistent section",
-        error.val(~label: "index", i),
-        error.val(~label: "section count", n))
-    i + 1
+  fun section_ref(i :~ Nat, what :~ String) :~ Nat:
+    if i < n | i + 1 | bad_section_ref(i, what)
 
-  fun symbol_table_ref(i :: Nat, what :: String) :: SymbolTableSection:
+  fun symbol_table_ref(i :~ Nat, what :~ String) :~ SymbolTableSection:
     section_ref(i, what)
     match sections[i]
     | s :: SymbolTableSection: s
     | ~else: fail(what +& " does not refer to a symbol table", error.val(~label: "index", i))
 
   //----------------------------------------------------------------------------
-  // String tables, keyed by section index.
-  def string_tables :: MutableMap = MutableMap{}
-  for (s in sections, i in 0 ..):
-    when s is_a StringTableSection
-    | string_tables[i] := StringTableBuilder()
+  // String tables, by section index (`#false` for other sections).
+  def string_tables :: Array:
+    for Array (s in sections):
+      s is_a StringTableSection && StringTableBuilder()
 
   def name_table :: maybe(StringTableBuilder):
     match section_names
     | i :: Nat:
         section_ref(i, "section_names")
         def table :: StringTableBuilder:
-          string_tables.get(i, #false)
+          string_tables[i]
             || fail("section_names does not refer to a string table", error.val(~label: "index", i))
-        for (s in sections): table.add(s.name, "section")
+        for (s :~ Section in sections): table.add(s.name, "section")
         table
     | ~else:
-        for (s in sections):
-          unless s.name == ""
+        for (s :~ Section in sections):
+          unless s.name.length() .= 0
           | fail("section has a name, but section_names is #false", error.val(~label: "name", s.name))
         #false
 
-  fun symbol_strings(s :: SymbolTableSection) :: StringTableBuilder:
+  fun symbol_strings(s :~ SymbolTableSection) :~ StringTableBuilder:
     section_ref(s.string_table, "symbol table's string_table")
-    string_tables.get(s.string_table, #false)
+    string_tables[s.string_table]
       || fail(
            "symbol table's string_table does not refer to a string table",
            error.val(~label: "index", s.string_table))
 
-  // The ID of each symbol table's first symbol name in its string table, keyed
-  // by section index. (Section names have IDs 0 through n - 1 in theirs.)
+  // The ID of each symbol table's first symbol name in its string table, by
+  // section index. (Section names have IDs 0 through n - 1 in theirs.)
   def symbol_name_ids = Array.make(n, 0)
   for (s in sections, i in 0 ..):
     match s
     | st :: SymbolTableSection:
         def strings = symbol_strings(st)
         symbol_name_ids[i] := strings.count
-        for (sym in st.symbols): strings.add(sym.name, "symbol")
+        for (sym :~ Symbol in st.symbols): strings.add(sym.name, "symbol")
     | ~else: #void
 
-  for ((_, table :~ StringTableBuilder) in string_tables):
-    table.finish()
+  for (table in string_tables):
+    match table
+    | table :: StringTableBuilder: table.finish()
+    | ~else: #void
 
-  def name_offsets :: List.of(Nat):
-    match name_table
-    | table :: StringTableBuilder: for List (i in 0 .. n): table.offset(i)
-    | ~else: for List (s in sections): 0
-
-  // Extended-index sections, keyed by the index of their symbol table.
-  def index_sections :: MutableMap = MutableMap{}
+  // Extended-index sections, by the index of their symbol table.
+  def index_sections = Array.make(n, #false)
   for (s in sections, i in 0 ..):
     match s
     | x :: SymbolIndexSection:
         symbol_table_ref(x.symbol_table, "SymbolIndexSection")
-        when index_sections.has_key(x.symbol_table)
+        when index_sections[x.symbol_table]
         | fail(
             "symbol table has more than one SymbolIndexSection",
             error.val(~label: "symbol table", x.symbol_table))
@@ -345,78 +363,83 @@ fun encode(
     | ~else: #void
 
   // Extended section indices of each symbol table that has a SymbolIndexSection,
-  // keyed by the index of the symbol table.
-  def extended_indices :: MutableMap = MutableMap{}
+  // by the index of the symbol table.
+  def extended_indices = Array.make(n, #false)
 
   fun encode_symbol_table(i :: Nat, s :: SymbolTableSection) :: Encoded:
     def strings = symbol_strings(s)
+    def offsets :: Array = strings.offsets
     def entsize = if wide | 24 | 16
     def count = s.symbols.length() + 1
     def buf = Bytes.make(count * entsize)
-    def w = Writer(buf, big, wide)
-    def xindex :: maybe(Array) = index_sections.has_key(i) && Array.make(count, 0)
+    def xindex :: maybe(Array) = index_sections[i] && Array.make(count, 0)
     when xindex | extended_indices[i] := xindex
     def name_id :: Nat = symbol_name_ids[i]
-    def mutable locals = 0
-    for (sym in s.symbols, k in 1 ..):
-      def binding = encode_symbol_binding(sym.binding)
-      if binding == 0
-      | unless locals == k - 1
-        | fail("local symbol follows a non-local symbol", error.val(~label: "name", sym.name))
-        locals := k
-      | #void
-      def shndx :: Nat:
-        match sym.section
-        | #'undefined: 0
-        | #'absolute: 0xFFF1
-        | #'common: 0xFFF2
-        | r :: ReservedSection: r.index
-        | j :: Nat:
-            def elf_index = section_ref(j, "symbol " +& sym.name)
-            cond
-            | elf_index < 0xFF00: elf_index
-            | ~else:
-                match xindex
-                | x :: Array:
-                    x[k] := elf_index
-                    0xFFFF
-                | ~else:
-                    fail(
-                      "symbol table needs a SymbolIndexSection for extended section indices",
-                      error.val(~label: "symbol table", i))
-      check_uint(sym.value, word_bits, "symbol value")
-      check_uint(sym.size, word_bits, "symbol size")
-      unless (sym.other bits.and 0x3) == 0
-      | fail(
-          "symbol's other field includes visibility bits",
-          error.val(~label: "other", sym.other))
-      def st_name = strings.offset(name_id + k - 1)
-      def st_info = (binding bits.(<<) 4) bits.or encode_symbol_type(sym.type)
-      def st_other = sym.other bits.or encode_symbol_visibility(sym.visibility)
-      def p = k * entsize
-      if wide
-      | w.u32(p, st_name)
-        w.u8(p + 4, st_info)
-        w.u8(p + 5, st_other)
-        w.u16(p + 6, shndx)
-        w.u64(p + 8, sym.value)
-        w.u64(p + 16, sym.size)
-      | w.u32(p, st_name)
-        w.u32(p + 4, sym.value)
-        w.u32(p + 8, sym.size)
-        w.u8(p + 12, st_info)
-        w.u8(p + 13, st_other)
-        w.u16(p + 14, shndx)
+    def locals:
+      for values(locals :~ Nat = 0) (sym :~ Symbol in s.symbols, k :~ Nat in 1 ..):
+        def binding = encode_symbol_binding(sym.binding)
+        def new_locals:
+          if binding .= 0
+          | unless locals .= k - 1
+            | fail("local symbol follows a non-local symbol", error.val(~label: "name", sym.name))
+            k
+          | locals
+        def shndx:
+          match sym.section
+          | #'undefined: 0
+          | #'absolute: 0xFFF1
+          | #'common: 0xFFF2
+          | r :: ReservedSection: r.index
+          | j :~ Nat: // The only remaining possibility.
+              def elf_index:
+                if j < n | j + 1 | bad_section_ref(j, "symbol " +& sym.name)
+              cond
+              | elf_index < 0xFF00: elf_index
+              | ~else:
+                  match xindex
+                  | x :: Array:
+                      x[k] := elf_index
+                      0xFFFF
+                  | ~else:
+                      fail(
+                        "symbol table needs a SymbolIndexSection for extended section indices",
+                        error.val(~label: "symbol table", i))
+        check_uint(sym.value, word_bits, "symbol value")
+        check_uint(sym.size, word_bits, "symbol size")
+        unless (sym.other bits.and 0x3) .= 0
+        | fail(
+            "symbol's other field includes visibility bits",
+            error.val(~label: "other", sym.other))
+        def st_name = offsets[name_id + k - 1]
+        def st_info = (binding bits.(<<) 4) bits.or encode_symbol_type(sym.type)
+        def st_other = sym.other bits.or encode_symbol_visibility(sym.visibility)
+        def p = k * entsize
+        if wide
+        | put_u32(buf, p, st_name)
+          buf[p + 4] := st_info
+          buf[p + 5] := st_other
+          put_u16(buf, p + 6, shndx)
+          u64_set(buf, p + 8, sym.value, byte_order)
+          u64_set(buf, p + 16, sym.size, byte_order)
+        | put_u32(buf, p, st_name)
+          put_u32(buf, p + 4, sym.value)
+          put_u32(buf, p + 8, sym.size)
+          buf[p + 12] := st_info
+          buf[p + 13] := st_other
+          put_u16(buf, p + 14, shndx)
+        new_locals
     Encoded(
       2, section_ref(s.string_table, "symbol table"), locals + 1, entsize,
       buf.length(), buf)
 
   fun encode_relocations(s :: RelocationSection) :: Encoded:
     def symbols = symbol_table_ref(s.symbol_table, "relocation section's symbol_table").symbols.length()
-    def entsize = (if s.rela | 3 | 2) * word_size
+    def rela = s.rela
+    def entsize = (if rela | 3 | 2) * word_size
     def buf = Bytes.make(s.relocations.length() * entsize)
-    def w = Writer(buf, big, wide)
-    for (rel in s.relocations, k in 0 ..):
+    def type_bits = if wide | 32 | 8
+    def symbol_bits = if wide | 32 | 24
+    for (rel :~ Relocation in s.relocations, k :~ Nat in 0 ..):
       def sym:
         match rel.symbol
         | j :: Nat:
@@ -428,21 +451,21 @@ fun encode(
             j + 1
         | ~else: 0
       check_uint(rel.offset, word_bits, "relocation offset")
-      check_uint(rel.type, if wide | 32 | 8, "relocation type")
-      check_uint(sym, if wide | 32 | 24, "relocation symbol index")
-      if s.rela
+      check_uint(rel.type, type_bits, "relocation type")
+      check_uint(sym, symbol_bits, "relocation symbol index")
+      if rela
       | check_sint(rel.addend, word_bits, "relocation addend")
-      | unless rel.addend == 0
+      | unless rel.addend .= 0
         | fail(
             "relocation in a section without addends has a nonzero addend",
             error.val(~label: "addend", rel.addend))
       def p = k * entsize
-      w.word(p, rel.offset)
-      w.word(p + word_size, (sym bits.(<<) (if wide | 32 | 8)) bits.or rel.type)
-      when s.rela
-      | w.sword(p + 2 * word_size, rel.addend)
+      put_word(buf, p, rel.offset)
+      put_word(buf, p + word_size, (sym bits.(<<) type_bits) bits.or rel.type)
+      when rela
+      | put_sword(buf, p + 2 * word_size, rel.addend)
     Encoded(
-      if s.rela | 4 | 9,
+      if rela | 4 | 9,
       section_ref(s.symbol_table, "relocation section"),
       section_ref(s.target, "relocation section's target"),
       entsize,
@@ -457,10 +480,9 @@ fun encode(
         error.val(~label: "signature", s.signature),
         error.val(~label: "symbol count", symbols))
     def buf = Bytes.make(4 * (s.members.length() + 1))
-    def w = Writer(buf, big, wide)
-    w.u32(0, if s.comdat | 1 | 0)
-    for (m in s.members, k in 1 ..):
-      w.u32(4 * k, section_ref(m, "section group member"))
+    put_u32(buf, 0, if s.comdat | 1 | 0)
+    for (m :~ Nat in s.members, k :~ Nat in 1 ..):
+      put_u32(buf, 4 * k, section_ref(m, "section group member"))
     Encoded(
       17, section_ref(s.symbol_table, "section group"), s.signature + 1, 4,
       buf.length(), buf)
@@ -468,20 +490,20 @@ fun encode(
   fun encode_symbol_indices(s :: SymbolIndexSection) :: Encoded:
     def indices :: Array = extended_indices[s.symbol_table]
     def buf = Bytes.make(4 * indices.length())
-    def w = Writer(buf, big, wide)
-    for (x in indices, k in 0 ..):
-      w.u32(4 * k, x)
+    for (x in indices, k :~ Nat in 0 ..):
+      put_u32(buf, 4 * k, x)
     Encoded(18, section_ref(s.symbol_table, "SymbolIndexSection"), 0, 4, buf.length(), buf)
 
   // Symbol tables first, since they add to string tables and determine the
   // contents of extended-index sections.
-  def symbol_tables :: Map:
-    for Map (s in sections, i in 0 ..):
-      skip_when !(s is_a SymbolTableSection)
-      values(i, encode_symbol_table(i, s :~ SymbolTableSection))
+  def symbol_tables :: Array:
+    for Array (s in sections, i in 0 ..):
+      match s
+      | st :: SymbolTableSection: encode_symbol_table(i, st)
+      | ~else: #false
 
-  def encoded :: List.of(Encoded):
-    for List (s in sections, i in 0 ..):
+  def encoded :: Array:
+    for Array (s in sections, i in 0 ..):
       match s
       | _ :: SymbolTableSection: symbol_tables[i]
       | t :: StringTableSection:
@@ -507,66 +529,68 @@ fun encode(
   // Layout: ELF header, section contents in order, then section headers.
   def ehsize = if wide | 64 | 52
   def shentsize = if wide | 64 | 40
-  def shnum = if n == 0 | 0 | n + 1
-  def (offsets :: List.of(Nat), end_of_contents :: Nat):
-    for values(offsets :: List = [], offset = ehsize) (s in sections, e in encoded):
-      unless s.alignment == 0 || (s.alignment bits.and (s.alignment - 1)) == 0
+  def shnum = if n .= 0 | 0 | n + 1
+  def offsets = Array.make(n, 0)
+  def end_of_contents:
+    for values(offset = ehsize) (s :~ Section in sections, e :~ Encoded in encoded, i in 0 ..):
+      def alignment = s.alignment
+      unless alignment .= 0 || (alignment bits.and (alignment - 1)) .= 0
       | fail(
           "section alignment is not a power of two",
           error.val(~label: "name", s.name),
-          error.val(~label: "alignment", s.alignment))
-      def start = align_up(offset, s.alignment)
-      values(offsets.add(start), if e.content | start + e.size | start)
-  def shoff = if n == 0 | 0 | align_up(end_of_contents, word_size)
+          error.val(~label: "alignment", alignment))
+      def start = align_up(offset, alignment)
+      offsets[i] := start
+      if e.content | start + e.size | start
+  def shoff = if n .= 0 | 0 | align_up(end_of_contents, word_size)
   def total = shoff + shnum * shentsize
   check_uint(total, word_bits, "object file size")
 
-  def buf = Bytes.make(if n == 0 | ehsize | total)
-  def w = Writer(buf, big, wide)
+  def buf = Bytes.make(if n .= 0 | ehsize | total)
 
   // ELF header.
   buf.copy_from(0, #"\x7FELF")
-  w.u8(4, encode_class(cls))
-  w.u8(5, encode_byte_order(byte_order))
-  w.u8(6, 1)
-  w.u8(7, encode_os_abi(os_abi))
-  w.u8(8, abi_version)
-  w.u16(16, 1) // ET_REL
-  w.u16(18, encode_machine(machine))
-  w.u32(20, 1)
+  buf[4] := encode_class(cls)
+  buf[5] := encode_byte_order(byte_order)
+  buf[6] := 1
+  buf[7] := encode_os_abi(os_abi)
+  buf[8] := abi_version
+  put_u16(buf, 16, 1) // ET_REL
+  put_u16(buf, 18, encode_machine(machine))
+  put_u32(buf, 20, 1)
   def flags_pos = if wide | 48 | 36
-  w.word(flags_pos - word_size, shoff)
-  w.u32(flags_pos, e_flags)
-  w.u16(flags_pos + 4, ehsize)
-  w.u16(flags_pos + 10, shentsize)
+  put_word(buf, flags_pos - word_size, shoff)
+  put_u32(buf, flags_pos, e_flags)
+  put_u16(buf, flags_pos + 4, ehsize)
+  put_u16(buf, flags_pos + 10, shentsize)
   def shstrndx = if section_names | section_names + 1 | 0
-  w.u16(flags_pos + 12, if shnum < 0xFF00 | shnum | 0)
-  w.u16(flags_pos + 14, if shstrndx < 0xFF00 | shstrndx | 0xFFFF)
+  put_u16(buf, flags_pos + 12, if shnum < 0xFF00 | shnum | 0)
+  put_u16(buf, flags_pos + 14, if shstrndx < 0xFF00 | shstrndx | 0xFFFF)
 
   fun write_shdr(
-    pos :: Nat, name :: Nat, type :: Nat, flags :: Nat, addr :: Nat,
-    offset :: Nat, size :: Nat, link :: Nat, info :: Nat,
-    align :: Nat, entsize :: Nat,
-  ) :: Void:
-    w.u32(pos, name)
-    w.u32(pos + 4, type)
+    pos :~ Nat, name :~ Nat, type :~ Nat, flags :~ Nat, addr :~ Nat,
+    offset :~ Nat, size :~ Nat, link :~ Nat, info :~ Nat,
+    align :~ Nat, entsize :~ Nat,
+  ) :~ Void:
+    put_u32(buf, pos, name)
+    put_u32(buf, pos + 4, type)
     if wide
-    | w.u64(pos + 8, flags)
-      w.u64(pos + 16, addr)
-      w.u64(pos + 24, offset)
-      w.u64(pos + 32, size)
-      w.u32(pos + 40, link)
-      w.u32(pos + 44, info)
-      w.u64(pos + 48, align)
-      w.u64(pos + 56, entsize)
-    | w.u32(pos + 8, flags)
-      w.u32(pos + 12, addr)
-      w.u32(pos + 16, offset)
-      w.u32(pos + 20, size)
-      w.u32(pos + 24, link)
-      w.u32(pos + 28, info)
-      w.u32(pos + 32, align)
-      w.u32(pos + 36, entsize)
+    | u64_set(buf, pos + 8, flags, byte_order)
+      u64_set(buf, pos + 16, addr, byte_order)
+      u64_set(buf, pos + 24, offset, byte_order)
+      u64_set(buf, pos + 32, size, byte_order)
+      put_u32(buf, pos + 40, link)
+      put_u32(buf, pos + 44, info)
+      u64_set(buf, pos + 48, align, byte_order)
+      u64_set(buf, pos + 56, entsize, byte_order)
+    | put_u32(buf, pos + 8, flags)
+      put_u32(buf, pos + 12, addr)
+      put_u32(buf, pos + 16, offset)
+      put_u32(buf, pos + 20, size)
+      put_u32(buf, pos + 24, link)
+      put_u32(buf, pos + 28, info)
+      put_u32(buf, pos + 32, align)
+      put_u32(buf, pos + 36, entsize)
 
   when n > 0
   | // The null section header holds the section count and section-name table
@@ -576,15 +600,19 @@ fun encode(
       if shnum < 0xFF00 | 0 | shnum,
       if shstrndx < 0xFF00 | 0 | shstrndx,
       0, 0, 0)
-    for (s in sections, e in encoded, offset in offsets, name in name_offsets, i in 1 ..):
+    def name_offsets :: Array:
+      match name_table
+      | table :: StringTableBuilder: table.offsets
+      | ~else: Array.make(n, 0)
+    for (s :~ Section in sections, e :~ Encoded in encoded, i :~ Nat in 0 ..):
       def flags = encode_section_flags(s.flags)
       check_uint(flags, word_bits, "section flags")
       check_uint(s.address, word_bits, "section address")
       check_uint(s.alignment, word_bits, "section alignment")
       check_uint(e.size, word_bits, "section size")
+      def offset = offsets[i]
       write_shdr(
-        shoff + i * shentsize, name, e.type, flags, s.address, offset,
-        e.size, e.link, e.info, s.alignment, e.entsize)
+        shoff + (i + 1) * shentsize, name_offsets[i], e.type, flags, s.address, offset, e.size, e.link, e.info, s.alignment, e.entsize)
       match e.content
       | content :: Bytes: buf.copy_from(offset, content)
       | ~else: #void
