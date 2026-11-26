@@ -1,0 +1,103 @@
+#lang rhombus/static
+
+// Reading and writing the fields of binary formats in byte strings.
+//
+// Integers are read and written at a position `pos`, in big-endian order when
+// `big` is true and little-endian order otherwise. These are thin wrappers
+// around Racket's `integer-bytes->integer` and `integer->integer-bytes`, which
+// check their arguments.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhombus/fixnum as fx
+
+export:
+  u16_ref
+  u32_ref
+  u64_ref
+  s32_ref
+  s64_ref
+  u16_set
+  u32_set
+  u64_set
+  s32_set
+  s64_set
+  find_byte
+  nul_terminated_string
+  utf8_string
+
+//==============================================================================
+// Integers
+
+fun u16_ref(bstr :~ Bytes, pos :~ Int, big :~ Boolean) :~ Int:
+  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 2)
+
+fun u32_ref(bstr :~ Bytes, pos :~ Int, big :~ Boolean) :~ Int:
+  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 4)
+
+fun u64_ref(bstr :~ Bytes, pos :~ Int, big :~ Boolean) :~ Int:
+  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 8)
+
+fun s32_ref(bstr :~ Bytes, pos :~ Int, big :~ Boolean) :~ Int:
+  rkt.#{integer-bytes->integer}(bstr, #true, big, pos, pos + 4)
+
+fun s64_ref(bstr :~ Bytes, pos :~ Int, big :~ Boolean) :~ Int:
+  rkt.#{integer-bytes->integer}(bstr, #true, big, pos, pos + 8)
+
+fun u16_set(bstr :~ MutableBytes, pos :~ Int, n :~ Int, big :~ Boolean) :~ Void:
+  rkt.#{integer->integer-bytes}(n, 2, #false, big, bstr, pos)
+  #void
+
+fun u32_set(bstr :~ MutableBytes, pos :~ Int, n :~ Int, big :~ Boolean) :~ Void:
+  rkt.#{integer->integer-bytes}(n, 4, #false, big, bstr, pos)
+  #void
+
+fun u64_set(bstr :~ MutableBytes, pos :~ Int, n :~ Int, big :~ Boolean) :~ Void:
+  rkt.#{integer->integer-bytes}(n, 8, #false, big, bstr, pos)
+  #void
+
+fun s32_set(bstr :~ MutableBytes, pos :~ Int, n :~ Int, big :~ Boolean) :~ Void:
+  rkt.#{integer->integer-bytes}(n, 4, #true, big, bstr, pos)
+  #void
+
+fun s64_set(bstr :~ MutableBytes, pos :~ Int, n :~ Int, big :~ Boolean) :~ Void:
+  rkt.#{integer->integer-bytes}(n, 8, #true, big, bstr, pos)
+  #void
+
+//==============================================================================
+// Strings
+
+// The position of the first `byte` in `bstr` from `start` up to `end` (or the
+// end of `bstr`, if that comes first), or `#false` if there is none.
+fun find_byte(bstr :~ Bytes, byte :~ Int, start :~ Int, end :~ Int) :~ maybe(Int):
+  // Positions within a byte string are fixnums, and `bytes-ref` checks its
+  // arguments.
+  def limit :~ Fixnum = math.min(end, bstr.length())
+  recur loop(i :~ Fixnum = start):
+    cond
+    | i fx.(>=) limit: #false
+    | rkt.#{bytes-ref}(bstr, i) fx.(==) byte: i
+    | ~else: loop(i fx.(+) 1)
+
+// The string decoded as UTF-8 from `bstr` from `start` to `end`, with each
+// invalid sequence replaced by U+FFFD.
+fun utf8_string(bstr :~ Bytes, start :~ Int, end :~ Int) :~ String:
+  rkt.#{string->immutable-string}(rkt.#{bytes->string/utf-8}(bstr, Char"�", start, end))
+
+// The string decoded, as by `utf8_string`, from `bstr` from `start` up to the
+// first NUL before `end` (or the end of `bstr`, if that comes first), or
+// `#false` if there is no such NUL.
+fun nul_terminated_string(bstr :~ Bytes, start :~ Int, end :~ Int) :~ maybe(String):
+  // Finds the NUL, and checks along the way whether the bytes before it are
+  // ASCII, which decode faster as Latin-1 (to the same characters).
+  def limit :~ Fixnum = math.min(end, bstr.length())
+  recur loop(i :~ Fixnum = start, bits :~ Fixnum = 0):
+    cond
+    | i fx.(>=) limit: #false
+    | ~else:
+        def b :~ Fixnum = rkt.#{bytes-ref}(bstr, i)
+        cond
+        | b fx.(!=) 0: loop(i fx.(+) 1, bits fx.bits.or b)
+        | bits fx.(<) 128:
+            rkt.#{string->immutable-string}(rkt.#{bytes->string/latin-1}(bstr, #false, start, i))
+        | ~else: utf8_string(bstr, start, i)

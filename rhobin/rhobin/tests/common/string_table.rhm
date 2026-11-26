@@ -1,0 +1,80 @@
+#lang rhombus/static
+
+// The string-table builder shared by the libraries.
+
+import:
+  rhobin/common/string_table open
+
+// The string at `offset` in `table`, up to the next NUL.
+fun string_at(table :: Bytes, offset :: Nat) :: String:
+  def end:
+    for values(end = #false) (i in offset .. table.length()):
+      final_when table[i] == 0
+      i
+  table.utf8_string(Char"?", offset, end)
+
+// Adds `strs` to a builder, finishes it, and checks that every string is at
+// its offset. Returns the table's contents and the offsets.
+fun build(strs :: List.of(String), ~alignment: alignment :: Nat = 1) :: values(Bytes, List.of(Nat)):
+  def b = StringTableBuilder()
+  def ids = for List (s in strs): b.add(s)
+  def content = b.finish(~alignment: alignment)
+  def offsets :: List.of(Nat) = for List (id in ids): b.offset(id)
+  for (s in strs, off in offsets):
+    unless string_at(content, off) == s
+    | error(~who: "build", "string is not at its offset", error.val(s), error.val(off))
+  values(content, offsets)
+
+check:
+  def (content, offsets) = build([])
+  [content.snapshot(), offsets]
+  ~is [#"\0", []]
+
+check:
+  def (content, offsets) = build(["", ""])
+  [content.snapshot(), offsets]
+  ~is [#"\0", [0, 0]]
+
+// Each distinct string is stored once.
+check:
+  def (content, [a, b, c]) = build(["foo", "bar", "foo"])
+  [content.length(), a == c, a != b]
+  ~is [9, #true, #true]
+
+// A suffix shares the storage of the longest string that it's a suffix of,
+// whatever the order of adding them.
+check:
+  def (content, [x, y, z]) = build(["bar", "foobar", "ar"])
+  [content.length(), x - y, z - y]
+  ~is [8, 3, 4]
+
+// Names that differ only in the middle, which collide in Racket's string hash.
+check:
+  def names:
+    for List (i in 0 .. 2000):
+      "_ZN6rhobin3elf27a_function_with_a_long_name" +& (i div 2) +& "EPKcmRNS_6ObjectE"
+  def (content, offsets) = build(names)
+  for all (i in 0 .. 2000 div 2): offsets[2 * i] == offsets[2 * i + 1]
+  ~is #true
+
+// Non-ASCII strings are stored as UTF-8, and share storage by bytes.
+check:
+  def (content, [a, b, c]) = build(["λx", "x", "→λx"])
+  [content.length(), a - c, b - c]
+  ~is [8, 3, 5]
+
+// Padding.
+check:
+  def (content, _) = build(["abc"], ~alignment: 8)
+  content
+  ~is_now #"\0abc\0\0\0\0"
+
+// Strings with NULs are rejected, ASCII or not.
+check:
+  def b = StringTableBuilder()
+  [b.add("a\0b"), b.add("\0"), b.add("λ\0"), b.add("\0λ"), b.add("a\0b")]
+  ~is [#false, #false, #false, #false, #false]
+
+check:
+  StringTableBuilder().offset(0)
+  ~throws "table is not finished"

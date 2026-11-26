@@ -4,4 +4,5 @@
 
 (define deps
   '("base"
+    "rhobin-common-lib"
     "rhombus-lib"))

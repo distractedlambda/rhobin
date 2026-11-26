@@ -1,0 +1,35 @@
+#lang rhombus/static
+
+// The byte-string helpers shared by the libraries.
+
+import:
+  rhobin/common/binary open
+  rhobin/common/list open
+
+check:
+  def b = Bytes.make(8, 0)
+  u32_set(b, 0, 0x12345678, #false)
+  u16_set(b, 4, 0xABCD, #true)
+  [b.snapshot(), u32_ref(b, 0, #false), u32_ref(b, 0, #true), u16_ref(b, 4, #true)]
+  ~is [#"\x78\x56\x34\x12\xAB\xCD\0\0", 0x12345678, 0x78563412, 0xABCD]
+
+check:
+  def b = Bytes.make(8, 0)
+  s64_set(b, 0, -2, #true)
+  [s64_ref(b, 0, #true), u64_ref(b, 0, #true), s32_ref(b, 4, #true)]
+  ~is [-2, 0xFFFFFFFFFFFFFFFE, -2]
+
+check:
+  u32_set(Bytes.make(4, 0), 1, 0, #false)
+  ~throws "integer->integer-bytes"
+
+check:
+  def b = #"ab\0c\xCE\xBB\0\xFF\0d"
+  [nul_terminated_string(b, 0, 10), nul_terminated_string(b, 3, 10),
+   nul_terminated_string(b, 7, 10), nul_terminated_string(b, 9, 10),
+   nul_terminated_string(b, 0, 1), find_byte(b, 0, 3, 10), find_byte(b, 0x64, 0, 100)]
+  ~is ["ab", "cλ", "�", #false, #false, 6, 9]
+
+check:
+  [build_list(3, fun (i): i * i), list_to_array([1, 2]) is_now Array(1, 2)]
+  ~is [[0, 1, 4], #true]

@@ -7,6 +7,7 @@
 (define deps
   '("base"
     "profile-lib"
+    "rhobin-common-lib"
     "rhobin-elf-lib"
     "rhobin-macho-lib"
     "rhombus-lib"))

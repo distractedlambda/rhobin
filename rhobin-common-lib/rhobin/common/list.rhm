@@ -1,0 +1,24 @@
+#lang rhombus/static
+
+// Building and indexing lists in per-element loops.
+
+import:
+  lib("racket/treelist.rkt") as treelist
+
+export:
+  build_list
+  list_to_array
+
+// A list of `n` elements, where the `i`th is `make(i)`, called in order of
+// `i`. Filling an array and converting it is several times faster than
+// `for List`, which extends a list one element at a time.
+fun build_list(n :~ Nat, make :~ Function.of_arity(1)) :~ List:
+  def arr = Array.make(n)
+  for (i in 0 .. n):
+    arr[i] := make(i)
+  treelist.#{vector->treelist}(arr)
+
+// A list's elements, for constant-time indexing (in contrast to the
+// logarithmic time of indexing a list).
+fun list_to_array(lst :~ List) :~ Array:
+  treelist.#{treelist->vector}(lst)

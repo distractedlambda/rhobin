@@ -1,0 +1,150 @@
+#lang rhombus/static
+
+// String tables of the kind in ELF and Mach-O files: NUL-terminated UTF-8
+// strings, referred to by offset, after a leading NUL (so that offset 0 is the
+// empty string). Each distinct string is stored once, and a string that is a
+// suffix of another shares its storage, as in tables produced by LLVM and GNU
+// tools.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhombus/fixnum as fx
+
+export:
+  StringTableBuilder
+
+// Strings are deduplicated as symbols, not as the keys of a map: Racket CS
+// hashes only some of the characters of a string longer than 16 characters,
+// so names that differ only in the middle (as C++ names often do) would
+// collide. Interning a string as a symbol hashes all of it.
+class StringTableBuilder(
+  ids :~ MutableMap,
+  // UTF-8 encodings of the distinct strings, by ID, from 1 (the empty string
+  // is ID 0), followed by unused slots.
+  mutable strs :~ Array,
+  // The distinct strings' sort keys, indexed like `strs`: strings whose
+  // characters are the reversed bytes of the encodings.
+  mutable keys :~ Array,
+  mutable count :~ Nat,
+  mutable offsets :~ maybe(Array),
+):
+  constructor ():
+    super(MutableMap.by(===){}, Array.make(16, #false), Array.make(16, #false), 1, #false)
+
+  // Adds a string, returning the ID to look up its offset with, or `#false` if
+  // the string contains a NUL character. Adding the same string again returns
+  // the same ID.
+  method add(str :~ String) :~ maybe(Nat):
+    if str.length() .= 0
+    | 0
+    | def sym = rkt.#{string->symbol}(str)
+      ids.get(sym, #false) || insert(sym, str)
+
+  private method insert(sym :~ Symbol, str :~ String) :~ maybe(Nat):
+    // An ASCII string's encoding is the Latin-1 encoding of its characters,
+    // which is faster to produce.
+    def (bstr, key):
+      match ascii_key(str)
+      | key :: ReadableString: values(rkt.#{string->bytes/latin-1}(str), key)
+      | #false: values(#false, #false)
+      | ~else:
+          def bstr = str.utf8_bytes()
+          values(bstr, encoded_key(bstr))
+    key
+      && (block:
+            def id = count
+            when id .= strs.length()
+            | strs := grow(strs)
+              keys := grow(keys)
+            strs[id] := bstr
+            keys[id] := key
+            count := id + 1
+            ids[sym] := id
+            id)
+
+  // Lays out the table, padding its size to a multiple of `alignment`, and
+  // returns its contents; afterward, `offset` is available.
+  method finish(~alignment: alignment :~ Nat = 1) :~ Bytes:
+    def n = count
+    def strs = this.strs
+    def keys = this.keys
+    // Sorting by reversed contents, descending, places each string that is a
+    // suffix of another after the longest string it is a suffix of, with only
+    // other such suffixes in between. The sort keys are strings rather than
+    // byte strings because Chez Scheme compares strings several times faster
+    // than Racket CS compares byte strings.
+    def sorted :~ PairList:
+      rkt.sort(PairList(& 1 .. n), rkt.#{string>?}, ~key: fun (id): keys[id])
+    def offs = Array.make(n, 0)
+    def (size, _, _):
+      for values(size :~ Nat = 1, prev :~ Bytes = #"", prev_end :~ Nat = 0) (id :~ Nat in sorted):
+        def bstr :~ Bytes = strs[id]
+        def len = bstr.length()
+        if is_suffix(bstr, prev)
+        | offs[id] := prev_end - len
+          values(size, prev, prev_end)
+        | offs[id] := size
+          values(size + len + 1, bstr, size + len)
+    def padded = if alignment <= 1 | size | ((size + alignment - 1) div alignment) * alignment
+    def out = Bytes.make(padded, 0)
+    for (id in 1 .. n):
+      out.copy_from(offs[id], strs[id])
+    offsets := offs
+    out
+
+  // The offset of the string with the given ID, after `finish`.
+  method offset(id :~ Nat) :~ Nat:
+    match offsets
+    | offs :: Array: offs[id]
+    | ~else: error(~who: "StringTableBuilder.offset", "table is not finished")
+
+fun grow(arr :~ Array) :~ Array:
+  def bigger = Array.make(2 * arr.length(), #false)
+  bigger.copy_from(0, arr)
+  bigger
+
+// The sort key of a string of ASCII characters, which is the string reversed;
+// `#false` if the string contains a NUL; or `#void` if a non-ASCII character
+// comes first (scanning from the end), in which case the key comes from the
+// string's encoding, by `encoded_key`, which also checks for a NUL.
+fun ascii_key(str :~ String) :~ Any:
+  def len :~ Fixnum = str.length()
+  def key = rkt.#{make-string}(len)
+  recur loop(i :~ Fixnum = 0):
+    cond
+    | i fx.(==) len: key
+    | ~else:
+        def ch = rkt.#{string-ref}(str, (len fx.(-) i) fx.(-) 1)
+        def c :~ Fixnum = rkt.#{char->integer}(ch)
+        cond
+        | c fx.(==) 0: #false
+        | c fx.(<) 128:
+            rkt.#{string-set!}(key, i, ch)
+            loop(i fx.(+) 1)
+        | ~else: #void
+
+// A string whose characters are the bytes of `bstr`, reversed, or `#false` if
+// `bstr` contains a NUL.
+fun encoded_key(bstr :~ Bytes) :~ maybe(ReadableString):
+  def len :~ Fixnum = bstr.length()
+  def key = rkt.#{make-string}(len)
+  recur loop(i :~ Fixnum = 0):
+    cond
+    | i fx.(==) len: key
+    | ~else:
+        def b :~ Fixnum = rkt.#{bytes-ref}(bstr, (len fx.(-) i) fx.(-) 1)
+        b fx.(!=) 0
+          && (block:
+                rkt.#{string-set!}(key, i, rkt.#{integer->char}(b))
+                loop(i fx.(+) 1))
+
+// Whether `a` is a suffix of `b`.
+fun is_suffix(a :~ Bytes, b :~ Bytes) :~ Boolean:
+  def la :~ Fixnum = a.length()
+  def lb :~ Fixnum = b.length()
+  def offset = lb fx.(-) la
+  la fx.(<=) lb
+    && (recur loop(i :~ Fixnum = 0):
+          i fx.(==) la
+            || (rkt.#{bytes-ref}(a, i) fx.(==) rkt.#{bytes-ref}(b, i fx.(+) offset)
+                  && loop(i fx.(+) 1)))

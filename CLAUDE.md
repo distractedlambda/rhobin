@@ -6,6 +6,10 @@ Racket package:
 - `rhobin/`: umbrella package. Holds the Scribble docs and tests for **all** the libraries, and
   depends on every `rhobin-*-lib` package.
 - `rhobin-<name>-lib/`: one library per package. Implementation only: no docs, no tests.
+- `rhobin-common-lib/`: internal helpers shared by the libraries (`rhobin/common/*`), such as
+  integer access in byte strings and the string-table builder. It isn't a public API, so it's
+  undocumented, but it's tested in `rhobin/rhobin/tests/common/`. Put code here once a second
+  library needs it, rather than copying it.
 
 ## Package layout
 
@@ -74,6 +78,9 @@ result files out of the repository: timings are particular to a machine.
 
 ## Conventions
 
+- No unsafe operations (`racket/unsafe/ops`, `rhombus/unsafe`, `unsafe-*` functions) and no Chez
+  Scheme primitives (`ffi/unsafe/vm`), even where a check proves them safe. `rhombus/fixnum`'s
+  checked operations are fine.
 - Write Rhombus, preferring `#lang rhombus/static`. Docs use `#lang rhombus/scribble/manual`.
 - Test fixtures (e.g., object files) live beside the tests that use them, with the sources and a
   script that regenerates them; tests check properties that survive regeneration, not exact bytes.
