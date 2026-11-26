@@ -3,6 +3,9 @@
 // Enumerations of ELF constants, each paired with functions that convert
 // between the enumeration's symbols and the numeric values stored in a file.
 // Numeric values without a name are represented by the number itself.
+//
+// The conversion functions run once per section or symbol, and their callers
+// pass only valid arguments, so their annotations are static only (`:~`).
 
 export:
   Class
@@ -48,13 +51,13 @@ defn.macro 'coded_enum $(name :: Identifier) (
    | ...
    | ~is_a $fallback
 
-   fun $encode(v :: $name) :: Int:
+   fun $encode(v :~ $name) :~ Int:
      match v
      | #'$alt: $val
      | ...
      | n :~ Int: n
 
-   fun $decode(n :: Int) :: $name:
+   fun $decode(n :~ Int) :~ $name:
      match n
      | $val: #'$alt
      | ...
@@ -72,7 +75,7 @@ defn.macro 'coded_flags $(name :: Identifier) (
    | ...
    | ~is_a PosInt
 
-   fun $encode(flags :: Set.of($name)) :: Int:
+   fun $encode(flags :~ Set) :~ Int:
      for values(acc = 0) (flag in flags):
        acc bits.or (
          match flag
@@ -80,7 +83,7 @@ defn.macro 'coded_flags $(name :: Identifier) (
          | ...
          | n :~ Int: n)
 
-   fun $decode(n :: Nat) :: Set.of($name):
+   fun $decode(n :~ Nat) :~ Set:
      for Set (i in 0 .. bits.length(n)):
        def bit = 1 bits.(<<) i
        skip_when (n bits.and bit) == 0
