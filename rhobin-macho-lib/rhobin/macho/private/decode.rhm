@@ -179,16 +179,17 @@ fun decode(bstr :: Bytes, make_object :: Function):
             u32(q + 4), u32(q + 8), u32(q + 12), u32(q + 16), u32(q + 20), u32(q + 24))))
 
   // Each load command's segment, or `#false` for other commands.
-  def segments :~ List.of(maybe(Segment)):
-    for List (c in raw_commands):
-      def cmd = c.cmd
-      when cmd == 0x1 || cmd == 0x19
-      | unless cmd == segment_cmd
-        | fail(
-            if wide
-            | "32-bit segment command in a 64-bit object"
-            | "64-bit segment command in a 32-bit object")
-      cmd == segment_cmd && read_segment(c.pos, c.size)
+  def segments :~ Array:
+    Array.make(raw_commands.length(), #false)
+  for (c in raw_commands, i in 0 ..):
+    def cmd = c.cmd
+    when cmd == 0x1 || cmd == 0x19
+    | unless cmd == segment_cmd
+      | fail(
+          if wide
+          | "32-bit segment command in a 64-bit object"
+          | "64-bit segment command in a 32-bit object")
+      segments[i] := read_segment(c.pos, c.size)
   def nsections:
     for values(n :~ Int = 0) (s in segments):
       match s
@@ -409,72 +410,76 @@ fun decode(bstr :: Bytes, make_object :: Function):
         ~reserved2: h.reserved2)
 
   //----------------------------------------------------------------------------
+  def raw_array = list_to_array(raw_commands)
   def commands :~ List.of(Command):
-    for List (c in raw_commands, seg in segments):
-      def pos = c.pos
-      def cmdsize = c.size
-      match seg
-      | s :: Segment:
-          SegmentCommand(
-            ~name: s.name,
-            ~sections: build_list(s.headers.length(), fun (k :~ Int): decode_section(s.headers[k])),
-            ~max_protection: s.maxprot,
-            ~initial_protection: s.initprot,
-            ~flags: s.flags)
-      | ~else:
-          match decode_command_type(c.cmd)
-          | #'symtab: SymbolTableCommand(~symbols: symbols)
-          | #'dysymtab: DynamicSymbolTableCommand()
-          | #'build_version:
-              when cmdsize < 24
-              | check_size(cmdsize, 24, "LC_BUILD_VERSION")
-              def ntools = u32(pos + 20)
-              check_size(cmdsize, 24 + 8 * ntools, "LC_BUILD_VERSION")
-              BuildVersionCommand(
-                ~platform: decode_platform(u32(pos + 8)),
-                ~min_os: version(pos + 12),
-                ~sdk: version(pos + 16),
-                ~tools:
-                  build_list(
-                    ntools,
-                    fun (k :~ Int):
-                      def p = pos + 24 + 8 * k
-                      BuildTool(~tool: decode_tool(u32(p)), ~version: version(p + 4))))
-          | platform_cmd :: VersionMinCommandType:
-              check_size(cmdsize, 16, "version-min command")
-              VersionMinCommand(
-                ~platform: version_min_platform(platform_cmd),
-                ~min_os: version(pos + 8),
-                ~sdk: version(pos + 12))
-          | #'linker_option:
-              when cmdsize < 12
-              | check_size(cmdsize, 12, "LC_LINKER_OPTION")
-              def count = u32(pos + 8)
-              def end = pos + cmdsize
-              def mutable p = pos + 12
-              LinkerOptionCommand(
-                ~options:
-                  // Every string takes at least a byte, so when there are
-                  // more than this many, finding the last of them fails.
-                  build_list(
-                    math.min(count, cmdsize - 12 + 1),
-                    fun (k):
-                      def nul :~ Int:
-                        find_byte(bstr, 0, p, end)
-                          || fail("LC_LINKER_OPTION has fewer strings than its count")
-                      def option = utf8_string(bstr, p, nul)
-                      p := nul + 1
-                      option))
-          | type :: LinkEditDataType:
-              check_size(cmdsize, 16, "link-edit data command")
-              def dataoff = u32(pos + 8)
-              def datasize = u32(pos + 12)
-              check_span(dataoff, datasize, "link-edit data")
-              LinkEditDataCommand(
-                ~type: type,
-                ~content: immutable_subbytes(bstr, dataoff, dataoff + datasize))
-          | type:
-              RawCommand(~type: type, ~content: immutable_subbytes(bstr, pos + 8, pos + cmdsize))
+    build_list(
+      raw_array.length(),
+      fun (i :~ Int):
+        def c :~ Raw = raw_array[i]
+        def pos = c.pos
+        def cmdsize = c.size
+        match segments[i]
+        | s :: Segment:
+            SegmentCommand(
+              ~name: s.name,
+              ~sections: build_list(s.headers.length(), fun (k :~ Int): decode_section(s.headers[k])),
+              ~max_protection: s.maxprot,
+              ~initial_protection: s.initprot,
+              ~flags: s.flags)
+        | ~else:
+            match decode_command_type(c.cmd)
+            | #'symtab: SymbolTableCommand(~symbols: symbols)
+            | #'dysymtab: DynamicSymbolTableCommand()
+            | #'build_version:
+                when cmdsize < 24
+                | check_size(cmdsize, 24, "LC_BUILD_VERSION")
+                def ntools = u32(pos + 20)
+                check_size(cmdsize, 24 + 8 * ntools, "LC_BUILD_VERSION")
+                BuildVersionCommand(
+                  ~platform: decode_platform(u32(pos + 8)),
+                  ~min_os: version(pos + 12),
+                  ~sdk: version(pos + 16),
+                  ~tools:
+                    build_list(
+                      ntools,
+                      fun (k :~ Int):
+                        def p = pos + 24 + 8 * k
+                        BuildTool(~tool: decode_tool(u32(p)), ~version: version(p + 4))))
+            | platform_cmd :: VersionMinCommandType:
+                check_size(cmdsize, 16, "version-min command")
+                VersionMinCommand(
+                  ~platform: version_min_platform(platform_cmd),
+                  ~min_os: version(pos + 8),
+                  ~sdk: version(pos + 12))
+            | #'linker_option:
+                when cmdsize < 12
+                | check_size(cmdsize, 12, "LC_LINKER_OPTION")
+                def count = u32(pos + 8)
+                def end = pos + cmdsize
+                def mutable p = pos + 12
+                LinkerOptionCommand(
+                  ~options:
+                    // Every string takes at least a byte, so when there are
+                    // more than this many, finding the last of them fails.
+                    build_list(
+                      math.min(count, cmdsize - 12 + 1),
+                      fun (k):
+                        def nul :~ Int:
+                          find_byte(bstr, 0, p, end)
+                            || fail("LC_LINKER_OPTION has fewer strings than its count")
+                        def option = utf8_string(bstr, p, nul)
+                        p := nul + 1
+                        option))
+            | type :: LinkEditDataType:
+                check_size(cmdsize, 16, "link-edit data command")
+                def dataoff = u32(pos + 8)
+                def datasize = u32(pos + 12)
+                check_span(dataoff, datasize, "link-edit data")
+                LinkEditDataCommand(
+                  ~type: type,
+                  ~content: immutable_subbytes(bstr, dataoff, dataoff + datasize))
+            | type:
+                RawCommand(~type: type, ~content: immutable_subbytes(bstr, pos + 8, pos + cmdsize)))
 
   make_object(
     ~cls: if wide | #'macho64 | #'macho32,
