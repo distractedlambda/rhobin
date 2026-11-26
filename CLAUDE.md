@@ -40,17 +40,13 @@ rhobin-<name>-lib/
 
 ## Building and testing
 
-Racket and Rhombus are built from git in this VM (see the global CLAUDE.md), and `racket`/`raco`
-are on `PATH`.
-
 - Install (once per new package), linked so edits are live: `raco pkg install --auto rhobin/`
   (list `rhobin-*-lib/` packages before `rhobin/`).
 - Rebuild after edits, including docs: `raco setup --pkgs rhobin`
 - Tests: `raco test -j 8 rhobin/rhobin/tests` from the repo root.
 - Dependency check: `raco setup --check-pkg-deps --unused-pkg-deps --pkgs rhobin` (plus each
-  `rhobin-*-lib`). Ignore the reports about `rhombus-lib`'s own deps. Docs and tests are compiled
-  at build time, so what only they use goes in `build-deps`, not `deps`.
-- Rendered docs: `~/repos/racket/racket/doc/rhobin/index.html`.
+  `rhobin-*-lib`). Act only on reports about this repo's packages. Docs and tests are compiled at
+  build time, so what only they use goes in `build-deps`, not `deps`.
 
 ## Conventions
 
