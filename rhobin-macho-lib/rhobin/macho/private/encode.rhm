@@ -21,8 +21,11 @@ fun fail(msg :: String, detail, ...):
 def limit_64 = 1 bits.(<<) 64
 
 fun check_uint(n :~ Int, width :~ Int, what :~ String) :~ Void:
+  // The widths that are checked once per element are constants.
   def limit:
     match width
+    | 24: 0x1000000
+    | 31: 0x80000000
     | 32: 0x100000000
     | 64: limit_64
     | _: 1 bits.(<<) width
