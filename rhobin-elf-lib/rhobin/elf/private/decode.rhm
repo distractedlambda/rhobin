@@ -1,7 +1,6 @@
 #lang rhombus/static
 
 import:
-  lib("racket/treelist.rkt") as treelist
   rhobin/common/binary open
   rhobin/common/list open
   "codes.rhm" open
@@ -41,11 +40,6 @@ fun string_at(table :~ Bytes, offset :~ Nat, what :~ String) :~ String:
     || fail(
          what +& " name is not NUL-terminated",
          error.val(~label: "offset", offset))
-
-// A list of an array's elements. Filling an array in a loop and converting it
-// avoids `build_list`'s call to an unknown function for each element.
-fun array_to_list(arr :~ Array) :~ List:
-  treelist.#{vector->treelist}(arr)
 
 //==============================================================================
 fun decode(bstr :: Bytes, make_object :: Function):
@@ -350,7 +344,10 @@ fun decode(bstr :: Bytes, make_object :: Function):
             RawSection(
               ~name: name, ~flags: flags, ~address: h.addr, ~alignment: h.align,
               ~type: decode_section_type(type),
-              ~content: content(h, "section").snapshot(),
+              ~content:
+                block:
+                  check_span(h.offset, h.size, "section contents")
+                  immutable_subbytes(bstr, h.offset, h.offset + h.size),
               ~link: if h.link .= 0 | #false | section_ref(h.link, "section link"),
               ~info: h.info,
               ~entry_size: h.entsize))

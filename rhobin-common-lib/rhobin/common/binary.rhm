@@ -23,6 +23,7 @@ export:
   s32_set
   s64_set
   find_byte
+  immutable_subbytes
   nul_terminated_string
   utf8_string
 
@@ -78,6 +79,10 @@ fun find_byte(bstr :~ Bytes, byte :~ Int, start :~ Int, end :~ Int) :~ maybe(Int
     | i fx.(>=) limit: #false
     | rkt.#{bytes-ref}(bstr, i) fx.(==) byte: i
     | ~else: loop(i fx.(+) 1)
+
+// An immutable copy of a range of `bstr`.
+fun immutable_subbytes(bstr :~ Bytes, start :~ Int, end :~ Int) :~ ImmutableBytes:
+  rkt.#{bytes->immutable-bytes}(rkt.subbytes(bstr, start, end))
 
 // The string decoded as UTF-8 from `bstr` from `start` to `end`, with each
 // invalid sequence replaced by U+FFFD.

@@ -37,9 +37,9 @@ check:
 
 // Each distinct string is stored once.
 check:
-  def (content, [a, b, c]) = build(["foo", "bar", "foo"])
-  [content.length(), a == c, a != b]
-  ~is [9, #true, #true]
+  def (content, [a, b, c, d]) = build(["foo", "bar", "foo", "bar"])
+  [content.length(), a == c, b == d, a != b]
+  ~is [9, #true, #true, #true]
 
 // A suffix shares the storage of the longest string that it's a suffix of,
 // whatever the order of adding them.

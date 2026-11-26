@@ -16,10 +16,6 @@ def who = "macho.Object.from_bytes"
 fun fail(msg :: String, detail, ...):
   error(~who: who, msg, detail, ...)
 
-// An immutable copy of a range of `bstr`.
-fun immutable_subbytes(bstr :~ Bytes, start :~ Int, end :~ Int) :~ ImmutableBytes:
-  rkt.#{bytes->immutable-bytes}(rkt.subbytes(bstr, start, end))
-
 fun string_at(table :~ Bytes, offset :~ Int, what :~ String) :~ String:
   def len = table.length()
   unless offset < len
