@@ -184,7 +184,9 @@ fun is_greater_suffix(a :~ Bytes, b :~ Bytes, d :~ Fixnum) :~ Boolean:
 // bytes of those strings are the same. This is multikey quicksort, which,
 // unlike a comparison sort, examines the bytes of a long common suffix once per
 // partitioning pass rather than once per comparison.
-fun sort_by_suffix(ids :~ Array, strs :~ Array, lo :~ Fixnum, hi :~ Fixnum, d :~ Fixnum) :~ Void:
+fun sort_by_suffix(
+  ids :~ Array, strs :~ Array, lo :~ Fixnum, hi :~ Fixnum, d :~ Fixnum,
+) :~ Void:
   cond
   | hi fx.(-) lo < 2: #void
   | hi fx.(-) lo < 8:
@@ -231,7 +233,9 @@ fun sort_by_suffix(ids :~ Array, strs :~ Array, lo :~ Fixnum, hi :~ Fixnum, d :~
 
 // The length of the longest common suffix of the strings identified by
 // `ids[lo]` through `ids[hi - 1]`, given that it is at least `d`.
-fun common_suffix(ids :~ Array, strs :~ Array, lo :~ Fixnum, hi :~ Fixnum, d :~ Fixnum) :~ Fixnum:
+fun common_suffix(
+  ids :~ Array, strs :~ Array, lo :~ Fixnum, hi :~ Fixnum, d :~ Fixnum,
+) :~ Fixnum:
   def first :~ Bytes = strs[ids[lo]]
   def first_len :~ Fixnum = first.length()
   recur each(i :~ Fixnum = lo fx.(+) 1, common :~ Fixnum = first_len):
@@ -244,7 +248,8 @@ fun common_suffix(ids :~ Array, strs :~ Array, lo :~ Fixnum, hi :~ Fixnum, d :~ 
         i fx.(+) 1,
         recur loop(k :~ Fixnum = d):
           // In bounds, since d <= k < limit <= the length of each string.
-          if k < limit && same_byte(first, first_len fx.(-) k fx.(-) 1, bstr, len fx.(-) k fx.(-) 1)
+          if k < limit
+            && same_byte(first, first_len fx.(-) k fx.(-) 1, bstr, len fx.(-) k fx.(-) 1)
           | loop(k fx.(+) 1)
           | k)
 
@@ -600,19 +605,29 @@ fun encode(
       if shnum < 0xFF00 | 0 | shnum,
       if shstrndx < 0xFF00 | 0 | shstrndx,
       0, 0, 0)
+    // Encoded section flags, by the identity of their sets, since sections
+    // often share a set (as when decoded, or written with the same literal).
+    def flag_codes :: MutableMap.by(===) = MutableMap.by(===){}
+    fun section_flags(flags :~ Set) :~ Int:
+      flag_codes.get(flags, #false)
+        || (block:
+              def code = encode_section_flags(flags)
+              flag_codes[flags] := code
+              code)
     def name_offsets :: Array:
       match name_table
       | table :: StringTableBuilder: table.offsets
       | ~else: Array.make(n, 0)
     for (s :~ Section in sections, e :~ Encoded in encoded, i :~ Nat in 0 ..):
-      def flags = encode_section_flags(s.flags)
+      def flags = section_flags(s.flags)
       check_uint(flags, word_bits, "section flags")
       check_uint(s.address, word_bits, "section address")
       check_uint(s.alignment, word_bits, "section alignment")
       check_uint(e.size, word_bits, "section size")
       def offset = offsets[i]
       write_shdr(
-        shoff + (i + 1) * shentsize, name_offsets[i], e.type, flags, s.address, offset, e.size, e.link, e.info, s.alignment, e.entsize)
+        shoff + (i + 1) * shentsize, name_offsets[i], e.type, flags, s.address,
+        offset, e.size, e.link, e.info, s.alignment, e.entsize)
       match e.content
       | content :: Bytes: buf.copy_from(offset, content)
       | ~else: #void
