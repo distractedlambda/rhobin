@@ -1,0 +1,59 @@
+#lang rhombus/static
+
+import:
+  rhobin/elf
+  rhombus/meta open
+  rhombus/runtime_path
+
+export:
+  load
+  fixture_bytes
+  find_section
+  section_index
+  symbol_table
+  find_symbol
+  round_trips
+
+runtime_path.def fixtures: "fixtures"
+
+fun fixture_bytes(name :: String) :: Bytes:
+  def in = Port.Input.open_file(Path.add(fixtures, name))
+  def out = Port.Output.open_bytes()
+  in.copy_to(out)
+  in.close()
+  out.get_bytes()
+
+fun load(name :: String) :: elf.Object:
+  Port.Input.using ~file Path.add(fixtures, name):
+    elf.Object.read()
+
+fun section_index(obj :: elf.Object, name :: String) :: Nat:
+  (for any (s in obj.sections, i in 0 ..): s.name == name && i)
+    || error(~who: "section_index", "no such section", error.val(~label: "name", name))
+
+fun find_section(obj :: elf.Object, name :: String) :: elf.Section:
+  obj.sections[section_index(obj, name)]
+
+// The object's only symbol table.
+fun symbol_table(obj :: elf.Object) :: elf.SymbolTableSection:
+  def [table, _, ...] :~ List:
+    for List (s in obj.sections):
+      skip_when !(s is_a elf.SymbolTableSection)
+      s
+  table
+
+fun find_symbol(obj :: elf.Object, name :: String) :: elf.Symbol:
+  (for any (sym in symbol_table(obj).symbols): sym.name == name && sym)
+    || error(~who: "find_symbol", "no such symbol", error.val(~label: "name", name))
+
+// Checks that encoding and then decoding produces an equal object, that
+// decoding and re-encoding reproduces the same bytes, and that writing to and
+// reading from ports agrees with converting to and from bytes.
+fun round_trips(obj :: elf.Object) :: Boolean:
+  def bstr = obj.to_bytes()
+  def obj2 = elf.Object.from_bytes(bstr)
+  def out = Port.Output.open_bytes()
+  obj2.write(out)
+  (obj2 == obj
+     && out.get_bytes() is_now bstr
+     && elf.Object.read(Port.Input.open_bytes(bstr)) == obj)

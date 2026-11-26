@@ -1,0 +1,69 @@
+#lang rhombus/static/and_meta
+
+import:
+  "elf/private/codes.rhm" open
+  "elf/private/decode.rhm" open
+  "elf/private/encode.rhm" open
+  "elf/private/model.rhm" open
+
+export:
+  Object
+  Class
+  ByteOrder
+  OsAbi
+  Machine
+  Section
+  SectionType
+  SectionFlag
+  RawSection
+  NoBitsSection
+  StringTableSection
+  SymbolTableSection
+  SymbolIndexSection
+  RelocationSection
+  GroupSection
+  Symbol
+  SymbolType
+  SymbolBinding
+  SymbolVisibility
+  SymbolSection
+  ReservedSection
+  Relocation
+
+annot.delayed_declare AnObject
+
+class Object(~class: class :: Class = #'elf64,
+             ~byte_order: byte_order :: ByteOrder = #'little,
+             ~os_abi: os_abi :: OsAbi = #'none,
+             ~abi_version: abi_version :: Byte = 0,
+             ~machine: machine :: Machine,
+             ~flags: flags :: Int.in(0, 0xFFFFFFFF) = 0,
+             ~sections: sections :: List.of(Section) = [],
+             ~section_names: section_names :: maybe(Nat) = #false):
+  export:
+    read
+    from_bytes
+
+  fun read(in :: Port.Input = Port.Input.current()) :: AnObject:
+    def out = Port.Output.open_bytes()
+    in.copy_to(out)
+    from_bytes(out.get_bytes())
+
+  fun from_bytes(bstr :: Bytes) :: AnObject:
+    decode(bstr, Object)
+
+  method write(out :: Port.Output = Port.Output.current()) :: Void:
+    out.write_bytes(to_bytes())
+    #void
+
+  method to_bytes() :: Bytes:
+    encode(~class: class,
+           ~byte_order: byte_order,
+           ~os_abi: os_abi,
+           ~abi_version: abi_version,
+           ~machine: machine,
+           ~flags: flags,
+           ~sections: sections,
+           ~section_names: section_names)
+
+annot.delayed_complete AnObject: Object

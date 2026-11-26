@@ -3,7 +3,8 @@
 (define collection 'multi)
 
 (define deps
-  '("base"))
+  '("base"
+    "rhobin-elf-lib"))
 
 (define build-deps
   '("rhombus"

@@ -1,0 +1,271 @@
+#lang rhombus/static/and_meta
+
+// Enumerations of ELF constants, each paired with functions that convert
+// between the enumeration's symbols and the numeric values stored in a file.
+// Numeric values without a name are represented by the number itself.
+
+export:
+  Class
+  ByteOrder
+  OsAbi
+  Machine
+  SectionType
+  SectionFlag
+  SymbolType
+  SymbolBinding
+  SymbolVisibility
+  encode_class
+  decode_class
+  encode_byte_order
+  decode_byte_order
+  encode_os_abi
+  decode_os_abi
+  encode_machine
+  decode_machine
+  encode_section_type
+  decode_section_type
+  encode_section_flags
+  decode_section_flags
+  encode_symbol_type
+  decode_symbol_type
+  encode_symbol_binding
+  decode_symbol_binding
+  encode_symbol_visibility
+  decode_symbol_visibility
+
+//==============================================================================
+// An enumeration whose symbols name some of the values satisfying `fallback`;
+// other values satisfying `fallback` stand for themselves.
+defn.macro 'coded_enum $(name :: Identifier) ($(encode :: Identifier),
+                                              $(decode :: Identifier),
+                                              $(fallback :: Group)):
+              $(alt :: Identifier) = $(val :: Int)
+              ...':
+  'enum $name
+   | $alt
+   | ...
+   | ~is_a $fallback
+
+   fun $encode(v :: $name) :: Int:
+     match v
+     | #'$alt: $val
+     | ...
+     | n :~ Int: n
+
+   fun $decode(n :: Int) :: $name:
+     match n
+     | $val: #'$alt
+     | ...
+     | _: n'
+
+// Like `coded_enum`, but for single-bit flags, which are combined into sets.
+defn.macro 'coded_flags $(name :: Identifier) ($(encode :: Identifier),
+                                               $(decode :: Identifier)):
+              $(alt :: Identifier) = $(val :: Int)
+              ...':
+  'enum $name
+   | $alt
+   | ...
+   | ~is_a PosInt
+
+   fun $encode(flags :: Set.of($name)) :: Int:
+     for values(acc = 0) (flag in flags):
+       acc bits.or (match flag
+                    | #'$alt: $val
+                    | ...
+                    | n :~ Int: n)
+
+   fun $decode(n :: Nat) :: Set.of($name):
+     for Set (i in 0 .. bits.length(n)):
+       def bit = 1 bits.(<<) i
+       skip_when (n bits.and bit) == 0
+       match bit
+       | $val: #'$alt
+       | ...
+       | _: bit'
+
+//==============================================================================
+enum Class
+| elf32
+| elf64
+
+fun encode_class(c :: Class) :: Int:
+  match c
+  | #'elf32: 1
+  | #'elf64: 2
+
+fun decode_class(n :: Int) :: maybe(Class):
+  match n
+  | 1: #'elf32
+  | 2: #'elf64
+  | _: #false
+
+enum ByteOrder
+| little
+| big
+
+fun encode_byte_order(o :: ByteOrder) :: Int:
+  match o
+  | #'little: 1
+  | #'big: 2
+
+fun decode_byte_order(n :: Int) :: maybe(ByteOrder):
+  match n
+  | 1: #'little
+  | 2: #'big
+  | _: #false
+
+//==============================================================================
+// Values from 64 up are architecture-specific, so they are left unnamed.
+coded_enum OsAbi (encode_os_abi, decode_os_abi, Byte):
+  none = 0
+  hpux = 1
+  netbsd = 2
+  gnu = 3
+  hurd = 4
+  solaris = 6
+  aix = 7
+  irix = 8
+  freebsd = 9
+  tru64 = 10
+  modesto = 11
+  openbsd = 12
+  openvms = 13
+  nsk = 14
+  aros = 15
+  fenixos = 16
+  cloudabi = 17
+  standalone = 255
+
+coded_enum Machine (encode_machine, decode_machine, Int.in(0, 0xFFFF)):
+  none = 0
+  m32 = 1
+  sparc = 2
+  x86 = 3
+  m68k = 4
+  m88k = 5
+  i860 = 7
+  mips = 8
+  mips_rs3_le = 10
+  ppc = 20
+  ppc64 = 21
+  s390 = 22
+  spu = 23
+  arm = 40
+  alpha = 41
+  sh = 42
+  sparcv9 = 43
+  ia_64 = 50
+  x86_64 = 62
+  avr = 83
+  xtensa = 94
+  msp430 = 105
+  hexagon = 164
+  aarch64 = 183
+  cuda = 190
+  amdgpu = 224
+  riscv = 243
+  lanai = 244
+  bpf = 247
+  ve = 251
+  csky = 252
+  loongarch = 258
+
+// Processor-specific types (0x70000000 through 0x7FFFFFFF) mean different
+// things on different machines, so they are left unnamed.
+coded_enum SectionType (encode_section_type, decode_section_type, Int.in(0, 0xFFFFFFFF)):
+  null = 0
+  progbits = 1
+  symtab = 2
+  strtab = 3
+  rela = 4
+  hash = 5
+  dynamic = 6
+  note = 7
+  nobits = 8
+  rel = 9
+  shlib = 10
+  dynsym = 11
+  init_array = 14
+  fini_array = 15
+  preinit_array = 16
+  group = 17
+  symtab_shndx = 18
+  relr = 19
+  crel = 0x40000014
+  android_rel = 0x60000001
+  android_rela = 0x60000002
+  llvm_odrtab = 0x6FFF4C00
+  llvm_linker_options = 0x6FFF4C01
+  llvm_addrsig = 0x6FFF4C03
+  llvm_dependent_libraries = 0x6FFF4C04
+  llvm_sympart = 0x6FFF4C05
+  llvm_part_ehdr = 0x6FFF4C06
+  llvm_part_phdr = 0x6FFF4C07
+  llvm_call_graph_profile = 0x6FFF4C09
+  llvm_bb_addr_map = 0x6FFF4C0A
+  llvm_offloading = 0x6FFF4C0B
+  llvm_lto = 0x6FFF4C0C
+  llvm_jt_sizes = 0x6FFF4C0D
+  llvm_cfi_jump_table = 0x6FFF4C0E
+  llvm_call_graph = 0x6FFF4C0F
+  android_relr = 0x6FFFFF00
+  gnu_sframe = 0x6FFFFFF4
+  gnu_attributes = 0x6FFFFFF5
+  gnu_hash = 0x6FFFFFF6
+  gnu_verdef = 0x6FFFFFFD
+  gnu_verneed = 0x6FFFFFFE
+  gnu_versym = 0x6FFFFFFF
+
+// Processor-specific flags are left unnamed, except for `exclude`, which is
+// treated as generic by both GNU and LLVM tools.
+coded_flags SectionFlag (encode_section_flags, decode_section_flags):
+  write = 0x1
+  alloc = 0x2
+  execinstr = 0x4
+  merge = 0x10
+  strings = 0x20
+  info_link = 0x40
+  link_order = 0x80
+  os_nonconforming = 0x100
+  group = 0x200
+  tls = 0x400
+  compressed = 0x800
+  gnu_retain = 0x200000
+  exclude = 0x80000000
+
+coded_enum SymbolType (encode_symbol_type, decode_symbol_type, Int.in(0, 15)):
+  notype = 0
+  object = 1
+  func = 2
+  section = 3
+  file = 4
+  common = 5
+  tls = 6
+  gnu_ifunc = 10
+
+coded_enum SymbolBinding (encode_symbol_binding, decode_symbol_binding, Int.in(0, 15)):
+  local = 0
+  global = 1
+  weak = 2
+  gnu_unique = 10
+
+enum SymbolVisibility
+| default
+| internal
+| hidden
+| protected
+
+fun encode_symbol_visibility(v :: SymbolVisibility) :: Int:
+  match v
+  | #'default: 0
+  | #'internal: 1
+  | #'hidden: 2
+  | #'protected: 3
+
+fun decode_symbol_visibility(n :: Int.in(0, 3)) :: SymbolVisibility:
+  match n
+  | 0: #'default
+  | 1: #'internal
+  | 2: #'hidden
+  | 3: #'protected

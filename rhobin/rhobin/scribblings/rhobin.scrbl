@@ -10,3 +10,5 @@ Rhobin is a collection of
 libraries for working with native binaries.
 
 @table_of_contents()
+
+@include_section("elf.scrbl")

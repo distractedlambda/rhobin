@@ -1,0 +1,149 @@
+#lang rhombus/static
+
+// Decoding objects produced by real toolchains; see fixtures/build.sh.
+
+import:
+  rhobin/elf
+  "common.rhm" open
+
+def fixtures = ["hello-x86_64.o",
+                "hello-aarch64.o",
+                "hello-aarch64-gcc.o",
+                "hello-i386.o",
+                "hello-ppc64.o",
+                "hello-mips.o",
+                "inline-x86_64.o"]
+
+check:
+  for all (name in fixtures):
+    round_trips(load(name))
+  ~is #true
+
+// Re-encoding a decoded object preserves section contents, even though file
+// offsets and string-table layout may differ.
+check:
+  for all (name in fixtures):
+    def obj = load(name)
+    def obj2 = elf.Object.from_bytes(obj.to_bytes())
+    for all (s in obj.sections, s2 in obj2.sections):
+      s == s2
+  ~is #true
+
+//==============================================================================
+// An x86-64 object from LLVM, which shares one string table between section
+// and symbol names.
+block:
+  def obj = load("hello-x86_64.o")
+  check obj.class ~is #'elf64
+  check obj.byte_order ~is #'little
+  check obj.machine ~is #'x86_64
+  check obj.flags ~is 0
+
+  def strtab = section_index(obj, ".strtab")
+  check obj.section_names ~is strtab
+  check obj.sections[strtab] is_a elf.StringTableSection ~is #true
+  check symbol_table(obj).string_table ~is strtab
+
+  def text = section_index(obj, ".text")
+  match obj.sections[text]
+  | s :: elf.RawSection:
+      check s.type ~is #'progbits
+      check s.section_type ~is #'progbits
+      check s.flags ~is {#'alloc, #'execinstr}
+      check s.content.length() > 0 ~is #true
+
+  match find_section(obj, ".bss")
+  | s :: elf.NoBitsSection:
+      check s.section_type ~is #'nobits
+      check s.flags ~is {#'alloc, #'write}
+      check s.size >= 4 ~is #true
+
+  check find_symbol(obj, "hello.c") ~is elf.Symbol(~name: "hello.c", ~type: #'file, ~section: #'absolute)
+  block:
+      def sym = find_symbol(obj, "answer")
+      check sym.type ~is #'func
+      check sym.binding ~is #'global
+      check sym.visibility ~is #'default
+      check sym.section ~is text
+      check sym.size > 0 ~is #true
+  check find_symbol(obj, "counter").binding ~is #'local
+  check find_symbol(obj, "common_var").section ~is #'common
+  check find_symbol(obj, "printf").section ~is #'undefined
+  block:
+      def sym = find_symbol(obj, "tls_var")
+      check sym.type ~is #'tls
+      check #'tls in obj.sections[sym.section :~ Nat].flags ~is #true
+
+  // Locals precede globals, as the ELF spec requires.
+  check:
+    def bindings = for List (sym in symbol_table(obj).symbols): sym.binding
+    def [#'local, ..., _ :: matching(!#'local), ...] = bindings
+    #true
+    ~is #true
+
+  match find_section(obj, ".rela.text")
+  | s :: elf.RelocationSection:
+      check s.section_type ~is #'rela
+      check s.rela ~is #true
+      check s.target ~is text
+      check obj.sections[s.symbol_table] is_a elf.SymbolTableSection ~is #true
+      check #'info_link in s.flags ~is #true
+      def symbols = symbol_table(obj).symbols
+      def printf_relocs:
+        for List (r in s.relocations):
+          skip_when !(r.symbol && symbols[r.symbol :~ Nat].name == "printf")
+          r
+      def [r :: elf.Relocation] = printf_relocs
+      check r.type ~is 4 // R_X86_64_PLT32
+      check r.addend ~is -4
+
+//==============================================================================
+// GCC uses separate string tables for section and symbol names.
+block:
+  def obj = load("hello-aarch64-gcc.o")
+  check obj.machine ~is #'aarch64
+  check obj.sections[obj.section_names :~ Nat].name ~is ".shstrtab"
+  check obj.sections[symbol_table(obj).string_table].name ~is ".strtab"
+  check find_symbol(obj, "answer").binding ~is #'global
+
+// A 32-bit object with relocations that have implicit addends.
+block:
+  def obj = load("hello-i386.o")
+  check obj.class ~is #'elf32
+  check obj.machine ~is #'x86
+  match find_section(obj, ".rel.text")
+  | s :: elf.RelocationSection:
+      check s.section_type ~is #'rel
+      check s.rela ~is #false
+      check s.relocations.length() > 0 ~is #true
+      check (for all (r in s.relocations): r.addend == 0) ~is #true
+
+// Big-endian objects, 64-bit and 32-bit.
+block:
+  def obj = load("hello-ppc64.o")
+  check obj.class ~is #'elf64
+  check obj.byte_order ~is #'big
+  check obj.machine ~is #'ppc64
+  check find_symbol(obj, "answer").binding ~is #'global
+
+block:
+  def obj = load("hello-mips.o")
+  check obj.class ~is #'elf32
+  check obj.byte_order ~is #'big
+  check obj.machine ~is #'mips
+  check obj.flags != 0 ~is #true // ABI and ISA flags
+  check find_symbol(obj, "main").type ~is #'func
+
+// A COMDAT group from a C++ inline function's static local.
+block:
+  def obj = load("inline-x86_64.o")
+  def [group :: elf.GroupSection]:
+    for List (s in obj.sections):
+      skip_when !(s is_a elf.GroupSection)
+      s
+  check group.section_type ~is #'group
+  check group.comdat ~is #true
+  check obj.sections[group.symbol_table] is_a elf.SymbolTableSection ~is #true
+  check symbol_table(obj).symbols[group.signature].name ~is "_ZZ1fiE1s"
+  check group.members ~is [section_index(obj, ".bss._ZZ1fiE1s")]
+  check #'group in find_section(obj, ".bss._ZZ1fiE1s").flags ~is #true

@@ -1,7 +1,0 @@
-#lang rhombus/static
-
-// Placeholder so `raco test rhobin/rhobin/tests` has something to run until
-// the first library lands; delete once real tests exist.
-check:
-  1 + 1
-  ~is 2

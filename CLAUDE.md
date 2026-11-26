@@ -47,10 +47,13 @@ rhobin-<name>-lib/
 - Dependency check: `raco setup --check-pkg-deps --unused-pkg-deps --pkgs rhobin` (plus each
   `rhobin-*-lib`). Act only on reports about this repo's packages. Docs and tests are compiled at
   build time, so what only they use goes in `build-deps`, not `deps`.
+  - Because every package shares the `rhobin` collection, the checker attributes `rhobin/<name>`
+    modules to the `rhobin` package itself. It therefore reports `rhobin`'s dependencies on the
+    `rhobin-*-lib` packages as unused, and wouldn't notice them missing; keep them in `deps`.
 
 ## Conventions
 
 - Write Rhombus, preferring `#lang rhombus/static`. Docs use `#lang rhombus/scribble/manual`.
-- The `rhobin/rhobin/tests/smoke.rhm` placeholder exists only so the test directory isn't empty;
-  delete it once the first real tests land.
+- Test fixtures (e.g., object files) live beside the tests that use them, with the sources and a
+  script that regenerates them; tests check properties that survive regeneration, not exact bytes.
 - Licensed MIT (`LICENSE`).
