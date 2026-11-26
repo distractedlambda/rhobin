@@ -2,6 +2,8 @@
 
 import:
   lib("racket/base.rkt") as rkt
+  lib("racket/unsafe/ops.rkt") as unsafe
+  rhombus/fixnum as fx
   "codes.rhm" open
   "layout.rhm" open
   "model.rhm" open
@@ -67,50 +69,90 @@ fun put_word(buf :~ MutableBytes, big :~ Boolean, wide :~ Boolean, pos :~ Int, n
 //==============================================================================
 // String tables.
 
-fun reversed(bstr :~ Bytes) :~ Bytes:
-  def len = bstr.length()
-  def rev = Bytes.make(len)
-  for (i in 0 .. len):
-    rev[i] := bstr[len - 1 - i]
-  rev
+// A string table's entry: a string's encoding, and its reversal as a Latin-1
+// string (whose characters are the bytes of the encoding), by which entries
+// are sorted. Chez Scheme compares strings several times faster than Racket
+// CS compares byte strings.
+class StringEntry(bstr :~ Bytes, key :~ String)
 
-// Whether `b` is a prefix of `a`.
-fun is_prefix(a :~ Bytes, b :~ Bytes) :~ Boolean:
-  def len = b.length()
-  len <= a.length() && (for all (i in 0 .. len): a[i] == b[i])
+// The entry for `str`, or `#false` if `str` contains a NUL character.
+fun string_entry(str :~ String) :~ maybe(StringEntry):
+  // Handles the common case of an ASCII string, whose characters are the
+  // bytes of its encoding, without encoding it separately.
+  def len :~ Fixnum = str.length()
+  def bstr = Bytes.make(len)
+  def key = rkt.#{make-string}(len)
+  recur loop(i :~ Fixnum = 0):
+    cond
+    | i fx.(==) len: StringEntry(bstr, key)
+    | ~else:
+        // Both `i` and `len - 1 - i` are within `str`, `bstr`, and `key`,
+        // which have the same length.
+        def j = (len fx.(-) i) fx.(-) 1
+        def ch = unsafe.#{unsafe-string-ref}(str, j)
+        def c = rkt.#{char->integer}(ch)
+        cond
+        | c fx.(==) 0: #false
+        | c fx.(<) 128:
+            unsafe.#{unsafe-bytes-set!}(bstr, j, c)
+            unsafe.#{unsafe-string-set!}(key, i, ch)
+            loop(i fx.(+) 1)
+        | ~else: encoded_string_entry(str)
 
-// Lays out a string table that holds `names`, each of which is a byte string
-// or `#false` for none, with its size padded to a multiple of `alignment`.
-// Each distinct string is stored once, and a string that is a suffix of
-// another shares its storage. Returns the table's contents and the offset of
-// each of `names` in it (0 for none or an empty string).
-fun layout_strings(names :~ Array, alignment :~ Int) :~ values(Bytes, Array):
+fun encoded_string_entry(str :~ String) :~ maybe(StringEntry):
+  def bstr = str.utf8_bytes()
+  def len :~ Fixnum = bstr.length()
+  def key = rkt.#{make-string}(len)
+  recur loop(i :~ Fixnum = 0):
+    cond
+    | i fx.(==) len: StringEntry(bstr, key)
+    | ~else:
+        // Both `i` and `len - 1 - i` are within `bstr` and `key`, which have
+        // the same length.
+        def b = unsafe.#{unsafe-bytes-ref}(bstr, (len fx.(-) i) fx.(-) 1)
+        if b fx.(==) 0
+        | #false
+        | unsafe.#{unsafe-string-set!}(key, i, rkt.#{integer->char}(b))
+          loop(i fx.(+) 1)
+
+// Whether `b` is a suffix of `a`.
+fun is_suffix(a :~ Bytes, b :~ Bytes) :~ Boolean:
+  def alen = a.length()
+  def blen = b.length()
+  blen <= alen && rkt.#{bytes=?}(rkt.subbytes(a, alen - blen, alen), b)
+
+// Lays out a string table that holds `entries`, each of which is a
+// `StringEntry` or `#false` for none, with its size padded to a multiple of
+// `alignment`. Each distinct string is stored once, and a string that is a
+// suffix of another shares its storage. Returns the table's contents and the
+// offset of each of `entries` in it (0 for none or an empty string).
+fun layout_strings(entries :~ Array, alignment :~ Int) :~ values(Bytes, Array):
   // Sorting by reversed contents, descending, places each string that is a
   // suffix of another after the longest string it is a suffix of, with only
   // other such suffixes (including equal strings) in between. Sorting
   // avoids hashing the strings, which can be slow: Racket hashes only a
   // prefix of a long string, and symbol names often share long prefixes.
-  def entries :~ PairList:
-    for values(entries = PairList[]) (i in 0 .. names.length()):
-      match names[i]
-      | bstr :: Bytes when bstr.length() > 0: Pair(Pair(reversed(bstr), i), entries)
-      | ~else: entries
-  def sorted :~ PairList = rkt.sort(entries, rkt.#{bytes>?}, ~key: rkt.car)
-  def offsets = Array.make(names.length(), 0)
+  def indices :~ PairList:
+    for values(indices = PairList[]) (i in 0 .. entries.length()):
+      match entries[i]
+      | e :: StringEntry when e.bstr.length() > 0: Pair(i, indices)
+      | ~else: indices
+  def sorted :~ PairList:
+    rkt.sort(indices, rkt.#{string>?}, ~key: fun (i): (entries[i] :~ StringEntry).key)
+  def offsets = Array.make(entries.length(), 0)
   // The indices of the strings that are stored, and the size of the table.
   def (stored :~ PairList, size :~ Int, _, _):
-    for values(stored = PairList[], size = 1, prev_rev :~ Bytes = #"", prev_end = 0) (e in sorted):
-      def rev :~ Bytes = (e :~ Pair).first
-      def i :~ Int = (e :~ Pair).rest
-      def len = rev.length()
-      if is_prefix(prev_rev, rev)
+    for values(stored = PairList[], size = 1, prev :~ Bytes = #"", prev_end = 0) (i :~ Int in sorted):
+      def bstr = (entries[i] :~ StringEntry).bstr
+      def len = bstr.length()
+      if is_suffix(prev, bstr)
       | offsets[i] := prev_end - len
-        values(stored, size, prev_rev, prev_end)
+        values(stored, size, prev, prev_end)
       | offsets[i] := size
-        values(Pair(i, stored), size + len + 1, rev, size + len)
+        values(Pair(i, stored), size + len + 1, bstr, size + len)
   def content = Bytes.make(align_up(size, alignment))
   for (i :~ Int in stored):
-    content.copy_from(offsets[i], names[i])
+    content.copy_from(offsets[i], (entries[i] :~ StringEntry).bstr)
   values(content, offsets)
 
 //==============================================================================
@@ -228,14 +270,17 @@ fun encode(
   // symbol's name (at index `2 * k` of `names` for symbol `k`) and the name of
   // its alias target, if any (at index `2 * k + 1`).
   def names = Array.make(2 * nsyms, #false)
+  fun add_name(i :~ Int, str :~ String, what :~ String) :~ Void:
+    names[i] := (string_entry(str)
+                   || fail(what +& " name contains a NUL character", error.val(~label: "name", str)))
   for (sym in symbols, k in 0 ..):
     match sym
     | s :: Symbol:
-        names[2 * k] := check_name(s.name, "symbol")
+        add_name(2 * k, s.name, "symbol")
         match s.section
-        | a :: Alias: names[2 * k + 1] := check_name(a.name, "alias target")
+        | a :: Alias: add_name(2 * k + 1, a.name, "alias target")
         | ~else: #void
-    | st :: Stab: names[2 * k] := check_name(st.name, "stab")
+    | st :: Stab: add_name(2 * k, st.name, "stab")
     | ~else: fail("unsupported kind of symbol-table entry", error.val(~label: "entry", sym))
   def (string_table :~ Bytes, string_offsets :~ Array) = layout_strings(names, pointer_size)
 
