@@ -5,6 +5,7 @@ import:
   "codes.rhm" open
   "layout.rhm" open
   "model.rhm" open
+  "util.rhm" open
 
 export:
   encode
@@ -14,110 +15,115 @@ def who = "macho.Object.to_bytes"
 fun fail(msg :: String, detail, ...):
   error(~who: who, msg, detail, ...)
 
-fun check_uint(n :: Int, width :: Nat, what :: String) :: Void:
-  unless 0 <= n && n < (1 bits.(<<) width)
+// 2^64, so that checking a 64-bit value doesn't build it each time.
+def limit_64 = 1 bits.(<<) 64
+
+fun check_uint(n :~ Int, width :~ Int, what :~ String) :~ Void:
+  def limit:
+    match width
+    | 32: 0x100000000
+    | 64: limit_64
+    | _: 1 bits.(<<) width
+  unless 0 <= n && n < limit
   | fail(
       what +& " does not fit in " +& width +& " unsigned bits",
       error.val(~label: "value", n))
 
-fun align_up(n :: Nat, alignment :: Nat) :: Nat:
+fun align_up(n :~ Int, alignment :~ Int) :~ Int:
   if alignment <= 1
   | n
   | ((n + alignment - 1) div alignment) * alignment
 
-// Combines bit fields, each given as a value and a shift.
-fun pack(fields :: List.of(List)) :: Nat:
-  for values(acc = 0) ([val :: Nat, shift :: Nat] in fields):
-    acc bits.or (val bits.(<<) shift)
-
-fun check_name(str :: String, what :: String) :: Bytes:
+fun check_name(str :~ String, what :~ String) :~ Bytes:
   def bstr = str.utf8_bytes()
-  when (for any (b in bstr): b == 0)
+  when has_nul(bstr)
   | fail(what +& " name contains a NUL character", error.val(~label: "name", str))
   bstr
 
 //==============================================================================
-class Writer(buf :: MutableBytes, big :: Boolean, wide :: Boolean):
-  method u8(pos :: Nat, n :: Byte) :: Void:
-    buf[pos] := n
+// Writing integers. These are called once per field, so they avoid method
+// dispatch and annotation checks; `integer->integer-bytes` checks its
+// arguments.
 
-  method u16(pos :: Nat, n :: Nat) :: Void:
-    rkt.#{integer->integer-bytes}(n, 2, #false, big, buf, pos)
-    #void
+fun put_u8(buf :~ MutableBytes, pos :~ Int, n :~ Int) :~ Void:
+  buf[pos] := n
 
-  method u32(pos :: Nat, n :: Nat) :: Void:
-    rkt.#{integer->integer-bytes}(n, 4, #false, big, buf, pos)
-    #void
+fun put_u16(buf :~ MutableBytes, big :~ Boolean, pos :~ Int, n :~ Int) :~ Void:
+  rkt.#{integer->integer-bytes}(n, 2, #false, big, buf, pos)
+  #void
 
-  method u64(pos :: Nat, n :: Nat) :: Void:
-    rkt.#{integer->integer-bytes}(n, 8, #false, big, buf, pos)
-    #void
+fun put_u32(buf :~ MutableBytes, big :~ Boolean, pos :~ Int, n :~ Int) :~ Void:
+  rkt.#{integer->integer-bytes}(n, 4, #false, big, buf, pos)
+  #void
 
-  // An address or size, whose width depends on the object's class.
-  method word(pos :: Nat, n :: Nat) :: Void:
-    if wide | u64(pos, n) | u32(pos, n)
+fun put_u64(buf :~ MutableBytes, big :~ Boolean, pos :~ Int, n :~ Int) :~ Void:
+  rkt.#{integer->integer-bytes}(n, 8, #false, big, buf, pos)
+  #void
 
-  method version(pos :: Nat, v :: Version) :: Void:
-    u32(pos, (v.major bits.(<<) 16) bits.or (v.minor bits.(<<) 8) bits.or v.patch)
-
-  // A fixed-size, NUL-padded name.
-  method name(pos :: Nat, str :: String, what :: String) :: Void:
-    def bstr = check_name(str, what)
-    unless bstr.length() <= 16
-    | fail(what +& " name is longer than 16 bytes", error.val(~label: "name", str))
-    buf.copy_from(pos, bstr)
-    #void
-
-// Accumulates a string table's contents. Each distinct string is stored once,
-// and a string that is a suffix of another shares its storage.
-class StringTableBuilder(
-  strings :: MutableMap,
-  mutable offsets :: Map,
-  mutable content :: Bytes,
-):
-  constructor ():
-    super(MutableMap{}, {}, #"\0")
-
-  method add(str :: String, what :: String) :: Void:
-    unless str == "" || strings.has_key(str)
-    | strings[str] := check_name(str, what)
-
-  // Lays out the table, after which `offset` is available.
-  method finish() :: Void:
-    // Sorting by reversed contents, descending, places each string that is a
-    // suffix of another after the longest string it is a suffix of, with only
-    // other such suffixes in between.
-    def entries:
-      for List ((str, bstr :~ Bytes) in strings):
-        [str, bstr, Bytes.from_list(bstr.to_list().reverse())]
-    def sorted:
-      entries.sort(fun (a :~ List, b :~ List): rkt.#{bytes>?}(a[2], b[2]))
-    def out = Port.Output.open_bytes()
-    out.write_byte(0)
-    def (offsets, _, _, _):
-      for values(offsets :: Map = {}, size = 1, prev_rev :: Bytes = #"", prev_end = 0) (e :~ List in sorted):
-        def [str, bstr :~ Bytes, rev :~ Bytes] = e
-        def len = bstr.length()
-        if len <= prev_rev.length() && prev_rev.subbytes(0, len).snapshot() == rev.snapshot()
-        | values(offsets ++ { str: prev_end - len }, size, prev_rev, prev_end)
-        | out.write_bytes(bstr)
-          out.write_byte(0)
-          values(offsets ++ { str: size }, size + len + 1, rev, size + len)
-    this.offsets := offsets
-    content := out.get_bytes()
-
-  method offset(str :: String) :: Nat:
-    if str == "" | 0 | offsets[str]
+// An address or size, whose width depends on the object's class.
+fun put_word(buf :~ MutableBytes, big :~ Boolean, wide :~ Boolean, pos :~ Int, n :~ Int) :~ Void:
+  if wide | put_u64(buf, big, pos, n) | put_u32(buf, big, pos, n)
 
 //==============================================================================
+// String tables.
+
+fun reversed(bstr :~ Bytes) :~ Bytes:
+  def len = bstr.length()
+  def rev = Bytes.make(len)
+  for (i in 0 .. len):
+    rev[i] := bstr[len - 1 - i]
+  rev
+
+// Whether `b` is a prefix of `a`.
+fun is_prefix(a :~ Bytes, b :~ Bytes) :~ Boolean:
+  def len = b.length()
+  len <= a.length() && (for all (i in 0 .. len): a[i] == b[i])
+
+// Lays out a string table that holds `names`, each of which is a byte string
+// or `#false` for none, with its size padded to a multiple of `alignment`.
+// Each distinct string is stored once, and a string that is a suffix of
+// another shares its storage. Returns the table's contents and the offset of
+// each of `names` in it (0 for none or an empty string).
+fun layout_strings(names :~ Array, alignment :~ Int) :~ values(Bytes, Array):
+  // Sorting by reversed contents, descending, places each string that is a
+  // suffix of another after the longest string it is a suffix of, with only
+  // other such suffixes (including equal strings) in between. Sorting
+  // avoids hashing the strings, which can be slow: Racket hashes only a
+  // prefix of a long string, and symbol names often share long prefixes.
+  def entries :~ PairList:
+    for values(entries = PairList[]) (i in 0 .. names.length()):
+      match names[i]
+      | bstr :: Bytes when bstr.length() > 0: Pair(Pair(reversed(bstr), i), entries)
+      | ~else: entries
+  def sorted :~ PairList = rkt.sort(entries, rkt.#{bytes>?}, ~key: rkt.car)
+  def offsets = Array.make(names.length(), 0)
+  // The indices of the strings that are stored, and the size of the table.
+  def (stored :~ PairList, size :~ Int, _, _):
+    for values(stored = PairList[], size = 1, prev_rev :~ Bytes = #"", prev_end = 0) (e in sorted):
+      def rev :~ Bytes = (e :~ Pair).first
+      def i :~ Int = (e :~ Pair).rest
+      def len = rev.length()
+      if is_prefix(prev_rev, rev)
+      | offsets[i] := prev_end - len
+        values(stored, size, prev_rev, prev_end)
+      | offsets[i] := size
+        values(Pair(i, stored), size + len + 1, rev, size + len)
+  def content = Bytes.make(align_up(size, alignment))
+  for (i :~ Int in stored):
+    content.copy_from(offsets[i], names[i])
+  values(content, offsets)
+
+//==============================================================================
+// The arguments are the fields of an `Object`, which have already been
+// checked against their annotations.
 fun encode(
-  ~cls: cls :: Class,
-  ~byte_order: byte_order :: ByteOrder,
-  ~cpu_type: cpu_type :: CpuType,
-  ~cpu_subtype: cpu_subtype :: Nat,
-  ~flags: flags :: Set.of(HeaderFlag),
-  ~commands: commands :: List.of(Command),
-) :: Bytes:
+  ~cls: cls :~ Class,
+  ~byte_order: byte_order :~ ByteOrder,
+  ~cpu_type: cpu_type :~ CpuType,
+  ~cpu_subtype: cpu_subtype :~ Nat,
+  ~flags: flags :~ Set.of(HeaderFlag),
+  ~commands: commands :~ List.of(Command),
+) :~ Bytes:
   def wide = cls == #'macho64
   def big = byte_order == #'big
   def pointer_size = if wide | 8 | 4
@@ -153,30 +159,33 @@ fun encode(
     | [c]: c
     | _: fail("object has more than one " +& what)
 
-  def sections :: List.of(Section):
-    for values(acc :: List = []) (c in commands):
+  def sections :~ List.of(Section):
+    for values(acc :~ List = []) (c in commands):
       match c
       | s :: SegmentCommand: acc ++ s.sections
       | ~else: acc
   def n = sections.length()
+  // For constant-time access by index.
+  def section_array = list_to_array(sections)
 
   def symtab = the_command(fun (c): c is_a SymbolTableCommand, "SymbolTableCommand")
   def dysymtab = the_command(fun (c): c is_a DynamicSymbolTableCommand, "DynamicSymbolTableCommand")
-  def symbols :: List.of(SymbolEntry):
+  def symbols :~ List.of(SymbolEntry):
     match symtab
     | s :: SymbolTableCommand: s.symbols
     | ~else: []
   def nsyms = symbols.length()
 
-  def ranges :: maybe(List):
+  def ranges :~ maybe(List):
     dysymtab
       && (symbol_ranges(symbols)
             || fail("symbols are not ordered as locals, defined externals, then undefined externals"))
 
   //----------------------------------------------------------------------------
   // Each section's indirect symbols, which are laid out in section order.
-  def (reserved1s :: List.of(Nat), indirect_table :: List.of(IndirectSymbol)):
-    for values(starts :: List = [], table :: List = []) (s in sections):
+  def reserved1s = Array.make(n, 0)
+  def indirect_table :~ List.of(IndirectSymbol):
+    for values(table :~ List = []) (s in sections, k in 0 ..):
       match s
       | cs :: ContentSection:
           match indirect_entry_size(cs.type, cs.reserved2, pointer_size)
@@ -190,53 +199,52 @@ fun encode(
                   error.val(~label: "content length", cs.content.length()))
               for (sym in cs.indirect_symbols):
                 match sym
-                | i :: Nat:
+                | i :: Int:
                     unless i < nsyms
                     | fail(
                         "indirect symbol refers to a nonexistent symbol",
                         error.val(~label: "index", i),
                         error.val(~label: "symbol count", nsyms))
                 | ~else: #void
-              values(starts.add(table.length()), table ++ cs.indirect_symbols)
+              reserved1s[k] := table.length()
+              table ++ cs.indirect_symbols
           | ~else:
               when cs.type == #'symbol_stubs && cs.content.length() > 0
-              | fail("symbol stub section has a reserved2 (stub size) of 0", error.val(~label: "name", cs.name))
+              | fail(
+                  "symbol stub section has a reserved2 (stub size) of 0",
+                  error.val(~label: "name", cs.name))
               unless cs.indirect_symbols.is_empty()
               | fail(
                   "section has indirect symbols, but its type does not allow them",
                   error.val(~label: "name", cs.name),
                   error.val(~label: "type", cs.type))
-              values(starts.add(0), table)
-      | ~else: values(starts.add(0), table)
+              table
+      | ~else: table
   unless indirect_table.is_empty() || dysymtab
   | fail("sections have indirect symbols, but there is no DynamicSymbolTableCommand")
 
   //----------------------------------------------------------------------------
-  // The string table and the symbol table.
-  def strings = StringTableBuilder()
-  for (sym in symbols):
+  // The string table and the symbol table. The string table holds each
+  // symbol's name (at index `2 * k` of `names` for symbol `k`) and the name of
+  // its alias target, if any (at index `2 * k + 1`).
+  def names = Array.make(2 * nsyms, #false)
+  for (sym in symbols, k in 0 ..):
     match sym
     | s :: Symbol:
-        strings.add(s.name, "symbol")
+        names[2 * k] := check_name(s.name, "symbol")
         match s.section
-        | a :: Alias: strings.add(a.name, "alias target")
+        | a :: Alias: names[2 * k + 1] := check_name(a.name, "alias target")
         | ~else: #void
-    | st :: Stab: strings.add(st.name, "stab")
+    | st :: Stab: names[2 * k] := check_name(st.name, "stab")
     | ~else: fail("unsupported kind of symbol-table entry", error.val(~label: "entry", sym))
-  strings.finish()
-  def string_table :: Bytes:
-    def content = strings.content
-    def padded = Bytes.make(align_up(content.length(), pointer_size))
-    padded.copy_from(0, content)
-    padded
+  def (string_table :~ Bytes, string_offsets :~ Array) = layout_strings(names, pointer_size)
 
   def nlist_size = if wide | 16 | 12
-  def symbol_table :: Bytes:
+  def symbol_table :~ Bytes:
     def buf = Bytes.make(nsyms * nlist_size)
-    def w = Writer(buf, big, wide)
     for (sym in symbols, k in 0 ..):
       def p = k * nlist_size
-      def (name, n_type, n_sect, n_desc, n_value):
+      def (n_type, n_sect, n_desc, n_value):
         match sym
         | s :: Symbol:
             def (kind, n_sect, n_value):
@@ -244,7 +252,7 @@ fun encode(
               | #'undefined: values(0x0, 0, s.value)
               | #'absolute: values(0x2, 0, s.value)
               | #'prebound: values(0xC, 0, s.value)
-              | i :: Nat:
+              | i :: Int:
                   unless i < n
                   | fail(
                       "symbol refers to a nonexistent section",
@@ -263,33 +271,33 @@ fun encode(
                       "symbol with an Alias section has a nonzero value",
                       error.val(~label: "name", s.name),
                       error.val(~label: "value", s.value))
-                  values(0xA, 0, strings.offset(a.name))
+                  values(0xA, 0, string_offsets[2 * k + 1])
             values(
-              s.name,
               kind bits.or (if s.external | 0x01 | 0) bits.or (if s.private_external | 0x10 | 0),
               n_sect,
               s.description,
               n_value)
         | st :: Stab:
-            values(st.name, encode_stab_type(st.type), st.section_number, st.description, st.value)
+            values(encode_stab_type(st.type), st.section_number, st.description, st.value)
       check_uint(n_value, word_bits, "symbol value")
-      w.u32(p, strings.offset(name))
-      w.u8(p + 4, n_type)
-      w.u8(p + 5, n_sect)
-      w.u16(p + 6, n_desc)
-      w.word(p + 8, n_value)
+      put_u32(buf, big, p, string_offsets[2 * k])
+      put_u8(buf, p + 4, n_type)
+      put_u8(buf, p + 5, n_sect)
+      put_u16(buf, big, p + 6, n_desc)
+      put_word(buf, big, wide, p + 8, n_value)
     buf
 
   //----------------------------------------------------------------------------
   // Relocations, which are encoded independently of their position.
-  fun encode_relocations(s :: ContentSection) :: Bytes:
+  def x86_64 = cpu_type == #'x86_64
+  def offset_bits = if x86_64 | 32 | 31
+  fun encode_relocations(s :~ ContentSection) :~ Bytes:
     def buf = Bytes.make(8 * s.relocations.length())
-    def w = Writer(buf, big, wide)
     for (rel in s.relocations, k in 0 ..):
       def p = 8 * k
       match rel
       | r :: Relocation:
-          check_uint(r.offset, if cpu_type == #'x86_64 | 32 | 31, "relocation offset")
+          check_uint(r.offset, offset_bits, "relocation offset")
           when r.extern && r.symbol_number >= nsyms
           | fail(
               "relocation refers to a nonexistent symbol",
@@ -299,43 +307,51 @@ fun encode(
           def ext = if r.extern | 1 | 0
           // The bit fields of `r_info` are laid out in the opposite order in
           // big-endian files.
-          def fields:
+          def info:
             if big
-            | [[r.symbol_number, 8], [pc, 7], [r.length, 5], [ext, 4], [r.type, 0]]
-            | [[r.symbol_number, 0], [pc, 24], [r.length, 25], [ext, 27], [r.type, 28]]
-          w.u32(p, r.offset)
-          w.u32(p + 4, pack(fields))
+            | def high = (r.symbol_number bits.(<<) 8) bits.or (pc bits.(<<) 7)
+              high bits.or (r.length bits.(<<) 5) bits.or (ext bits.(<<) 4) bits.or r.type
+            | def low = r.symbol_number bits.or (pc bits.(<<) 24)
+              low bits.or (r.length bits.(<<) 25) bits.or (ext bits.(<<) 27) bits.or (r.type bits.(<<) 28)
+          put_u32(buf, big, p, r.offset)
+          put_u32(buf, big, p + 4, info)
       | r :: ScatteredRelocation:
-          when cpu_type == #'x86_64
+          when x86_64
           | fail("x86-64 objects cannot have scattered relocations")
           check_uint(r.offset, 24, "scattered relocation offset")
           def pc = if r.pc_relative | 1 | 0
-          w.u32(p, pack([[1, 31], [pc, 30], [r.length, 28], [r.type, 24], [r.offset, 0]]))
-          w.u32(p + 4, r.value)
+          def high = 0x80000000 bits.or (pc bits.(<<) 30) bits.or (r.length bits.(<<) 28)
+          def info = high bits.or (r.type bits.(<<) 24) bits.or r.offset
+          put_u32(buf, big, p, info)
+          put_u32(buf, big, p + 4, r.value)
       | ~else: fail("unsupported kind of relocation", error.val(~label: "relocation", rel))
     buf
 
-  def relocations :: List.of(Bytes):
-    for List (s in sections):
-      match s
-      | cs :: ContentSection: encode_relocations(cs)
-      | ~else: #""
+  // Each section's relocations, by section index.
+  def relocations = Array.make(n, #"")
+  for (s in sections, i in 0 ..):
+    match s
+    | cs :: ContentSection: relocations[i] := encode_relocations(cs)
+    | ~else: #void
 
   //----------------------------------------------------------------------------
   // Load command sizes.
   def segment_header_size = if wide | 72 | 56
   def section_header_size = if wide | 80 | 68
 
-  def linker_option_strings :: Map:
-    for Map (c in commands):
-      skip_when !(c is_a LinkerOptionCommand)
-      def out = Port.Output.open_bytes()
-      for (opt in (c :~ LinkerOptionCommand).options):
-        out.write_bytes(check_name(opt, "linker option"))
-        out.write_byte(0)
-      values(c, out.get_bytes())
+  // The strings of each linker-option command, by command index.
+  def linker_option_strings = Array.make(commands.length(), #false)
+  for (c in commands, i in 0 ..):
+    match c
+    | lo :: LinkerOptionCommand:
+        def out = Port.Output.open_bytes()
+        for (opt in lo.options):
+          out.write_bytes(check_name(opt, "linker option"))
+          out.write_byte(0)
+        linker_option_strings[i] := out.get_bytes()
+    | ~else: #void
 
-  fun command_size(c :: Command) :: Nat:
+  fun command_size(c :~ Command, i :~ Int) :~ Int:
     match c
     | s :: SegmentCommand: segment_header_size + s.sections.length() * section_header_size
     | _ :: SymbolTableCommand: 24
@@ -343,19 +359,20 @@ fun encode(
     | b :: BuildVersionCommand: 24 + 8 * b.tools.length()
     | _ :: VersionMinCommand: 16
     | lo :: LinkerOptionCommand:
-        align_up(12 + (linker_option_strings[lo] :~ Bytes).length(), pointer_size)
+        align_up(12 + (linker_option_strings[i] :~ Bytes).length(), pointer_size)
     | _ :: LinkEditDataCommand: 16
     | raw :: RawCommand: 8 + raw.content.length()
 
-  def command_sizes = for List (c in commands): command_size(c)
+  def command_sizes :~ List = for List (c in commands, i in 0 ..): command_size(c, i)
   def header_size = if wide | 32 | 28
   def sizeofcmds = for values(sum = 0) (size in command_sizes): sum + size
 
   //----------------------------------------------------------------------------
   // Layout: header, load commands, section contents, relocations, link-edit
   // data, indirect symbols, symbols, then strings.
-  def (section_offsets :: List.of(Nat), after_contents :: Nat):
-    for values(offsets :: List = [], pos = header_size + sizeofcmds) (s in sections):
+  def section_offsets = Array.make(n, 0)
+  def after_contents:
+    for values(pos = header_size + sizeofcmds) (s in sections, i in 0 ..):
       unless (s.alignment bits.and (s.alignment - 1)) == 0
       | fail(
           "section alignment is not a power of two",
@@ -369,23 +386,29 @@ fun encode(
       match s
       | cs :: ContentSection:
           def start = align_up(pos, math.min(s.alignment, pointer_size))
-          values(offsets.add(start), start + cs.content.length())
-      | ~else: values(offsets.add(0), pos)
+          section_offsets[i] := start
+          start + cs.content.length()
+      | ~else: pos
 
-  def (reloc_offsets :: List.of(Nat), after_relocs :: Nat):
-    for values(offsets :: List = [], pos = align_up(after_contents, 4)) (relocs in relocations):
-      if relocs.length() == 0
-      | values(offsets.add(0), pos)
-      | values(offsets.add(pos), pos + relocs.length())
+  def reloc_offsets = Array.make(n, 0)
+  def after_relocs:
+    for values(pos = align_up(after_contents, 4)) (i in 0 .. n):
+      def size = (relocations[i] :~ Bytes).length()
+      if size == 0
+      | pos
+      | reloc_offsets[i] := pos
+        pos + size
 
   // Offsets of link-edit data, by command index.
-  def (link_edit_offsets :: Map, after_link_edit :: Nat):
-    for values(offsets :: Map = {}, pos = after_relocs) (c in commands, i in 0 ..):
+  def link_edit_offsets = Array.make(commands.length(), 0)
+  def after_link_edit:
+    for values(pos = after_relocs) (c in commands, i in 0 ..):
       match c
       | le :: LinkEditDataCommand:
           def start = align_up(pos, pointer_size)
-          values(offsets ++ { i: start }, start + le.content.length())
-      | ~else: values(offsets, pos)
+          link_edit_offsets[i] := start
+          start + le.content.length()
+      | ~else: pos
 
   def indirect_offset = align_up(after_link_edit, 4)
   def after_indirect = indirect_offset + 4 * indirect_table.length()
@@ -396,53 +419,64 @@ fun encode(
 
   //----------------------------------------------------------------------------
   def buf = Bytes.make(total)
-  def w = Writer(buf, big, wide)
+  fun u32(pos :~ Int, n :~ Int) :~ Void:
+    put_u32(buf, big, pos, n)
+  fun word(pos :~ Int, n :~ Int) :~ Void:
+    put_word(buf, big, wide, pos, n)
+  fun version(pos :~ Int, v :~ Version) :~ Void:
+    u32(pos, (v.major bits.(<<) 16) bits.or (v.minor bits.(<<) 8) bits.or v.patch)
+  // A fixed-size, NUL-padded name.
+  fun name(pos :~ Int, str :~ String, what :~ String) :~ Void:
+    def bstr = check_name(str, what)
+    unless bstr.length() <= 16
+    | fail(what +& " name is longer than 16 bytes", error.val(~label: "name", str))
+    buf.copy_from(pos, bstr)
 
-  w.u32(0, if wide | 0xFEEDFACF | 0xFEEDFACE)
-  w.u32(4, encode_cpu_type(cpu_type))
-  w.u32(8, cpu_subtype)
-  w.u32(12, 1) // MH_OBJECT
-  w.u32(16, commands.length())
-  w.u32(20, sizeofcmds)
-  w.u32(24, header_flags)
+  u32(0, if wide | 0xFEEDFACF | 0xFEEDFACE)
+  u32(4, encode_cpu_type(cpu_type))
+  u32(8, cpu_subtype)
+  u32(12, 1) // MH_OBJECT
+  u32(16, commands.length())
+  u32(20, sizeofcmds)
+  u32(24, header_flags)
 
-  fun content_size(s :: Section) :: Nat:
+  fun content_size(s :~ Section) :~ Int:
     match s
     | cs :: ContentSection: cs.content.length()
     | z :: ZeroFillSection: z.size
 
-  fun write_segment(pos :: Nat, seg :: SegmentCommand, first :: Nat) :: Void:
+  fun write_segment(pos :~ Int, seg :~ SegmentCommand, first :~ Int) :~ Void:
     def count = seg.sections.length()
     def indices = first .. first + count
     def vmsize:
       for values(size = 0) (i in indices):
-        def s = sections[i]
+        def s :~ Section = section_array[i]
         math.max(size, s.address + content_size(s))
-    def content_indices = for List (i in indices): skip_when !(sections[i] is_a ContentSection); i
     def (fileoff, filesize):
-      match content_indices
-      | []: values(0, 0)
-      | [i, _, ...]:
+      match (for any (i in indices): section_array[i] is_a ContentSection && i)
+      | i :: Int:
           def start = section_offsets[i]
           def end:
-            for values(end = start) (j in content_indices):
-              math.max(end, section_offsets[j] + content_size(sections[j]))
+            for values(end = start) (j in indices):
+              skip_when !(section_array[j] is_a ContentSection)
+              math.max(end, section_offsets[j] + content_size(section_array[j]))
           values(start, end - start)
+      | ~else: values(0, 0)
     check_uint(vmsize, word_bits, "segment size")
-    w.u32(pos, if wide | 0x19 | 0x1)
-    w.u32(pos + 4, segment_header_size + count * section_header_size)
-    w.name(pos + 8, seg.name, "segment")
-    w.word(pos + 24, 0)
-    w.word(pos + 24 + pointer_size, vmsize)
-    w.word(pos + 24 + 2 * pointer_size, fileoff)
-    w.word(pos + 24 + 3 * pointer_size, filesize)
+    u32(pos, if wide | 0x19 | 0x1)
+    u32(pos + 4, segment_header_size + count * section_header_size)
+    name(pos + 8, seg.name, "segment")
+    word(pos + 24, 0)
+    word(pos + 24 + pointer_size, vmsize)
+    word(pos + 24 + 2 * pointer_size, fileoff)
+    word(pos + 24 + 3 * pointer_size, filesize)
     def q = pos + 24 + 4 * pointer_size
-    w.u32(q, seg.max_protection)
-    w.u32(q + 4, seg.initial_protection)
-    w.u32(q + 8, count)
-    w.u32(q + 12, seg.flags)
+    u32(q, seg.max_protection)
+    u32(q + 4, seg.initial_protection)
+    u32(q + 8, count)
+    u32(q + 12, seg.flags)
     for (i in indices, k in 0 ..):
-      def s = sections[i]
+      def s :~ Section = section_array[i]
       def p = pos + segment_header_size + k * section_header_size
       def type = s.section_type
       when is_zero_fill_type(type) == (s is_a ContentSection)
@@ -460,91 +494,91 @@ fun encode(
           error.val(~label: "attributes", s.attributes))
       check_uint(attributes, 32, "section attributes")
       check_uint(s.address, word_bits, "section address")
-      check_uint(content_size(s), word_bits, "section size")
-      w.name(p, s.name, "section")
-      w.name(p + 16, s.segment, "segment")
-      w.word(p + 32, s.address)
-      w.word(p + 32 + pointer_size, content_size(s))
+      def size = content_size(s)
+      check_uint(size, word_bits, "section size")
+      name(p, s.name, "section")
+      name(p + 16, s.segment, "segment")
+      word(p + 32, s.address)
+      word(p + 32 + pointer_size, size)
       def q = p + 32 + 2 * pointer_size
-      w.u32(q, section_offsets[i])
-      w.u32(q + 4, bits.length(s.alignment) - 1)
-      w.u32(q + 8, reloc_offsets[i])
-      w.u32(q + 12, (relocations[i] :~ Bytes).length() div 8)
-      w.u32(q + 16, attributes bits.or encode_section_type(type))
-      w.u32(q + 20, reserved1s[i])
+      def relocs :~ Bytes = relocations[i]
+      u32(q, section_offsets[i])
+      u32(q + 4, bits.length(s.alignment) - 1)
+      u32(q + 8, reloc_offsets[i])
+      u32(q + 12, relocs.length() div 8)
+      u32(q + 16, attributes bits.or encode_section_type(type))
+      u32(q + 20, reserved1s[i])
       match s
       | cs :: ContentSection:
-          w.u32(q + 24, cs.reserved2)
+          u32(q + 24, cs.reserved2)
           buf.copy_from(section_offsets[i], cs.content)
       | ~else: #void
-      buf.copy_from(reloc_offsets[i], relocations[i])
+      buf.copy_from(reloc_offsets[i], relocs)
 
-  fun write_command(pos :: Nat, i :: Nat, c :: Command, size :: Nat, first_section :: Nat) :: Void:
+  fun write_command(pos :~ Int, i :~ Int, c :~ Command, size :~ Int, first_section :~ Int) :~ Void:
     match c
     | s :: SegmentCommand: write_segment(pos, s, first_section)
     | _ :: SymbolTableCommand:
-        w.u32(pos, 0x2)
-        w.u32(pos + 4, size)
-        w.u32(pos + 8, symbol_offset)
-        w.u32(pos + 12, nsyms)
-        w.u32(pos + 16, string_offset)
-        w.u32(pos + 20, string_table.length())
+        u32(pos, 0x2)
+        u32(pos + 4, size)
+        u32(pos + 8, symbol_offset)
+        u32(pos + 12, nsyms)
+        u32(pos + 16, string_offset)
+        u32(pos + 20, string_table.length())
         buf.copy_from(symbol_offset, symbol_table)
         buf.copy_from(string_offset, string_table)
     | _ :: DynamicSymbolTableCommand:
         def [nlocal, nextdef, nundef] = ranges
-        w.u32(pos, 0xB)
-        w.u32(pos + 4, size)
-        w.u32(pos + 12, nlocal)
-        w.u32(pos + 16, nlocal)
-        w.u32(pos + 20, nextdef)
-        w.u32(pos + 24, nlocal + nextdef)
-        w.u32(pos + 28, nundef)
+        u32(pos, 0xB)
+        u32(pos + 4, size)
+        u32(pos + 12, nlocal)
+        u32(pos + 16, nlocal)
+        u32(pos + 20, nextdef)
+        u32(pos + 24, nlocal + nextdef)
+        u32(pos + 28, nundef)
         unless indirect_table.is_empty()
-        | w.u32(pos + 56, indirect_offset)
-          w.u32(pos + 60, indirect_table.length())
+        | u32(pos + 56, indirect_offset)
+          u32(pos + 60, indirect_table.length())
           for (sym in indirect_table, k in 0 ..):
-            w.u32(
+            u32(
               indirect_offset + 4 * k,
               match sym
               | #'local: 0x80000000
               | #'absolute: 0x40000000
               | #'local_absolute: 0xC0000000
-              | i :~ Nat: i)
+              | i :~ Int: i)
     | b :: BuildVersionCommand:
         check_uint(encode_platform(b.platform), 32, "platform")
-        w.u32(pos, 0x32)
-        w.u32(pos + 4, size)
-        w.u32(pos + 8, encode_platform(b.platform))
-        w.version(pos + 12, b.min_os)
-        w.version(pos + 16, b.sdk)
-        w.u32(pos + 20, b.tools.length())
+        u32(pos, 0x32)
+        u32(pos + 4, size)
+        u32(pos + 8, encode_platform(b.platform))
+        version(pos + 12, b.min_os)
+        version(pos + 16, b.sdk)
+        u32(pos + 20, b.tools.length())
         for (t in b.tools, k in 0 ..):
-          w.u32(pos + 24 + 8 * k, encode_tool(t.tool))
-          w.version(pos + 28 + 8 * k, t.version)
+          u32(pos + 24 + 8 * k, encode_tool(t.tool))
+          version(pos + 28 + 8 * k, t.version)
     | v :: VersionMinCommand:
-        w.u32(pos, encode_command_type(version_min_command_type(v.platform)))
-        w.u32(pos + 4, size)
-        w.version(pos + 8, v.min_os)
-        w.version(pos + 12, v.sdk)
+        u32(pos, encode_command_type(version_min_command_type(v.platform)))
+        u32(pos + 4, size)
+        version(pos + 8, v.min_os)
+        version(pos + 12, v.sdk)
     | lo :: LinkerOptionCommand:
-        w.u32(pos, 0x2D)
-        w.u32(pos + 4, size)
-        w.u32(pos + 8, lo.options.length())
-        buf.copy_from(pos + 12, linker_option_strings[lo])
+        u32(pos, 0x2D)
+        u32(pos + 4, size)
+        u32(pos + 8, lo.options.length())
+        buf.copy_from(pos + 12, linker_option_strings[i])
     | le :: LinkEditDataCommand:
-        def offset :: Nat = link_edit_offsets[i]
-        w.u32(pos, encode_command_type(le.type))
-        w.u32(pos + 4, size)
-        w.u32(pos + 8, offset)
-        w.u32(pos + 12, le.content.length())
+        def offset = link_edit_offsets[i]
+        u32(pos, encode_command_type(le.type))
+        u32(pos + 4, size)
+        u32(pos + 8, offset)
+        u32(pos + 12, le.content.length())
         buf.copy_from(offset, le.content)
     | raw :: RawCommand:
-        w.u32(pos, encode_command_type(raw.type))
-        w.u32(pos + 4, size)
+        u32(pos, encode_command_type(raw.type))
+        u32(pos + 4, size)
         buf.copy_from(pos + 8, raw.content)
-    // `copy_from` does not necessarily return `#void`.
-    #void
 
   for values(pos = header_size, first_section = 0) (c in commands, size in command_sizes, i in 0 ..):
     write_command(pos, i, c, size, first_section)
