@@ -1,6 +1,7 @@
 #lang rhombus/static
 
 import:
+  lib("racket/treelist.rkt") as treelist
   rhobin/common/binary open
   rhobin/common/list open
   "codes.rhm" open
@@ -40,6 +41,11 @@ fun string_at(table :~ Bytes, offset :~ Nat, what :~ String) :~ String:
     || fail(
          what +& " name is not NUL-terminated",
          error.val(~label: "offset", offset))
+
+// A list of an array's elements. Filling an array in a loop and converting it
+// avoids `build_list`'s call to an unknown function for each element.
+fun array_to_list(arr :~ Array) :~ List:
+  treelist.#{vector->treelist}(arr)
 
 //==============================================================================
 fun decode(bstr :: Bytes, make_object :: Function):
@@ -234,35 +240,35 @@ fun decode(bstr :: Bytes, make_object :: Function):
         | fail("extended-index section is smaller than its symbol table")
         check_span(x.offset, count * 4, "extended-index section")
     | ~else: #void
-    build_list(
-      count - 1,
-      fun (j :~ Nat):
-        def k = j + 1
-        def p = h.offset + k * symbol_entry_size
-        def (st_name, st_info :~ Nat, st_other :~ Nat, st_shndx :~ Nat, st_value, st_size):
-          if wide
-          | values(u32(p), u8(p + 4), u8(p + 5), u16(p + 6), u64(p + 8), u64(p + 16))
-          | values(u32(p), u8(p + 12), u8(p + 13), u16(p + 14), u32(p + 4), u32(p + 8))
-        def section :: SymbolSection:
-          cond
-          | st_shndx .= 0: #'undefined
-          | st_shndx < 0xFF00: section_ref(st_shndx, "symbol section index")
-          | st_shndx .= 0xFFF1: #'absolute
-          | st_shndx .= 0xFFF2: #'common
-          | st_shndx .= 0xFFFF:
-              match index_table
-              | x :: Shdr: section_ref(u32(x.offset + k * 4), "extended symbol section index")
-              | ~else: fail("symbol has an extended section index, but there is no SHT_SYMTAB_SHNDX section")
-          | ~else: ReservedSection(st_shndx)
-        Symbol(
-          ~name: string_at(strings, st_name, "symbol"),
-          ~value: st_value,
-          ~size: st_size,
-          ~type: decode_symbol_type(st_info bits.and 0xF),
-          ~binding: decode_symbol_binding(st_info bits.(>>) 4),
-          ~visibility: decode_symbol_visibility(st_other bits.and 0x3),
-          ~other: st_other bits.and 0xFC,
-          ~section: section))
+    fun symbol(k :~ Nat) :~ Symbol:
+      def p = h.offset + k * symbol_entry_size
+      def (st_name, st_info :~ Nat, st_other :~ Nat, st_shndx :~ Nat, st_value, st_size):
+        if wide
+        | values(u32(p), u8(p + 4), u8(p + 5), u16(p + 6), u64(p + 8), u64(p + 16))
+        | values(u32(p), u8(p + 12), u8(p + 13), u16(p + 14), u32(p + 4), u32(p + 8))
+      def section :: SymbolSection:
+        cond
+        | st_shndx .= 0: #'undefined
+        | st_shndx < 0xFF00: section_ref(st_shndx, "symbol section index")
+        | st_shndx .= 0xFFF1: #'absolute
+        | st_shndx .= 0xFFF2: #'common
+        | st_shndx .= 0xFFFF:
+            match index_table
+            | x :: Shdr: section_ref(u32(x.offset + k * 4), "extended symbol section index")
+            | ~else: fail("symbol has an extended section index, but there is no SHT_SYMTAB_SHNDX section")
+        | ~else: ReservedSection(st_shndx)
+      Symbol(
+        ~name: string_at(strings, st_name, "symbol"),
+        ~value: st_value,
+        ~size: st_size,
+        ~type: decode_symbol_type(st_info bits.and 0xF),
+        ~binding: decode_symbol_binding(st_info bits.(>>) 4),
+        ~visibility: decode_symbol_visibility(st_other bits.and 0x3),
+        ~other: st_other bits.and 0xFC,
+        ~section: section)
+    def symbols = Array.make(count - 1, #false)
+    for (k in 1 .. count): symbols[k - 1] := symbol(k)
+    array_to_list(symbols)
 
   fun decode_relocations(h :: Shdr, rela :: Boolean) :: List.of(Relocation):
     def w = word_size
@@ -271,22 +277,23 @@ fun decode(bstr :: Bytes, make_object :: Function):
     def symbols = symbol_count(h.link)
     def type_bits = if wide | 32 | 8
     def type_mask = if wide | 0xFFFFFFFF | 0xFF
-    build_list(
-      count,
-      fun (k :~ Nat):
-        def p = h.offset + k * entsize
-        def info = word(p + w)
-        def sym = info bits.(>>) type_bits
-        unless sym < symbols
-        | fail(
-            "relocation's symbol index is out of range",
-            error.val(~label: "symbol index", sym),
-            error.val(~label: "symbol count", symbols))
-        Relocation(
-          ~offset: word(p),
-          ~type: info bits.and type_mask,
-          ~symbol: if sym .= 0 | #false | sym - 1,
-          ~addend: if rela | sword(p + 2 * w) | 0))
+    fun relocation(k :~ Nat) :~ Relocation:
+      def p = h.offset + k * entsize
+      def info = word(p + w)
+      def sym = info bits.(>>) type_bits
+      unless sym < symbols
+      | fail(
+          "relocation's symbol index is out of range",
+          error.val(~label: "symbol index", sym),
+          error.val(~label: "symbol count", symbols))
+      Relocation(
+        ~offset: word(p),
+        ~type: info bits.and type_mask,
+        ~symbol: if sym .= 0 | #false | sym - 1,
+        ~addend: if rela | sword(p + 2 * w) | 0)
+    def relocations = Array.make(count, #false)
+    for (k in 0 .. count): relocations[k] := relocation(k)
+    array_to_list(relocations)
 
   // MIPS64 uses a nonstandard relocation format, so its relocation sections
   // are left raw.
