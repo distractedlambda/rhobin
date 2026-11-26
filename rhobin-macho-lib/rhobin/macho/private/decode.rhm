@@ -336,7 +336,8 @@ fun decode(bstr :: Bytes, make_object :: Function):
             // The bit fields of `r_info` are laid out in the opposite order
             // in big-endian files.
             def symbol_number = if big | word1 bits.(>>) 8 | word1 bits.and 0xFFFFFF
-            def pc_relative = if big | (word1 bits.(>>) 7) bits.and 1 | (word1 bits.(>>) 24) bits.and 1
+            def pc_relative:
+              if big | (word1 bits.(>>) 7) bits.and 1 | (word1 bits.(>>) 24) bits.and 1
             def length = if big | (word1 bits.(>>) 5) bits.and 3 | (word1 bits.(>>) 25) bits.and 3
             def extern = if big | (word1 bits.(>>) 4) bits.and 1 | (word1 bits.(>>) 27) bits.and 1
             def type = if big | word1 bits.and 0xF | word1 bits.(>>) 28
@@ -422,7 +423,8 @@ fun decode(bstr :: Bytes, make_object :: Function):
         | s :: Segment:
             SegmentCommand(
               ~name: s.name,
-              ~sections: build_list(s.headers.length(), fun (k :~ Int): decode_section(s.headers[k])),
+              ~sections:
+                build_list(s.headers.length(), fun (k :~ Int): decode_section(s.headers[k])),
               ~max_protection: s.maxprot,
               ~initial_protection: s.initprot,
               ~flags: s.flags)

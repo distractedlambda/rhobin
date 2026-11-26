@@ -145,12 +145,12 @@ fun layout_strings(entries :~ Array, alignment :~ Int) :~ values(Bytes, Array):
   def offsets = Array.make(entries.length(), 0)
   // The indices of the strings that are stored, and the size of the table.
   def (stored :~ PairList, size :~ Int, _, _):
-    for values(stored = PairList[], size = 1, prev :~ Bytes = #"", prev_end = 0) (i :~ Int in sorted):
+    for values(stored = PairList[], size = 1, prev :~ Bytes = #"", end = 0) (i :~ Int in sorted):
       def bstr = (entries[i] :~ StringEntry).bstr
       def len = bstr.length()
       if is_suffix(prev, bstr)
-      | offsets[i] := prev_end - len
-        values(stored, size, prev, prev_end)
+      | offsets[i] := end - len
+        values(stored, size, prev, end)
       | offsets[i] := size
         values(Pair(i, stored), size + len + 1, bstr, size + len)
   def content = Bytes.make(align_up(size, alignment))
@@ -275,7 +275,9 @@ fun encode(
   def names = Array.make(2 * nsyms, #false)
   fun add_name(i :~ Int, str :~ String, what :~ String) :~ Void:
     names[i] := (string_entry(str)
-                   || fail(what +& " name contains a NUL character", error.val(~label: "name", str)))
+                   || fail(
+                        what +& " name contains a NUL character",
+                        error.val(~label: "name", str)))
   for (sym in symbols, k in 0 ..):
     match sym
     | s :: Symbol:
@@ -359,8 +361,8 @@ fun encode(
             if big
             | def high = (r.symbol_number bits.(<<) 8) bits.or (pc bits.(<<) 7)
               high bits.or (r.length bits.(<<) 5) bits.or (ext bits.(<<) 4) bits.or r.type
-            | def low = r.symbol_number bits.or (pc bits.(<<) 24)
-              low bits.or (r.length bits.(<<) 25) bits.or (ext bits.(<<) 27) bits.or (r.type bits.(<<) 28)
+            | def low = r.symbol_number bits.or (pc bits.(<<) 24) bits.or (r.length bits.(<<) 25)
+              low bits.or (ext bits.(<<) 27) bits.or (r.type bits.(<<) 28)
           put_u32(buf, big, p, r.offset)
           put_u32(buf, big, p + 4, info)
       | r :: ScatteredRelocation:
@@ -393,7 +395,8 @@ fun encode(
     match c
     | lo :: LinkerOptionCommand:
         def encoded = for List (opt in lo.options): check_name(opt, "linker option")
-        def strings = Bytes.make(for values(size = 0) (e :~ Bytes in encoded): size + e.length() + 1)
+        def size = for values(size = 0) (e :~ Bytes in encoded): size + e.length() + 1
+        def strings = Bytes.make(size)
         for values(pos = 0) (e :~ Bytes in encoded):
           strings.copy_from(pos, e)
           pos + e.length() + 1
