@@ -8,6 +8,7 @@
     "rhobin-macho-lib"))
 
 (define build-deps
-  '("rhombus"
+  '("profile-lib"
+    "rhombus"
     "rhombus-lib"
     "rhombus-scribble-lib"))

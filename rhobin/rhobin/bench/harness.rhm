@@ -1,0 +1,300 @@
+#lang rhombus/static
+
+// A small benchmarking harness for the suites in this directory.
+//
+// A suite is a list of `Benchmark`s, run from a `main` submodule by `run_main`,
+// which parses the command line; pass `--help` for its flags. Each benchmark's
+// `prepare` function does untimed setup and returns a `Workload`, whose `run`
+// function is the code to time. The harness calls `run` in batches long enough
+// to dwarf the cost of timing them, after a warm-up, and reports the median
+// time per call, its spread across batches, and the memory allocated per call.
+//
+// Results can be saved to a file and compared against later, so a typical
+// optimization session is:
+//   racket rhobin/rhobin/bench/main.rhm --save before.tsv
+//   ... edit, then `raco make -v rhobin/rhobin/bench/main.rhm` ...
+//   racket rhobin/rhobin/bench/main.rhm --compare before.tsv
+// `--profile` instead runs each selected benchmark under the sampling profiler.
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/format.rkt") as fmt
+  lib("profile/main.rkt") as profile
+  rhombus/cmdline
+  rhombus/measure
+  rhombus/memory
+
+export:
+  Benchmark
+  Workload
+  run_main
+  run_benchmarks
+
+// The code to time, plus the number of bytes that one call processes (such
+// as the size of an encoded object), for reporting throughput.
+class Workload(run :: Function.of_arity(0), ~bytes: bytes :: maybe(Nat) = #false)
+
+// A named benchmark; `prepare` takes no arguments and returns a `Workload`. It
+// is only called for benchmarks that are selected to run.
+class Benchmark(name :: String, prepare :: Function.of_arity(0))
+
+class Result(
+  name :: String,
+  median_ns :: Real,
+  min_ns :: Real,
+  spread :: Real, // median absolute deviation, relative to the median
+  alloc :: Real, // bytes allocated per call
+  gc :: Real, // fraction of time spent in the garbage collector
+  calls :: Nat,
+  bytes :: maybe(Nat))
+
+//==============================================================================
+// Measurement
+
+fun time_batch(run :: Function, k :: Nat) :: Real:
+  def start = measure.real_milliseconds()
+  for (i in 0 .. k): run()
+  measure.real_milliseconds() - start
+
+// The smallest power-of-two number of calls that takes at least `target_ms`.
+fun calibrate(run :: Function, target_ms :: Real) :: Nat:
+  recur loop(k :: Nat = 1):
+    if k >= (1 bits.(<<) 40) || time_batch(run, k) >= target_ms
+    | k
+    | loop(k * 2)
+
+fun median(xs :: List.of(Real)) :: Real:
+  def sorted = xs.sort()
+  def n = sorted.length()
+  if n mod 2 == 1
+  | sorted[n div 2]
+  | (sorted[n div 2 - 1] + sorted[n div 2]) / 2
+
+fun measure_workload(name :: String, w :: Workload, budget_ms :: Real) :: Result:
+  def run = w.run
+  def batch_ms = math.max(budget_ms / 50, 1)
+  def k = calibrate(run, batch_ms)
+  // Warm up, so that the samples see steady-state allocation and caches.
+  block:
+    def start = measure.real_milliseconds()
+    recur loop():
+      when measure.real_milliseconds() - start < budget_ms / 5
+      | time_batch(run, k)
+        loop()
+  memory.gc()
+  def mem0 = memory.cumulative_use()
+  def gc0 = measure.gc_milliseconds()
+  def start = measure.real_milliseconds()
+  def samples :: List.of(Real):
+    recur loop(acc :: List = [], count :: Nat = 0):
+      if count >= 1000 || (count >= 5 && measure.real_milliseconds() - start >= budget_ms)
+      | acc
+      | loop(acc.add(time_batch(run, k) / k), count + 1)
+  def total_ms = measure.real_milliseconds() - start
+  def calls = k * samples.length()
+  def med = median(samples)
+  def mad = median(for List (s in samples): math.abs(s - med))
+  Result(
+    name,
+    med * 1e6,
+    math.min(& samples) * 1e6,
+    if med > 0 | mad / med | 0,
+    (memory.cumulative_use() - mem0) / (calls * 1.0),
+    if total_ms > 0 | (measure.gc_milliseconds() - gc0) / total_ms | 0,
+    calls,
+    w.bytes)
+
+fun profile_workload(w :: Workload, budget_ms :: Real) :: Void:
+  def run = w.run
+  // Warm up outside the profiler.
+  time_batch(run, calibrate(run, budget_ms / 10))
+  profile.#{profile-thunk}(
+    fun ():
+      def start = measure.real_milliseconds()
+      recur loop():
+        when measure.real_milliseconds() - start < budget_ms
+        | run()
+          loop(),
+    ~delay: 0.001,
+    ~order: #'self)
+
+//==============================================================================
+// Formatting
+
+// Three significant figures.
+fun fmt3(x :: Real) :: String:
+  cond
+  | x < 10: String.snapshot(rkt.#{real->decimal-string}(x, 2))
+  | x < 100: String.snapshot(rkt.#{real->decimal-string}(x, 1))
+  | ~else: to_string(math.exact(math.round(x)))
+
+fun fmt_time(ns :: Real) :: String:
+  cond
+  | ns < 1e3: fmt3(ns) +& " ns"
+  | ns < 1e6: fmt3(ns / 1e3) +& " us"
+  | ns < 1e9: fmt3(ns / 1e6) +& " ms"
+  | ~else: fmt3(ns / 1e9) +& " s"
+
+fun fmt_bytes(n :: Real) :: String:
+  cond
+  | n < 1024: fmt3(n) +& " B"
+  | n < 1024 * 1024: fmt3(n / 1024) +& " KiB"
+  | n < 1024 * 1024 * 1024: fmt3(n / (1024 * 1024)) +& " MiB"
+  | ~else: fmt3(n / (1024 * 1024 * 1024)) +& " GiB"
+
+fun pad(s :: String, width :: Nat, ~right: right :: Boolean = #true) :: String:
+  String.snapshot(fmt.#{~a}(s, ~#{min-width}: width, ~align: if right | #'right | #'left))
+
+fun fmt_ratio(base_ns :: Real, ns :: Real) :: String:
+  def r = base_ns / ns
+  if r >= 1
+  | fmt3(r) +& "x faster"
+  | fmt3(1 / r) +& "x slower"
+
+//==============================================================================
+// Result files, as tab-separated lines with a header
+
+def columns = "name\tmedian_ns\tmin_ns\tspread\talloc_bytes"
+
+// Median times in nanoseconds, keyed by name.
+fun read_results(file :: String) :: Map:
+  for Map ((name, line :: String) in read_lines(file)):
+    values(name, String.to_number(line.split("\t")[1]))
+
+// Adds `results` to `file`, replacing earlier results of the same names, so
+// that separately-run suites can share a file.
+fun save_results(file :: String, results :: List.of(Result)) :: Void:
+  def old :: Map = if rkt.#{file-exists?}(file) | read_lines(file) | {}
+  def new = for Map (r in results): values(r.name, r)
+  def out = Port.Output.open_file(file, ~exists: #'truncate)
+  out.println(columns)
+  for ((name, line) in old):
+    unless new.has_key(name)
+    | out.println(line)
+  for (r in results):
+    out.println(
+      String.join(
+        [r.name, to_string(r.median_ns), to_string(r.min_ns), to_string(r.spread),
+         to_string(r.alloc)],
+        "\t"))
+  out.close()
+
+// The raw lines of a result file, keyed by name.
+fun read_lines(file :: String) :: Map:
+  def port = Port.Input.open_file(file)
+  def lines = for List (line in port.lines()): line
+  port.close()
+  for Map (line :: String in lines):
+    skip_when line == "" || line.starts_with("name\t") || line.starts_with("#")
+    values(line.split("\t")[0], line)
+
+//==============================================================================
+// Running
+
+// The benchmarks whose names match any of `filters` (regular expressions), or
+// all of them when `filters` is empty.
+fun select(benchmarks :: List.of(Benchmark), filters :: List.of(String)) :: List.of(Benchmark):
+  def rxs = for List (f in filters): rkt.pregexp(f)
+  for List (b in benchmarks):
+    skip_when !(rxs.is_empty() || (for any (rx in rxs): rkt.#{regexp-match?}(rx, b.name)))
+    b
+
+// Runs the benchmarks whose names match any of `filters` (regular
+// expressions), or all of them when `filters` is empty, and prints a row for
+// each as it finishes. Returns the results, in order.
+fun run_benchmarks(
+  benchmarks :: List.of(Benchmark),
+  ~filters: filters :: List.of(String) = [],
+  ~time: budget_s :: Real = 1,
+  ~compare: baseline :: maybe(Map) = #false,
+) :: List.of(Result):
+  def selected = select(benchmarks, filters)
+  def name_width = math.max(9, & (for List (b in selected): b.name.length()))
+  println(
+    "Racket " +& rkt.version() +& " (" +& rkt.#{system-type}(#'vm) +& "), "
+      +& fmt3(budget_s) +& " s per benchmark")
+  println(
+    pad("benchmark", name_width, ~right: #false) +& "  " +& pad("median", 10)
+      +& "  " +& pad("+/-", 6) +& "  " +& pad("throughput", 12) +& "  "
+      +& pad("alloc/call", 11) +& "  " +& pad("gc", 4)
+      +& (if baseline | "  vs. baseline" | ""))
+  def results :: List.of(Result):
+    for List (b in selected):
+      def r = measure_workload(b.name, b.prepare() :~ Workload, budget_s * 1000)
+      def throughput:
+        match r.bytes
+        | n :: Nat: fmt_bytes(n / (r.median_ns / 1e9)) +& "/s"
+        | ~else: ""
+      def comparison:
+        match baseline
+        | base :: Map when base.has_key(r.name):
+            def base_ns :: Real = base[r.name]
+            "  " +& fmt_ratio(base_ns, r.median_ns)
+        | ~else: ""
+      println(
+        pad(r.name, name_width, ~right: #false) +& "  " +& pad(fmt_time(r.median_ns), 10)
+          +& "  " +& pad(fmt3(r.spread * 100) +& "%", 6) +& "  " +& pad(throughput, 12)
+          +& "  " +& pad(fmt_bytes(r.alloc), 11) +& "  "
+          +& pad(to_string(math.exact(math.round(r.gc * 100))) +& "%", 4) +& comparison)
+      Port.Output.current().flush()
+      r
+  // The geometric mean of the speedups, over benchmarks in the baseline.
+  match baseline
+  | base :: Map:
+      def ratios:
+        for List (r in results):
+          skip_when !base.has_key(r.name)
+          (base[r.name] :~ Real) / r.median_ns
+      unless ratios.is_empty()
+      | def mean = math.exp((for values(sum = 0) (x in ratios): sum + math.log(x)) / ratios.length())
+        println("geometric mean vs. baseline: " +& fmt_ratio(mean, 1) +& " ("
+                  +& ratios.length() +& " benchmarks)")
+  | ~else: #void
+  results
+
+// Parses the command line and runs or profiles the selected benchmarks.
+fun run_main(benchmarks :: List.of(Benchmark)) :: Void:
+  def config :: Map:
+    cmdline.parse:
+      cmdline.flag "--filter" pat:
+        ~alias: "-f"
+        ~multi
+        ~init: { #'filters: [] }
+        ~help: "Run only benchmarks whose names match a regexp (repeatable)"
+        cmdline.state[#'filters] := (cmdline.state[#'filters] :~ List).add(pat)
+      cmdline.flag "--time" (secs :: String.to_number):
+        ~alias: "-t"
+        ~init: { #'time: 1 }
+        ~help: "Seconds to spend measuring each benchmark (default 1)"
+        cmdline.state[#'time] := secs
+      cmdline.flag "--save" file:
+        ~help: "Add results to a file, replacing earlier ones of the same names"
+        cmdline.state[#'save] := file
+      cmdline.flag "--compare" file:
+        ~help: "Compare against results saved in a file"
+        cmdline.state[#'compare] := file
+      cmdline.flag "--profile":
+        ~help: "Profile each selected benchmark instead of timing it"
+        cmdline.state[#'profile] := #true
+      cmdline.flag "--list":
+        ~help: "List benchmark names"
+        cmdline.state[#'list] := #true
+  def filters :: List.of(String) = config[#'filters]
+  def budget_s :: Real = config[#'time]
+  cond
+  | config.get(#'list, #false):
+      for (b in benchmarks): println(b.name)
+  | config.get(#'profile, #false):
+      for (b in select(benchmarks, filters)):
+        println("=== " +& b.name)
+        profile_workload(b.prepare() :~ Workload, budget_s * 1000)
+  | ~else:
+      def results:
+        run_benchmarks(
+          benchmarks,
+          ~filters: filters,
+          ~time: budget_s,
+          ~compare: config.get(#'compare, #false) && read_results(config[#'compare]))
+      match config.get(#'save, #false)
+      | file :: String: save_results(file, results)
+      | ~else: #void
