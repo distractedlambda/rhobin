@@ -3,11 +3,13 @@
 @title{Rhobin: Native Binaries in Rhombus}
 
 @margin_note{This is a work-in-progress; expect missing
-features and breaking changes.}
+features, sharp edges, and frequent breaking changes!}
 
 Rhobin is a collection of
 @docref(ModulePath'lib("rhombus/scribblings/main/rhombus.scrbl")')
-libraries for working with native binaries.
+libraries for reading, writing, and otherwise manipulating
+native binaries (object files and the like), with each
+format represented as plain, immutable Rhombus data.
 
 @table_of_contents()
 
