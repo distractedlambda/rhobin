@@ -1,0 +1,198 @@
+#lang rhombus/static
+
+// Benchmarks for `rhobin/elf`: decoding and encoding compiler-output fixtures,
+// and synthetic objects large enough that per-symbol, per-relocation, and
+// per-section costs dominate.
+//
+//   racket rhobin/rhobin/bench/elf.rhm --help
+
+import:
+  rhobin/elf
+  "harness.rhm" open
+  "../tests/elf/common.rhm" open
+
+export:
+  benchmarks
+
+//==============================================================================
+// Inputs, built on first use, so that a filtered run only pays for the inputs
+// of the benchmarks it selects.
+
+fun memo(make :: Function.of_arity(0)) :: Function.of_arity(0):
+  def mutable cache = #false
+  def mutable ready = #false
+  fun ():
+    unless ready
+    | cache := make()
+      ready := #true
+    cache
+
+// A pair of an object and its encoding.
+class Input(object :: elf.Object, bytes :: Bytes)
+
+fun input_of_object(obj :: elf.Object) :: Input:
+  Input(obj, obj.to_bytes())
+
+fun input_of_bytes(bstr :: Bytes) :: Input:
+  Input(elf.Object.from_bytes(bstr), bstr)
+
+//------------------------------------------------------------------------------
+// Synthetic objects. Each takes its class and byte order, so that the same
+// shape can be measured in both ELF32 big-endian and ELF64 little-endian form.
+
+// Many symbols with long names, like those of C++ code, where every other name
+// is a suffix of the one before it, so string tables share storage.
+fun symbols_object(cls :: elf.Class, byte_order :: elf.ByteOrder, count :: Nat) :: elf.Object:
+  def locals = count div 4
+  def symbols:
+    for List (i in 0 .. count):
+      def stem = "number_" +& (i div 2) +& "_with_a_long_tail_shared_by_many_symbols"
+      elf.Symbol(
+        ~name: if i mod 2 == 0 | "_ZN6rhobin3elf8function" ++ stem | stem,
+        ~value: i * 16,
+        ~size: 16,
+        ~type: if i mod 3 == 0 | #'object | #'func,
+        ~binding: if i < locals | #'local | #'global,
+        ~visibility: if i mod 5 == 0 | #'hidden | #'default,
+        ~section: if i mod 7 == 0 | #'undefined | 1 + i mod 2)
+  elf.Object(
+    ~cls: cls,
+    ~byte_order: byte_order,
+    ~machine: #'x86_64,
+    ~section_names: 0,
+    ~sections: [
+      elf.StringTableSection(~name: ".strtab"),
+      elf.RawSection(
+        ~name: ".text", ~flags: Set{#'alloc, #'execinstr}, ~alignment: 16,
+        ~content: Bytes.make(4096, 0xC3).snapshot()),
+      elf.RawSection(
+        ~name: ".data", ~flags: Set{#'alloc, #'write}, ~alignment: 8,
+        ~content: Bytes.make(4096, 0).snapshot()),
+      elf.NoBitsSection(~name: ".bss", ~flags: Set{#'alloc, #'write}, ~size: 4096),
+      elf.SymbolTableSection(
+        ~name: ".symtab", ~alignment: 8, ~string_table: 0, ~symbols: symbols)])
+
+// One relocation section with many relocations, against a modest symbol table.
+fun relocations_object(
+  cls :: elf.Class,
+  byte_order :: elf.ByteOrder,
+  rela :: Boolean,
+  count :: Nat,
+) :: elf.Object:
+  def symbol_count = 1000
+  def symbols:
+    for List (i in 0 .. symbol_count):
+      elf.Symbol(
+        ~name: "symbol_" +& i, ~binding: #'global, ~type: #'func,
+        ~section: if i mod 2 == 0 | #'undefined | 1)
+  def relocations:
+    for List (k in 0 .. count):
+      elf.Relocation(
+        ~offset: k * 4,
+        ~type: 1 + k mod 5,
+        ~symbol: if k mod 11 == 0 | #false | k mod symbol_count,
+        ~addend: if rela | k mod 17 - 8 | 0)
+  elf.Object(
+    ~cls: cls,
+    ~byte_order: byte_order,
+    ~machine: #'x86_64,
+    ~section_names: 0,
+    ~sections: [
+      elf.StringTableSection(~name: ".strtab"),
+      elf.RawSection(
+        ~name: ".text", ~flags: Set{#'alloc, #'execinstr}, ~alignment: 16,
+        ~content: Bytes.make(count * 4, 0x90).snapshot()),
+      elf.SymbolTableSection(
+        ~name: ".symtab", ~alignment: 8, ~string_table: 0, ~symbols: symbols),
+      elf.RelocationSection(
+        ~name: if rela | ".rela.text" | ".rel.text", ~flags: Set{#'info_link},
+        ~alignment: 8, ~symbol_table: 2, ~target: 1, ~rela: rela,
+        ~relocations: relocations)])
+
+// Many small sections, as from C++ inline functions compiled with
+// -ffunction-sections: per function, a COMDAT group holding its code and its
+// relocations, a local section symbol, and a weak symbol naming the group.
+fun comdat_object(cls :: elf.Class, byte_order :: elf.ByteOrder, count :: Nat) :: elf.Object:
+  def first = 2 // Index of the first function's group section.
+  fun mangled(i :: Nat) :: String:
+    "_ZN6rhobin6inline8functionILi" +& i +& "EEEvRKNS_6objectE"
+  def symbols:
+    for List (j in 0 .. 2 * count):
+      if j < count
+      | elf.Symbol(~type: #'section, ~section: first + 3 * j + 1)
+      | def i = j - count
+        elf.Symbol(
+          ~name: mangled(i), ~type: #'func, ~binding: #'weak, ~size: 32,
+          ~section: first + 3 * i + 1)
+  def functions:
+    for List (i in 0 .. count):
+      def group = first + 3 * i
+      [elf.GroupSection(
+         ~name: ".group", ~alignment: 4, ~symbol_table: 1, ~signature: count + i,
+         ~members: [group + 1, group + 2]),
+       elf.RawSection(
+         ~name: ".text." ++ mangled(i), ~alignment: 16,
+         ~flags: Set{#'alloc, #'execinstr, #'group},
+         ~content: Bytes.make(32, 0xCC).snapshot()),
+       elf.RelocationSection(
+         ~name: ".rela.text." ++ mangled(i), ~alignment: 8,
+         ~flags: Set{#'info_link, #'group},
+         ~symbol_table: 1, ~target: group + 1,
+         ~relocations:
+           for List (k in 0 .. 4):
+             elf.Relocation(
+               ~offset: 8 * k, ~type: 2, ~symbol: (i + k) mod count, ~addend: -4))]
+  elf.Object(
+    ~cls: cls,
+    ~byte_order: byte_order,
+    ~machine: #'x86_64,
+    ~section_names: 0,
+    ~sections: [
+      elf.StringTableSection(~name: ".strtab"),
+      elf.SymbolTableSection(
+        ~name: ".symtab", ~alignment: 8, ~string_table: 0, ~symbols: symbols),
+      & (for List:
+           each fs :~ List: functions
+           each s: fs
+           s)])
+
+//==============================================================================
+// Each input yields a decoding and an encoding benchmark.
+
+def inputs :: List:
+  [["fixture-x86_64", memo(fun (): input_of_bytes(fixture_bytes("hello-x86_64.o")))],
+   ["fixture-ppc64", memo(fun (): input_of_bytes(fixture_bytes("hello-ppc64.o")))],
+   ["fixture-mips", memo(fun (): input_of_bytes(fixture_bytes("hello-mips.o")))],
+   ["fixture-inline-x86_64", memo(fun (): input_of_bytes(fixture_bytes("inline-x86_64.o")))],
+   ["synthetic-symbols-10k-elf64le",
+    memo(fun (): input_of_object(symbols_object(#'elf64, #'little, 10000)))],
+   ["synthetic-symbols-10k-elf32be",
+    memo(fun (): input_of_object(symbols_object(#'elf32, #'big, 10000)))],
+   ["synthetic-rela-20k-elf64le",
+    memo(fun (): input_of_object(relocations_object(#'elf64, #'little, #true, 20000)))],
+   ["synthetic-rel-20k-elf32be",
+    memo(fun (): input_of_object(relocations_object(#'elf32, #'big, #false, 20000)))],
+   ["synthetic-comdat-2k-elf64le",
+    memo(fun (): input_of_object(comdat_object(#'elf64, #'little, 2000)))],
+   ["synthetic-comdat-2k-elf32be",
+    memo(fun (): input_of_object(comdat_object(#'elf32, #'big, 2000)))]]
+
+def benchmarks :: List.of(Benchmark):
+  for List:
+    each entry :~ List: inputs
+    each op: [#'decode, #'encode]
+    def [name :: String, get :: Function] = entry
+    Benchmark(
+      "elf/" +& op +& "/" +& name,
+      fun ():
+        def input :: Input = get()
+        def bstr = input.bytes
+        def obj = input.object
+        Workload(
+          if op == #'decode
+          | fun (): elf.Object.from_bytes(bstr)
+          | fun (): obj.to_bytes(),
+          ~bytes: bstr.length()))
+
+module main:
+  run_main(benchmarks)
