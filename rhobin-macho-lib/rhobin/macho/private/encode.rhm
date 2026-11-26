@@ -389,11 +389,12 @@ fun encode(
   for (c in commands, i in 0 ..):
     match c
     | lo :: LinkerOptionCommand:
-        def out = Port.Output.open_bytes()
-        for (opt in lo.options):
-          out.write_bytes(check_name(opt, "linker option"))
-          out.write_byte(0)
-        linker_option_strings[i] := out.get_bytes()
+        def encoded = for List (opt in lo.options): check_name(opt, "linker option")
+        def strings = Bytes.make(for values(size = 0) (e :~ Bytes in encoded): size + e.length() + 1)
+        for values(pos = 0) (e :~ Bytes in encoded):
+          strings.copy_from(pos, e)
+          pos + e.length() + 1
+        linker_option_strings[i] := strings
     | ~else: #void
 
   fun command_size(c :~ Command, i :~ Int) :~ Int:
@@ -492,17 +493,17 @@ fun encode(
 
   fun write_segment(pos :~ Int, seg :~ SegmentCommand, first :~ Int) :~ Void:
     def count = seg.sections.length()
-    def indices = first .. first + count
+    def last = first + count
     def vmsize:
-      for values(size = 0) (i in indices):
+      for values(size = 0) (i in first .. last):
         def s :~ Section = section_array[i]
         math.max(size, s.address + content_size(s))
     def (fileoff, filesize):
-      match (for any (i in indices): section_array[i] is_a ContentSection && i)
+      match (for any (i in first .. last): section_array[i] is_a ContentSection && i)
       | i :: Int:
           def start = section_offsets[i]
           def end:
-            for values(end = start) (j in indices):
+            for values(end = start) (j in first .. last):
               skip_when !(section_array[j] is_a ContentSection)
               math.max(end, section_offsets[j] + content_size(section_array[j]))
           values(start, end - start)
@@ -520,7 +521,7 @@ fun encode(
     u32(q + 4, seg.initial_protection)
     u32(q + 8, count)
     u32(q + 12, seg.flags)
-    for (i in indices, k in 0 ..):
+    for (i in first .. last, k in 0 ..):
       def s :~ Section = section_array[i]
       def p = pos + segment_header_size + k * section_header_size
       def type = s.section_type
