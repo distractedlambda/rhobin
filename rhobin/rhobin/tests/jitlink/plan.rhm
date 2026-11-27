@@ -79,7 +79,36 @@ block:
   def (p, image, exports) = link("nopic-elf-x86_64.o", ~base: 0x10_0000, ~lookup: fun (_): 0x1000)
   check exports.has_key("selftest") ~is #true
 
-// x86-64 calls to undefined functions go through stubs.
+// A call or jump to an undefined function goes directly to it when it is in
+// range of the branch (2 GiB on x86-64, but 128 MiB on AArch64), and through
+// its stub otherwise.
+fun branch_destination(image :: Bytes, pos :: Nat, kind :: FixupKind, p :: Int) :: Int:
+  match kind
+  | #'branch32: p + s32_ref(image, pos, #false)
+  | #'branch26:
+      def imm = u32_ref(image, pos, #false) bits.and 0x3FFFFFF
+      p + 4 * (if imm >= 2 ** 25 | imm - 2 ** 26 | imm)
+
+for (format in formats):
+  for (arch in archs):
+    def name = "basic-" +& format +& "-" +& arch_name(format, arch) +& ".o"
+    // The undefined functions are at about 0x7F12_0000_0000.
+    for ([base, direct] in [[0x7F12_0100_0000, #true],
+                            [0x7F12_2000_0000, arch == #'x86_64],
+                            [0x7F34_5678_0000, #false]]):
+      def (p, image, exports) = link(name, ~base: base)
+      def mutable branches = 0
+      for (f in p.graph.fixups):
+        skip_when !(f.kind == #'branch32 || f.kind == #'branch26) || !(f.target in p.stubs)
+        def pos = p.block_offsets[f.block] + f.offset
+        def sym :: LinkSymbol = p.graph.symbols[f.target]
+        def dest = branch_destination(image, pos, f.kind, base + pos) - f.addend
+        check dest ~is (if direct | lookup(sym.name) | base + p.stubs[f.target])
+        branches := branches + 1
+      check branches > 0 ~is #true
+
+// x86-64 calls to undefined functions that are out of range go through
+// stubs.
 for (format in formats):
   def name = "basic-" +& format +& "-x86_64.o"
   def base = 0x7F34_5678_0000

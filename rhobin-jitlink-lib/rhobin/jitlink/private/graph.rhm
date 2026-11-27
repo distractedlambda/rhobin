@@ -100,7 +100,7 @@ class LinkSymbol(name :~ String, scope :~ Scope, definition :~ Definition)
 //   delta64, delta32, delta16: X - P, which must fit as signed.
 //
 // Branches to the target, through a stub when the target is not in the same
-// object (since it may be out of range):
+// object and is out of range:
 //   branch32: as delta32, for x86-64 `call` and `jmp`.
 //   branch26: (X - P) >> 2 in the imm26 field of an AArch64 B or BL.
 //

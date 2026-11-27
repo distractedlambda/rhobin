@@ -10,6 +10,7 @@ import:
 export:
   fixup_width
   apply_fixup
+  branch_reaches
   stub_size
   stub_alignment
   write_stub
@@ -123,6 +124,14 @@ fun apply_fixup(
   | #'movw_g2: movw(2, #true)
   | #'movw_g2_nc: movw(2, #false)
   | #'movw_g3: movw(3, #false)
+
+// Whether a branch of `kind` (`branch32` or `branch26`) can store the
+// displacement `v`, i.e., X - P; `apply_fixup` fails for exactly the
+// displacements that this rejects.
+fun branch_reaches(kind :~ FixupKind, v :~ Int) :~ Boolean:
+  match kind
+  | #'branch32: fits_signed(v, 32)
+  | #'branch26: v mod 4 == 0 && fits_signed(v, 28)
 
 //==============================================================================
 // Stubs: a jump to an absolute address stored within the stub, which can

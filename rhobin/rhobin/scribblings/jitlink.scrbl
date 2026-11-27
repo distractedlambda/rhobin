@@ -143,14 +143,17 @@ object.
   null address.
 
   A call or jump to a function that is not in the same
-  object goes through a stub, so that it can reach any
-  address. Data that is not in the same object, however, can
-  be reached only through an entry of the global offset
-  table or an absolute address, since the linker places each
-  object wherever the operating system maps its memory; code
-  that refers to data in other objects (or libraries) should
-  therefore be compiled as position-independent (e.g., with
-  @tt{-fPIC}), or for the large code model.
+  object goes directly to it when the function is within
+  range of the branch (that is, within 2 GiB on x86-64, or
+  128 MiB on AArch64), and otherwise through a stub, which
+  can reach any address. Data that is not in the same
+  object, however, can be reached only through an entry of
+  the global offset table or an absolute address, since the
+  linker places each object wherever the operating system
+  maps its memory; code that refers to data in other objects
+  (or libraries) should therefore be compiled as
+  position-independent (e.g., with @tt{-fPIC}), or for the
+  large code model.
 
   Adding an object fails with an error, leaving the linker
   unchanged, when the object is malformed or is for a

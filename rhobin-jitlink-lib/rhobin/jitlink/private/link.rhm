@@ -40,7 +40,10 @@ class Plan(
   block_offsets :~ Array.now_of(Nat),
   // For each symbol, an `InBlock`, `External`, or `Unavailable`.
   locations :~ Array,
-  // Maps a symbol index to its stub's offset.
+  // Maps a symbol index to its stub's offset. Every branch to a symbol that
+  // is not in the region has a stub reserved, since the plan doesn't know
+  // where the region will be, but goes through it only when it can't reach
+  // the symbol directly.
   stubs :~ Map,
   // Maps a symbol index and an addend to the offset of its GOT entry.
   got :~ Map,
@@ -236,8 +239,12 @@ fun build(p :: Plan, base :: Int, ~who: who :: String) :: values(Bytes, List.of(
     def (kind, x):
       match f.kind
       | #'branch32 || #'branch26:
-          def s = if f.target in p.stubs | base + p.stubs[f.target] | address(f.target)
-          values(f.kind, s + f.addend - m)
+          // Directly to the target when the branch reaches it, and through
+          // the stub (if there is one) otherwise.
+          def direct = address(f.target) + f.addend - m
+          if f.target in p.stubs && !branch_reaches(f.kind, direct - (base + pos))
+          | values(f.kind, base + p.stubs[f.target] + f.addend - m)
+          | values(f.kind, direct)
       | #'got_delta32:
           values(#'delta32, base + p.got[[f.target, 0]] + f.addend - m)
       | #'got_page21:
