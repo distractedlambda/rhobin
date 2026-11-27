@@ -124,6 +124,8 @@ fun result_type(
   | i :: InsertElement: type_of(i.vec)
   | i :: ShuffleVector:
       def v = vector_of(type_of(i.v1), "shufflevector")
+      when i.mask.length() == 0
+      | error(~who: who, "shufflevector mask is empty")
       VectorType(i.mask.length(), v.element, ~scalable: v.scalable)
   | i :: VaArg: i.type
   | i :: Freeze: type_of(i.value)

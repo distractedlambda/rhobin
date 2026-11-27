@@ -8,13 +8,17 @@ import:
 
 export:
   fixture_bytes
+  fixture_path
   find_tool
   run_tool
 
 runtime_path.def fixtures: "fixtures"
 
+fun fixture_path(name :: String) :: Path:
+  Path.add(fixtures, name)
+
 fun fixture_bytes(name :: String) :: Bytes:
-  def in = Port.Input.open_file(Path.add(fixtures, name))
+  def in = Port.Input.open_file(fixture_path(name))
   def out = Port.Output.open_bytes()
   in.copy_to(out)
   in.close()

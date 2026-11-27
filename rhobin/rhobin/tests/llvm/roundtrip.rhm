@@ -1,0 +1,587 @@
+#lang rhombus/static
+
+// Round trips beyond the fixtures' (which `encode.rhm` checks): `read` and
+// `write` through files agree with `from_bytes` and `to_bytes`; and modules
+// built by hand, which together use every instruction class and most of the
+// rest of the model, encode deterministically to bitcode that `opt`
+// verifies (when it's on PATH) and that decodes back to the same module.
+//
+// The modules are in the form that decoding gives: values, blocks, and
+// non-void instructions are named, `dso_local` is set where LLVM implies it,
+// structs are listed in the order of their first uses, and module asm ends
+// with a newline.
+
+import:
+  rhombus/meta open
+  rhobin/llvm
+  "common.rhm" open
+
+def opt = find_tool("opt")
+
+fun encode(m :: llvm.Module) :: Bytes:
+  m.to_bytes().snapshot()
+
+fun verifies(bstr :: Bytes) :: Boolean:
+  match opt
+  | exe :: Path: run_tool(exe, ["-passes=verify", "-disable-output", "-"], ~input: bstr) && #true
+  | ~else: #true
+
+fun check_round_trip(m :: llvm.Module):
+  def out = encode(m)
+  check verifies(out) ~is #true
+  check llvm.Module.from_bytes(out) ~is m
+  check encode(m) ~is out
+
+//==============================================================================
+// Files
+
+block:
+  Closeable.let tmp = filesystem.make_temporary(~as: #'directory)
+  for (name in ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc",
+                "program.bc", "exceptions.bc"]):
+    def bstr = fixture_bytes(name)
+    def path = Path.add(tmp.path, name)
+    // `read` from a file gives what `from_bytes` gives.
+    def m :: llvm.Module:
+      Closeable.let in = Port.Input.open_file(fixture_path(name))
+      llvm.Module.read(in)
+    check m ~is llvm.Module.from_bytes(bstr)
+    // `write` to a file writes what `to_bytes` returns.
+    block:
+      Closeable.let out = Port.Output.open_file(path)
+      m.write(out)
+    def written :: Bytes:
+      Closeable.let in = Port.Input.open_file(path)
+      in.read_bytes(1 bits.(<<) 30) || #""
+    check written.snapshot() ~is encode(m)
+    check:
+      Closeable.let in = Port.Input.open_file(path)
+      llvm.Module.read(in)
+      ~is m
+
+//==============================================================================
+// Hand-built modules
+
+def i1 = llvm.i1
+def i8 = llvm.i8
+def i16 = llvm.i16
+def i32 = llvm.i32
+def i64 = llvm.i64
+def ptr = llvm.ptr
+
+fun local(n) :: llvm.LocalRef:
+  llvm.LocalRef(n)
+
+fun global(n) :: llvm.GlobalRef:
+  llvm.GlobalRef(n)
+
+fun int(t, v) :: llvm.IntConstant:
+  llvm.IntConstant(t, v)
+
+fun float(bits) :: llvm.FloatConstant:
+  llvm.FloatConstant(#'float, bits)
+
+def one_f = 0x3F800000
+
+fun fn(ret, params, ~vararg = #false) :: llvm.FunctionType:
+  llvm.FunctionType(ret, params, ~vararg: vararg)
+
+fun define(name, type, param_names, blocks, ~personality = #false) :: llvm.Function:
+  llvm.Function(
+    name, type, ~param_names: param_names, ~blocks: blocks, ~personality: personality)
+
+fun bb(name, insts) :: llvm.Block:
+  llvm.Block(name, insts)
+
+def datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
+def triple = "aarch64-unknown-linux-gnu"
+
+// Global values: every kind of global, comdats, sections, GC names,
+// aliases, attributes of every form, constants (including every supported
+// constant expression), metadata nodes (distinct, self-referential, and with
+// every kind of element), named metadata, and attachments on globals,
+// declarations, definitions, and instructions.
+check_round_trip(
+  llvm.Module(
+    ~source_filename: "globals.c",
+    ~triple: triple,
+    ~datalayout: datalayout,
+    ~asm: "nop\n.globl sym\n",
+    ~structs: [
+      llvm.NamedStruct("pair", ~body: [i32, ptr]),
+      llvm.NamedStruct("packed", ~body: [i8, i32], ~packed: #true),
+      llvm.NamedStruct("opaque")],
+    ~comdats: [
+      llvm.Comdat("any_c"), llvm.Comdat("largest_c", #'largest),
+      llvm.Comdat("nodup_c", #'nodeduplicate), llvm.Comdat("exact_c", #'exactmatch),
+      llvm.Comdat("size_c", #'samesize)],
+    ~globals: [
+      llvm.GlobalVariable(
+        "counter", i32,
+        ~initializer: int(i32, 0), ~alignment: 4, ~section: "data.counters", ~comdat: "any_c",
+        ~metadata: {"custom": 0, "other": 2}),
+      llvm.GlobalVariable(
+        "tls", i64,
+        ~initializer: int(i64, 1), ~thread_local: #'initialexec, ~linkage: #'internal,
+        ~dso_local: #true),
+      llvm.GlobalVariable(
+        "pair", llvm.NamedType("pair"),
+        ~initializer: llvm.AggregateConstant(
+          llvm.NamedType("pair"), [int(i32, 3), global("counter")]),
+        ~constant: #true, ~unnamed_addr: #'global, ~linkage: #'linkonce_odr,
+        ~comdat: "largest_c"),
+      llvm.GlobalVariable(
+        "packed", llvm.NamedType("packed"),
+        ~initializer: llvm.NullConstant(llvm.NamedType("packed")),
+        ~linkage: #'weak_odr, ~comdat: "exact_c"),
+      llvm.GlobalVariable("ext", llvm.NamedType("opaque"), ~dll_storage: #'dllimport),
+      llvm.GlobalVariable(
+        "hidden", i8,
+        ~initializer: int(i8, -1), ~visibility: #'hidden, ~dso_local: #true,
+        ~externally_initialized: #true, ~addrspace: 1, ~comdat: "size_c"),
+      llvm.GlobalVariable(
+        "weak", ptr,
+        ~initializer: llvm.GepConstant(
+          i8, global("counter"), [int(i64, 2)], ~flags: {#'inbounds, #'nuw}),
+        ~linkage: #'weak, ~comdat: "nodup_c", ~visibility: #'protected, ~dso_local: #true),
+      llvm.GlobalVariable(
+        "diff", i64,
+        ~initializer: llvm.BinaryConstant(
+          #'sub, llvm.CastConstant(#'ptrtoint, global("weak"), i64),
+          llvm.CastConstant(#'ptrtoint, global("counter"), i64),
+          ~flags: {#'nsw, #'nuw}),
+        ~unnamed_addr: #'local),
+      llvm.GlobalVariable(
+        "casts", llvm.StructType([i32, i64, ptr, llvm.PtrType(1), ptr, i64]),
+        ~initializer: llvm.AggregateConstant(
+          llvm.StructType([i32, i64, ptr, llvm.PtrType(1), ptr, i64]),
+          [llvm.CastConstant(#'trunc, llvm.CastConstant(#'ptrtoint, global("tls"), i64), i32),
+           llvm.BinaryConstant(
+             #'add, llvm.CastConstant(#'ptrtoaddr, global("counter"), i64), int(i64, 8)),
+           llvm.CastConstant(#'inttoptr, int(i64, 4096), ptr),
+           llvm.CastConstant(#'addrspacecast, global("counter"), llvm.PtrType(1)),
+           llvm.CastConstant(#'bitcast, global("pair"), ptr),
+           llvm.BinaryConstant(
+             #'xor, llvm.CastConstant(#'ptrtoint, global("pair"), i64), int(i64, -1))])),
+      llvm.GlobalVariable(
+        "data", llvm.StructType([llvm.ArrayType(2, #'float), llvm.ArrayType(3, i16),
+                                 llvm.ArrayType(4, i8), llvm.ArrayType(4, i8)]),
+        ~initializer: llvm.AggregateConstant(
+          llvm.StructType([llvm.ArrayType(2, #'float), llvm.ArrayType(3, i16),
+                           llvm.ArrayType(4, i8), llvm.ArrayType(4, i8)]),
+          [llvm.DataConstant(llvm.ArrayType(2, #'float), [one_f, 0x40000000]),
+           llvm.DataConstant(llvm.ArrayType(3, i16), [1, 2, 0xFFFF]),
+           llvm.StringConstant(#"abc\0".snapshot()),
+           llvm.StringConstant(#"a\0b\0".snapshot())]),
+        ~constant: #true, ~linkage: #'private, ~dso_local: #true),
+      llvm.GlobalVariable(
+        "floats", llvm.StructType([#'half, #'bfloat, #'double, #'x86_fp80, #'fp128, #'ppc_fp128]),
+        ~initializer: llvm.AggregateConstant(
+          llvm.StructType([#'half, #'bfloat, #'double, #'x86_fp80, #'fp128, #'ppc_fp128]),
+          [llvm.FloatConstant(#'half, 0x3C00), llvm.FloatConstant(#'bfloat, 0x3F80),
+           llvm.FloatConstant(#'double, 0x400921FB54442D18),
+           llvm.FloatConstant(#'x86_fp80, 0x3FFF8000000000000000),
+           llvm.FloatConstant(#'fp128, 0x3FFF0000000000000000000000000001),
+           llvm.FloatConstant(#'ppc_fp128, 0x3FF0000000000000)])),
+      llvm.GlobalVariable(
+        "misc", llvm.StructType([i32, i32, ptr, llvm.IntType(128), llvm.VectorType(4, i32),
+                                 llvm.VectorType(2, i64), llvm.ArrayType(0, i8)]),
+        ~initializer: llvm.AggregateConstant(
+          llvm.StructType([i32, i32, ptr, llvm.IntType(128), llvm.VectorType(4, i32),
+                           llvm.VectorType(2, i64), llvm.ArrayType(0, i8)]),
+          [llvm.UndefConstant(i32), llvm.PoisonConstant(i32), llvm.NullConstant(ptr),
+           int(llvm.IntType(128), -2),
+           llvm.AggregateConstant(
+             llvm.VectorType(4, i32),
+             [int(i32, 1), llvm.PoisonConstant(i32), int(i32, 3), llvm.UndefConstant(i32)]),
+           llvm.NullConstant(llvm.VectorType(2, i64)),
+           llvm.NullConstant(llvm.ArrayType(0, i8))])),
+      llvm.GlobalVariable(
+        "common", i32, ~initializer: int(i32, 0), ~linkage: #'common, ~alignment: 4),
+      llvm.GlobalVariable(
+        "llvm.used", llvm.ArrayType(1, ptr),
+        ~initializer: llvm.AggregateConstant(llvm.ArrayType(1, ptr), [global("gc_fn")]),
+        ~linkage: #'appending, ~section: "llvm.metadata"),
+      llvm.GlobalVariable(
+        "avail", i32, ~initializer: int(i32, 7), ~linkage: #'available_externally),
+      llvm.GlobalVariable("weak_decl", i32, ~linkage: #'extern_weak),
+      llvm.GlobalVariable(
+        "local_tls", i32,
+        ~initializer: int(i32, 0), ~thread_local: #'localdynamic, ~linkage: #'internal,
+        ~dso_local: #true),
+      llvm.GlobalVariable("gen_tls", i32, ~thread_local: #'general),
+      llvm.GlobalVariable(
+        "le_tls", i32, ~initializer: int(i32, 0), ~thread_local: #'localexec,
+        ~dll_storage: #'dllexport)],
+    ~functions: [
+      llvm.Function(
+        "decl", fn(i32, [ptr, i64], ~vararg: #true),
+        ~metadata: {"custom": 1}, ~unnamed_addr: #'local),
+      llvm.Function(
+        "gc_fn", fn(#'void, []),
+        ~param_names: [],
+        ~blocks: [bb("entry", [llvm.Ret(~metadata: {"custom": 3})])],
+        ~gc: "shadow-stack", ~section: "text.gc", ~alignment: 16, ~comdat: "any_c",
+        ~cc: #'fastcc, ~linkage: #'internal, ~dso_local: #true, ~unnamed_addr: #'global,
+        ~metadata: {"custom": 2, "other": 0}),
+      llvm.Function(
+        "gc_fn2", fn(#'void, []),
+        ~param_names: [],
+        ~blocks: [bb("entry", [llvm.Ret()])],
+        ~gc: "statepoint-example", ~cc: 500, ~linkage: #'linkonce, ~visibility: #'hidden,
+        ~dso_local: #true),
+      llvm.Function(
+        "attrs", fn(i32, [ptr, ptr, ptr, i8, ptr, ptr, i32, llvm.IntType(128), ptr]),
+        ~attributes: llvm.AttributeList(
+          ~function: {#'nounwind, #'ssp, llvm.IntAttr(#'uwtable, 2),
+                      llvm.IntAttr(#'memory, (2 bits.(<<) 56) + 3),
+                      llvm.IntAttr(#'alignstack, 16), llvm.IntAttr(#'allockind, 17),
+                      llvm.IntAttr(#'vscale_range, (1 bits.(<<) 32) + 16),
+                      llvm.StringAttr("frame-pointer", "all"),
+                      llvm.StringAttr("no-trapping-math")},
+          ~ret: {#'noundef, llvm.RangeAttr(#'range, 32, 0, 100)},
+          ~params: [
+            {#'nonnull, #'noundef, #'readonly},
+            {llvm.TypeAttr(#'byval, llvm.NamedType("pair")), llvm.IntAttr(#'align, 8)},
+            {llvm.RangeListAttr(#'initializes, 64, [Pair(0, 4), Pair(8, 12)]), #'writable,
+             #'dead_on_unwind, #'noalias, llvm.IntAttr(#'captures, 0)},
+            {#'zeroext},
+            {llvm.TypeAttr(#'byref, i32), llvm.IntAttr(#'dereferenceable, 4)},
+            {llvm.TypeAttr(#'preallocated, i32), llvm.IntAttr(#'dereferenceable_or_null, 8)},
+            {#'signext, llvm.RangeAttr(#'range, 32, -5, 5)},
+            {llvm.RangeAttr(#'range, 128, -(1 bits.(<<) 127), (1 bits.(<<) 127) - 1)},
+            {llvm.TypeAttr(#'inalloca, i32)}]),
+        ~linkage: #'external),
+      llvm.Function(
+        "exported", fn(#'void, [i32]),
+        ~param_names: ["x"],
+        ~blocks: [bb("entry", [llvm.Ret()])],
+        ~dll_storage: #'dllexport, ~addrspace: 1, ~dso_local: #true,
+        ~attributes: llvm.AttributeList(~function: {#'noinline, #'optnone},
+                                        ~params: [Set{}])),
+      llvm.Function(
+        "sret_fn", fn(#'void, [ptr]),
+        ~attributes: llvm.AttributeList(~params: [{llvm.TypeAttr(#'sret, llvm.NamedType("pair"))}])),
+      llvm.Function("weak_fn", fn(#'void, []), ~linkage: #'extern_weak)],
+    ~aliases: [
+      llvm.Alias("alias", i32, global("counter")),
+      llvm.Alias(
+        "alias.gep", i8,
+        llvm.GepConstant(i8, global("counter"), [int(i64, 1)]),
+        ~linkage: #'internal, ~dso_local: #true),
+      llvm.Alias(
+        "alias.tls", i64, global("tls"),
+        ~thread_local: #'initialexec, ~visibility: #'hidden, ~dso_local: #true,
+        ~unnamed_addr: #'global),
+      llvm.Alias("alias.as", i8, global("hidden"), ~addrspace: 1, ~linkage: #'weak),
+      llvm.Alias("alias.fn", fn(#'void, [i32]), global("exported"), ~addrspace: 1,
+                 ~dll_storage: #'dllexport)],
+    ~metadata: [
+      llvm.MDNode(["str", int(i32, 1), #false, 1, global("counter")]),
+      llvm.MDNode([1], ~distinct: #true),
+      llvm.MDNode([llvm.FloatConstant(#'double, 0x3FF0000000000000), "", 3]),
+      llvm.MDNode([]),
+      llvm.MDNode([0, 2], ~distinct: #true)],
+    ~named_metadata: [
+      llvm.NamedMetadata("custom.named", [0, 2, 4]), llvm.NamedMetadata("custom.empty"),
+      llvm.NamedMetadata("custom.again", [0])]))
+
+// Arithmetic, comparisons, casts, select, and freeze, with every flag.
+check_round_trip(
+  llvm.Module(
+    ~triple: triple,
+    ~datalayout: datalayout,
+    ~functions: [
+      define(
+        "arith", fn(i32, [i32, i32, #'float, #'float, llvm.VectorType(4, i32), ptr]),
+        ["a", "b", "x", "y", "v", "p"],
+        [bb(
+           "entry",
+           [llvm.Binary(#'add, local("a"), local("b"), ~flags: {#'nuw, #'nsw}, ~name: "add"),
+            llvm.Binary(#'sub, local("a"), local("b"), ~name: "sub"),
+            llvm.Binary(#'mul, local("a"), local("b"), ~flags: {#'nsw}, ~name: "mul"),
+            llvm.Binary(#'udiv, local("a"), local("b"), ~flags: {#'exact}, ~name: "udiv"),
+            llvm.Binary(#'sdiv, local("a"), local("b"), ~name: "sdiv"),
+            llvm.Binary(#'urem, local("a"), local("b"), ~name: "urem"),
+            llvm.Binary(#'srem, local("a"), local("b"), ~name: "srem"),
+            llvm.Binary(#'shl, local("a"), int(i32, 3), ~flags: {#'nuw}, ~name: "shl"),
+            llvm.Binary(#'lshr, local("a"), int(i32, 3), ~flags: {#'exact}, ~name: "lshr"),
+            llvm.Binary(#'ashr, local("a"), int(i32, 3), ~name: "ashr"),
+            llvm.Binary(#'and, local("a"), int(i32, 0xFF), ~name: "and"),
+            llvm.Binary(#'or, local("a"), local("b"), ~flags: {#'disjoint}, ~name: "or"),
+            llvm.Binary(#'xor, local("a"), int(i32, -1), ~name: "xor"),
+            llvm.Binary(#'add, local("v"), local("v"), ~name: "vadd"),
+            llvm.Binary(#'fadd, local("x"), local("y"), ~fast_math: {#'nnan, #'ninf}, ~name: "fadd"),
+            llvm.Binary(#'fsub, local("x"), float(one_f), ~fast_math: {#'nsz}, ~name: "fsub"),
+            llvm.Binary(#'fmul, local("x"), local("y"), ~fast_math: {#'arcp, #'contract}, ~name: "fmul"),
+            llvm.Binary(#'fdiv, local("x"), local("y"), ~fast_math: {#'afn, #'reassoc}, ~name: "fdiv"),
+            llvm.Binary(
+              #'frem, local("x"), local("y"),
+              ~fast_math: {#'reassoc, #'nnan, #'ninf, #'nsz, #'arcp, #'contract, #'afn},
+              ~name: "frem"),
+            llvm.FNeg(local("x"), ~fast_math: {#'nnan}, ~name: "fneg"),
+            llvm.Cast(#'trunc, local("a"), i8, ~flags: {#'nuw, #'nsw}, ~name: "trunc"),
+            llvm.Cast(#'zext, local("trunc"), i64, ~flags: {#'nneg}, ~name: "zext"),
+            llvm.Cast(#'sext, local("trunc"), i16, ~name: "sext"),
+            llvm.Cast(#'fptoui, local("x"), i32, ~name: "fptoui"),
+            llvm.Cast(#'fptosi, local("x"), i64, ~name: "fptosi"),
+            llvm.Cast(
+              #'uitofp, local("a"), #'double, ~flags: {#'nneg}, ~fast_math: {#'nnan},
+              ~name: "uitofp"),
+            llvm.Cast(#'sitofp, local("a"), #'half, ~fast_math: {#'ninf}, ~name: "sitofp"),
+            llvm.Cast(#'fptrunc, local("uitofp"), #'float, ~fast_math: {#'afn}, ~name: "fptrunc"),
+            llvm.Cast(#'fpext, local("x"), #'fp128, ~name: "fpext"),
+            llvm.Cast(#'ptrtoint, local("p"), i64, ~name: "ptrtoint"),
+            llvm.Cast(#'ptrtoaddr, local("p"), i64, ~name: "ptrtoaddr"),
+            llvm.Cast(#'inttoptr, local("ptrtoint"), ptr, ~name: "inttoptr"),
+            llvm.Cast(#'bitcast, local("a"), #'float, ~name: "bitcast"),
+            llvm.Cast(#'addrspacecast, local("p"), llvm.PtrType(3), ~name: "addrspacecast"),
+            llvm.ICmp(#'ult, local("a"), local("b"), ~samesign: #true, ~name: "icmp"),
+            llvm.ICmp(#'sge, local("v"), local("vadd"), ~name: "vicmp"),
+            llvm.ICmp(#'eq, local("p"), llvm.NullConstant(ptr), ~name: "pcmp"),
+            llvm.FCmp(#'olt, local("x"), local("y"), ~fast_math: {#'nnan}, ~name: "fcmp"),
+            llvm.FCmp(#'uno, local("x"), local("y"), ~name: "funo"),
+            llvm.Select(local("icmp"), local("a"), local("b"), ~name: "select"),
+            llvm.Select(
+              local("fcmp"), local("x"), local("y"), ~fast_math: {#'nsz}, ~name: "fselect"),
+            llvm.Select(local("vicmp"), local("v"), local("vadd"), ~name: "vselect"),
+            llvm.Freeze(local("select"), ~name: "freeze"),
+            llvm.Ret(local("freeze"))])])]))
+
+// Memory and atomics: allocas, (atomic, volatile) loads and stores, fences,
+// cmpxchg, atomicrmw (including an elementwise one), GEPs, and sync scopes.
+check_round_trip(
+  llvm.Module(
+    ~triple: triple,
+    ~datalayout: datalayout,
+    ~structs: [llvm.NamedStruct("node", ~body: [i32, ptr, llvm.ArrayType(4, i8)])],
+    ~functions: [
+      define(
+        "memory", fn(#'void, [ptr, i32, #'float, llvm.VectorType(2, #'float), i64]),
+        ["p", "v", "f", "fv", "n"],
+        [bb(
+           "entry",
+           [llvm.Alloca(i32, ~count: int(i64, 4), ~align: 16, ~name: "buf"),
+            llvm.Alloca(llvm.NamedType("node"), ~count: local("n"), ~name: "nodes"),
+            llvm.Alloca(i32, ~inalloca: #true, ~name: "ia"),
+            llvm.Alloca(ptr, ~swifterror: #true, ~align: 8, ~name: "se"),
+            llvm.Load(i32, local("p"), ~align: 4, ~name: "l1"),
+            llvm.Load(i32, local("p"), ~volatile: #true, ~name: "l2"),
+            llvm.Load(
+              i32, local("p"),
+              ~align: 4, ~ordering: #'acquire, ~syncscope: "agent", ~volatile: #true,
+              ~name: "l3"),
+            llvm.Load(ptr, local("p"), ~align: 8, ~ordering: #'unordered, ~name: "l4"),
+            llvm.Store(local("v"), local("p"), ~align: 4),
+            llvm.Store(local("v"), local("buf"), ~volatile: #true),
+            llvm.Store(
+              local("v"), local("p"),
+              ~align: 4, ~ordering: #'release, ~syncscope: "singlethread"),
+            llvm.Store(local("f"), local("p"), ~align: 4, ~ordering: #'seq_cst),
+            llvm.Fence(#'seq_cst),
+            llvm.Fence(#'acquire, ~syncscope: "agent"),
+            llvm.Fence(#'acq_rel, ~syncscope: "singlethread"),
+            llvm.CmpXchg(
+              local("p"), int(i32, 0), local("v"), #'acq_rel, #'monotonic,
+              ~weak: #true, ~volatile: #true, ~syncscope: "singlethread", ~align: 4,
+              ~name: "cx1"),
+            llvm.CmpXchg(
+              local("p"), llvm.NullConstant(ptr), local("p"), #'seq_cst, #'acquire, ~align: 8,
+              ~name: "cx2"),
+            llvm.ExtractValue(local("cx1"), [1], ~name: "cx1.ok"),
+            llvm.AtomicRmw(#'add, local("p"), local("v"), #'seq_cst, ~align: 4, ~name: "r1"),
+            llvm.AtomicRmw(
+              #'xchg, local("p"), local("v"), #'monotonic,
+              ~volatile: #true, ~syncscope: "agent", ~align: 4, ~name: "r2"),
+            llvm.AtomicRmw(#'fadd, local("p"), local("f"), #'release, ~align: 4, ~name: "r3"),
+            llvm.AtomicRmw(#'umax, local("p"), local("v"), #'acq_rel, ~align: 4, ~name: "r4"),
+            llvm.AtomicRmw(
+              #'fadd, local("p"), local("fv"), #'monotonic,
+              ~align: 8, ~elementwise: #true, ~name: "r5"),
+            llvm.AtomicRmw(
+              #'usub_sat, local("p"), local("v"), #'acquire, ~align: 4, ~name: "r6"),
+            llvm.Gep(
+              llvm.NamedType("node"), local("nodes"), [int(i64, 1), int(i32, 2), local("n")],
+              ~flags: {#'inbounds}, ~name: "g1"),
+            llvm.Gep(i8, local("p"), [local("n")], ~flags: {#'nusw, #'nuw}, ~name: "g2"),
+            llvm.Gep(i32, local("p"), [], ~name: "g3"),
+            llvm.Gep(
+              i32, local("p"),
+              [llvm.DataConstant(llvm.VectorType(2, i64), [0, 1])],
+              ~name: "g4"),
+            llvm.Gep(
+              llvm.VectorType(4, i32, ~scalable: #true), local("p"), [int(i64, 1)],
+              ~name: "g5"),
+            llvm.Ret()])])]))
+
+// Control flow: switch, indirectbr, phis (including a forward reference and
+// a floating-point one with fast-math flags), conditional branches, and
+// unreachable.
+check_round_trip(
+  llvm.Module(
+    ~functions: [
+      define(
+        "control", fn(i32, [i32, ptr]),
+        ["n", "addr"],
+        [bb(
+           "entry",
+           [llvm.Switch(
+              local("n"), "default",
+              [llvm.SwitchCase(int(i32, 0), "zero"), llvm.SwitchCase(int(i32, -1), "one")])]),
+         bb("zero", [llvm.Br("loop")]),
+         bb("one", [llvm.IndirectBr(local("addr"), ["loop", "default"])]),
+         bb(
+           "loop",
+           [llvm.Phi(
+              i32,
+              [llvm.PhiIncoming(int(i32, 0), "zero"), llvm.PhiIncoming(int(i32, 1), "one"),
+               llvm.PhiIncoming(local("i.next"), "loop")],
+              ~name: "i"),
+            llvm.Phi(
+              #'float,
+              [llvm.PhiIncoming(float(0), "zero"), llvm.PhiIncoming(float(one_f), "one"),
+               llvm.PhiIncoming(local("f"), "loop")],
+              ~fast_math: {#'nnan, #'nsz},
+              ~name: "f"),
+            llvm.Binary(#'add, local("i"), int(i32, 1), ~name: "i.next"),
+            llvm.ICmp(#'eq, local("i.next"), local("n"), ~name: "done"),
+            llvm.CondBr(local("done"), "exit", "loop")]),
+         bb("exit", [llvm.Ret(local("i.next"))]),
+         bb("default", [llvm.Unreachable()])])]))
+
+// Aggregates and vectors, fixed and scalable: extractvalue, insertvalue,
+// extractelement, insertelement, and shufflevector (with every form of
+// mask), and an identified struct of scalable vectors.
+block:
+  def v4 = llvm.VectorType(4, i32)
+  def sv4 = llvm.VectorType(4, i32, ~scalable: #true)
+  check_round_trip(
+    llvm.Module(
+      ~triple: triple,
+      ~datalayout: datalayout,
+      ~structs: [
+        llvm.NamedStruct("pair", ~body: [i32, ptr]),
+        llvm.NamedStruct("svpair", ~body: [sv4, sv4])],
+      ~functions: [
+        define(
+          "vectors",
+          fn(v4, [llvm.NamedType("pair"), llvm.ArrayType(3, i32), v4, sv4, i32,
+                  llvm.StructType([i8, llvm.StructType([i16, i32])], ~packed: #true)]),
+          ["s", "a", "v", "sv", "e", "nested"],
+          [bb(
+             "entry",
+             [llvm.ExtractValue(local("s"), [0], ~name: "ev"),
+              llvm.ExtractValue(local("nested"), [1, 1], ~name: "ev2"),
+              llvm.InsertValue(local("a"), local("e"), [2], ~name: "iv"),
+              llvm.InsertValue(local("s"), llvm.NullConstant(ptr), [1], ~name: "iv2"),
+              llvm.ExtractElement(local("v"), int(i32, 1), ~name: "ee"),
+              llvm.InsertElement(local("v"), local("e"), int(i64, 0), ~name: "ie"),
+              llvm.ExtractElement(local("sv"), local("e"), ~name: "see"),
+              llvm.InsertElement(local("sv"), local("e"), int(i64, 0), ~name: "sie"),
+              llvm.ShuffleVector(
+                local("v"), llvm.PoisonConstant(v4), [3, #false, 0, 1], ~name: "sh1"),
+              llvm.ShuffleVector(local("v"), local("ie"), [0, 1, 2, 3, 4, 5, 6, 7], ~name: "sh2"),
+              llvm.ShuffleVector(local("v"), local("v"), [#false, #false], ~name: "sh3"),
+              llvm.ShuffleVector(
+                local("sie"), llvm.PoisonConstant(sv4), [0, 0, 0, 0], ~name: "sh4"),
+              llvm.Alloca(llvm.NamedType("svpair"), ~name: "svp"),
+              llvm.Ret(local("sh1"))])])]))
+
+// Calls: calling conventions, tail kinds, fast-math flags, attributes,
+// operand bundles, inline asm, metadata arguments, varargs, va_arg, and
+// metadata attachments on instructions.
+check_round_trip(
+  llvm.Module(
+    ~triple: triple,
+    ~datalayout: datalayout,
+    ~functions: [
+      llvm.Function("printf", fn(i32, [ptr], ~vararg: #true)),
+      llvm.Function("sqrtf", fn(#'float, [#'float])),
+      llvm.Function("fast", fn(#'void, []), ~cc: #'fastcc),
+      llvm.Function("llvm.type.test", fn(i1, [ptr, #'metadata])),
+      define(
+        "calls", fn(i32, [ptr, #'float], ~vararg: #true),
+        ["p", "x"],
+        [bb(
+           "entry",
+           [llvm.Call(
+              fn(i32, [ptr], ~vararg: #true), global("printf"),
+              [local("p"), int(i32, 1), local("x")],
+              ~attributes: llvm.AttributeList(
+                ~function: {#'nounwind}, ~ret: {#'noundef},
+                ~params: [{#'nonnull, llvm.IntAttr(#'dereferenceable, 1)}]),
+              ~metadata: {"custom": 0},
+              ~name: "c1"),
+            llvm.Call(
+              fn(#'float, [#'float]), global("sqrtf"), [local("x")],
+              ~fast_math: {#'nnan, #'afn}, ~tail: #'tail, ~name: "c2"),
+            llvm.Call(fn(#'void, []), global("fast"), [], ~cc: #'fastcc, ~tail: #'notail),
+            llvm.Call(
+              fn(#'void, []), global("fast"), [],
+              ~cc: #'fastcc, ~bundles: [llvm.OperandBundle("custom", [local("p"), int(i64, 5)]),
+                                        llvm.OperandBundle("empty")]),
+            llvm.Call(
+              fn(i32, [i32]),
+              llvm.InlineAsm(
+                fn(i32, [i32]), "mov $0, $1", "=r,r", ~side_effects: #true, ~align_stack: #true),
+              [local("c1")],
+              ~name: "c3"),
+            llvm.Call(
+              fn(#'void, []),
+              llvm.InlineAsm(fn(#'void, []), "nop", ~intel_dialect: #true, ~can_throw: #true),
+              []),
+            llvm.Call(
+              fn(i1, [ptr, #'metadata]), global("llvm.type.test"),
+              [local("p"), llvm.MetadataValue("typeid")],
+              ~name: "t1"),
+            llvm.Call(
+              fn(i1, [ptr, #'metadata]), global("llvm.type.test"),
+              [local("p"), llvm.MetadataValue(1)],
+              ~name: "t2"),
+            llvm.Call(fn(i32, [ptr]), local("p"), [local("p")], ~name: "indirect"),
+            llvm.VaArg(i32, local("p"), ~name: "va"),
+            llvm.Ret(local("va"), ~metadata: {"custom": 1, "other": 0})])])],
+    ~metadata: [llvm.MDNode(["call"]), llvm.MDNode([], ~distinct: #true)]))
+
+// Exceptions: a personality, invokes (with attributes and a bundle),
+// landing pads with catch, filter, and cleanup clauses, and resume.
+check_round_trip(
+  llvm.Module(
+    ~triple: triple,
+    ~datalayout: datalayout,
+    ~globals: [llvm.GlobalVariable("typeinfo", ptr, ~constant: #true)],
+    ~functions: [
+      llvm.Function("__gxx_personality_v0", fn(i32, [], ~vararg: #true)),
+      llvm.Function("may_throw", fn(i32, [ptr])),
+      define(
+        "eh", fn(i32, [ptr]),
+        ["p"],
+        [bb(
+           "entry",
+           [llvm.Invoke(
+              fn(i32, [ptr]), global("may_throw"), [local("p")], "ok", "lpad",
+              ~attributes: llvm.AttributeList(~params: [{#'noundef}]),
+              ~name: "r1")]),
+         bb(
+           "ok",
+           [llvm.Invoke(
+              fn(i32, [ptr]), global("may_throw"), [llvm.NullConstant(ptr)], "done", "lpad2",
+              ~bundles: [llvm.OperandBundle("custom", [local("r1")])],
+              ~name: "r2")]),
+         bb("done", [llvm.Ret(local("r2"))]),
+         bb(
+           "lpad",
+           [llvm.LandingPad(
+              llvm.StructType([ptr, i32]), [llvm.CatchClause(global("typeinfo"))],
+              ~cleanup: #true, ~name: "lp"),
+            llvm.Resume(local("lp"))]),
+         bb(
+           "lpad2",
+           [llvm.LandingPad(
+              llvm.StructType([ptr, i32]),
+              [llvm.FilterClause(
+                 llvm.AggregateConstant(llvm.ArrayType(1, ptr), [global("typeinfo")])),
+               llvm.CatchClause(llvm.NullConstant(ptr))],
+              ~name: "lp2"),
+            llvm.Resume(local("lp2"))])],
+        ~personality: global("__gxx_personality_v0"))]))

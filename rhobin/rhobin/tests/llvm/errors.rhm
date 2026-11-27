@@ -1,0 +1,358 @@
+#lang rhombus/static
+
+// Invalid models: each fails to encode with an error that says why, rather
+// than giving bitcode that LLVM would reject or read differently. (The
+// errors of the model's constructors are in `model.rhm`, and a first set of
+// encoder errors in `encode.rhm`; this module covers the rest.)
+
+import:
+  rhobin/llvm
+
+def i1 = llvm.i1
+def i8 = llvm.i8
+def i32 = llvm.i32
+def i64 = llvm.i64
+def ptr = llvm.ptr
+
+fun encode(m :: llvm.Module) :: Bytes:
+  m.to_bytes().snapshot()
+
+fun local(n) :: llvm.LocalRef:
+  llvm.LocalRef(n)
+
+fun int(t, v) :: llvm.IntConstant:
+  llvm.IntConstant(t, v)
+
+def void_fn = llvm.FunctionType(#'void)
+def i32_fn = llvm.FunctionType(i32, [i32])
+
+fun globals(gs :: List, ~structs: structs :: List = []) :: llvm.Module:
+  llvm.Module(~globals: gs, ~structs: structs)
+
+fun global(type, init) :: llvm.GlobalVariable:
+  llvm.GlobalVariable("x", type, ~initializer: init)
+
+// A module with a function `f` of type `i32 (i32)` (with parameter `x`),
+// whose body is the given blocks, and some globals: `g` (an `i32`) and the
+// `void ()` function `h`.
+fun fn_module(blocks :: List, ~type: type :: llvm.FunctionType = i32_fn) :: llvm.Module:
+  llvm.Module(
+    ~globals: [llvm.GlobalVariable("g", i32)],
+    ~functions: [
+      llvm.Function(
+        "f", type,
+        ~param_names: for List (i in 0 .. type.params.length()): if i == 0 | "x" | "x" +& i,
+        ~blocks: blocks),
+      llvm.Function("h", void_fn)])
+
+// The same, with one block of instructions, the last of which (when the
+// given ones don't end with a terminator) returns the instruction named `y`.
+fun y_module(
+  insts :: List,
+  ~type: type :: llvm.FunctionType = i32_fn,
+  ~ret: ret :: List = [llvm.Ret(local("y"))],
+) :: llvm.Module:
+  fn_module([llvm.Block("entry", insts ++ ret)], ~type: type)
+
+def g = llvm.GlobalRef("g")
+def h = llvm.GlobalRef("h")
+def x = local("x")
+
+//==============================================================================
+// Names
+
+check:
+  encode(
+    llvm.Module(
+      ~globals: [llvm.GlobalVariable("f", i32)],
+      ~functions: [llvm.Function("f", void_fn)]))
+  ~throws "duplicate global name"
+check:
+  encode(
+    llvm.Module(
+      ~functions: [llvm.Function("f", void_fn)],
+      ~aliases: [llvm.Alias("f", i32, llvm.GlobalRef("f"))]))
+  ~throws "duplicate global name"
+check:
+  encode(llvm.Module(~structs: [llvm.NamedStruct("s"), llvm.NamedStruct("s", ~body: [i8])]))
+  ~throws "duplicate struct name"
+check:
+  encode(llvm.Module(~comdats: [llvm.Comdat("c"), llvm.Comdat("c", #'largest)]))
+  ~throws "duplicate comdat name"
+check:
+  encode(
+    llvm.Module(~named_metadata: [llvm.NamedMetadata("n"), llvm.NamedMetadata("n")]))
+  ~throws "duplicate named metadata"
+// Parameters, blocks, and instructions share one namespace per function.
+check:
+  encode(fn_module([llvm.Block("x", [llvm.Ret(x)])]))
+  ~throws "duplicate local name"
+check:
+  encode(
+    fn_module([llvm.Block("entry", [llvm.Br("b")]), llvm.Block("b", [llvm.Ret(x)]),
+               llvm.Block("b", [llvm.Ret(x)])]))
+  ~throws "duplicate local name"
+check encode(fn_module([llvm.Block("", [llvm.Ret(x)])])) ~throws "empty name"
+check encode(fn_module([llvm.Block("entry", [llvm.Ret(local("entry"))])])) ~throws "block used as a value"
+
+//==============================================================================
+// Types
+
+check:
+  encode(llvm.Module(~structs: [llvm.NamedStruct("s", ~packed: #true)]))
+  ~throws "opaque struct is packed"
+check:
+  encode(llvm.Module(~functions: [llvm.Function("f", llvm.FunctionType(#'label))]))
+  ~throws "invalid function return type"
+check:
+  encode(llvm.Module(~functions: [llvm.Function("f", llvm.FunctionType(#'void, [#'void]))]))
+  ~throws "invalid function parameter type"
+check:
+  encode(globals([llvm.GlobalVariable("x", llvm.StructType([i32, #'void]))]))
+  ~throws "invalid element type of a struct"
+check:
+  encode(globals([llvm.GlobalVariable("x", llvm.ArrayType(2, #'token))]))
+  ~throws "invalid element type of an array"
+check:
+  encode(globals([llvm.GlobalVariable("x", llvm.VectorType(1 bits.(<<) 32, i8))]))
+  ~throws "vector type is too long"
+check:
+  encode(globals([llvm.GlobalVariable("x", void_fn)]))
+  ~throws "invalid element type of a global variable"
+check:
+  encode(globals([llvm.GlobalVariable("x", #'label)]))
+  ~throws "invalid element type of a global variable"
+
+//==============================================================================
+// Global values
+
+check:
+  encode(
+    llvm.Module(
+      ~functions: [
+        llvm.Function("f", void_fn, ~linkage: #'private, ~dll_storage: #'dllexport)]))
+  ~throws "global value with local linkage has a visibility or DLL storage class"
+check:
+  encode(
+    llvm.Module(
+      ~globals: [llvm.GlobalVariable("g", i32)],
+      ~aliases: [llvm.Alias("a", i32, llvm.GlobalRef("g"), ~addrspace: 1)]))
+  ~throws "aliasee's type is not a pointer in the alias's address space"
+check:
+  encode(llvm.Module(~functions: [llvm.Function("f", void_fn, ~personality: llvm.GlobalRef("p"))]))
+  ~throws "reference to an undefined global value"
+
+//==============================================================================
+// Constants
+
+check:
+  encode(
+    globals(
+      [global(llvm.NamedType("s"), llvm.AggregateConstant(llvm.NamedType("s"), []))],
+      ~structs: [llvm.NamedStruct("s")]))
+  ~throws "aggregate constant of an opaque struct"
+check:
+  encode(
+    globals(
+      [global(llvm.NamedType("s"), llvm.AggregateConstant(llvm.NamedType("s"), [int(i8, 0)]))],
+      ~structs: [llvm.NamedStruct("s", ~body: [i8, i8])]))
+  ~throws "aggregate constant has the wrong number of elements"
+check:
+  def t = llvm.StructType([i8, ptr])
+  encode(globals([global(t, llvm.AggregateConstant(t, [int(i8, 0), int(i64, 0)]))]))
+  ~throws "element of an aggregate constant has the wrong type"
+check:
+  encode(globals([global(i64, llvm.BinaryConstant(#'add, int(i64, 1), int(i32, 1)))]))
+  ~throws "operands of a binary constant have different types"
+check:
+  def one = llvm.FloatConstant(#'float, 0x3F800000)
+  encode(globals([global(#'float, llvm.BinaryConstant(#'sub, one, one))]))
+  ~throws "binary constant's operation does not fit its type"
+
+//==============================================================================
+// Attributes
+
+fun attr_module(attrs :: llvm.AttributeList) :: llvm.Module:
+  llvm.Module(~functions: [llvm.Function("f", llvm.FunctionType(#'void, [ptr]), ~attributes: attrs)])
+
+check:
+  encode(attr_module(llvm.AttributeList(~function: {llvm.StringAttr("a\0b")})))
+  ~throws "attribute string contains a NUL character"
+check:
+  encode(attr_module(llvm.AttributeList(~function: {llvm.StringAttr("k", "a\0b")})))
+  ~throws "attribute string contains a NUL character"
+check:
+  encode(
+    attr_module(
+      llvm.AttributeList(~params: [{llvm.IntAttr(#'align, 4), llvm.IntAttr(#'align, 8)}])))
+  ~throws "duplicate attribute"
+check:
+  encode(attr_module(llvm.AttributeList(~params: [{llvm.RangeListAttr(#'initializes, 64, [])}])))
+  ~throws "range list attribute has no ranges"
+check:
+  encode(attr_module(llvm.AttributeList(~params: [{llvm.IntAttr(#'byval, 1)}])))
+  ~throws "attribute kind is not"
+check:
+  encode(attr_module(llvm.AttributeList(~params: [{llvm.TypeAttr(#'nonnull, i8)}])))
+  ~throws "attribute kind is not"
+check:
+  encode(attr_module(llvm.AttributeList(~ret: {llvm.RangeAttr(#'align, 8, 0, 1)})))
+  ~throws "attribute kind is not"
+// Unknown kinds (by number) aren't checked.
+check:
+  llvm.Module.from_bytes(encode(attr_module(llvm.AttributeList(~function: {1000}))))
+    .functions[0].attributes.function
+  ~is {1000}
+
+//==============================================================================
+// Blocks and instructions
+
+check encode(fn_module([llvm.Block("entry", [])])) ~throws "block has no instructions"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.Ret(x), llvm.Ret(x)])]))
+  ~throws "terminator before the end of a block"
+check:
+  encode(y_module([llvm.Freeze(local("y"), ~name: "y")]))
+  ~throws "instruction's result type depends on itself"
+check:
+  encode(y_module([], ~ret: [llvm.Ret(llvm.MetadataValue("md"))]))
+  ~throws "metadata used as an operand other than an argument"
+check:
+  encode(y_module([llvm.Store(llvm.InlineAsm(void_fn, "nop"), g)], ~ret: [llvm.Ret(x)]))
+  ~throws "inline asm that is not a callee"
+
+// Operand types.
+check encode(y_module([llvm.FNeg(x, ~name: "y")])) ~throws "of values that are not floating-point"
+check:
+  def f = llvm.FloatConstant(#'float, 0)
+  encode(y_module([llvm.ICmp(#'eq, f, f, ~name: "c")], ~ret: [llvm.Ret(x)]))
+  ~throws "of floating-point values"
+check:
+  encode(y_module([llvm.FCmp(#'oeq, x, x, ~name: "c")], ~ret: [llvm.Ret(x)]))
+  ~throws "of values that are not floating-point"
+check:
+  encode(y_module([llvm.Select(x, x, x, ~name: "y")]))
+  ~throws "select condition is not i1 or a vector of i1"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.Switch(g, "entry")])]))
+  ~throws "switch condition is not an integer"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.IndirectBr(x, ["entry"])])]))
+  ~throws "indirectbr address is not a pointer"
+check:
+  encode(y_module([llvm.Load(i32, x, ~name: "y")]))
+  ~throws "load address is not a pointer"
+check:
+  encode(y_module([llvm.Store(x, x)], ~ret: [llvm.Ret(x)]))
+  ~throws "store address is not a pointer"
+check:
+  encode(y_module([llvm.CmpXchg(x, x, x, #'seq_cst, #'seq_cst, ~align: 4, ~name: "y")]))
+  ~throws "cmpxchg address is not a pointer"
+check:
+  encode(y_module([llvm.AtomicRmw(#'add, x, x, #'seq_cst, ~align: 4, ~name: "y")]))
+  ~throws "atomicrmw address is not a pointer"
+check:
+  encode(y_module([llvm.Alloca(i32, ~count: g, ~name: "a")], ~ret: [llvm.Ret(x)]))
+  ~throws "alloca count is not an integer"
+check:
+  encode(
+    fn_module(
+      [llvm.Block("entry", [llvm.Br("next")]),
+       llvm.Block(
+         "next",
+         [llvm.Phi(i32, [llvm.PhiIncoming(int(i64, 0), "entry")], ~name: "y"),
+          llvm.Ret(local("y"))])]))
+  ~throws "operand type mismatch in a phi"
+check:
+  encode(
+    fn_module(
+      [llvm.Block(
+         "entry",
+         [llvm.Switch(x, "entry", [llvm.SwitchCase(int(i64, 1), "entry")])])]))
+  ~throws "switch case value and condition have different types"
+check:
+  encode(y_module([llvm.Gep(i8, x, [int(i64, 1)], ~name: "y")]))
+  ~throws "llvm.Module.to_bytes"
+check:
+  encode(y_module([llvm.ExtractValue(x, [0], ~name: "y")]))
+  ~throws "llvm.Module.to_bytes"
+
+// Aggregate and vector operations.
+check:
+  encode(
+    y_module(
+      [llvm.InsertValue(llvm.UndefConstant(llvm.StructType([i32])), x, [], ~name: "s")],
+      ~ret: [llvm.Ret(x)]))
+  ~throws "insertvalue has no indices"
+check:
+  encode(
+    y_module(
+      [llvm.ExtractValue(llvm.UndefConstant(llvm.StructType([i32])), [], ~name: "y")]))
+  ~throws "extractvalue has no indices"
+check:
+  encode(
+    y_module(
+      [llvm.InsertValue(llvm.UndefConstant(llvm.StructType([i32])), x, [1], ~name: "s")],
+      ~ret: [llvm.Ret(x)]))
+  ~throws "insertvalue index is not valid for the type"
+check:
+  encode(
+    y_module(
+      [llvm.InsertValue(llvm.UndefConstant(llvm.VectorType(2, i32)), x, [0], ~name: "s")],
+      ~ret: [llvm.Ret(x)]))
+  ~throws "insertvalue operand is a vector"
+block:
+  def v = llvm.UndefConstant(llvm.VectorType(2, i32))
+  def sv = llvm.UndefConstant(llvm.VectorType(2, i32, ~scalable: #true))
+  fun shuffle(a, mask):
+    encode(y_module([llvm.ShuffleVector(a, a, mask, ~name: "s")], ~ret: [llvm.Ret(x)]))
+  check shuffle(v, []) ~throws "shufflevector mask is empty"
+  check shuffle(v, [1 bits.(<<) 31]) ~throws "shufflevector mask element is too large"
+  check shuffle(sv, [0, 1]) ~throws "scalable shufflevector mask is not all zeros or all poison"
+  check shuffle(sv, [0, #false]) ~throws "scalable shufflevector mask is not all zeros or all poison"
+
+// Atomics.
+check:
+  encode(y_module([llvm.Fence(#'monotonic)], ~ret: [llvm.Ret(x)]))
+  ~throws "invalid ordering for"
+check:
+  encode(y_module([llvm.Load(i32, g, ~align: 4, ~ordering: #'release, ~name: "y")]))
+  ~throws "invalid ordering for"
+check:
+  encode(y_module([llvm.Store(x, g, ~align: 4, ~ordering: #'acquire)], ~ret: [llvm.Ret(x)]))
+  ~throws "invalid ordering for"
+check:
+  encode(y_module([llvm.CmpXchg(g, x, x, #'seq_cst, #'release, ~align: 4, ~name: "c")],
+                  ~ret: [llvm.Ret(x)]))
+  ~throws "invalid ordering for"
+check:
+  encode(y_module([llvm.AtomicRmw(#'add, g, x, #'not_atomic, ~align: 4, ~name: "y")]))
+  ~throws "invalid ordering for"
+check:
+  encode(y_module([llvm.Load(i32, g, ~syncscope: "agent", ~name: "y")]))
+  ~throws "non-atomic load has a sync scope"
+check:
+  encode(y_module([llvm.Store(x, g, ~ordering: #'release)], ~ret: [llvm.Ret(x)]))
+  ~throws "atomic store has no alignment"
+
+// Calls.
+block:
+  def md_fn = llvm.FunctionType(#'void, [#'metadata])
+  def va_fn = llvm.FunctionType(#'void, [], ~vararg: #true)
+  check:
+    encode(y_module([llvm.Call(md_fn, h, [x])], ~ret: [llvm.Ret(x)]))
+    ~throws "of metadata type is not metadata"
+  check:
+    encode(y_module([llvm.Call(va_fn, h, [llvm.MetadataValue("md")])], ~ret: [llvm.Ret(x)]))
+    ~throws "metadata as a variadic argument is unsupported"
+  check:
+    encode(y_module([llvm.Call(void_fn, h, [x])], ~ret: [llvm.Ret(x)]))
+    ~throws "wrong number of arguments for the function type"
+  check:
+    encode(y_module([llvm.Call(va_fn, h, [x], ~name: "y")]))
+    ~throws "instruction without a result has a name"
+  check:
+    encode(
+      fn_module(
+        [llvm.Block("entry", [llvm.Invoke(void_fn, x, [], "entry", "entry")])]))
+    ~throws "callee is not a pointer"

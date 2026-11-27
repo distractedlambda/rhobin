@@ -975,6 +975,11 @@ unsupported("unsupported-code-model.bc", "code model")
 unsupported("unsupported-dso-local-equivalent.bc", "dso_local_equivalent")
 unsupported("unsupported-inrange.bc", "inrange")
 unsupported("unsupported-ptrauth.bc", "ptrauth")
+unsupported("unsupported-prologue.bc", "prologue data")
+unsupported("unsupported-prefalign.bc", "preferred alignment")
+unsupported("unsupported-no-cfi.bc", "no_cfi")
+unsupported("unsupported-x86-amx.bc", "x86_amx")
+unsupported("unsupported-byte.bc", "byte type")
 
 //==============================================================================
 // Errors: malformed input
@@ -1033,6 +1038,51 @@ block:
                         | bs.Record(25, [0, r.fields[1]])
                         | r)
     ~throws values("llvm.Module.from_bytes: unsupported constant expression", "op: #'fneg")
+
+// Other unsupported features, which LLVM 23 can't write (or rarely does).
+block:
+  fun module_rewrite(name, f):
+    from_bytes(rewrite(name, fun (r :: bs.Record, ids): if ids == [8] | f(r) | r))
+  // A legacy linkage, which implies a comdat.
+  check:
+    module_rewrite("globals.bc", fun (r :: bs.Record):
+                                   if r.code == 7
+                                   | bs.Record(7, for List (x in r.fields, i in 0 ..): if i == 5 | 1 | x)
+                                   | r)
+    ~throws values("llvm.Module.from_bytes: unsupported legacy linkage", "linkage: 1")
+  check:
+    module_rewrite("hello.bc", fun (r :: bs.Record):
+                                 if r.code == 2 | bs.Record(6, [104, 105]) | r)
+    ~throws "llvm.Module.from_bytes: unsupported dependent library record"
+  check:
+    module_rewrite("hello.bc", fun (r :: bs.Record):
+                                 if r.code == 2 | bs.Record(9, [0, 0, 0]) | r)
+    ~throws "llvm.Module.from_bytes: unsupported old-style alias record"
+  // Typed pointers.
+  check:
+    from_bytes(
+      rewrite("hello.bc", fun (r :: bs.Record, ids):
+                            if ids == [8, 17] && r.code == 25 | bs.Record(8, [0, 0]) | r))
+    ~throws "llvm.Module.from_bytes: unsupported typed pointers"
+  // Constant expressions that LLVM 23 no longer has, by record code.
+  for (code in [13, 17, 14, 15, 16, 19],
+       what in ["select", "comparison", "extractelement", "insertelement", "shufflevector",
+                "shufflevector"]):
+    check:
+      from_bytes(
+        rewrite("constants.bc", fun (r :: bs.Record, ids):
+                                  if ids == [8, 11] && r.code == 10
+                                  | bs.Record(code, [0, 0, 0, 0])
+                                  | r))
+      ~throws values("llvm.Module.from_bytes: unsupported", what +& " constant expression")
+  // Several modules in one file.
+  check:
+    def tops = bs.read_bitcode(fixture_bytes("hello.bc"))
+    def mods = for List (b in tops):
+      skip_when !(b is_a bs.Block && (b :~ bs.Block).id == 8)
+      b
+    from_bytes(bs.write_bitcode(tops ++ mods))
+    ~throws "llvm.Module.from_bytes: unsupported bitcode file with several modules"
 
 check from_bytes(#"") ~throws "llvm.Module.from_bytes"
 check from_bytes(#"BC\xC0\xDE") ~throws "llvm.Module.from_bytes: no module block"
