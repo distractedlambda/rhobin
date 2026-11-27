@@ -14,5 +14,6 @@ format represented as plain, immutable Rhombus data.
 @table_of_contents()
 
 @include_section("elf.scrbl")
+@include_section("jitlink.scrbl")
 @include_section("llvm.scrbl")
 @include_section("macho.scrbl")

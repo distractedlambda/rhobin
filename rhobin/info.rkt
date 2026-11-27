@@ -16,4 +16,5 @@
 
 (define build-deps
   '("rhombus"
+    "rhombus-ffi"
     "rhombus-scribble-lib"))
