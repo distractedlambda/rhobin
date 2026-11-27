@@ -214,6 +214,14 @@ nothing uses), and moreover:
   for ``unsafe algebra'' decodes as all seven of the current
   flags.},
 
+  @item{Older versions of LLVM wrote the @tt{inrange} of a
+  GEP constant expression as the index of an operand, rather
+  than as a range of offsets; LLVM's reader drops such an
+  @tt{inrange}, and so does decoding. Similarly, they wrote
+  @tt{ptrauth} constants without a deactivation symbol, which
+  decodes as a null pointer (of the address discriminator's
+  type).},
+
   @item{LLVM considers a global value with local linkage
   (i.e., @rhombus(#'internal) or @rhombus(#'private)), or
   with a visibility other than @rhombus(#'default) and a
@@ -291,14 +299,6 @@ begins with ``unsupported'', unless noted otherwise:
   @tt{DILocation} and @tt{DISubprogram}), which the debug
   locations of instructions and debug records refer to.},
 
-  @item{The Windows exception-handling instructions
-  (@tt{catchswitch}, @tt{catchpad}, @tt{cleanuppad},
-  @tt{catchret}, and @tt{cleanupret}), and @tt{callbr}.},
-
-  @item{The constants @tt{blockaddress},
-  @tt{dso_local_equivalent}, @tt{no_cfi}, and
-  @tt{ptrauth}.},
-
   @item{The constant expressions that LLVM 23 no longer has
   (although older versions wrote them), which are those
   other than the ones represented by
@@ -310,10 +310,13 @@ begins with ``unsupported'', unless noted otherwise:
   the binary operations and casts that the constructors of
   those classes reject.},
 
-  @item{GEP constant expressions with @tt{inrange}, which
-  every reference to a C++ vtable uses in optimized code;
-  notably, then, optimized C++ code with virtual functions
-  cannot currently be decoded.},
+  @item{GEP constant expressions whose @tt{inrange} is empty
+  or wraps around, which LLVM can represent (but textual IR
+  cannot); see @rhombus(llvm.InRange, ~class).},
+
+  @item{A @tt{callbr} of inline assembly without label
+  constraints, whose indirect destinations older versions of
+  LLVM passed as @tt{blockaddress} arguments instead.},
 
   @item{Dependent-library records (@tt{MODULE_CODE_DEPLIB}),
   which LLVM's reader accepts but ignores, and which its
@@ -1092,7 +1095,10 @@ begins with ``unsupported'', unless noted otherwise:
     implements llvm.Value
 ){
   A reference to a parameter or to the result of an
-  instruction by its name; it cannot refer to a block.
+  instruction by its name; it cannot refer to a block (the
+  address of a block, as for an
+  @rhombus(llvm.IndirectBr, ~class), is a
+  @rhombus(llvm.BlockAddressConstant, ~class)).
 }
 
 @doc(
@@ -1281,8 +1287,14 @@ begins with ``unsupported'', unless noted otherwise:
     base :: llvm.Constant,
     indices :: List.of(llvm.Constant) = [],
     ~flags: flags :: Set.of(llvm.GepFlag) = Set{},
+    ~inrange: inrange :: maybe(llvm.InRange) = #false,
   ):
     implements llvm.Constant
+  class llvm.InRange(
+    start :: Int,
+    end :: Int,
+    ~bits: bits :: Int.in(1, 8388608) = 64,
+  )
 ){
   A constant expression of a GEP, as for the instruction
   @rhombus(llvm.Gep, ~class). LLVM 23 has no constant
@@ -1292,6 +1304,28 @@ begins with ``unsupported'', unless noted otherwise:
   one); the constructor fails with an error for such a type,
   or encoding does if the scalable type is within an
   identified struct.
+
+  The @rhombus(inrange), if any, corresponds to
+  @tt{inrange(@italic{start}, @italic{end})} in textual IR:
+  loads and stores through the result (or through pointers
+  derived from it) are defined only at offsets from the
+  result from the @rhombus(llvm.InRange.start) (inclusive) to
+  the @rhombus(llvm.InRange.end) (exclusive). This permits an
+  optimizer to split the global value into which the result
+  points, and C++ compilers accordingly use it for every
+  reference to a vtable in optimized code. The bounds are
+  signed integers of @rhombus(llvm.InRange.bits) bits, which
+  should be the index width of the @rhombus(base)'s address
+  space (as the module's data layout gives it; that is, 64
+  unless the data layout says otherwise). The constructor of
+  @rhombus(llvm.InRange, ~class) fails with an error unless
+  the @rhombus(start) is less than the @rhombus(end) and both
+  fit that width.
+
+  @margin_note{LLVM itself represents an @tt{inrange} as a
+  @tt{ConstantRange}, which can also be empty or wrap around;
+  textual IR cannot express such ranges, however, and neither
+  can this library.}
 }
 
 @doc(
@@ -1307,8 +1341,9 @@ begins with ``unsupported'', unless noted otherwise:
     implements llvm.Constant
 ){
   Inline assembly, which can only be the callee of an
-  @rhombus(llvm.Call, ~class) or
-  @rhombus(llvm.Invoke, ~class) (encoding fails with an
+  @rhombus(llvm.Call, ~class),
+  @rhombus(llvm.Invoke, ~class), or
+  @rhombus(llvm.CallBr, ~class) (encoding fails with an
   error otherwise), and which has the type @tt{ptr}. The
   @rhombus(type) is the function type of the call, and the
   @rhombus(asm) and @rhombus(constraints) are the assembly
@@ -1316,6 +1351,81 @@ begins with ``unsupported'', unless noted otherwise:
   the keywords @tt{sideeffect}, @tt{alignstack},
   @tt{inteldialect}, and @tt{unwind} of textual IR,
   respectively.
+}
+
+@doc(
+  class llvm.BlockAddressConstant(
+    function :: llvm.GlobalRef,
+    block :: llvm.LocalName,
+  ):
+    implements llvm.Constant
+){
+  The address of the block named @rhombus(block) in the
+  @rhombus(function) (@tt{blockaddress(@"@"f, %bb)} in
+  textual IR), which has the type of the
+  @rhombus(function)'s reference; that is, @tt{ptr} in the
+  function's address space. This corresponds to GNU C's
+  @tt{&&label}; its behavior is defined only as the address
+  of an @rhombus(llvm.IndirectBr, ~class) or in a comparison
+  with @tt{null}.
+
+  The @rhombus(function) must refer to a function
+  definition, and the @rhombus(block) to one of its blocks
+  other than its entry block (which no branch can target);
+  encoding fails with an error otherwise. A
+  @rhombus(llvm.BlockAddressConstant, ~class) can appear
+  anywhere that another constant can, such as in the
+  initializer of a global variable or in a different
+  function from the one that it refers to.
+}
+
+@doc(
+  class llvm.DsoLocalEquivalent(global :: llvm.GlobalRef):
+    implements llvm.Constant
+  class llvm.NoCfiConstant(global :: llvm.GlobalRef):
+    implements llvm.Constant
+){
+  A function that is equivalent to the @rhombus(global)
+  but always defined in the current linkage unit
+  (@tt{dso_local_equivalent @"@"f} in textual IR), as for
+  the relative vtables of C++; and a reference to the
+  @rhombus(global) itself, rather than to the jump table
+  that control-flow integrity puts in its place
+  (@tt{no_cfi @"@"f}), respectively. Each has the type of
+  the @rhombus(global)'s reference.
+
+  The @rhombus(global) should be a function (or, for
+  @tt{dso_local_equivalent}, an alias of one); LLVM's parser
+  of textual IR checks this for @tt{dso_local_equivalent},
+  but neither its bitcode reader nor its verifier does, and
+  neither does encoding.
+}
+
+@doc(
+  class llvm.PtrAuthConstant(
+    pointer :: llvm.Constant,
+    key :: Int.in(0, 0xFFFFFFFF),
+    ~discriminator: discriminator :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
+    ~addr_discriminator: addr_discriminator :: llvm.Constant = llvm.NullConstant(llvm.ptr),
+    ~deactivation_symbol: deactivation_symbol :: llvm.Constant = llvm.NullConstant(llvm.ptr),
+  ):
+    implements llvm.Constant
+){
+  The @rhombus(pointer) signed with the @rhombus(key) (an
+  @tt{i32} in textual IR), the integer
+  @rhombus(discriminator) (an @tt{i64}), and the
+  @rhombus(addr_discriminator), as for pointer
+  authentication on AArch64; this corresponds to
+  @tt{ptrauth (ptr @italic{pointer}, i32 @italic{key}, i64
+  @italic{discriminator}, ptr @italic{addr_discriminator},
+  ptr @italic{deactivation_symbol})}, and has the type of
+  the @rhombus(pointer). The @rhombus(deactivation_symbol),
+  unless it is null, is a symbol that disables the signing
+  if it is defined (as the AArch64 psABI describes).
+
+  The @rhombus(pointer), @rhombus(addr_discriminator), and
+  @rhombus(deactivation_symbol) must be pointers; encoding
+  fails with an error otherwise.
 }
 
 @//=============================================================================
@@ -1756,10 +1866,37 @@ begins with ``unsupported'', unless noted otherwise:
   @rhombus(llvm.Call, ~class), but which then branches to
   the block named @rhombus(normal) if the call returns, or
   to the block named @rhombus(unwind) (which must start with
-  an @rhombus(llvm.LandingPad, ~class)) if it unwinds; and
+  an @rhombus(llvm.LandingPad, ~class), or, for funclet-based
+  exception handling, an @rhombus(llvm.CatchSwitch, ~class)
+  or @rhombus(llvm.CleanupPad, ~class)) if it unwinds; and
   the resumption of an exception's propagation, which the
   @rhombus(value) describes (as produced by an
   @rhombus(llvm.LandingPad, ~class)), respectively.
+}
+
+@doc(
+  class llvm.CallBr(
+    type :: llvm.FunctionType,
+    callee :: llvm.Value,
+    args :: List.of(llvm.Value),
+    default :: llvm.LocalName,
+    indirect :: List.of(llvm.LocalName) = [],
+    ~cc: cc :: llvm.CallingConv = #'ccc,
+    ~attributes: attributes :: llvm.AttributeList = llvm.AttributeList(),
+    ~bundles: bundles :: List.of(llvm.OperandBundle) = [],
+  ):
+    extends llvm.Instruction
+){
+  A call that can branch elsewhere than to the following
+  code (@tt{callbr}), which is as for an
+  @rhombus(llvm.Call, ~class), but which then branches to
+  the block named @rhombus(default), or else to one of the
+  @rhombus(indirect) blocks. This corresponds to GNU C's
+  @tt{asm goto}: the @rhombus(callee) is then an
+  @rhombus(llvm.InlineAsm, ~class), whose constraints refer
+  to the @rhombus(indirect) blocks with label constraints
+  (@tt{!i}), in order. LLVM also allows a few intrinsics as
+  the callee, which its verifier checks.
 }
 
 @//=============================================================================
@@ -2105,9 +2242,12 @@ begins with ``unsupported'', unless noted otherwise:
 @doc(
   class llvm.OperandBundle(tag :: String, inputs :: List.of(llvm.Value) = [])
 ){
-  An operand bundle of a call or invoke (as in @tt{[
-  "deopt"(i32 1) ]}), whose inputs can include
-  @rhombus(llvm.MetadataValue, ~class)s.
+  An operand bundle of a call, invoke, or callbr (as in
+  @tt{[ "deopt"(i32 1) ]}), whose inputs can include
+  @rhombus(llvm.MetadataValue, ~class)s. A call or invoke
+  within a funclet (see @secref("llvm-funclets")) has a
+  @rhombus("funclet") bundle, whose input is the funclet's
+  pad.
 }
 
 @doc(
@@ -2135,6 +2275,89 @@ begins with ``unsupported'', unless noted otherwise:
   The @rhombus(clauses) correspond to @tt{catch} and
   @tt{filter} clauses in textual IR, and @rhombus(cleanup)
   to the @tt{cleanup} keyword.
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-funclets"){Funclet-Based Exception Handling}
+
+The instructions in this section implement exception
+handling with @deftech{funclets}, as on Windows (with the
+personalities @tt{__CxxFrameHandler3} and
+@tt{__C_specific_handler}, for example), in contrast to the
+@rhombus(llvm.LandingPad, ~class)s of other platforms: each
+handler and cleanup is a region of a function that starts
+with a pad (an @rhombus(llvm.CatchPad, ~class) or an
+@rhombus(llvm.CleanupPad, ~class)), which the personality
+may run as a function of its own. A pad produces a value of
+type @rhombus(#'token), which instructions in the funclet
+refer to: the @rhombus(llvm.CatchRet, ~class) or
+@rhombus(llvm.CleanupRet, ~class) that leaves it, a nested
+pad or @rhombus(llvm.CatchSwitch, ~class) (as its
+@rhombus(parent)), and the @rhombus("funclet") operand
+bundles of calls and invokes within it.
+
+The @rhombus(parent) of an instruction that is not within a
+funclet is @tt{none}; that is,
+@rhombus(llvm.NullConstant(#'token)). An @rhombus(unwind)
+of @rhombus(#false) corresponds to @tt{unwind to caller}.
+Encoding fails with an error if a @rhombus(parent) or
+@rhombus(pad) is not of type @rhombus(#'token); LLVM's
+verifier checks the rest (that each refers to the right
+kind of instruction, for instance).
+
+@doc(
+  class llvm.CatchSwitch(
+    parent :: llvm.Value,
+    handlers :: List.of(llvm.LocalName),
+    ~unwind: unwind :: maybe(llvm.LocalName) = #false,
+  ):
+    extends llvm.Instruction
+){
+  A terminator that dispatches an exception to one of the
+  @rhombus(handlers) (each a block that starts with an
+  @rhombus(llvm.CatchPad, ~class)), or else unwinds to the
+  block named @rhombus(unwind) (or to the caller), which
+  produces a @rhombus(#'token) for the handlers' pads to
+  refer to. This corresponds to @tt{catchswitch within
+  @italic{parent} [label @italic{handler}, ...] unwind
+  @italic{...}} in textual IR.
+}
+
+@doc(
+  class llvm.CatchPad(parent :: llvm.Value, args :: List.of(llvm.Value) = []):
+    extends llvm.Instruction
+  class llvm.CleanupPad(parent :: llvm.Value, args :: List.of(llvm.Value) = []):
+    extends llvm.Instruction
+){
+  The pads at the start of a handler's funclet and of a
+  cleanup's funclet, respectively, each of which produces a
+  @rhombus(#'token). The @rhombus(parent) of an
+  @rhombus(llvm.CatchPad, ~class) is its
+  @rhombus(llvm.CatchSwitch, ~class), and that of an
+  @rhombus(llvm.CleanupPad, ~class) is the enclosing pad
+  (or @tt{none}); the @rhombus(args) are for the
+  personality, which interprets them (e.g., as a type
+  descriptor, flags, and the address of the exception
+  object's variable, for @tt{__CxxFrameHandler3}).
+}
+
+@doc(
+  class llvm.CatchRet(pad :: llvm.Value, dest :: llvm.LocalName):
+    extends llvm.Instruction
+  class llvm.CleanupRet(
+    pad :: llvm.Value,
+    ~unwind: unwind :: maybe(llvm.LocalName) = #false,
+  ):
+    extends llvm.Instruction
+){
+  Terminators that leave the funclet of an
+  @rhombus(llvm.CatchPad, ~class) (its @rhombus(pad)) for
+  the block named @rhombus(dest), which ends the handling of
+  the exception (@tt{catchret from @italic{pad} to label
+  @italic{dest}}); and that leave the funclet of an
+  @rhombus(llvm.CleanupPad, ~class), which continues the
+  exception's propagation by unwinding to the block named
+  @rhombus(unwind) (or to the caller), respectively.
 }
 
 @//=============================================================================
