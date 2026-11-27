@@ -878,6 +878,18 @@ fun kind_id(en :~ En, name :~ String) :~ Int:
 // An attachment map's fields, `(kind, node)*`, in order of kind; checks the
 // nodes and registers the kinds.
 fun attachment_fields(en :~ En, f :~ Fields, md :~ Map) :~ Void:
+  match md.length()
+  | 0: #void
+  | 1:
+      // The usual case, without sorting.
+      def name :~ String = md.keys()[0]
+      def n = md[name]
+      check_node(en, n)
+      f.add(kind_id(en, name))
+      f.add(md_id(en, n))
+  | ~else: sorted_attachment_fields(en, f, md)
+
+fun sorted_attachment_fields(en :~ En, f :~ Fields, md :~ Map) :~ Void:
   def names :~ List = md.keys().sort(fun (a :~ String, b :~ String): a < b)
   def pairs :~ List:
     for List (name :~ String in names):

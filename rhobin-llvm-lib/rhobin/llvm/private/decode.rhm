@@ -2289,6 +2289,12 @@ class Finder(st :~ St, metadata :~ Array):
     for (p in al.params): set(p)
 
   method attachments(md :~ Map) :~ Void:
+    match md.length()
+    | 0: #void
+    | 1: node(md[md.keys()[0]])
+    | ~else: sorted_attachments(md)
+
+  method sorted_attachments(md :~ Map) :~ Void:
     def kinds = st.md_kind_ids
     def entries:
       for List (k in md.keys()): Pair(kinds.get(k, 0), md[k])
