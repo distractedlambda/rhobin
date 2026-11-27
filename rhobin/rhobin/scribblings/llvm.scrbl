@@ -55,25 +55,26 @@ dominated by its definition), which LLVM's verifier (e.g.,
 @subsection(~tag: "llvm-names"){Names}
 
 Within a module, global values (global variables, functions,
-and aliases) are referred to by name, as are identified
-structs, comdats, sections, and garbage collectors; within a
-function, parameters, blocks, and the results of
-instructions (the function's @deftech{locals}) are also
-referred to by name. A name that is a string corresponds to
-a named value in textual IR (such as @tt{@"@"main} or
-@tt{%sum}), and a name that is a natural number corresponds
-to an unnamed one (such as @tt{@"@"0} or @tt{%1}). A number
-serves only to refer to an unnamed value within the model,
-and bitcode does not record it; encoding therefore writes no
-names for such values, and decoding assigns them numbers in
-the same way as @tt{llvm-dis}. More specifically, unnamed
-global variables, aliases, and functions (in that order)
-share one counter; within a function, unnamed parameters,
-blocks, and instructions with results (each block followed
-by its instructions) share another; and unnamed identified
-structs are numbered in the order in which @tt{llvm-dis}
-first encounters them. A module whose numbers were chosen
-some other way is renumbered by decoding.
+aliases, and ifuncs) are referred to by name, as are
+identified structs, comdats, sections, and garbage
+collectors; within a function, parameters, blocks, and the
+results of instructions (the function's @deftech{locals})
+are also referred to by name. A name that is a string
+corresponds to a named value in textual IR (such as
+@tt{@"@"main} or @tt{%sum}), and a name that is a natural
+number corresponds to an unnamed one (such as @tt{@"@"0} or
+@tt{%1}). A number serves only to refer to an unnamed value
+within the model, and bitcode does not record it; encoding
+therefore writes no names for such values, and decoding
+assigns them numbers in the same way as @tt{llvm-dis}. More
+specifically, unnamed global variables, aliases, ifuncs, and
+functions (in that order) share one counter; within a
+function, unnamed parameters, blocks, and instructions with
+results (each block followed by its instructions) share
+another; and unnamed identified structs are numbered in the
+order in which @tt{llvm-dis} first encounters them. A module
+whose numbers were chosen some other way is renumbered by
+decoding.
 
 Global values share one namespace, and the locals of each
 function share another; the names of identified structs,
@@ -126,8 +127,8 @@ The metadata nodes of a module are all kept in
 to a node by its @deftech{metadata index}, which is its
 index in that list; that includes the elements of other
 nodes, @rhombus(llvm.NamedMetadata, ~class), the metadata
-attachments of instructions, global variables, and
-functions, @rhombus(llvm.MetadataValue, ~class), and the
+attachments of instructions, global variables, functions,
+and ifuncs, @rhombus(llvm.MetadataValue, ~class), and the
 debug locations and debug records of instructions. An
 attachment is recorded in a map from the attachment's kind
 (such as @rhombus("tbaa"), without the @tt{!} of textual IR)
@@ -177,11 +178,12 @@ nothing uses), and moreover:
   @rhombus(llvm.AttributeList, ~class) drops trailing empty
   sets of parameter attributes.},
 
-  @item{LLVM writes the zero of an integer or floating-point
-  type (such as @tt{i32 0}) in the same way as a null
-  pointer or a @tt{zeroinitializer}; decoding produces an
-  @rhombus(llvm.IntConstant, ~class) or
-  @rhombus(llvm.FloatConstant, ~class) for such a zero, and
+  @item{LLVM writes the zero of an integer, floating-point,
+  or byte type (such as @tt{i32 0}) in the same way as a
+  null pointer or a @tt{zeroinitializer}; decoding produces
+  an @rhombus(llvm.IntConstant, ~class),
+  @rhombus(llvm.FloatConstant, ~class), or
+  @rhombus(llvm.ByteConstant, ~class) for such a zero, and
   an @rhombus(llvm.NullConstant, ~class) only for other
   types. Bitcode has no empty aggregate, data, or string
   constants, so encoding writes one as a
@@ -189,13 +191,19 @@ nothing uses), and moreover:
   @rhombus(llvm.NullConstant, ~class).},
 
   @item{LLVM writes arrays and fixed-length vectors whose
-  elements are all integer or floating-point numbers of the
-  types @tt{i8}, @tt{i16}, @tt{i32}, @tt{i64}, @tt{half},
-  @tt{bfloat}, @tt{float}, or @tt{double} (including splats,
-  such as @tt{splat (i32 1)}) as data, which decodes as an
-  @rhombus(llvm.DataConstant, ~class), except that it writes
-  arrays of @tt{i8} as strings, which decode as an
-  @rhombus(llvm.StringConstant, ~class).},
+  elements are all integers, bytes, or floating-point
+  numbers of the types @tt{i8}, @tt{i16}, @tt{i32},
+  @tt{i64}, @tt{b8}, @tt{b16}, @tt{b32}, @tt{b64},
+  @tt{half}, @tt{bfloat}, @tt{float}, or @tt{double}
+  (including splats, such as @tt{splat (i32 1)}) as data,
+  which decodes as an @rhombus(llvm.DataConstant, ~class),
+  except that it writes arrays of @tt{i8} as strings, which
+  decode as an @rhombus(llvm.StringConstant, ~class), and
+  arrays of @tt{b8} as strings, too, which decode as an
+  @rhombus(llvm.DataConstant, ~class) all the same (since
+  the model has no strings of bytes). A splat of a byte
+  (such as @tt{splat (b32 7)}), however, decodes as an
+  @rhombus(llvm.ByteConstant, ~class) of the vector type.},
 
   @item{LLVM considers every @tt{inbounds} GEP to also be
   @tt{nusw}, so encoding adds @rhombus(#'nusw) to the flags
@@ -217,11 +225,14 @@ nothing uses), and moreover:
   sets them to @rhombus(#'default), and encoding rejects
   others.},
 
-  @item{The module's inline assembly
-  (@rhombus(llvm.Module.asm)) ends with a newline, unless it
-  is empty; decoding adds one to each piece of a module's
-  assembly that lacks it, and encoding writes the assembly
-  as it is.},
+  @item{Each fragment of the module's inline assembly
+  (@rhombus(llvm.Module.asm)) is non-empty and ends with a
+  newline, and its properties differ from those of the
+  fragment before it. Like LLVM's reader, decoding adds a
+  newline to each piece of a module's assembly that lacks
+  it, joins consecutive pieces with the same properties into
+  one fragment, and drops empty pieces; encoding writes each
+  fragment as it is.},
 
   @item{When a file omits the address space of a function or
   of the result of an @rhombus(llvm.Alloca, ~class) (as
@@ -304,16 +315,10 @@ begins with ``unsupported'', unless noted otherwise:
   notably, then, optimized C++ code with virtual functions
   cannot currently be decoded.},
 
-  @item{Ifuncs; prologue data, prefix data, and preferred
-  alignment of functions; and partitions, sanitizer
-  metadata, code models, and attributes of global
-  variables.},
-
-  @item{The types @tt{x86_amx} and @tt{byte}, and target
-  extension types.},
-
-  @item{The records @tt{MODULE_CODE_ASM_PROPERTY} and
-  @tt{MODULE_CODE_DEPLIB}.},
+  @item{Dependent-library records (@tt{MODULE_CODE_DEPLIB}),
+  which LLVM's reader accepts but ignores, and which its
+  writer has not written since long before the bitcode
+  version that this library reads.},
 
   @item{The forms of bitcode that LLVM wrote before opaque
   pointers: typed pointers, the older forms of records (such
@@ -336,12 +341,13 @@ begins with ``unsupported'', unless noted otherwise:
     ~source_filename: source_filename :: String = "",
     ~triple: triple :: String = "",
     ~datalayout: datalayout :: String = "",
-    ~asm: asm :: String = "",
+    ~asm: asm :: List.of(llvm.AsmFragment) = [],
     ~structs: structs :: List.of(llvm.NamedStruct) = [],
     ~comdats: comdats :: List.of(llvm.Comdat) = [],
     ~globals: globals :: List.of(llvm.GlobalVariable) = [],
     ~functions: functions :: List.of(llvm.Function) = [],
     ~aliases: aliases :: List.of(llvm.Alias) = [],
+    ~ifuncs: ifuncs :: List.of(llvm.IFunc) = [],
     ~metadata: metadata :: List.of(llvm.MDNode) = [],
     ~named_metadata: named_metadata :: List.of(llvm.NamedMetadata) = [])
 ){
@@ -351,13 +357,13 @@ begins with ``unsupported'', unless noted otherwise:
   @rhombus(datalayout) are the module's source file name,
   target triple, and data layout, respectively, where
   @rhombus("") means that the module has none. The
-  @rhombus(asm) is the module's inline assembly (the
-  @tt{module asm} lines of textual IR, joined, with each
-  ended by a newline). The @rhombus(structs) define the
-  module's identified structs, and the @rhombus(metadata)
-  holds all of its metadata nodes, which are referred to by
-  their @tech(~key: "metadata index"){metadata indices}; the
-  other fields hold what their names suggest.
+  @rhombus(asm) is the module's inline assembly, in
+  fragments (see @rhombus(llvm.AsmFragment, ~class)). The
+  @rhombus(structs) define the module's identified structs,
+  and the @rhombus(metadata) holds all of its metadata
+  nodes, which are referred to by their
+  @tech(~key: "metadata index"){metadata indices}; the other
+  fields hold what their names suggest.
 
   Cross-references within a module (by name or by metadata
   index) are not checked when a module is constructed, but
@@ -511,7 +517,11 @@ begins with ``unsupported'', unless noted otherwise:
     ~section: section :: maybe(String) = #false,
     ~comdat: comdat :: maybe(String) = #false,
     ~dso_local: dso_local :: Boolean = #false,
-    ~metadata: metadata :: Map.of(String, Nat) = {})
+    ~metadata: metadata :: Map.of(String, Nat) = {},
+    ~partition: partition :: String = "",
+    ~sanitizer: sanitizer :: Set.of(llvm.SanitizerFlag) = Set{},
+    ~code_model: code_model :: maybe(llvm.CodeModel) = #false,
+    ~attributes: attributes :: Set.of(llvm.Attribute) = Set{})
 ){
   A global variable, which is defined iff it has an
   @rhombus(initializer).
@@ -519,9 +529,9 @@ begins with ``unsupported'', unless noted otherwise:
   The @rhombus(type) is the type of the variable's value,
   rather than of the variable itself, which is a pointer in
   the @rhombus(addrspace); the @rhombus(type) must be a
-  valid element type (i.e., anything other than
+  valid element type of an array (i.e., anything other than
   @rhombus(#'void), @rhombus(#'label), @rhombus(#'metadata),
-  @rhombus(#'token), or an
+  @rhombus(#'token), @rhombus(#'x86_amx), or an
   @rhombus(llvm.FunctionType, ~class)), and the
   @rhombus(initializer) must be of that type. A
   @rhombus(constant) variable is one whose value never
@@ -532,7 +542,55 @@ begins with ``unsupported'', unless noted otherwise:
   @tech(~key: "metadata index"){metadata indices}. The other
   fields correspond directly to the keywords of textual IR
   (such as @tt{thread_local(initialexec)} or
-  @tt{externally_initialized}).
+  @tt{externally_initialized}), and moreover:
+  @itemlist(
+    @item{The @rhombus(partition) names the partition of the
+    program (in the sense of a linker that splits a program
+    into a main part and parts that are loaded separately,
+    as LLD can) to which the variable belongs, where
+    @rhombus("") means the main one; this is @tt{partition
+    "@italic{name}"} in textual IR.},
+
+    @item{The @rhombus(sanitizer) flags exempt the variable
+    from instrumentation by AddressSanitizer
+    (@rhombus(#'no_sanitize_address)) or HWAddressSanitizer
+    (@rhombus(#'no_sanitize_hwaddress)), subject it to
+    memory tagging (@rhombus(#'sanitize_memtag)), or mark it
+    as dynamically initialized in the sense of C++, so that
+    AddressSanitizer checks it for violations of the
+    one-definition rule
+    (@rhombus(#'sanitize_address_dyninit)).},
+
+    @item{The @rhombus(code_model), unless it is
+    @rhombus(#false), overrides the code model of the module
+    for the variable (as @tt{code_model "large"} does).},
+
+    @item{The @rhombus(attributes) are the variable's own
+    attributes (as @tt{#0} refers to in textual IR), which
+    are usually string attributes, such as those that
+    @tt{#pragma clang section} produces (e.g.,
+    @rhombus(llvm.StringAttr("bss-section", ".bss.mine"))).
+    Bitcode stores them in the same tables as the attributes
+    of functions, and encoding checks them in the same
+    way.})
+}
+
+@doc(
+  enum llvm.SanitizerFlag
+  | no_sanitize_address
+  | no_sanitize_hwaddress
+  | sanitize_memtag
+  | sanitize_address_dyninit
+  enum llvm.CodeModel
+  | tiny
+  | small
+  | kernel
+  | medium
+  | large
+){
+  The flags of a global variable's sanitizer metadata, and
+  the code models that it can have, each named as in textual
+  IR (see @rhombus(llvm.GlobalVariable, ~class)).
 }
 
 @doc(
@@ -554,7 +612,11 @@ begins with ``unsupported'', unless noted otherwise:
     ~personality: personality :: maybe(llvm.Constant) = #false,
     ~dso_local: dso_local :: Boolean = #false,
     ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
-    ~metadata: metadata :: Map.of(String, Nat) = {})
+    ~metadata: metadata :: Map.of(String, Nat) = {},
+    ~prefix: prefix :: maybe(llvm.Constant) = #false,
+    ~prologue: prologue :: maybe(llvm.Constant) = #false,
+    ~preferred_alignment: preferred_alignment :: maybe(llvm.Alignment) = #false,
+    ~partition: partition :: String = "")
   property (fn :: llvm.Function).is_declaration :: Boolean
 ){
   A function, which is a definition if it has
@@ -576,9 +638,20 @@ begins with ``unsupported'', unless noted otherwise:
   @rhombus(personality) is its exception-handling
   personality (usually an @rhombus(llvm.GlobalRef, ~class)
   to a function). The @rhombus(section), @rhombus(comdat),
-  and @rhombus(metadata) are as for
+  @rhombus(partition), and @rhombus(metadata) are as for
   @rhombus(llvm.GlobalVariable, ~class), and the other
   fields correspond directly to the keywords of textual IR.
+
+  In particular, the @rhombus(prefix) and @rhombus(prologue)
+  are the function's prefix data and prologue data
+  (@tt{prefix} and @tt{prologue} in textual IR): constants
+  that a code generator emits immediately before the
+  function's entry point and at the start of its body,
+  respectively. The @rhombus(preferred_alignment)
+  (@tt{prefalign}) is a hint for the function's alignment,
+  in contrast to the @rhombus(alignment) (@tt{align}), which
+  is a minimum; the function's final alignment is generally
+  somewhere between the two.
 }
 
 @doc(
@@ -609,7 +682,8 @@ begins with ``unsupported'', unless noted otherwise:
     ~dll_storage: dll_storage :: llvm.DllStorage = #'default,
     ~thread_local: thread_local :: llvm.ThreadLocal = #'none,
     ~unnamed_addr: unnamed_addr :: llvm.UnnamedAddr = #'none,
-    ~dso_local: dso_local :: Boolean = #false)
+    ~dso_local: dso_local :: Boolean = #false,
+    ~partition: partition :: String = "")
 ){
   An alias, which is another name for the address that the
   @rhombus(aliasee) computes (usually an
@@ -617,7 +691,59 @@ begins with ``unsupported'', unless noted otherwise:
   @rhombus(llvm.GepConstant, ~class)). The @rhombus(type) is
   the type of the value at that address, and the
   @rhombus(aliasee) must be of type @tt{ptr} in the
-  @rhombus(addrspace).
+  @rhombus(addrspace). The @rhombus(partition) is as for
+  @rhombus(llvm.GlobalVariable, ~class).
+}
+
+@doc(
+  class llvm.IFunc(
+    name :: llvm.GlobalName,
+    type :: llvm.Type,
+    resolver :: llvm.Constant,
+    ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
+    ~linkage: linkage :: llvm.Linkage = #'external,
+    ~visibility: visibility :: llvm.Visibility = #'default,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~partition: partition :: String = "",
+    ~metadata: metadata :: Map.of(String, Nat) = {})
+){
+  An ifunc, which is a name for an address that a dynamic
+  linker (or, on Mach-O, the first call) determines at run
+  time by calling the @rhombus(resolver), which is usually
+  an @rhombus(llvm.GlobalRef, ~class) to a function that
+  returns a pointer. The @rhombus(type) is the type of the
+  value at that address (usually a function type), and the
+  @rhombus(resolver) must be of type @tt{ptr} in the
+  @rhombus(addrspace); encoding fails with an error
+  otherwise. The @rhombus(partition) and @rhombus(metadata)
+  are as for @rhombus(llvm.GlobalVariable, ~class), and the
+  other fields as for @rhombus(llvm.Alias, ~class).
+
+  Bitcode records no DLL storage class, thread-local model,
+  or @tt{unnamed_addr} for an ifunc, so it has none.
+}
+
+@doc(
+  class llvm.AsmFragment(
+    asm :: String,
+    ~target_cpu: target_cpu :: String = "",
+    ~target_features: target_features :: String = "")
+){
+  A fragment of a module's inline assembly (the lines of a
+  group of @tt{module asm} lines in textual IR, each ended
+  by a newline), and the target CPU and target features for
+  which to assemble it, where @rhombus("") means those of
+  the module. The latter correspond to the properties of
+  textual IR, as in @tt{module
+  asm(target_cpu: "cortex-a57", target_features: "+crc")},
+  which LLVM 23 writes as @tt{MODULE_CODE_ASM_PROPERTY}
+  records; they let a module combine assembly written for
+  different subtargets (e.g., when LTO links modules
+  compiled with different options).
+
+  Consecutive fragments with the same properties are joined
+  by decoding, as described in
+  @secref("llvm-normalization").
 }
 
 @doc(
@@ -750,12 +876,14 @@ begins with ``unsupported'', unless noted otherwise:
   annot.macro 'llvm.Type'
 ){
   Satisfied by a type: an @rhombus(llvm.IntType, ~class),
+  @rhombus(llvm.ByteType, ~class),
   @rhombus(llvm.PtrType, ~class),
   @rhombus(llvm.FunctionType, ~class),
   @rhombus(llvm.StructType, ~class),
   @rhombus(llvm.NamedType, ~class),
   @rhombus(llvm.ArrayType, ~class),
-  @rhombus(llvm.VectorType, ~class), or
+  @rhombus(llvm.VectorType, ~class),
+  @rhombus(llvm.TargetExtType, ~class), or
   @rhombus(llvm.PrimitiveType, ~annot).
 }
 
@@ -772,6 +900,7 @@ begins with ``unsupported'', unless noted otherwise:
   | label
   | metadata
   | token
+  | x86_amx
   enum llvm.FloatType
   | half
   | bfloat
@@ -784,6 +913,13 @@ begins with ``unsupported'', unless noted otherwise:
   The types that have no parameters, each named as in
   textual IR, and the floating-point types among them,
   respectively.
+
+  The type @rhombus(#'x86_amx) is that of an AMX tile
+  register on x86, which only a few intrinsics take or
+  return. It can be an element of a struct, but not of an
+  array or vector, nor the type of a global variable or of a
+  value that is loaded or stored; it has no
+  @rhombus(llvm.NullConstant, ~class) either.
 }
 
 @doc(
@@ -797,6 +933,19 @@ begins with ``unsupported'', unless noted otherwise:
   An integer type of the given width (@tt{i@italic{bits}}),
   which is at most 2@superscript{23}, as in LLVM; and the
   most common integer types.
+}
+
+@doc(
+  class llvm.ByteType(bits :: Int.in(1, 8388608))
+){
+  A byte type of the given width (@tt{b@italic{bits}}),
+  which, as for @rhombus(llvm.IntType, ~class), is at most
+  2@superscript{23}. A value of a byte type is raw memory:
+  each of its bits is an integer bit, part of a pointer, or
+  poison, so that a program can copy memory (e.g., to lower
+  @tt{memcpy} to a load and a store) without knowing what
+  the memory holds. Only the integer values of a byte type
+  have constants (see @rhombus(llvm.ByteConstant, ~class)).
 }
 
 @doc(
@@ -861,18 +1010,67 @@ begins with ``unsupported'', unless noted otherwise:
   class llvm.ArrayType(length :: Nat, element :: llvm.Type)
   class llvm.VectorType(
     length :: PosInt,
-    element :: llvm.IntType || llvm.PtrType || llvm.FloatType,
+    element :: llvm.IntType || llvm.PtrType || llvm.FloatType
+      || llvm.ByteType || llvm.TargetExtType,
     ~scalable: scalable :: Boolean = #false)
 ){
   An array type (@tt{[@italic{length} x @italic{element}]}),
   whose @rhombus(element) type is as for
-  @rhombus(llvm.StructType, ~class), and a vector type
+  @rhombus(llvm.StructType, ~class) but cannot be
+  @rhombus(#'x86_amx), and a vector type
   (@tt{<@italic{length} x @italic{element}>}, or @tt{<vscale
   x @italic{length} x @italic{element}>} when
   @rhombus(scalable)), whose @rhombus(length) must be less
   than 2@superscript{32}. A scalable vector has a multiple
   of @rhombus(length) elements, which is fixed only at run
   time.
+
+  The @rhombus(element) of a vector can be a target
+  extension type only if LLVM allows that type in vectors
+  (as described for @rhombus(llvm.TargetExtType, ~class));
+  the constructor fails with an error otherwise.
+}
+
+@doc(
+  class llvm.TargetExtType(
+    name :: String,
+    types :: List.of(llvm.Type) = [],
+    ints :: List.of(Int.in(0, 0xFFFFFFFF)) = [])
+){
+  A target extension type (@tt{target("@italic{name}", ...)}
+  in textual IR), which a target defines, with the type
+  parameters @rhombus(types) and the (unsigned, 32-bit)
+  integer parameters @rhombus(ints). Two such types are the
+  same iff their names and parameters are.
+
+  LLVM treats a target extension type as opaque, except that
+  it gives the types of some names properties, which this
+  library mirrors as LLVM 23 defines them: a type has a
+  @tt{zeroinitializer} (see
+  @rhombus(llvm.NullConstant, ~class)) only if its name is
+  @tt{aarch64.svcount}, @tt{riscv.vector.tuple},
+  @tt{wasm.funcref}, @tt{wasm.externref}, or one that starts
+  with @tt{spirv.} (other than @tt{spirv.Image},
+  @tt{spirv.SignedImage}, @tt{spirv.Type},
+  @tt{spirv.IntegralConstant}, @tt{spirv.Literal}, and
+  @tt{spirv.Padding}); only @tt{llvm.test.vectorelement} can
+  be an element of a vector; and only @tt{aarch64.svcount}
+  and @tt{riscv.vector.tuple} are scalable, as for
+  @rhombus(llvm.GepConstant, ~class). A type of any other
+  name has none of these properties.
+
+  LLVM also requires the types of some names to have
+  particular numbers of parameters: @tt{aarch64.svcount} has
+  none, @tt{riscv.vector.tuple} one type and one integer,
+  @tt{amdgcn.named.barrier} one integer and no types, and
+  @tt{amdgpu.stridemark} at most one integer and no types.
+  The constructor fails with an error otherwise.
+
+  @margin_note{Since the properties of a target extension
+  type are particular to a version of LLVM, a module that
+  uses a type unknown to this library may encode as
+  bitcode that a newer LLVM rejects, or fail to encode
+  although that LLVM would accept it.}
 }
 
 @//=============================================================================
@@ -901,9 +1099,9 @@ begins with ``unsupported'', unless noted otherwise:
   class llvm.GlobalRef(name :: llvm.GlobalName):
     implements llvm.Constant
 ){
-  A reference to a global variable, function, or alias by
-  its name, which is a pointer in the address space of that
-  global value.
+  A reference to a global variable, function, alias, or
+  ifunc by its name, which is a pointer in the address space
+  of that global value.
 }
 
 @doc(
@@ -951,6 +1149,22 @@ begins with ``unsupported'', unless noted otherwise:
 }
 
 @doc(
+  class llvm.ByteConstant(
+    type :: llvm.ByteType || llvm.VectorType,
+    value :: Nat,
+  ):
+    implements llvm.Constant
+){
+  A byte whose bits are those of an integer, or a splat of
+  one (as for @rhombus(llvm.IntConstant, ~class)), in which
+  case the @rhombus(type) must be a vector of bytes. As for
+  @rhombus(llvm.IntConstant, ~class), the constructor keeps
+  the @rhombus(value) modulo 2@superscript{@italic{w}}, so
+  that it is unsigned. A byte that holds a pointer (in whole
+  or in part) or poison has no constant.
+}
+
+@doc(
   class llvm.NullConstant(type :: llvm.Type):
     implements llvm.Constant
   class llvm.UndefConstant(type :: llvm.Type):
@@ -964,11 +1178,14 @@ begins with ``unsupported'', unless noted otherwise:
 
   The @rhombus(type) of an
   @rhombus(llvm.NullConstant, ~class) must be a pointer,
-  struct, array, vector, or @rhombus(#'token) type, and the
-  constructor fails with an error otherwise; the zero of an
-  integer or floating-point type is an
-  @rhombus(llvm.IntConstant, ~class) or
-  @rhombus(llvm.FloatConstant, ~class), as described in
+  struct, array, vector, or @rhombus(#'token) type, or a
+  target extension type that has a @tt{zeroinitializer} (as
+  described for @rhombus(llvm.TargetExtType, ~class)), and
+  the constructor fails with an error otherwise; the zero of
+  an integer, floating-point, or byte type is an
+  @rhombus(llvm.IntConstant, ~class),
+  @rhombus(llvm.FloatConstant, ~class), or
+  @rhombus(llvm.ByteConstant, ~class), as described in
   @secref("llvm-normalization").
 }
 
@@ -995,9 +1212,10 @@ begins with ``unsupported'', unless noted otherwise:
   ):
     implements llvm.Constant
 ){
-  An array or vector of integers or floating-point numbers,
-  given as unsigned integers or bits (as for
-  @rhombus(llvm.IntConstant, ~class) and
+  An array or vector of integers, bytes, or floating-point
+  numbers, given as unsigned integers or bits (as for
+  @rhombus(llvm.IntConstant, ~class),
+  @rhombus(llvm.ByteConstant, ~class), and
   @rhombus(llvm.FloatConstant, ~class)), respectively; this
   corresponds to LLVM's @tt{ConstantDataSequential}. The
   number of @rhombus(elements) must match the
@@ -1005,11 +1223,11 @@ begins with ``unsupported'', unless noted otherwise:
   and each element must fit the element type; the
   constructor fails with an error otherwise.
 
-  Moreover, the element type must be @rhombus(llvm.i8),
-  @rhombus(llvm.i16), @rhombus(llvm.i32),
-  @rhombus(llvm.i64), @rhombus(#'half), @rhombus(#'bfloat),
-  @rhombus(#'float), or @rhombus(#'double); encoding fails
-  with an error otherwise.
+  Moreover, the element type must be an integer or byte type
+  of 8, 16, 32, or 64 bits, or @rhombus(#'half),
+  @rhombus(#'bfloat), @rhombus(#'float), or
+  @rhombus(#'double); encoding fails with an error
+  otherwise.
 }
 
 @doc(
@@ -1019,7 +1237,9 @@ begins with ``unsupported'', unless noted otherwise:
   An array of bytes, whose type is @tt{[@italic{n} x i8]}
   (where @italic{n} is the length of @rhombus(bytes)); this
   corresponds to @tt{c"..."} in textual IR. A C string's
-  terminating NUL is part of the @rhombus(bytes).
+  terminating NUL is part of the @rhombus(bytes). (An array
+  of the byte type @tt{b8} is an
+  @rhombus(llvm.DataConstant, ~class), instead.)
 }
 
 @doc(
@@ -1067,10 +1287,11 @@ begins with ``unsupported'', unless noted otherwise:
   A constant expression of a GEP, as for the instruction
   @rhombus(llvm.Gep, ~class). LLVM 23 has no constant
   expressions of GEPs whose @rhombus(source_type) is
-  scalable (i.e., a scalable vector type, or a struct or
-  array type that contains one); the constructor fails with
-  an error for such a type, or encoding does if the scalable
-  vector is within an identified struct.
+  scalable (i.e., a scalable vector type or scalable target
+  extension type, or a struct or array type that contains
+  one); the constructor fails with an error for such a type,
+  or encoding does if the scalable type is within an
+  identified struct.
 }
 
 @doc(
@@ -1728,12 +1949,15 @@ begins with ``unsupported'', unless noted otherwise:
   system scope (the default in textual IR) and
   @rhombus("singlethread") is the single-thread scope.
 
-  An atomic access must have an @rhombus(align)ment, and its
-  @rhombus(ordering) cannot be @rhombus(#'release) or
-  @rhombus(#'acq_rel) for a load, nor @rhombus(#'acquire) or
-  @rhombus(#'acq_rel) for a store; a non-atomic access must
-  have the @rhombus(syncscope) @rhombus(""). Encoding fails
-  with an error otherwise.
+  The type of the value that is loaded or stored cannot be
+  @rhombus(#'void), @rhombus(#'label), @rhombus(#'metadata),
+  @rhombus(#'token), @rhombus(#'x86_amx), or a function
+  type. An atomic access must have an @rhombus(align)ment,
+  and its @rhombus(ordering) cannot be @rhombus(#'release)
+  or @rhombus(#'acq_rel) for a load, nor @rhombus(#'acquire)
+  or @rhombus(#'acq_rel) for a store; a non-atomic access
+  must have the @rhombus(syncscope) @rhombus(""). Encoding
+  fails with an error otherwise.
 }
 
 @doc(
