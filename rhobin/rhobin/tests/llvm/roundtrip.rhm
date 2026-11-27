@@ -46,7 +46,8 @@ block:
   Closeable.let tmp = filesystem.make_temporary(~as: #'directory)
   for (name in ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc",
                 "program.bc", "exceptions.bc", "extras.bc", "types.bc", "ifunc.bc",
-                "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc"]):
+                "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc",
+                "debug-info.bc"]):
     def bstr = fixture_bytes(name)
     def path = Path.add(tmp.path, name)
     // `read` from a file gives what `from_bytes` gives.
@@ -996,3 +997,112 @@ check:
           ~inrange: llvm.InRange(- (1 bits.(<<) 100), 1 bits.(<<) 90, ~bits: 128)))])
   llvm.Module.from_bytes(encode(m)) == m
   ~is #true
+
+//==============================================================================
+// Debug info: a compile unit with each of its lists, types of several kinds
+// (including a 128-bit enumerator, an ODR type with a member and a method
+// declaration, and pointer authentication), a definition attached to its
+// function, a global variable attached to its global, locations, a lexical
+// block, local variables and labels, an import, a macro, an assignment ID
+// attached to an alloca, equal distinct nodes, and members of a type without
+// an identifier that would be equal ODR members of one with an identifier.
+block:
+  def size32 = int(i64, 32)
+  check_round_trip(
+    llvm.Module(
+      ~source_filename: "di.c",
+      ~triple: triple,
+      ~datalayout: datalayout,
+      ~globals: [
+        llvm.GlobalVariable("g", i32, ~initializer: int(i32, 7), ~metadata: {"dbg": 12})],
+      ~functions: [
+        llvm.Function(
+          "f", fn(#'void, []),
+          ~blocks: [
+            bb(
+              "entry",
+              [llvm.Alloca(i32, ~align: 4, ~name: "a", ~metadata: {"DIAssignID": 20}),
+               llvm.Ret()])],
+          ~metadata: {"dbg": 8})],
+      ~metadata: [
+        // 0
+        llvm.DICompileUnit(
+          1,
+          ~language: #'C11, ~producer: "rhobin", ~emission_kind: #'full_debug, ~enums: 5,
+          ~retained_types: 13, ~globals: 11, ~imports: 16, ~macros: 18,
+          ~name_table_kind: #'none, ~split_debug_inlining: #false),
+        llvm.DIFile(
+          "di.c", "/tmp",
+          ~checksum_kind: #'sha256, ~checksum: String.make(64, Char"a"), ~source: ""),
+        llvm.DIBasicType(~name: "int", ~size: size32, ~align: 32, ~encoding: #'signed),
+        llvm.DIEnumerator("a", int(i32, -1)),
+        llvm.DIEnumerator("b", int(llvm.IntType(128), 1 bits.(<<) 100), ~is_unsigned: #true),
+        // 5
+        llvm.MDNode([6]),
+        llvm.DICompositeType(
+          #'enumeration_type,
+          ~name: "e", ~file: 1, ~line: 2, ~base_type: 2, ~size: size32, ~elements: 7,
+          ~identifier: "_ZTS1e", ~flags: {#'enum_class}, ~enum_kind: #'Closed),
+        llvm.MDNode([3, 4]),
+        llvm.DISubprogram(
+          9,
+          ~name: "f", ~scope: 1, ~file: 1, ~line: 3, ~scope_line: 3,
+          ~sp_flags: {#'definition, 0x400}, ~unit: 0, ~retained_nodes: 19, ~distinct: #true),
+        llvm.DISubroutineType(10),
+        // 10
+        llvm.MDNode([#false]),
+        llvm.MDNode([12]),
+        llvm.DIGlobalVariableExpression(14, 15),
+        llvm.MDNode([22]),
+        llvm.DIGlobalVariable(
+          ~name: "g", ~scope: 0, ~file: 1, ~line: 1, ~type: 2, ~distinct: #true),
+        // 15
+        llvm.DIExpression(),
+        llvm.MDNode([17]),
+        llvm.DIImportedEntity(#'imported_declaration, 0, ~entity: 24, ~file: 1, ~line: 4),
+        llvm.MDNode([25]),
+        llvm.MDNode([26, 27]),
+        // 20
+        llvm.DIAssignID(),
+        llvm.DILocation(8, ~line: 5, ~column: 3),
+        llvm.DICompositeType(
+          #'structure_type,
+          ~name: "S", ~file: 1, ~line: 6, ~size: size32, ~elements: 28, ~identifier: "_ZTS1S"),
+        llvm.DINamespace(#false, ~name: "n"),
+        llvm.DISubprogram(
+          9,
+          ~name: "m", ~linkage_name: "_ZN1S1mEv", ~scope: 22, ~file: 1, ~line: 7,
+          ~flags: {#'prototyped, #'public}, ~sp_flags: {#'virtual}, ~virtual_index: 1,
+          ~this_adjustment: -16),
+        // 25
+        llvm.DIMacro(#'define, "X", ~line: 1, ~value: "1"),
+        llvm.DILocalVariable(
+          8, ~name: "a", ~file: 1, ~line: 5, ~type: 2, ~flags: {1 bits.(<<) 31}),
+        llvm.DILabel(8, "l", 1, 6),
+        llvm.MDNode([29, 24]),
+        llvm.DIDerivedType(
+          #'member, 2,
+          ~name: "x", ~scope: 22, ~file: 1, ~line: 6, ~size: size32, ~flags: {#'public}),
+        // 30
+        llvm.DILexicalBlock(8, ~file: 1, ~line: 5, ~column: 1, ~distinct: #true),
+        llvm.DILocation(30, ~line: 5, ~column: 2, ~inlined_at: 21, ~distinct: #true),
+        llvm.DILocation(30, ~line: 5, ~column: 2, ~inlined_at: 21, ~distinct: #true),
+        llvm.DIDerivedType(#'pointer_type, 2, ~size: int(i64, 64), ~dwarf_address_space: 0),
+        llvm.DIDerivedType(
+          #'LLVM_ptrauth_type, 33, ~ptr_auth: llvm.DIPtrAuthData(1, ~extra_discriminator: 7)),
+        // 35
+        llvm.DISubrange(~count: int(i64, 4)),
+        llvm.MDNode([35]),
+        llvm.DICompositeType(#'array_type, ~base_type: 2, ~size: int(i64, 128), ~elements: 36),
+        llvm.GenericDINode(#'entry_point, ~header: "h", ~operands: [2, "op", #false]),
+        llvm.DIModule(#false, "M", ~is_decl: #true),
+        // 40
+        llvm.MDNode([int(i32, 2), "Debug Info Version", int(i32, 3)]),
+        llvm.DICompositeType(#'structure_type, ~name: "T", ~elements: 42),
+        llvm.MDNode([43, 44]),
+        llvm.DIDerivedType(#'member, 2, ~name: "y", ~scope: 41, ~file: 1, ~line: 1),
+        llvm.DIDerivedType(#'member, 2, ~name: "y", ~scope: 41, ~file: 1, ~line: 2)],
+      ~named_metadata: [
+        llvm.NamedMetadata("llvm.dbg.cu", [0]),
+        llvm.NamedMetadata("llvm.module.flags", [40]),
+        llvm.NamedMetadata("extra", [21, 31, 32, 34, 37, 38, 39, 23, 41])]))

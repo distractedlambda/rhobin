@@ -551,3 +551,85 @@ check sample_module(42) == sample_module(42) ~is #true
 check sample_module(42) == sample_module(-1) ~is #false
 check sample_module(-1) == sample_module(0xFFFFFFFF) ~is #true
 check llvm.Module(~globals: [llvm.Function("f", fty)]) ~throws "does not satisfy annotation"
+
+//==============================================================================
+// Debug-info metadata
+
+def i64 = llvm.i64
+
+check llvm.Module(~metadata: [llvm.MDNode(), llvm.DIExpression()]).metadata.length() ~is 2
+check llvm.Module(~metadata: [llvm.DIPtrAuthData(1)]) ~throws "does not satisfy annotation"
+check llvm.DIAssignID() == llvm.DIAssignID() ~is #true
+check llvm.DIAssignID().distinct ~is #true
+check llvm.DICompileUnit(0, ~language: #'C).distinct ~is #true
+// Ranges of numeric fields.
+check llvm.DILocation(0, ~column: 0xFFFF).column ~is 0xFFFF
+check llvm.DILocation(0, ~column: 0x10000) ~throws "does not satisfy annotation"
+check llvm.DILocation(0, ~atom_rank: 8) ~throws "does not satisfy annotation"
+check llvm.DILocation(#false) ~throws "does not satisfy annotation"
+check llvm.DILocalVariable(0, ~arg: 0x10000) ~throws "does not satisfy annotation"
+check llvm.DISubprogram(0, ~this_adjustment: -0x80000000).this_adjustment ~is -0x80000000
+check llvm.DISubprogram(0, ~this_adjustment: 0x80000000) ~throws "does not satisfy annotation"
+check llvm.DIGlobalVariableExpression(0, #false) ~throws "does not satisfy annotation"
+check llvm.DIExpression([1 bits.(<<) 64]) ~throws "does not satisfy annotation"
+// Open enumerations take numbers in the range of their fields.
+check llvm.DIDerivedType(0x34, 0).tag ~is 0x34
+check llvm.DIDerivedType(0x10000, 0) ~throws "does not satisfy annotation"
+check llvm.DISubroutineType(0, ~cc: 0x100) ~throws "does not satisfy annotation"
+check llvm.DICompositeType(#'array_type, ~runtime_lang: 0x10000).runtime_lang ~is 0x10000
+check llvm.DIBasicType(~encoding: #'float).encoding ~is #'float
+// Flags: at most one accessibility and one pointer-to-member representation,
+// and numbers only for the bits that LLVM doesn't name (other than 21).
+check llvm.DIBasicType(~flags: {#'public, #'vector, 1 bits.(<<) 31}).flags.length() ~is 3
+check llvm.DIBasicType(~flags: {#'public, #'private}) ~throws "does not satisfy annotation"
+check:
+  llvm.DIBasicType(~flags: {#'single_inheritance, #'virtual_inheritance})
+  ~throws "does not satisfy annotation"
+check llvm.DIBasicType(~flags: {4}) ~throws "does not satisfy annotation"
+check llvm.DIBasicType(~flags: {3}) ~throws "does not satisfy annotation"
+check llvm.DIBasicType(~flags: {1 bits.(<<) 21}) ~throws "does not satisfy annotation"
+check llvm.DIBasicType(~flags: {1 bits.(<<) 32}) ~throws "does not satisfy annotation"
+check llvm.DISubprogram(0, ~sp_flags: {#'pure, 0x400}).sp_flags ~is {#'pure, 0x400}
+check llvm.DISubprogram(0, ~sp_flags: {0x8}) ~throws "does not satisfy annotation"
+check llvm.DISubprogram(0, ~sp_flags: {#'definition}) ~throws "a definition must be distinct"
+check llvm.DISubprogram(0, ~sp_flags: {#'definition}, ~distinct: #true).distinct ~is #true
+// Integers of a width.
+check llvm.DIEnumerator("e", llvm.IntConstant(llvm.IntType(3), -1)).value.value ~is 7
+check llvm.DIEnumerator("e", 1) ~throws "does not satisfy annotation"
+check:
+  llvm.DIEnumerator("e", llvm.IntConstant(llvm.VectorType(2, i64), 1))
+  ~throws "does not satisfy annotation"
+check llvm.DIFixedPointType().numerator ~is llvm.IntConstant(llvm.i1, 0)
+// Checksums, languages, and pointer authentication.
+check:
+  llvm.DIFile("a.c", "", ~checksum_kind: #'md5, ~checksum: "00").checksum_kind
+  ~is #'md5
+check llvm.DIFile("a.c", "", ~checksum_kind: #'md5) ~throws "a checksum needs both"
+check llvm.DIFile("a.c", "", ~checksum: "00") ~throws "a checksum needs both"
+check llvm.DICompileUnit(0) ~throws "needs exactly one of a language"
+check:
+  llvm.DICompileUnit(0, ~language: #'C, ~source_language_name: #'C)
+  ~throws "needs exactly one of a language"
+check llvm.DICompileUnit(0, ~language: 0x10000) ~throws "language is not a 16-bit number"
+check:
+  llvm.DICompileUnit(0, ~language: #'C, ~source_language_version: 1)
+  ~throws "a source language version needs a source language name"
+check:
+  llvm.DICompileUnit(0, ~source_language_name: #'C, ~source_language_version: 1)
+    .source_language_version
+  ~is 1
+check llvm.DIPtrAuthData(0, ~isa_pointer: #true).isa_pointer ~is #true
+check llvm.DIPtrAuthData(0) ~throws "all-zero data"
+check llvm.DIPtrAuthData(16) ~throws "does not satisfy annotation"
+check:
+  llvm.DIDerivedType(#'LLVM_ptrauth_type, 0, ~ptr_auth: llvm.DIPtrAuthData(1)).ptr_auth
+  ~is llvm.DIPtrAuthData(1)
+check:
+  llvm.DIDerivedType(#'LLVM_ptrauth_type, 0, ~align: 8)
+  ~throws "a pointer-authentication type has no alignment"
+check:
+  llvm.DIDerivedType(0x4300, 0, ~align: 8)
+  ~throws "a pointer-authentication type has no alignment"
+check:
+  llvm.DIDerivedType(#'pointer_type, 0, ~ptr_auth: llvm.DIPtrAuthData(1))
+  ~throws "only a pointer-authentication type"

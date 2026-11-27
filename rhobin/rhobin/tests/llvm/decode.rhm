@@ -19,7 +19,7 @@ fun decode(name :: String) :: llvm.Module:
 def good_fixtures:
   ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
    "exceptions.bc", "local-metadata.bc", "extras.bc", "types.bc", "ifunc.bc",
-   "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc"]
+   "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc", "debug-info.bc"]
 
 def modules :: Map:
   for Map (name in good_fixtures):
@@ -256,7 +256,9 @@ fun model_shape(m :: llvm.Module) :: Shape:
       skip_when s.name is_a String
       s.name,
     for List (nm :: llvm.NamedMetadata in m.named_metadata): nm.name,
-    m.metadata.length())
+    // llvm-dis prints each DIExpression where it's used, not as a node.
+    for values(k = 0) (n in m.metadata):
+      if n is_a llvm.DIExpression | k | k + 1)
 
 def llvm_dis = find_tool("llvm-dis")
 
@@ -1135,6 +1137,288 @@ block:
   | ~else: #void
 
 //==============================================================================
+// Debug-info metadata
+
+block:
+  def m :: llvm.Module = modules["debug-info.bc"]
+  def md = m.metadata
+  def named :: Map.of(String, List):
+    for Map (nm :: llvm.NamedMetadata in m.named_metadata): values(nm.name, nm.nodes)
+  fun tuple(i) :: List:
+    (md[i] :~ llvm.MDNode).elements
+  // Global variables' attachments lead to their variables, and from there
+  // to the compile unit and the file.
+  def counter_gve :: llvm.DIGlobalVariableExpression = md[global(m, "counter").metadata["dbg"]]
+  check md[counter_gve.expr] ~is llvm.DIExpression()
+  def counter :: llvm.DIGlobalVariable = md[counter_gve.var]
+  def [cu_i, cu2_i] = named["llvm.dbg.cu"]
+  def cu :: llvm.DICompileUnit = md[cu_i]
+  def file = cu.file
+  def int_type = counter.type
+  check:
+    counter
+    ~is llvm.DIGlobalVariable(
+      ~name: "counter", ~scope: cu_i, ~file: file, ~line: 1, ~type: int_type, ~align: 32,
+      ~distinct: #true)
+  check:
+    md[file]
+    ~is llvm.DIFile(
+      "debug-info.c", "/src",
+      ~checksum_kind: #'md5, ~checksum: "0123456789abcdef0123456789abcdef",
+      ~source: "int counter;\n")
+  check md[int_type] ~is llvm.DIBasicType(~name: "int", ~size: int(i64, 32), ~encoding: #'signed)
+  check:
+    cu
+    ~is llvm.DICompileUnit(
+      file,
+      ~language: #'C11, ~producer: "clang version 23.1.5", ~is_optimized: #true,
+      ~flags: "-O1 -g", ~split_debug_filename: "debug-info.dwo", ~emission_kind: #'full_debug,
+      ~enums: cu.enums, ~retained_types: cu.retained_types, ~globals: cu.globals,
+      ~imports: cu.imports, ~macros: cu.macros, ~dwo_id: 1234567890123,
+      ~split_debug_inlining: #false, ~debug_info_for_profiling: #true, ~name_table_kind: #'gnu,
+      ~ranges_base_address: #true, ~sysroot: "/", ~sdk: "MacOSX.sdk")
+  // A versioned language, and a source that is empty rather than absent.
+  def cu2 :: llvm.DICompileUnit = md[cu2_i]
+  check:
+    cu2
+    ~is llvm.DICompileUnit(
+      cu2.file,
+      ~source_language_name: #'C_plus_plus, ~source_language_version: 201703,
+      ~emission_kind: #'line_tables_only, ~name_table_kind: #'none)
+  check md[cu2.file] ~is llvm.DIFile("empty-source.c", "", ~source: "")
+  // An enumeration, with enumerators of the widths that llvm-as gives them.
+  def color :: llvm.DICompositeType = md[tuple(cu.enums)[0]]
+  check:
+    color
+    ~is llvm.DICompositeType(
+      #'enumeration_type,
+      ~name: "color", ~file: file, ~line: 3, ~base_type: color.base_type, ~size: int(i64, 32),
+      ~align: 32, ~flags: {#'enum_class}, ~elements: color.elements,
+      ~identifier: "_ZTS5color", ~enum_kind: #'Open)
+  check:
+    md[color.base_type]
+    ~is llvm.DIBasicType(
+      ~name: "unsigned int", ~size: int(i64, 32), ~encoding: #'unsigned, ~flags: {#'big_endian},
+      ~num_extra_inhabitants: 1, ~data_size: 32)
+  check:
+    for List (e in tuple(color.elements)): md[e]
+    ~is [llvm.DIEnumerator("red", int(llvm.IntType(1), 0), ~is_unsigned: #true),
+         llvm.DIEnumerator("green", int(llvm.IntType(1), -1)),
+         llvm.DIEnumerator("wide", int(llvm.IntType(98), 123456789012345678901234567890))]
+  // Retained types: a pointer, a struct with template parameters, and a
+  // typedef with annotations.
+  def [ptr_i, pair_i, typedef_i] = tuple(cu.retained_types)
+  check:
+    md[ptr_i]
+    ~is llvm.DIDerivedType(
+      #'pointer_type, int_type, ~size: int(i64, 64), ~align: 64, ~dwarf_address_space: 1)
+  def pair :: llvm.DICompositeType = md[pair_i]
+  check [pair.identifier, pair.size, pair.line] ~is ["_ZTS4pair", int(i64, 64), 5]
+  def [first_i, second_i] = tuple(pair.elements)
+  check:
+    md[first_i]
+    ~is llvm.DIDerivedType(
+      #'member, int_type,
+      ~name: "first", ~scope: pair_i, ~file: file, ~line: 6, ~size: int(i64, 32),
+      ~flags: {#'public})
+  check:
+    md[second_i]
+    ~is llvm.DIDerivedType(
+      #'member, int_type,
+      ~name: "second", ~scope: pair_i, ~file: file, ~line: 7, ~size: int(i64, 32),
+      ~offset: int(i64, 32), ~flags: {#'protected, #'bit_field}, ~extra_data: int(i64, 32))
+  check:
+    for List (p in tuple(pair.template_params)): md[p]
+    ~is [llvm.DITemplateTypeParameter(int_type, ~name: "T", ~defaulted: #true),
+         llvm.DITemplateValueParameter(int(i32, 3), ~name: "N", ~type: int_type)]
+  def typedef :: llvm.DIDerivedType = md[typedef_i]
+  check [typedef.tag, typedef.name, typedef.base_type] ~is [#'typedef, "pair_t", pair_i]
+  check md[tuple(typedef.annotations)[0]] ~is llvm.MDNode(["annotation", int(i32, 1)])
+  // Imports and macros.
+  def imp :: llvm.DIImportedEntity = md[tuple(cu.imports)[0]]
+  check:
+    imp
+    ~is llvm.DIImportedEntity(
+      #'imported_module, cu_i,
+      ~entity: imp.entity, ~file: file, ~line: 11, ~name: "renamed",
+      ~elements: imp.elements)
+  def ns = imp.entity
+  check md[ns] ~is llvm.DINamespace(#false, ~name: "ns", ~export_symbols: #true)
+  def macro_file :: llvm.DIMacroFile = md[tuple(cu.macros)[0]]
+  check macro_file ~is llvm.DIMacroFile(file, ~nodes: macro_file.nodes)
+  check:
+    for List (n in tuple(macro_file.nodes)): md[n]
+    ~is [llvm.DIMacro(#'define, "ANSWER", ~line: 1, ~value: "42"),
+         llvm.DIMacro(#'undef, "OTHER", ~line: 2)]
+  // A global variable with a constant expression.
+  def answer_gve :: llvm.DIGlobalVariableExpression = md[tuple(cu.globals)[1]]
+  check md[answer_gve.expr] ~is llvm.DIExpression([0x10, 42, 0x9F])
+  def answer :: llvm.DIGlobalVariable = md[answer_gve.var]
+  check:
+    answer
+    ~is llvm.DIGlobalVariable(
+      ~name: "answer", ~linkage_name: "_answer", ~scope: ns, ~file: file, ~line: 17,
+      ~type: answer.type, ~is_local: #true, ~template_params: pair.template_params,
+      ~declaration: answer.declaration, ~annotations: typedef.annotations, ~distinct: #true)
+  check md[answer.type] ~is llvm.DIDerivedType(#'const_type, int_type)
+  check (md[answer.declaration] :~ llvm.DIDerivedType).flags ~is {#'static_member}
+  // Subprograms: definitions (from the attachments of their functions) and a
+  // declaration.
+  def square_i = function(m, "square").metadata["dbg"]
+  def square :: llvm.DISubprogram = md[square_i]
+  check:
+    square
+    ~is llvm.DISubprogram(
+      square.type,
+      ~name: "square", ~linkage_name: "square", ~scope: file, ~file: file, ~line: 13,
+      ~scope_line: 13, ~flags: {#'prototyped}, ~sp_flags: {#'definition, #'optimized},
+      ~unit: cu_i, ~retained_nodes: square.retained_nodes, ~thrown_types: square.thrown_types,
+      ~annotations: typedef.annotations, ~target_func_name: "target", ~key_instructions: #true,
+      ~distinct: #true)
+  def square_type :: llvm.DISubroutineType = md[square.type]
+  check square_type ~is llvm.DISubroutineType(square_type.types, ~cc: #'normal)
+  check tuple(square_type.types) ~is [int_type, int_type]
+  check:
+    for List (n in tuple(square.retained_nodes)): md[n]
+    ~is [llvm.DILocalVariable(
+           square_i,
+           ~name: "x", ~arg: 1, ~file: file, ~line: 13, ~type: int_type,
+           ~flags: {#'artificial, #'object_pointer}, ~align: 32),
+         llvm.DILabel(
+           square_i, "done", file, 15,
+           ~column: 3, ~is_artificial: #true, ~coro_suspend_idx: 7)]
+  def helper_i = function(m, "helper").metadata["dbg"]
+  def helper :: llvm.DISubprogram = md[helper_i]
+  check:
+    [helper.sp_flags, helper.scope_line, helper.scope]
+    ~is [{#'definition, #'local_to_unit}, 22, ns]
+  def helper_type :: llvm.DISubroutineType = md[helper.type]
+  check helper_type ~is llvm.DISubroutineType(helper_type.types, ~flags: {#'no_return})
+  check tuple(helper_type.types) ~is [#false]
+  def external :: llvm.DISubprogram = md[function(m, "external").metadata["dbg"]]
+  check:
+    external
+    ~is llvm.DISubprogram(
+      square.type,
+      ~name: "external", ~scope: pair_i, ~file: file, ~line: 19, ~containing_type: pair_i,
+      ~virtual_index: 2, ~this_adjustment: -8, ~flags: {#'prototyped},
+      ~sp_flags: {#'pure_virtual})
+  // The other nodes, in the order of `!debug.extra`.
+  def x = named["debug.extra"]
+  def [loc, inlined, lex_block, block_file, generic, subrange, n_var, expr, generic_subrange,
+       string_type, rational, decimal, subrange_type, common, di_module, prop, unspecified,
+       variants, _, _, imported, inheritance, template_template, macro_file2, array,
+       auth] = x
+  check md[loc] ~is llvm.DILocation(square_i, ~line: 14, ~column: 10)
+  check:
+    md[inlined]
+    ~is llvm.DILocation(
+      lex_block,
+      ~line: 30, ~column: 2, ~inlined_at: loc, ~is_implicit_code: #true, ~atom_group: 5,
+      ~atom_rank: 2, ~distinct: #true)
+  check:
+    md[lex_block]
+    ~is llvm.DILexicalBlock(helper_i, ~file: file, ~line: 22, ~column: 7, ~distinct: #true)
+  check md[block_file] ~is llvm.DILexicalBlockFile(lex_block, 4, ~file: file)
+  check:
+    md[generic]
+    ~is llvm.GenericDINode(#'entry_point, ~header: "header", ~operands: [int_type, #false, "op"])
+  check:
+    md[subrange]
+    ~is llvm.DISubrange(~count: n_var, ~lower_bound: int(i64, 1), ~stride: int(i64, 4))
+  check:
+    md[n_var]
+    ~is llvm.DILocalVariable(square_i, ~name: "n", ~file: file, ~line: 13, ~type: int_type)
+  check md[expr] ~is llvm.DIExpression([0x97, 0x06, 0x1000, 0, 32])
+  check:
+    md[generic_subrange]
+    ~is llvm.DIGenericSubrange(~count: expr, ~lower_bound: expr, ~stride: expr)
+  check:
+    md[string_type]
+    ~is llvm.DIStringType(
+      ~name: "character(*)", ~string_length: n_var, ~string_length_expression: expr,
+      ~string_location_expression: expr, ~size: int(i64, 32), ~align: 8, ~encoding: #'UTF)
+  check:
+    md[rational]
+    ~is llvm.DIFixedPointType(
+      ~name: "fp_rational", ~scope: cu_i, ~file: file, ~line: 2, ~size: int(i64, 32),
+      ~align: 32, ~encoding: #'unsigned_fixed, ~kind: #'rational,
+      ~numerator: int(llvm.IntType(11), 1234), ~denominator: int(llvm.IntType(13), 5678))
+  check:
+    md[decimal]
+    ~is llvm.DIFixedPointType(
+      ~name: "fp_decimal", ~size: int(i64, 32), ~encoding: #'signed_fixed,
+      ~flags: {#'artificial}, ~kind: #'decimal, ~factor: -4)
+  check:
+    md[subrange_type]
+    ~is llvm.DISubrangeType(
+      ~name: "small", ~scope: cu_i, ~file: file, ~line: 3, ~size: int(i64, 8), ~align: 8,
+      ~flags: {#'artificial}, ~base_type: int_type, ~lower_bound: int(i64, -5),
+      ~upper_bound: int(i64, 5), ~stride: expr, ~bias: int(i64, 1))
+  def point_var = (md[global(m, "point").metadata["dbg"]] :~ llvm.DIGlobalVariableExpression).var
+  check:
+    md[common]
+    ~is llvm.DICommonBlock(square_i, ~declaration: point_var, ~name: "block", ~file: file, ~line: 4)
+  check:
+    md[di_module]
+    ~is llvm.DIModule(
+      #false, "Module",
+      ~config_macros: "-DX", ~include_path: "/inc", ~apinotes: "m.apinotes", ~file: file,
+      ~line: 9, ~is_decl: #true)
+  check:
+    md[prop]
+    ~is llvm.DIObjCProperty(
+      ~name: "prop", ~file: file, ~line: 5, ~setter: "setProp:", ~getter: "prop",
+      ~attributes: 7, ~type: int_type)
+  check:
+    md[unspecified]
+    ~is llvm.DIBasicType(~tag: #'unspecified_type, ~name: "decltype(nullptr)")
+  check:
+    md[variants]
+    ~is llvm.DICompositeType(
+      #'variant_part,
+      ~name: "variants", ~scope: pair_i, ~file: file, ~size: int(i64, 64),
+      ~flags: {#'fwd_decl, #'multiple_inheritance}, ~runtime_lang: #'Rust,
+      ~vtable_holder: pair_i, ~discriminator: first_i, ~num_extra_inhabitants: 3,
+      ~specification: pair_i)
+  check:
+    md[imported]
+    ~is llvm.DIImportedEntity(
+      #'imported_declaration, ns, ~entity: function(m, "external").metadata["dbg"])
+  check:
+    md[inheritance]
+    ~is llvm.DIDerivedType(
+      #'inheritance, variants,
+      ~scope: pair_i, ~flags: {#'private, #'virtual}, ~extra_data: int(i32, 0))
+  check:
+    md[template_template]
+    ~is llvm.DITemplateValueParameter(
+      "pair", ~tag: #'GNU_template_template_param, ~name: "TT")
+  check md[macro_file2] ~is llvm.DIMacroFile(cu2.file, ~line: 7, ~nodes: imp.elements)
+  check:
+    md[array]
+    ~is llvm.DICompositeType(
+      #'array_type,
+      ~base_type: int_type, ~elements: (md[array] :~ llvm.DICompositeType).elements,
+      ~data_location: expr, ~associated: expr, ~allocated: expr, ~rank: int(i64, 2),
+      ~bit_stride: int(i64, 16))
+  check:
+    md[auth]
+    ~is llvm.DIDerivedType(
+      #'LLVM_ptrauth_type, ptr_i,
+      ~ptr_auth: llvm.DIPtrAuthData(
+        2,
+        ~is_address_discriminated: #true, ~extra_discriminator: 1234, ~isa_pointer: #true,
+        ~authenticates_null_values: #true))
+  // A node that only one function uses comes from its function's block.
+  def local = inst(function(m, "square"), "r").metadata["custom"]
+  check:
+    md[tuple(local)[0]]
+    ~is llvm.DIBasicType(
+      ~name: "only used in @square", ~size: int(i64, 8), ~encoding: #'signed_char)
+  check local >= md.length() - 2 ~is #true
+
+//==============================================================================
 // Compiled C and C++
 
 block:
@@ -1768,6 +2052,94 @@ block:
           if ids == [8, 11] && r.code == 4 | bs.Record(35, r.fields.to_list()) | r))
     ~throws "llvm.Module.from_bytes: byte constant of a non-byte type"
 
+// Debug-info records: the old layouts that LLVM upgrades by rewriting them
+// (unsupported), those that only leave out fields, and invalid fields.
+block:
+  // Decodes debug-info.bc with the first record of `code` in the module's
+  // metadata block replaced by `f` of its fields (a record, or the fields of
+  // one with the same code).
+  fun di_rewrite(code :: Int, f) :: llvm.Module:
+    def mutable done = #false
+    from_bytes(
+      rewrite(
+        "debug-info.bc",
+        fun (r :: bs.Record, ids):
+          if ids == [8, 15] && r.code == code && !done
+          | done := #true
+            match f(for List (x in r.fields): x)
+            | new :: bs.Record: new
+            | fields: bs.Record(code, fields)
+          | r))
+  fun di_unsupported(code, f, what):
+    check di_rewrite(code, f) ~throws values("llvm.Module.from_bytes: unsupported", what)
+  fun di_invalid(code, f, what):
+    check di_rewrite(code, f) ~throws values("llvm.Module.from_bytes: ", what)
+  fun nodes_of(m :: llvm.Module, pred) :: List:
+    for List (n in m.metadata):
+      skip_when !pred(n)
+      n
+  // Old layouts that LLVM rewrites.
+  di_unsupported(21, fun (fs :: List): fs.set(0, 3), "old-style DISubprogram")
+  di_unsupported(27, fun (fs :: List): fs.set(0, 3), "old-style DIGlobalVariable")
+  di_unsupported(29, fun (fs :: List): fs.set(0, 4), "old-style DIExpression")
+  di_unsupported(28, fun (fs :: List): fs.set(0, 0), "old-style DILocalVariable")
+  di_unsupported(24, fun (fs :: List): [fs[0], fs[1], 0, fs[2], 0], "old-style DINamespace")
+  di_unsupported(20, fun (fs :: List): fs.set(11, 1), "old-style list of a compile unit")
+  di_unsupported(
+    18, fun (fs :: List): fs.set(0, (fs[0] :~ Int) bits.and 5), "old-style type references")
+  // What LLVM's reader does differently from its writer.
+  di_unsupported(37, fun (fs :: List): fs.set(2, 0), "DIGlobalVariableExpression without")
+  di_unsupported(15, fun (fs :: List): fs.set(6, 1 bits.(<<) 21), "DIBasicType with DIFlags bit 21")
+  di_unsupported(
+    17, fun (fs :: List): fs.take(13).add(5), "DIDerivedType record field that LLVM ignores")
+  // Layouts that only leave out fields.
+  block:
+    // A size as a number, and no flags or later fields.
+    def m = di_rewrite(15, fun (fs :: List): [0, fs[1], fs[2], 32, 0, 7])
+    check:
+      nodes_of(
+        m, fun (n): n is_a llvm.DIBasicType && (n :~ llvm.DIBasicType).name == "unsigned int")
+      ~is [llvm.DIBasicType(~name: "unsigned int", ~size: int(i64, 32), ~encoding: #'unsigned)]
+  block:
+    // DISubranges of versions 0 and 1, with numbers for the bounds.
+    def m0 = di_rewrite(13, fun (fs :: List): [1, 7, bs.encode_signed(-3)])
+    check:
+      nodes_of(m0, fun (n): n is_a llvm.DISubrange && (n :~ llvm.DISubrange).count == int(i64, 7))
+      ~is [llvm.DISubrange(~count: int(i64, 7), ~lower_bound: int(i64, -3), ~distinct: #true)]
+    def m1 = di_rewrite(13, fun (fs :: List): [2, fs[1], bs.encode_signed(5)])
+    check:
+      nodes_of(
+        m1, fun (n): n is_a llvm.DISubrange && (n :~ llvm.DISubrange).lower_bound == int(i64, 5))
+        .length()
+      ~is 1
+  block:
+    // LLVM moves the old `main_subprogram` bit of DIFlags into DISPFlags.
+    def m = di_rewrite(
+      21, fun (fs :: List): fs.set(11, (fs[11] :~ Int) bits.or (1 bits.(<<) 21)))
+    def square :: llvm.DISubprogram = m.metadata[function(m, "square").metadata["dbg"]]
+    check square.flags ~is {#'prototyped}
+    check square.sp_flags ~is {#'definition, #'optimized, #'main_subprogram}
+  block:
+    // A DIAssignID, which must be distinct.
+    def m = di_rewrite(23, fun (fs): bs.Record(47, [1]))
+    check (for any (n in m.metadata): n is_a llvm.DIAssignID) ~is #true
+  // Invalid fields.
+  di_invalid(7, fun (fs :: List): fs.set(2, 65536), "DILocation record field is out of range")
+  di_invalid(7, fun (fs :: List): fs.add(0), "DILocation record has the wrong number of fields")
+  di_invalid(12, fun (fs :: List): fs.set(2, 1), "GenericDINode record has an unknown version")
+  di_invalid(
+    31, fun (fs :: List): fs.set(1, 0x10000), "DIImportedEntity record field is out of range")
+  di_invalid(23, fun (fs): bs.Record(47, [2]), "DIAssignID record is not distinct")
+  di_invalid(16, fun (fs :: List): fs.set(3, 0), "DIFile record has a checksum without both")
+  di_invalid(16, fun (fs :: List): fs.set(3, 4), "unknown checksum kind in a DIFile")
+  di_invalid(17, fun (fs :: List): fs.set(2, fs[6]), "DIDerivedType record field is not a string")
+  di_invalid(22, fun (fs :: List): fs.set(0, 2), "DILexicalBlock record field 0 is not 0 or 1")
+  di_invalid(24, fun (fs :: List): fs.set(0, 4), "DINamespace record has unknown flags")
+  di_invalid(20, fun (fs :: List): fs.set(8, 4), "unknown emission kind in a DICompileUnit")
+  di_invalid(
+    20, fun (fs :: List): fs.set(22, 1),
+    "DICompileUnit record has a version for an unversioned language")
+
 check from_bytes(#"") ~throws "llvm.Module.from_bytes"
 check from_bytes(#"BC\xC0\xDE") ~throws "llvm.Module.from_bytes: no module block"
 check from_bytes(#"not bitcode at all") ~throws "llvm.Module.from_bytes"
@@ -1796,7 +2168,7 @@ block:
       | b :: bs.Block: n + count_records(b.items)
   for (name in ["instructions.bc", "constants.bc", "globals.bc", "metadata.bc",
                 "local-metadata.bc", "debug-loc.bc", "special.bc", "funclets.bc",
-                "labels.bc"]):
+                "labels.bc", "debug-info.bc"]):
     def total = count_records(bs.read_bitcode(fixture_bytes(name)))
     for (_ in 0 .. 150):
       def target = random(total)

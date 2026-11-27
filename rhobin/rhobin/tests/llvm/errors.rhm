@@ -611,3 +611,39 @@ check:
     fn_module(
       [llvm.Block("entry", [llvm.CallBr(void_fn, h, [], "entry", ~name: "y")])]))
   ~throws "instruction without a result has a name"
+
+//==============================================================================
+// Debug-info metadata
+
+block:
+  fun md(nodes :: List) :: llvm.Module:
+    llvm.Module(~metadata: nodes)
+  // Equal uniqued nodes, which LLVM would merge (a tag's number is the same
+  // as its name).
+  check:
+    encode(md([llvm.DIExpression([6]), llvm.DIExpression([6])]))
+    ~throws "duplicate uniqued metadata node"
+  check:
+    encode(md([llvm.DIDerivedType(13, #false), llvm.DIDerivedType(#'member, #false)]))
+    ~throws "duplicate uniqued metadata node"
+  check:
+    encode(md([llvm.DILocation(0, ~line: 1), llvm.DILocation(0, ~line: 1)]))
+    ~throws "duplicate uniqued metadata node"
+  // ODR members, which LLVM uniques by their names (or linkage names) and
+  // scopes alone.
+  def odr_type = llvm.DICompositeType(#'structure_type, ~identifier: "_ZTS1S")
+  check:
+    encode(
+      md([odr_type, llvm.DIDerivedType(#'member, #false, ~name: "x", ~scope: 0, ~line: 1),
+          llvm.DIDerivedType(#'member, #false, ~name: "x", ~scope: 0, ~line: 2)]))
+    ~throws values("duplicate uniqued metadata node", "index: 1", "other index: 2")
+  check:
+    encode(
+      md([odr_type, llvm.DISubprogram(#false, ~linkage_name: "_ZN1S1fEv", ~scope: 0, ~line: 1),
+          llvm.DISubprogram(#false, ~linkage_name: "_ZN1S1fEv", ~scope: 0, ~line: 2)]))
+    ~throws "duplicate uniqued metadata node"
+  // Operands are checked like the elements of tuples.
+  check encode(md([llvm.DILocation(1)])) ~throws "reference to an undefined metadata node"
+  check:
+    encode(md([llvm.DIBasicType(~size: llvm.GlobalRef("nowhere"))]))
+    ~throws "reference to an undefined global value"

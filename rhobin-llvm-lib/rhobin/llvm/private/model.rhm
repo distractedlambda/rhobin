@@ -1474,7 +1474,8 @@ class DIDerivedType(
           error.val(~label: "align", align))
     | when ptr_auth
       | invalid(
-          "llvm.DIDerivedType", "only a pointer-authentication type has pointer-authentication data",
+          "llvm.DIDerivedType",
+          "only a pointer-authentication type has pointer-authentication data",
           error.val(~label: "tag", tag))
     super(
       tag, base_type,

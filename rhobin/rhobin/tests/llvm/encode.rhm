@@ -15,7 +15,7 @@ def good_fixtures:
   [
     "hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
     "exceptions.bc", "local-metadata.bc", "debug-loc.bc", "extras.bc", "types.bc", "ifunc.bc",
-    "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc"]
+    "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc", "debug-info.bc"]
 
 def opt = find_tool("opt")
 def llvm_dis = find_tool("llvm-dis")
