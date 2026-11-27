@@ -722,3 +722,128 @@ block:
          44, "loc again", "declare", "declare value", "assign",
          11, "loc",
          10, "loc again", "label"]
+
+//==============================================================================
+// Ifuncs (named and unnamed, called, and with metadata), partitions of
+// every kind of global value, prefix and prologue data, preferred
+// alignments, sanitizer metadata, code models, attributes of global
+// variables, and module asm with properties.
+check_round_trip(
+  llvm.Module(
+    ~triple: triple,
+    ~datalayout: datalayout,
+    ~asm: [
+      llvm.AsmFragment("nop\n"),
+      llvm.AsmFragment(
+        "crc32b w0, w0, w1\n", ~target_cpu: "cortex-a57", ~target_features: "+crc"),
+      llvm.AsmFragment("ptrue p0.b\n", ~target_features: "+sve"),
+      llvm.AsmFragment("nop\n", ~target_cpu: "generic")],
+    ~structs: [llvm.NamedStruct("pair", ~body: [i32, ptr])],
+    ~globals: [
+      llvm.GlobalVariable(
+        "g", i32,
+        ~initializer: int(i32, 0), ~partition: "part", ~code_model: #'large,
+        ~sanitizer: {#'no_sanitize_address, #'no_sanitize_hwaddress, #'sanitize_memtag,
+                     #'sanitize_address_dyninit},
+        ~attributes: {llvm.StringAttr("bss-section", "b"), llvm.StringAttr("data-section", "d")}),
+      llvm.GlobalVariable(
+        "h", i64,
+        ~code_model: #'tiny, ~sanitizer: {#'no_sanitize_address},
+        ~attributes: {llvm.StringAttr("rodata-section", "r")}),
+      llvm.GlobalVariable("k", i8, ~initializer: int(i8, 1), ~code_model: #'kernel)],
+    ~functions: [
+      llvm.Function(
+        "resolver", fn(ptr, []),
+        ~param_names: [],
+        ~blocks: [bb("entry", [llvm.Ret(global("impl"))])],
+        ~linkage: #'internal, ~dso_local: #true, ~partition: "part"),
+      llvm.Function(
+        "impl", fn(#'void, []),
+        ~param_names: [],
+        ~blocks: [bb("entry", [llvm.Ret()])],
+        ~prefix: llvm.AggregateConstant(llvm.NamedType("pair"), [int(i32, 7), global("g")]),
+        ~prologue: int(i8, 144), ~alignment: 16, ~preferred_alignment: 64),
+      llvm.Function(
+        "decl", fn(#'void, []),
+        ~prefix: global("g"), ~prologue: llvm.StringConstant(#"\xEB\x08".snapshot()),
+        ~preferred_alignment: 4, ~partition: "other"),
+      define(
+        "user", fn(i32, []), [],
+        [bb(
+           "entry",
+           [llvm.Call(fn(#'void, []), global(0), []),
+            llvm.Call(fn(i32, [i32]), global("w"), [int(i32, 1)], ~name: "r"),
+            llvm.Ret(local("r"))])])],
+    ~aliases: [llvm.Alias("a", i32, global("g"), ~partition: "part")],
+    ~ifuncs: [
+      llvm.IFunc(
+        "f", fn(#'void, []), global("resolver"), ~partition: "part", ~metadata: {"custom": 0}),
+      llvm.IFunc(
+        "w", fn(i32, [i32]), global("resolver"),
+        ~linkage: #'weak_odr, ~visibility: #'hidden, ~dso_local: #true),
+      llvm.IFunc(0, fn(#'void, []), global("resolver"), ~linkage: #'internal, ~dso_local: #true)],
+    ~metadata: [llvm.MDNode(["ifunc"])]))
+
+// Bytes (narrow and wide, scalar and vector, as data and in aggregates),
+// x86_amx (in a struct, and as the operand and result of intrinsics), and
+// target extension types (with parameters, as vector elements, and with
+// zeroinitializer, undef, and poison).
+block:
+  def b8 = llvm.ByteType(8)
+  def b32 = llvm.ByteType(32)
+  def b128 = llvm.ByteType(128)
+  def small = llvm.StructType([llvm.ByteType(1), llvm.VectorType(2, b8)])
+  def bytes_type:
+    llvm.StructType(
+      [b8, b128, llvm.VectorType(4, b32), llvm.ArrayType(3, b8),
+       llvm.ArrayType(2, llvm.ByteType(64)), llvm.VectorType(2, b128), small])
+  def custom = llvm.TargetExtType("custom")
+  def tvec = llvm.VectorType(2, llvm.TargetExtType("llvm.test.vectorelement"))
+  def load_fn = fn(#'x86_amx, [i16, i16, ptr, i64])
+  def store_fn = fn(#'void, [i16, i16, ptr, i64, #'x86_amx])
+  check_round_trip(
+    llvm.Module(
+      ~triple: "x86_64-unknown-linux-gnu",
+      ~structs: [llvm.NamedStruct("amx", ~body: [#'x86_amx, b8])],
+      ~globals: [
+        llvm.GlobalVariable(
+          "bytes", bytes_type,
+          ~initializer: llvm.AggregateConstant(
+            bytes_type,
+            [llvm.ByteConstant(b8, -1), llvm.ByteConstant(b128, 1 bits.(<<) 100),
+             llvm.ByteConstant(llvm.VectorType(4, b32), 7),
+             llvm.DataConstant(llvm.ArrayType(3, b8), [1, 0, 255]),
+             llvm.DataConstant(llvm.ArrayType(2, llvm.ByteType(64)), [0, (1 bits.(<<) 64) - 1]),
+             llvm.AggregateConstant(
+               llvm.VectorType(2, b128),
+               [llvm.ByteConstant(b128, 1), llvm.ByteConstant(b128, -1)]),
+             llvm.NullConstant(small)])),
+        llvm.GlobalVariable("zero", b32, ~initializer: llvm.ByteConstant(b32, 0)),
+        llvm.GlobalVariable("image", llvm.TargetExtType("spirv.Image", [#'void, i32], [0, 1])),
+        llvm.GlobalVariable(
+          "event", llvm.TargetExtType("spirv.Event"),
+          ~initializer: llvm.NullConstant(llvm.TargetExtType("spirv.Event"))),
+        llvm.GlobalVariable("tvec", tvec, ~initializer: llvm.NullConstant(tvec))],
+      ~functions: [
+        llvm.Function("llvm.x86.tileloadd64.internal", load_fn),
+        llvm.Function("llvm.x86.tilestored64.internal", store_fn),
+        define(
+          "f",
+          fn(custom, [b32, ptr, llvm.TargetExtType("custom", [llvm.NamedType("amx")], [7]), i1]),
+          ["x", "p", "t", "c"],
+          [bb(
+             "entry",
+             [llvm.Call(
+                load_fn, global("llvm.x86.tileloadd64.internal"),
+                [int(i16, 8), int(i16, 8), local("p"), int(i64, 64)],
+                ~name: "tile"),
+              llvm.Call(
+                store_fn, global("llvm.x86.tilestored64.internal"),
+                [int(i16, 8), int(i16, 8), local("p"), int(i64, 64), local("tile")]),
+              llvm.Load(b32, local("p"), ~align: 4, ~name: "v"),
+              llvm.Cast(#'bitcast, local("v"), llvm.VectorType(4, b8), ~name: "cv"),
+              llvm.Store(local("cv"), local("p"), ~align: 4),
+              llvm.Store(llvm.ByteConstant(b32, 5), local("p"), ~align: 4),
+              llvm.Select(
+                local("c"), llvm.UndefConstant(custom), llvm.PoisonConstant(custom), ~name: "s"),
+              llvm.Ret(local("s"))])])]))

@@ -1195,18 +1195,16 @@ unsupported("unsupported-no-cfi.bc", "no_cfi")
 //==============================================================================
 // Errors: malformed input
 
-// Rewrites the records of a fixture's tree (or of some bitcode), by a
+// Rewrites the records of a fixture's tree (or of other bitcode), by a
 // function from a record and the IDs of its enclosing blocks to a
 // replacement record.
-fun rewrite(name :: String, f) :: Bytes:
-  rewrite_bytes(fixture_bytes(name), f)
-
-fun rewrite_bytes(bstr :: Bytes, f) :: Bytes:
+fun rewrite(name :: String || Bytes, f) :: Bytes:
   fun walk(items :: List, ids :: List) :: List:
     for List (item in items):
       match item
       | b :: bs.Block: bs.Block(b.id, walk(b.items, ids.add(b.id)))
       | r :: bs.Record: f(r, ids)
+  def bstr = match name | s :: String: fixture_bytes(s) | b: b
   bs.write_bitcode(walk(bs.read_bitcode(bstr), []))
 
 fun from_bytes(bstr :: Bytes):
@@ -1383,21 +1381,140 @@ block:
   check from_bytes(bstr) ~is dbg_module
   check:
     from_bytes(
-      rewrite_bytes(bstr, fun (r :: bs.Record, ids):
+      rewrite(bstr, fun (r :: bs.Record, ids):
                             if ids == fn_ids && r.code == 64
                             | bs.Record(64, [r.fields[0], r.fields[1], r.fields[2], 0])
                             | r))
     ~throws "forward reference in a simple debug value record"
   check:
     from_bytes(
-      rewrite_bytes(bstr, fun (r :: bs.Record, ids):
+      rewrite(bstr, fun (r :: bs.Record, ids):
                             if ids == fn_ids && r.code == 65 | bs.Record(65, [0]) | r))
     ~throws "debug label record has the wrong number of fields"
   check:
     from_bytes(
-      rewrite_bytes(bstr, fun (r :: bs.Record, ids):
+      rewrite(bstr, fun (r :: bs.Record, ids):
                             if ids == fn_ids && r.code == 65 | bs.Record(65, [0, 5]) | r))
     ~throws "invalid metadata ID in a debug record's label"
+// Module asm properties, ifuncs, and the extras of global values.
+block:
+  // Replaces the field `i` of records with the code `code` in the module
+  // block for which `pred` holds.
+  fun set_field(name, code, i, v, ~when: pred = fun (f :: List): #true):
+    from_bytes(
+      rewrite(
+        name,
+        fun (r :: bs.Record, ids):
+          def f = r.fields.to_list()
+          if ids == [8] && r.code == code && f.length() > i && pred(f)
+          | bs.Record(code, f.set(i, v))
+          | r))
+  fun property(chars :: Bytes):
+    from_bytes(
+      rewrite(
+        "hello.bc",
+        fun (r :: bs.Record, ids):
+          if ids == [8] && r.code == 2 | bs.Record(19, for List (c in chars): c) | r))
+  check:
+    property(#"target_cpu generic")
+    ~throws "llvm.Module.from_bytes: module asm property not followed by module asm"
+  check property(#"bogus x") ~throws "llvm.Module.from_bytes: unknown module asm property"
+  check property(#"target_cpu") ~throws "llvm.Module.from_bytes: module asm property has no separator"
+  // Without its asm, a fragment's properties run into the next one's.
+  check:
+    from_bytes(
+      rewrite(
+        "extras.bc",
+        fun (r :: bs.Record, ids):
+          if ids == [8] && r.code == 4 | bs.Record(13, [0]) | r))
+    ~throws "llvm.Module.from_bytes: duplicate module asm property"
+  check:
+    set_field("extras.bc", 7, 16, 1 bits.(<<) 20, ~when: fun (f :: List): f[17] != 0)
+    ~throws "llvm.Module.from_bytes: partition extends past the end of the string table"
+  check:
+    set_field("extras.bc", 8, 19, 1 bits.(<<) 20, ~when: fun (f :: List): f[20] != 0)
+    ~throws "llvm.Module.from_bytes: partition extends past the end of the string table"
+  check:
+    set_field("extras.bc", 18, 8, 1 bits.(<<) 20, ~when: fun (f :: List): f[9] != 0)
+    ~throws "llvm.Module.from_bytes: partition extends past the end of the string table"
+  check:
+    set_field("extras.bc", 7, 18, 16)
+    ~throws "llvm.Module.from_bytes: unknown sanitizer metadata"
+  check:
+    set_field("extras.bc", 7, 19, 6)
+    ~throws "llvm.Module.from_bytes: unknown code model"
+  check:
+    set_field("extras.bc", 8, 21, 40)
+    ~throws "llvm.Module.from_bytes: function preferred alignment is too large"
+  check:
+    set_field("extras.bc", 8, 15, 1 bits.(<<) 20)
+    ~throws "llvm.Module.from_bytes: invalid value ID for prefix data"
+  check:
+    set_field("extras.bc", 18, 4, 1 bits.(<<) 20)
+    ~throws "llvm.Module.from_bytes: invalid value ID for an ifunc resolver"
+  // A global variable's attributes are those of a function (index
+  // 0xFFFFFFFF) only; the encoder numbers the variable's list 1 and the
+  // function's 2.
+  check:
+    def bstr:
+      llvm.Module(
+        ~globals: [llvm.GlobalVariable("g", i32, ~attributes: {llvm.StringAttr("a")})],
+        ~functions: [
+          llvm.Function(
+            "f", llvm.FunctionType(#'void, [i32]),
+            ~attributes: llvm.AttributeList(~params: [{#'noundef}]))])
+        .to_bytes()
+    from_bytes(
+      rewrite(
+        bstr,
+        fun (r :: bs.Record, ids):
+          if ids == [8] && r.code == 7 | bs.Record(7, r.fields.to_list().set(14, 2)) | r))
+    ~throws "global variable's attributes include return or parameter attributes"
+
+// Bytes, x86_amx, and target extension types.
+block:
+  fun types_rewrite(f):
+    from_bytes(rewrite("types.bc", fun (r :: bs.Record, ids): if ids == [8, 17] | f(r) | r))
+  fun rename(from :: String, to :: String):
+    types_rewrite(
+      fun (r :: bs.Record):
+        if r.code == 19 && r.fields.to_list() == (for List (c in from.utf8_bytes()): c)
+        | bs.Record(19, for List (c in to.utf8_bytes()): c)
+        | r)
+  check:
+    types_rewrite(fun (r :: bs.Record): if r.code == 27 | bs.Record(27, [0]) | r)
+    ~throws "llvm.Module.from_bytes: invalid byte type width"
+  // The tuple type, without its integer parameter.
+  check:
+    types_rewrite(
+      fun (r :: bs.Record):
+        if r.code == 26 && r.fields.length() == 3 && r.fields[0] == 1
+        | bs.Record(26, [1, r.fields[1]])
+        | r)
+    ~throws "llvm.Module.from_bytes: wrong number of parameters for a target extension type"
+  check:
+    types_rewrite(
+      fun (r :: bs.Record):
+        if r.code == 26 && r.fields.length() == 1 | bs.Record(26, [0, 1 bits.(<<) 32]) | r)
+    ~throws "llvm.Module.from_bytes: target extension type's integer parameter is too large"
+  check:
+    types_rewrite(fun (r :: bs.Record): if r.code == 26 | bs.Record(26, [5]) | r)
+    ~throws "llvm.Module.from_bytes: target extension type record has too many type parameters"
+  // Target extension types without a zeroinitializer, or that can't be
+  // vector elements.
+  check:
+    rename("spirv.Event", "custom.Event")
+    ~throws "llvm.Module.from_bytes: invalid type for a null constant"
+  check:
+    rename("llvm.test.vectorelement", "llvm.test.other")
+    ~throws "llvm.Module.from_bytes: invalid vector type"
+  check:
+    from_bytes(
+      rewrite(
+        "constants.bc",
+        fun (r :: bs.Record, ids):
+          if ids == [8, 11] && r.code == 4 | bs.Record(35, r.fields.to_list()) | r))
+    ~throws "llvm.Module.from_bytes: byte constant of a non-byte type"
 
 check from_bytes(#"") ~throws "llvm.Module.from_bytes"
 check from_bytes(#"BC\xC0\xDE") ~throws "llvm.Module.from_bytes: no module block"

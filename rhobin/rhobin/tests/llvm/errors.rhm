@@ -406,3 +406,107 @@ block:
     def r = llvm.DbgAssign(x, 0, 0, 0, local("y"), 0, 0)
     encode(md_module([llvm.Ret(x, ~debug_records: [r])]))
     ~throws "reference to an undefined local value"
+
+//==============================================================================
+// Ifuncs and other extras of global values
+
+block:
+  def resolver:
+    llvm.Function(
+      "r", llvm.FunctionType(ptr), ~param_names: [], ~blocks: [llvm.Block("entry", [llvm.Ret(g)])])
+  fun ifuncs(is :: List) :: llvm.Module:
+    llvm.Module(~globals: [llvm.GlobalVariable("g", i32)], ~functions: [resolver], ~ifuncs: is)
+  def r = llvm.GlobalRef("r")
+  check:
+    encode(ifuncs([llvm.IFunc("r", void_fn, r)]))
+    ~throws "duplicate global name"
+  check:
+    encode(ifuncs([llvm.IFunc("", void_fn, r)]))
+    ~throws "ifunc has an empty name"
+  check:
+    encode(ifuncs([llvm.IFunc("i", void_fn, llvm.GlobalRef("nope"))]))
+    ~throws "reference to an undefined global value"
+  check:
+    encode(ifuncs([llvm.IFunc("i", void_fn, int(i64, 0))]))
+    ~throws "resolver's type is not a pointer in the ifunc's address space"
+  check:
+    encode(ifuncs([llvm.IFunc("i", void_fn, r, ~addrspace: 1)]))
+    ~throws "resolver's type is not a pointer in the ifunc's address space"
+  check:
+    encode(ifuncs([llvm.IFunc("i", void_fn, r, ~linkage: #'internal, ~visibility: #'hidden)]))
+    ~throws "global value with local linkage has a visibility or DLL storage class"
+  check:
+    encode(ifuncs([llvm.IFunc("i", void_fn, r, ~metadata: {"custom": 0})]))
+    ~throws "reference to an undefined metadata node"
+  check:
+    encode(ifuncs([llvm.IFunc("i", void_fn, llvm.InlineAsm(void_fn, "nop"))]))
+    ~throws "inline asm that is not a callee"
+
+check:
+  encode(llvm.Module(~functions: [llvm.Function("f", void_fn, ~prefix: llvm.GlobalRef("p"))]))
+  ~throws "reference to an undefined global value"
+check:
+  encode(
+    llvm.Module(
+      ~functions: [llvm.Function("f", void_fn, ~prologue: llvm.InlineAsm(void_fn, "nop"))]))
+  ~throws "inline asm that is not a callee"
+check:
+  encode(globals([llvm.GlobalVariable("x", i32, ~attributes: {llvm.StringAttr("a\0b")})]))
+  ~throws "attribute string contains a NUL character"
+check:
+  encode(
+    globals([llvm.GlobalVariable("x", i32, ~attributes: {llvm.IntAttr(#'nounwind, 1)})]))
+  ~throws "attribute kind is not an integer attribute"
+
+//==============================================================================
+// Bytes, x86_amx, and target extension types
+
+check:
+  encode(globals([llvm.GlobalVariable("x", llvm.ArrayType(2, #'x86_amx))]))
+  ~throws "invalid element type of an array"
+check:
+  encode(globals([llvm.GlobalVariable("x", #'x86_amx)]))
+  ~throws "invalid element type of a global variable"
+// A struct can contain x86_amx, but it can't be loaded or stored.
+check:
+  encode(globals([llvm.GlobalVariable("x", llvm.StructType([#'x86_amx]))])) is_a Bytes
+  ~is #true
+check:
+  encode(y_module([llvm.Load(#'x86_amx, x, ~name: "y")], ~type: llvm.FunctionType(i32, [ptr])))
+  ~throws "invalid type for a load"
+check:
+  encode(
+    y_module(
+      [llvm.Store(llvm.UndefConstant(#'x86_amx), x)],
+      ~type: llvm.FunctionType(i32, [ptr]), ~ret: [llvm.Ret(int(i32, 0))]))
+  ~throws "invalid type for a store"
+check:
+  encode(
+    y_module(
+      [llvm.Store(llvm.UndefConstant(#'token), x)],
+      ~type: llvm.FunctionType(i32, [ptr]), ~ret: [llvm.Ret(int(i32, 0))]))
+  ~throws "invalid type for a store"
+check:
+  encode(
+    globals([global(llvm.ByteType(8), llvm.ByteConstant(llvm.ByteType(16), 0))]))
+  ~throws "initializer's type differs from the global variable's"
+check:
+  encode(
+    globals([global(llvm.ByteType(8), int(i8, 0))]))
+  ~throws "initializer's type differs from the global variable's"
+check:
+  def t = llvm.ArrayType(1, llvm.ByteType(24))
+  encode(globals([global(t, llvm.DataConstant(t, [0]))]))
+  ~throws "data constant has an unsupported element type"
+check:
+  encode(globals([llvm.GlobalVariable("x", llvm.TargetExtType("t", [llvm.NamedType("s")]))]))
+  ~throws "reference to an undefined struct"
+check:
+  def t = llvm.TargetExtType("t", [llvm.ArrayType(2, #'void)])
+  encode(globals([llvm.GlobalVariable("x", t)]))
+  ~throws "invalid element type of an array"
+// LLVM 23 has no constant GEPs whose source type is a scalable target type.
+check:
+  def t = llvm.StructType([llvm.TargetExtType("aarch64.svcount")])
+  llvm.GepConstant(t, llvm.GlobalRef("x"))
+  ~throws "source type is scalable"

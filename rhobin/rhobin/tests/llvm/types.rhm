@@ -142,10 +142,13 @@ check:
                   GepConstant(i8, GlobalRef("g"), [AggregateConstant(VectorType(2, i64), [zero, zero])]),
                   InlineAsm(FunctionType(#'void), "nop"),
                   AggregateConstant(NamedType("pair"), []),
-                  DataConstant(ArrayType(2, #'half), [0, 0])]):
+                  DataConstant(ArrayType(2, #'half), [0, 0]),
+                  ByteConstant(VectorType(2, ByteType(8)), 1),
+                  NullConstant(TargetExtType("spirv.Event"))]):
     constant_type(c, global_type)
   ~is [ptr, PtrType(5), VectorType(2, i8), ArrayType(4, i8), i64, i64, PtrType(5),
-       VectorType(2, ptr), ptr, NamedType("pair"), ArrayType(2, #'half)]
+       VectorType(2, ptr), ptr, NamedType("pair"), ArrayType(2, #'half),
+       VectorType(2, ByteType(8)), TargetExtType("spirv.Event")]
 check:
   [type_of(local("agg")), type_of(MetadataValue(3)), type_of(zero)]
   ~is [NamedType("pair"), #'metadata, i64]

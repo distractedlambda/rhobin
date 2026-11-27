@@ -34,6 +34,32 @@ check:
   ~is [i32, llvm.NamedType("pair")]
 check llvm.NamedStruct(0).body ~is #false
 
+// Bytes, x86_amx, and target extension types.
+check llvm.ByteType(1 bits.(<<) 23).bits ~is 1 bits.(<<) 23
+check llvm.ByteType(0) ~throws "does not satisfy annotation"
+check llvm.ByteType(8) == llvm.IntType(8) ~is #false
+check llvm.VectorType(4, llvm.ByteType(8)).element ~is llvm.ByteType(8)
+check llvm.VectorType(4, #'x86_amx) ~throws "does not satisfy annotation"
+check:
+  llvm.TargetExtType("spirv.Image", [#'void, i32], [0, 0xFFFFFFFF])
+    == llvm.TargetExtType("spirv.Image", [#'void, i32], [0, 0xFFFFFFFF])
+  ~is #true
+check llvm.TargetExtType("t", [], [0x100000000]) ~throws "does not satisfy annotation"
+check llvm.TargetExtType("t", [#'bogus]) ~throws "does not satisfy annotation"
+// LLVM checks the number of parameters of some names.
+check llvm.TargetExtType("aarch64.svcount", [i32]) ~throws "wrong number of parameters"
+check llvm.TargetExtType("riscv.vector.tuple", [i32]) ~throws "wrong number of parameters"
+check llvm.TargetExtType("amdgcn.named.barrier", [], [1]).ints ~is [1]
+check llvm.TargetExtType("amdgcn.named.barrier") ~throws "wrong number of parameters"
+check llvm.TargetExtType("amdgpu.stridemark", [], [1, 2]) ~throws "wrong number of parameters"
+// Only some target extension types can be vector elements.
+check:
+  llvm.VectorType(2, llvm.TargetExtType("llvm.test.vectorelement")).length
+  ~is 2
+check:
+  llvm.VectorType(2, llvm.TargetExtType("spirv.Event"))
+  ~throws "target extension type cannot be a vector element"
+
 //==============================================================================
 // Constants
 
@@ -68,6 +94,47 @@ check:
 check llvm.NullConstant(i32) ~throws "type has no null constant"
 check llvm.NullConstant(#'double) ~throws "type has no null constant"
 check llvm.NullConstant(#'void) ~throws "type has no null constant"
+check llvm.NullConstant(#'x86_amx) ~throws "type has no null constant"
+check llvm.NullConstant(llvm.ByteType(8)) ~throws "type has no null constant"
+// Only some target extension types have a zeroinitializer.
+check:
+  for List (name in ["spirv.Event", "aarch64.svcount", "wasm.externref", "wasm.funcref"]):
+    llvm.NullConstant(llvm.TargetExtType(name)).type
+  ~is [llvm.TargetExtType("spirv.Event"), llvm.TargetExtType("aarch64.svcount"),
+       llvm.TargetExtType("wasm.externref"), llvm.TargetExtType("wasm.funcref")]
+check:
+  def t = llvm.TargetExtType("riscv.vector.tuple", [llvm.VectorType(8, i8, ~scalable: #true)], [2])
+  llvm.NullConstant(t).type == t
+  ~is #true
+check:
+  llvm.NullConstant(llvm.TargetExtType("spirv.Image"))
+  ~throws "target extension type has no zeroinitializer"
+check:
+  llvm.NullConstant(llvm.TargetExtType("custom"))
+  ~throws "target extension type has no zeroinitializer"
+// But a vector of them has one regardless, as in LLVM.
+check:
+  def t = llvm.VectorType(2, llvm.TargetExtType("llvm.test.vectorelement"))
+  llvm.NullConstant(t).type == t
+  ~is #true
+
+// Bytes are kept unsigned, like integers.
+check:
+  [llvm.ByteConstant(llvm.ByteType(8), -1).value, llvm.ByteConstant(llvm.ByteType(8), 256).value]
+  ~is [255, 0]
+check llvm.ByteConstant(llvm.ByteType(8), -1) == llvm.ByteConstant(llvm.ByteType(8), 255) ~is #true
+check llvm.ByteConstant(llvm.ByteType(8), 1) == llvm.IntConstant(i8, 1) ~is #false
+check:
+  llvm.ByteConstant(llvm.VectorType(2, llvm.ByteType(128)), -1).value
+  ~is (1 bits.(<<) 128) - 1
+check llvm.ByteConstant(i8, 1) ~throws "does not satisfy annotation"
+check llvm.ByteConstant(v4i32, 1) ~throws "not a byte or byte vector type"
+check:
+  llvm.DataConstant(llvm.ArrayType(2, llvm.ByteType(16)), [1, 0xFFFF]).elements
+  ~is [1, 0xFFFF]
+check:
+  llvm.DataConstant(llvm.ArrayType(1, llvm.ByteType(8)), [256])
+  ~throws "element does not fit"
 
 check:
   llvm.AggregateConstant(llvm.StructType([i32, ptr]), [llvm.IntConstant(i32, 1), llvm.NullConstant(ptr)])
@@ -376,6 +443,33 @@ check llvm.GlobalVariable("g", i32, ~initializer: local("x")) ~throws "does not 
 check llvm.GlobalVariable("g", i32, ~linkage: #'dllimport) ~throws "does not satisfy annotation"
 check llvm.Alias("a", i32, llvm.GlobalRef("g")).aliasee ~is llvm.GlobalRef("g")
 check llvm.Comdat("c").selection ~is #'any
+
+// Ifuncs and the extras of global values.
+check:
+  llvm.IFunc("i", fty, llvm.GlobalRef("r"))
+  ~is llvm.IFunc(
+    "i", fty, llvm.GlobalRef("r"),
+    ~addrspace: 0, ~linkage: #'external, ~visibility: #'default, ~dso_local: #false,
+    ~partition: "", ~metadata: {})
+check llvm.IFunc("i", fty, local("r")) ~throws "does not satisfy annotation"
+check:
+  def g = llvm.GlobalVariable("g", i32)
+  [g.partition, g.sanitizer, g.code_model, g.attributes]
+  ~is ["", Set{}, #false, Set{}]
+check llvm.GlobalVariable("g", i32, ~code_model: #'huge) ~throws "does not satisfy annotation"
+check llvm.GlobalVariable("g", i32, ~sanitizer: {#'memtag}) ~throws "does not satisfy annotation"
+check:
+  llvm.GlobalVariable("g", i32, ~attributes: {llvm.StringAttr("bss-section", "b")}).attributes
+  ~is {llvm.StringAttr("bss-section", "b")}
+check:
+  def f = llvm.Function("f", fty)
+  [f.prefix, f.prologue, f.preferred_alignment, f.partition]
+  ~is [#false, #false, #false, ""]
+check llvm.Function("f", fty, ~preferred_alignment: 3) ~throws "does not satisfy annotation"
+check llvm.Function("f", fty, ~prefix: local("x")) ~throws "does not satisfy annotation"
+check:
+  llvm.AsmFragment("nop\n")
+  ~is llvm.AsmFragment("nop\n", ~target_cpu: "", ~target_features: "")
 
 // Modules compare structurally, all the way down.
 fun sample_module(answer :: Int) :: llvm.Module:
