@@ -5,12 +5,13 @@
 import:
   "harness.rhm" open
   "elf.rhm" as elf
+  "llvm.rhm" as llvm
   "macho.rhm" as macho
 
 export:
   benchmarks
 
-def benchmarks :: List.of(Benchmark) = elf.benchmarks ++ macho.benchmarks
+def benchmarks :: List.of(Benchmark) = elf.benchmarks ++ llvm.benchmarks ++ macho.benchmarks
 
 module main:
   run_main(benchmarks)

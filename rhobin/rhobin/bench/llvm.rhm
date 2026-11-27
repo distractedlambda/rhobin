@@ -1,0 +1,174 @@
+#lang rhombus/static
+
+// Benchmarks for `rhobin/llvm`: decoding and encoding modules, and reading
+// and writing their bitstreams alone, over compiler output from the tests'
+// fixtures and over synthetic modules large enough that per-function,
+// per-instruction, per-constant, and per-metadata costs dominate.
+//
+//   racket rhobin/rhobin/bench/llvm.rhm --help
+
+import:
+  rhobin/llvm
+  rhobin/llvm/private/bitstream as bs
+  "harness.rhm" open
+  "../tests/llvm/common.rhm" as common
+
+export:
+  benchmarks
+
+//==============================================================================
+// Inputs, built on first use, so that a filtered run only pays for the inputs
+// of the benchmarks it selects.
+
+fun memo(make :: Function.of_arity(0)) :: Function.of_arity(0):
+  def mutable cache = #false
+  def mutable ready = #false
+  fun ():
+    unless ready
+    | cache := make()
+      ready := #true
+    cache
+
+// A module, its encoding, and the encoding's bitstream tree.
+class Input(module :: llvm.Module, bytes :: Bytes, tree :: List)
+
+fun input_of_bytes(bstr :: Bytes) :: Input:
+  Input(llvm.Module.from_bytes(bstr), bstr, bs.read_bitcode(bstr))
+
+fun input_of_module(m :: llvm.Module) :: Input:
+  input_of_bytes(m.to_bytes().snapshot())
+
+//------------------------------------------------------------------------------
+// Synthetic modules.
+
+def i32 = llvm.i32
+def i64 = llvm.i64
+def ptr = llvm.ptr
+
+fun local(n) :: llvm.LocalRef:
+  llvm.LocalRef(n)
+
+fun int(t, v) :: llvm.IntConstant:
+  llvm.IntConstant(t, v)
+
+// A module of `count` functions, each a chain of `blocks` loops over an
+// array (with phis, arithmetic, a GEP, a load and a store with metadata
+// attachments, a comparison, and a branch) that ends by calling the
+// previous function; `count` globals of assorted constants (integers, data
+// arrays, strings, structs that point to other globals, and GEPs); and a
+// metadata node per function, chained, and listed in named metadata.
+fun synthetic_module(count :: Nat, blocks :: Nat) :: llvm.Module:
+  def pair = llvm.NamedType("pair")
+  def data_type = llvm.ArrayType(16, i32)
+  fun gname(i :: Nat) :: String:
+    "global_" +& i
+  def globals:
+    for List (i in 0 .. count):
+      match i mod 5
+      | 0:
+          llvm.GlobalVariable(gname(i), i32, ~initializer: int(i32, i * 7), ~alignment: 4)
+      | 1:
+          llvm.GlobalVariable(
+            gname(i), data_type,
+            ~initializer: llvm.DataConstant(data_type, for List (j in 0 .. 16): i + j),
+            ~constant: #true, ~linkage: #'internal, ~dso_local: #true)
+      | 2:
+          def s = ("string number " +& i +& "\0").utf8_bytes().snapshot()
+          llvm.GlobalVariable(
+            gname(i), llvm.ArrayType(s.length(), llvm.i8),
+            ~initializer: llvm.StringConstant(s),
+            ~constant: #true, ~linkage: #'private, ~unnamed_addr: #'global, ~dso_local: #true)
+      | 3:
+          llvm.GlobalVariable(
+            gname(i), pair,
+            ~initializer: llvm.AggregateConstant(
+              pair, [int(i32, i), llvm.GlobalRef(gname(i - 1))]))
+      | ~else:
+          llvm.GlobalVariable(
+            gname(i), ptr,
+            ~initializer: llvm.GepConstant(
+              data_type, llvm.GlobalRef(gname(i - 3)), [int(i64, 0), int(i64, i mod 16)],
+              ~flags: {#'inbounds}),
+            ~metadata: {"custom": i})
+  fun fname(i :: Nat) :: String:
+    "function_number_" +& i
+  def fn_type = llvm.FunctionType(i32, [i32, ptr])
+  def functions:
+    for List (i in 0 .. count):
+      def body:
+        for List (k in 0 .. blocks):
+          fun n(s :: String) :: String:
+            s +& "." +& k
+          def pred = if k == 0 | "entry" | "b." +& (k - 1)
+          llvm.Block(
+            n("b"),
+            [llvm.Phi(
+               i32, [llvm.PhiIncoming(int(i32, 0), pred), llvm.PhiIncoming(local(n("next")), n("b"))],
+               ~name: n("i")),
+             llvm.Binary(#'add, local(n("i")), local("n"), ~flags: {#'nsw}, ~name: n("a")),
+             llvm.Binary(#'mul, local(n("a")), int(i32, k + 3), ~name: n("m")),
+             llvm.Gep(i32, local("p"), [local(n("i"))], ~flags: {#'inbounds}, ~name: n("g")),
+             llvm.Load(i32, local(n("g")), ~align: 4, ~metadata: {"custom": i}, ~name: n("l")),
+             llvm.Binary(#'xor, local(n("l")), local(n("m")), ~name: n("x")),
+             llvm.Store(local(n("x")), local(n("g")), ~align: 4, ~metadata: {"other": i}),
+             llvm.Binary(#'add, local(n("i")), int(i32, 1), ~flags: {#'nuw}, ~name: n("next")),
+             llvm.ICmp(#'slt, local(n("next")), local("n"), ~name: n("c")),
+             llvm.CondBr(local(n("c")), n("b"), if k == blocks - 1 | "exit" | "b." +& (k + 1))])
+      def exit:
+        if i == 0
+        | llvm.Block("exit", [llvm.Ret(int(i32, 0))])
+        | llvm.Block(
+            "exit",
+            [llvm.Call(fn_type, llvm.GlobalRef(fname(i - 1)), [local("n"), local("p")], ~name: "r"),
+             llvm.Ret(local("r"))])
+      llvm.Function(
+        fname(i), fn_type,
+        ~param_names: ["n", "p"],
+        ~blocks: [llvm.Block("entry", [llvm.Br("b.0")]), & body, exit],
+        ~metadata: {"custom": i})
+  llvm.Module(
+    ~source_filename: "synthetic.c",
+    ~triple: "aarch64-unknown-linux-gnu",
+    ~structs: [llvm.NamedStruct("pair", ~body: [i32, ptr])],
+    ~globals: globals,
+    ~functions: functions,
+    ~metadata:
+      for List (i in 0 .. count):
+        llvm.MDNode(
+          ["node " +& i, int(i32, i), if i == 0 | #false | i - 1,
+           llvm.GlobalRef(fname(i))],
+          ~distinct: i mod 8 == 0),
+    ~named_metadata: [llvm.NamedMetadata("synthetic.nodes", for List (i in 0 .. count): i)])
+
+//==============================================================================
+// Each input yields benchmarks of decoding and encoding the module, and of
+// reading and writing its bitstream alone (as a tree of blocks and records).
+
+def inputs :: List:
+  [& (for List (name in ["program", "exceptions", "instructions", "metadata"]):
+        [name, memo(fun (): input_of_bytes(common.fixture_bytes(name +& ".bc")))]),
+   ["synthetic-500x20", memo(fun (): input_of_module(synthetic_module(500, 20)))],
+   ["synthetic-5000x2", memo(fun (): input_of_module(synthetic_module(5000, 2)))]]
+
+def benchmarks :: List.of(Benchmark):
+  for List:
+    each entry :~ List: inputs
+    each op: [#'decode, #'encode, #'bitstream_read, #'bitstream_write]
+    def [name :: String, get :: Function] = entry
+    Benchmark(
+      "llvm/" +& op +& "/" +& name,
+      fun ():
+        def input :: Input = get()
+        def bstr = input.bytes
+        def m = input.module
+        def tree = input.tree
+        Workload(
+          match op
+          | #'decode: fun (): llvm.Module.from_bytes(bstr)
+          | #'encode: fun (): m.to_bytes()
+          | #'bitstream_read: fun (): bs.read_bitcode(bstr)
+          | #'bitstream_write: fun (): bs.write_bitcode(tree),
+          ~bytes: bstr.length()))
+
+module main:
+  run_main(benchmarks)
