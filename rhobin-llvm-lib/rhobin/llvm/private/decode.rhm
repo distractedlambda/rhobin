@@ -416,8 +416,8 @@ fun module_record(st :~ St, r :~ bs.Record) :~ Void:
   | module_code_alias: alias_record(st, r)
   | module_code_ifunc: ifunc_record(st, r)
   | module_code_alias_old: unsupported("old-style alias record")
-  // LLVM's reader ignores these records, which its writer hasn't written
-  // since before bitcode version 2; the model has no place for them.
+  // LLVM's reader ignores this record, which its writer hasn't written since
+  // long before bitcode version 2; the model has no place for it.
   | module_code_deplib: unsupported("dependent library record")
   // The VST offset, hash, and GUID list only serve linkers and summaries.
   | module_code_vstoffset || module_code_hash || module_code_guidlist: #void
