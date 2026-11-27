@@ -1795,7 +1795,8 @@ block:
       | _ :: bs.Record: n + 1
       | b :: bs.Block: n + count_records(b.items)
   for (name in ["instructions.bc", "constants.bc", "globals.bc", "metadata.bc",
-                "local-metadata.bc", "debug-loc.bc"]):
+                "local-metadata.bc", "debug-loc.bc", "special.bc", "funclets.bc",
+                "labels.bc"]):
     def total = count_records(bs.read_bitcode(fixture_bytes(name)))
     for (_ in 0 .. 150):
       def target = random(total)
