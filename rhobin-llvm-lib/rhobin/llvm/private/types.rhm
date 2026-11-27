@@ -129,6 +129,9 @@ fun result_type(
       VectorType(i.mask.length(), v.element, ~scalable: v.scalable)
   | i :: VaArg: i.type
   | i :: Freeze: type_of(i.value)
+  | _ :: (CatchSwitch || CatchPad || CleanupPad): #'token
+  | _ :: (CatchRet || CleanupRet): #'void
+  | i :: CallBr: i.type.ret
 
 //==============================================================================
 // The type of a constant. The `global_type` function gives the type of a
@@ -158,6 +161,10 @@ fun constant_type(
         for List (idx in k.indices): constant_type(idx, global_type, ~who: who),
         ~who: who)
   | _ :: InlineAsm: ptr
+  | k :: BlockAddressConstant: global_type(k.function.name)
+  | k :: DsoLocalEquivalent: global_type(k.global.name)
+  | k :: NoCfiConstant: global_type(k.global.name)
+  | k :: PtrAuthConstant: constant_type(k.pointer, global_type, ~who: who)
 
 // The type of an operand value. The `local_type` function gives the type of
 // a local value by its name.

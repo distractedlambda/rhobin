@@ -217,6 +217,45 @@ check:
     == llvm.InlineAsm(llvm.FunctionType(#'void), "nop", ~side_effects: #true)
   ~is #true
 
+// inrange: signed bounds, of 64 bits by default, that can't be empty or
+// wrap around.
+check llvm.InRange(-16, 8) ~is llvm.InRange(-16, 8, ~bits: 64)
+check llvm.InRange(-16, 8).bits ~is 64
+check llvm.InRange(-128, 127, ~bits: 8).start ~is -128
+check llvm.InRange(8, 8) ~throws values("llvm.InRange", "start is not less than end")
+check llvm.InRange(8, -8) ~throws "start is not less than end"
+check llvm.InRange(-129, 0, ~bits: 8) ~throws values("llvm.InRange", "bounds do not fit the width")
+check llvm.InRange(0, 128, ~bits: 8) ~throws "bounds do not fit the width"
+check llvm.InRange(0, 1, ~bits: 0) ~throws "does not satisfy annotation"
+check:
+  llvm.GepConstant(i8, llvm.GlobalRef(0), [], ~inrange: llvm.InRange(0, 8)).inrange
+  ~is llvm.InRange(0, 8)
+check llvm.GepConstant(i8, llvm.GlobalRef(0), []).inrange ~is #false
+check:
+  llvm.GepConstant(i8, llvm.GlobalRef(0), [], ~inrange: llvm.InRange(0, 8))
+    == llvm.GepConstant(i8, llvm.GlobalRef(0), [])
+  ~is #false
+
+// ptrauth: an i32 key and an i64 discriminator, and null pointers by
+// default.
+check:
+  llvm.PtrAuthConstant(llvm.GlobalRef("f"), 0)
+  ~is llvm.PtrAuthConstant(
+    llvm.GlobalRef("f"), 0,
+    ~discriminator: 0, ~addr_discriminator: llvm.NullConstant(llvm.ptr),
+    ~deactivation_symbol: llvm.NullConstant(llvm.PtrType(0)))
+check llvm.PtrAuthConstant(llvm.GlobalRef("f"), 1 bits.(<<) 32) ~throws "does not satisfy annotation"
+check:
+  llvm.PtrAuthConstant(llvm.GlobalRef("f"), 0, ~discriminator: 1 bits.(<<) 64)
+  ~throws "does not satisfy annotation"
+check:
+  llvm.PtrAuthConstant(llvm.GlobalRef("f"), 0, ~discriminator: (1 bits.(<<) 64) - 1).discriminator
+  ~is (1 bits.(<<) 64) - 1
+check llvm.BlockAddressConstant(llvm.GlobalRef("f"), 1).block ~is 1
+check llvm.BlockAddressConstant("f", 1) ~throws "does not satisfy annotation"
+check llvm.DsoLocalEquivalent(llvm.IntConstant(i32, 0)) ~throws "does not satisfy annotation"
+check llvm.NoCfiConstant(llvm.GlobalRef("f")).global ~is llvm.GlobalRef("f")
+
 //==============================================================================
 // Metadata
 
@@ -406,6 +445,26 @@ check:
   ~is #true
 check llvm.ShuffleVector(local("a"), local("b"), [0, #false, 3]).mask ~is [0, #false, 3]
 check llvm.CmpXchg(local("p"), local("c"), local("n"), #'seq_cst, #'monotonic).new ~is local("n")
+
+// Funclet-based exception handling and callbr.
+check:
+  def cs = llvm.CatchSwitch(llvm.NullConstant(#'token), ["a", 1], ~name: "cs")
+  [cs.parent, cs.handlers, cs.unwind, cs.name]
+  ~is [llvm.NullConstant(#'token), ["a", 1], #false, "cs"]
+check llvm.CatchSwitch(local("p"), [], ~unwind: "u").unwind ~is "u"
+check llvm.CatchSwitch(local("p"), [local("a")]) ~throws "does not satisfy annotation"
+check llvm.CatchPad(local("cs")).args ~is []
+check llvm.CleanupPad(local("p"), [llvm.IntConstant(i32, 7)]).args ~is [llvm.IntConstant(i32, 7)]
+check llvm.CatchRet(local("cp"), "done").dest ~is "done"
+check llvm.CleanupRet(local("cp")) == llvm.CleanupRet(local("cp"), ~unwind: #false) ~is #true
+check llvm.CleanupRet(local("cp"), ~unwind: 3).unwind ~is 3
+check:
+  def cb = llvm.CallBr(
+    llvm.FunctionType(#'void), llvm.InlineAsm(llvm.FunctionType(#'void), "", "!i"), [], "next",
+    ["other"])
+  [cb.default, cb.indirect, cb.cc, cb.bundles]
+  ~is ["next", ["other"], #'ccc, []]
+check llvm.CallBr(llvm.FunctionType(#'void), local("f"), [], "next").indirect ~is []
 check:
   llvm.AtomicRmw(#'fmaximumnum, local("p"), local("v"), #'acq_rel, ~elementwise: #true).op
   ~is #'fmaximumnum

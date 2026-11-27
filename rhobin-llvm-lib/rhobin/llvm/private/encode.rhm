@@ -195,6 +195,17 @@ class En(struct_tab :~ Map, nnodes :~ Int):
   field tag_ids :~ MutableMap: MutableMap{}
   field scopes :~ Vec: Vec()
   field scope_ids :~ MutableMap: MutableMap{}
+  // For blockaddress constants: the functions (whose value IDs follow those
+  // of the global variables); the indices of the blocks, by name, of each
+  // function that such a constant refers to (by value ID); whether there are
+  // any such constants; and, for each function (by value ID), the other
+  // functions whose instructions use its blocks' addresses (by value ID,
+  // for its BLOCKADDR_USERS record).
+  field functions :~ Array: Array()
+  field nvars :~ Int: 0
+  field block_tabs :~ MutableMap: MutableMap{}
+  field any_blockaddress :~ Boolean: #false
+  field blockaddr_users :~ MutableMap: MutableMap{}
 
 // Guards the tables once writing has begun, since what's numbered after the
 // blocks that list it would be missing from them.
@@ -624,6 +635,10 @@ fun const_type(en :~ En, c :~ Constant) :~ Type:
   | k :: CastConstant: k.type
   | g :: GlobalRef: en.gtypes[global_ref_id(en, g)]
   | _ :: InlineAsm: ptr
+  | k :: BlockAddressConstant: en.gtypes[global_ref_id(en, k.function)]
+  | k :: DsoLocalEquivalent: en.gtypes[global_ref_id(en, k.global)]
+  | k :: NoCfiConstant: en.gtypes[global_ref_id(en, k.global)]
+  | k :: PtrAuthConstant: const_type(en, k.pointer)
   | ~else:
       match en.ctypes.get(c, #false)
       | t :: Type: t
@@ -715,10 +730,58 @@ fun add_constant(en :~ En, tab :~ Consts, c :~ Constant, callee :~ Boolean) :~ V
             unless callee
             | fail("inline asm that is not a callee", val("inline asm", k))
             type_id(en, k.type)
+        | k :: BlockAddressConstant:
+            block_address_index(en, k)
+            en.any_blockaddress := #true
+        | k :: PtrAuthConstant:
+            fun pointer(o :~ Constant, what :~ String) :~ Void:
+              unless operand(o) is_a PtrType
+              | fail("ptrauth constant's " +& what +& " is not a pointer", val(what, o))
+            pointer(k.pointer, "pointer")
+            operand(IntConstant(i32, k.key))
+            operand(IntConstant(i64, k.discriminator))
+            pointer(k.addr_discriminator, "address discriminator")
+            pointer(k.deactivation_symbol, "deactivation symbol")
         | ~else: #void
         type_id(en, t)
         check_open(en)
         tab.add(c)
+
+// The index of the block that a blockaddress constant refers to in its
+// function, which must be a definition, and the block other than its entry
+// block.
+fun block_address_index(en :~ En, k :~ BlockAddressConstant) :~ Int:
+  def id = global_ref_id(en, k.function)
+  def i = id - en.nvars
+  unless i >= 0 && i < en.functions.length()
+  | fail("blockaddress of a global value that is not a function", val("name", k.function.name))
+  def fn :~ model.Function = en.functions[i]
+  when fn.is_declaration
+  | fail("blockaddress of a function declaration", val("function", fn.name))
+  def tab :~ MutableMap:
+    en.block_tabs.get(id, #false)
+      || (block:
+            def tab = MutableMap{}
+            for (b :~ model.Block in fn.blocks, bb in 0 ..):
+              tab[key(b.name)] := bb
+            en.block_tabs[id] := tab
+            tab)
+  def bb :~ Int:
+    tab.get(key(k.block), #false)
+      || fail("blockaddress of an undefined block", val("block", k.block), val("function", fn.name))
+  when bb == 0
+  | fail("blockaddress of a function's entry block", val("function", fn.name))
+  bb
+
+// The constants that a constant contains.
+fun constant_operands(c :~ Constant) :~ List:
+  match c
+  | k :: AggregateConstant: k.elements
+  | k :: CastConstant: [k.value]
+  | k :: BinaryConstant: [k.lhs, k.rhs]
+  | k :: GepConstant: [k.base] ++ k.indices
+  | k :: PtrAuthConstant: [k.pointer, k.addr_discriminator, k.deactivation_symbol]
+  | ~else: []
 
 // The value ID of a constant, which is in the module's table, or else in a
 // function's (whose constants start at `fbase`).
@@ -807,10 +870,31 @@ fun write_constants(
     | k :: GepConstant:
         f.add(type_id(en, k.source_type))
         f.add(encode_gep_flags(k.flags))
+        match k.inrange
+        | r :: InRange:
+            f.add(r.bits)
+            range_fields(f, r.bits, r.start, r.end)
+        | ~else: #void
         for (o in [k.base] ++ k.indices):
           f.add(type_id(en, const_type(en, o)))
           f.add(id(o))
-        w.record(cst_code_ce_gep, f.take())
+        w.record(if k.inrange | cst_code_ce_gep_with_inrange | cst_code_ce_gep, f.take())
+    | k :: BlockAddressConstant:
+        w.record(
+          cst_code_blockaddress,
+          [type_id(en, const_type(en, k)), global_ref_id(en, k.function),
+           block_address_index(en, k)])
+    | k :: DsoLocalEquivalent:
+        w.record(
+          cst_code_dso_local_equivalent,
+          [type_id(en, const_type(en, k)), global_ref_id(en, k.global)])
+    | k :: NoCfiConstant:
+        w.record(cst_code_no_cfi_value, [type_id(en, const_type(en, k)), global_ref_id(en, k.global)])
+    | k :: PtrAuthConstant:
+        w.record(
+          cst_code_ptrauth2,
+          [id(k.pointer), id(IntConstant(i32, k.key)), id(IntConstant(i64, k.discriminator)),
+           id(k.addr_discriminator), id(k.deactivation_symbol)])
     | k :: InlineAsm:
         f.add(type_id(en, k.type))
         f.add(
@@ -1085,6 +1169,10 @@ class FnInfo(fn :~ model.Function, params :~ Array, insts :~ Array):
   field md_lists :~ Vec: Vec()
   field md_list_eq :~ MutableMap: MutableMap.by(===){}
   field md_list_ids :~ MutableMap: MutableMap{}
+  // The function's value ID, and the constants whose blockaddress constants
+  // have been found (by identity).
+  field gid :~ Int: -1
+  field blockaddr_seen :~ MutableMap: MutableMap.by(===){}
 
 fun declare_local(info :~ FnInfo, name :~ LocalName, d :~ Int, what :~ String) :~ Void:
   check_name(name, what)
@@ -1148,6 +1236,7 @@ fun inst_type(en :~ En, info :~ FnInfo, k :~ Int) :~ Type:
 
 fun is_terminator(inst :~ Instruction) :~ Boolean:
   inst is_a (Ret || Br || CondBr || Switch || IndirectBr || Invoke || Resume || Unreachable)
+    || inst is_a (CatchSwitch || CatchRet || CleanupRet || CallBr)
 
 // Whether a type can carry fast-math flags on a phi, select, or call
 // (LLVM's `FPMathOperator::isSupportedFloatingPointType`).
@@ -1215,6 +1304,7 @@ fun analyze_function(en :~ En, fn :~ model.Function) :~ FnInfo:
       each inst in b.instructions
       inst
   def info = FnInfo(fn, list_to_array(fn.type.params), insts)
+  info.gid := en.global_ids[key(fn.name)]
   def np = info.params.length()
   // Names, and the blocks' terminators.
   for (name in fn.param_names, i in 0 ..):
@@ -1355,6 +1445,16 @@ fun analyze_instruction(en :~ En, info :~ FnInfo, inst :~ Instruction, t :~ Type
       type_id(en, i.type)
       use(i.list)
   | i :: Freeze: use(i.value)
+  | i :: CatchSwitch: use(i.parent)
+  | i :: CatchPad:
+      use(i.parent)
+      uses(i.args)
+  | i :: CleanupPad:
+      use(i.parent)
+      uses(i.args)
+  | i :: CatchRet: use(i.pad)
+  | i :: CleanupRet: use(i.pad)
+  | i :: CallBr: call(i.type, i.callee, i.args, i.attributes, i.bundles)
   | ~else: #void
   when inst is_a ExtractValue && (inst :~ ExtractValue).indices == []
   | fail("extractvalue has no indices")
@@ -1375,7 +1475,28 @@ fun use_value(en :~ En, info :~ FnInfo, v :~ Value, callee :~ Boolean) :~ Void:
   match v
   | l :: LocalRef: local_def(info, l)
   | mv :: MetadataValue: use_fn_md(en, info, mv.md)
-  | c :: Constant: add_constant(en, info.consts, c, callee)
+  | c :: Constant:
+      add_constant(en, info.consts, c, callee)
+      when en.any_blockaddress
+      | note_blockaddr_users(en, info, c)
+
+// Records the function as a user of the functions whose blockaddress
+// constants are in a constant that it uses, as LLVM's writer does, so that
+// LLVM's reader materializes the function when it materializes those (if
+// it reads lazily).
+fun note_blockaddr_users(en :~ En, info :~ FnInfo, c :~ Constant) :~ Void:
+  unless info.blockaddr_seen.has_key(c)
+  | info.blockaddr_seen[c] := #true
+    match c
+    | k :: BlockAddressConstant:
+        def target = global_ref_id(en, k.function)
+        unless target == info.gid
+        | def users :~ List = en.blockaddr_users.get(target, [])
+          unless info.gid in users
+          | en.blockaddr_users[target] := users.add(info.gid)
+    | ~else:
+        for (o in constant_operands(c)):
+          note_blockaddr_users(en, info, o)
 
 // Registers metadata used as an operand within a function, which can be
 // function-local.
@@ -1834,6 +1955,44 @@ fun write_instruction(iw :~ IW, inst :~ Instruction) :~ Void:
   | i :: Freeze:
       iw.value_and_type(i.value)
       iw.emit(func_code_inst_freeze)
+  | i :: CatchSwitch:
+      iw.value(i.parent, #'token, "a catchswitch")
+      iw.add(i.handlers.length())
+      for (h in i.handlers): iw.bb(h)
+      when i.unwind
+      | iw.bb(i.unwind)
+      iw.emit(func_code_inst_catchswitch)
+  | i :: CatchPad:
+      iw.value(i.parent, #'token, "a catchpad")
+      iw.add(i.args.length())
+      for (a in i.args): iw.value_and_type(a)
+      iw.emit(func_code_inst_catchpad)
+  | i :: CleanupPad:
+      iw.value(i.parent, #'token, "a cleanuppad")
+      iw.add(i.args.length())
+      for (a in i.args): iw.value_and_type(a)
+      iw.emit(func_code_inst_cleanuppad)
+  | i :: CatchRet:
+      iw.value(i.pad, #'token, "a catchret")
+      iw.bb(i.dest)
+      iw.emit(func_code_inst_catchret)
+  | i :: CleanupRet:
+      iw.value(i.pad, #'token, "a cleanupret")
+      when i.unwind
+      | iw.bb(i.unwind)
+      iw.emit(func_code_inst_cleanupret)
+  | i :: CallBr:
+      write_bundles(iw, i.bundles)
+      iw.add(attr_list_id(en, i.attributes))
+      iw.add((encode_calling_conv(i.cc) bits.(<<) call_cconv) + (1 bits.(<<) call_explicit_type))
+      iw.bb(i.default)
+      iw.add(i.indirect.length())
+      for (d in i.indirect): iw.bb(d)
+      iw.add(type_id(en, i.type))
+      need(i.callee, is_ptr, "callee is not a pointer")
+      iw.value_and_type(i.callee)
+      write_args(iw, i.type, i.args)
+      iw.emit(func_code_inst_callbr)
 
 // The function-local metadata block, if the function has any.
 fun write_function_metadata(iw :~ IW) :~ Void:
@@ -1958,6 +2117,9 @@ fun write_function(w :~ bs.BitWriter, en :~ En, info :~ FnInfo) :~ Void:
       unless inst.debug_records == []
       | iw.inst_id := inst_id
         write_debug_records(iw, inst.debug_records)
+  match en.blockaddr_users.get(info.gid, #false)
+  | users :: List: w.record(func_code_blockaddr_users, users)
+  | ~else: #void
   // The symbol table.
   def f = Fields()
   def named_params = for any (p in fn.param_names): p is_a String
@@ -2036,6 +2198,8 @@ fun encode(
   def nglobals = ifunc_base + ifuncs.length()
   en.nglobals := nglobals
   en.gtypes := Array.make(nglobals, ptr)
+  en.functions := list_to_array(functions)
+  en.nvars := globals.length()
   for (g :~ GlobalVariable in globals, id in 0 ..):
     declare_global(en, g.name, id, "global variable")
     en.gtypes[id] := PtrType(g.addrspace)

@@ -24,6 +24,13 @@
 // its function-local metadata (locals as metadata and DIArgLists), so it is
 // decoded once the function's values have names, since a local as metadata
 // can be the result of a later instruction.
+//
+// Block addresses. A blockaddress constant refers to a block of a function
+// by its index, and the function's body usually comes after the constant
+// (which is in the module's constants, or in the function's own, which come
+// before its instructions). The names of a function's blocks and values (its
+// `Layout`) are therefore computed from its block, before its constants are
+// decoded, whenever a blockaddress constant first refers to it.
 
 import:
   lib("racket/base.rkt") as rkt
@@ -174,6 +181,10 @@ class FnRec(
   // Each instruction's result type (`#'void` for none), in order, for
   // finding the structs that the function uses.
   field result_types :~ Array: Array()
+  // For a definition, the index of its body among the function blocks, and
+  // its `Layout` once computed.
+  field body_index :~ Int: -1
+  field layout: #false
 
 class AliasRec(
   name :~ maybe(String),
@@ -237,6 +248,8 @@ class St(strtab :~ maybe(Bytes), struct_numbers :~ maybe(Map)):
   field global_recs :~ Vec: Vec()
   field bodies_done :~ Int: 0
   field body_cursor :~ Int: 0
+  // The function blocks, in order.
+  field fn_bodies :~ Array: Array()
   // Metadata: each ID's element (a string, a node's index, or a constant),
   // the nodes, named metadata, and kinds.
   field md_elems :~ Vec: Vec()
@@ -348,6 +361,9 @@ fun strtab_blob_of(b :~ bs.Block) :~ Bytes:
 // The module block
 
 fun decode_module(st :~ St, mb :~ bs.Block) :~ Decoded:
+  st.fn_bodies := for Array (item in mb.items):
+    skip_when !(item is_a bs.Block && (item :~ bs.Block).id == function_block_id)
+    item
   for (item in mb.items):
     match item
     | r :: bs.Record: module_record(st, r)
@@ -358,7 +374,7 @@ fun decode_module(st :~ St, mb :~ bs.Block) :~ Decoded:
         | paramattr_block_id: decode_attr_lists(st, b)
         | constants_block_id:
             finish_globals(st)
-            decode_constants(st, b)
+            decode_constants(st, b, ~module: #true)
             st.module_values := st.vals.count
         | metadata_kind_block_id: decode_md_kinds(st, b)
         | metadata_block_id:
@@ -670,9 +686,14 @@ fun finish_globals(st :~ St) :~ Void:
     for (i in 0 .. st.ifuncs.count):
       def ir :~ IFuncRec = st.ifuncs.get(i)
       ir.gname := name_of(ir.name)
-    for (i in 0 .. st.fns.count):
-      def fr :~ FnRec = st.fns.get(i)
-      fr.gname := name_of(fr.name)
+    block:
+      def mutable body :~ Int = 0
+      for (i in 0 .. st.fns.count):
+        def fr :~ FnRec = st.fns.get(i)
+        fr.gname := name_of(fr.name)
+        unless fr.is_proto
+        | fr.body_index := body
+          body := body + 1
     for (i in 0 .. st.global_recs.count):
       match st.global_recs.get(i)
       | g :: GVarRec:
@@ -1026,7 +1047,7 @@ def empty_attributes = AttributeList()
 // Marks a constant that is being built, to catch cycles.
 def building = Box(#false)
 
-fun decode_constants(st :~ St, b :~ bs.Block) :~ Void:
+fun decode_constants(st :~ St, b :~ bs.Block, ~module: is_module :~ Boolean = #false) :~ Void:
   def vals = st.vals
   def vtys = st.vtys
   def first = vals.count
@@ -1050,6 +1071,10 @@ fun decode_constants(st :~ St, b :~ bs.Block) :~ Void:
             vtys.add(cur)
       | ~else: #void
   def end = vals.count
+  // The module's values are now known, as the layouts of functions (for
+  // blockaddress constants) need.
+  when is_module
+  | st.module_values := end
   fun get(id) :~ Constant:
     unless id is_a Int && (id :~ Int) < end
     | fail("invalid value ID in a constant", val("value ID", id))
@@ -1191,16 +1216,25 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       unless (n == 2 || n == 3) && f[0] == unop_fneg
       | fail("invalid unary constant", val("opcode", f[0]))
       unsupported_constant_op(#'fneg)
-  | cst_code_ce_gep || cst_code_ce_gep_old || cst_code_ce_inbounds_gep:
-      // [srcty, flags, (ty, id)*] or, in older files, [srcty, (ty, id)*].
-      def has_flags = r.code == cst_code_ce_gep
-      def start = if has_flags | 2 | 1
+  | cst_code_ce_gep || cst_code_ce_gep_old || cst_code_ce_inbounds_gep
+      || cst_code_ce_gep_with_inrange || cst_code_ce_gep_with_inrange_index_old:
+      // [srcty, flags, (ty, id)*], [srcty, flags, width, range, (ty, id)*],
+      // or, in older files, [srcty, (ty, id)*] or [srcty, inrange index and
+      // inbounds, (ty, id)*].
+      def has_flags = r.code != cst_code_ce_gep_old && r.code != cst_code_ce_inbounds_gep
+      def (inrange, start):
+        if r.code == cst_code_ce_gep_with_inrange
+        | inrange_of(f, n)
+        | values(#false, if has_flags | 2 | 1)
       unless n >= start + 2 && (n - start) mod 2 == 0
       | if has_flags
         | fail("GEP constant record has the wrong number of fields")
         | unsupported("GEP constant without a source type (typed pointers)")
       def flags:
         cond
+        // LLVM's reader drops the old form of inrange, an index.
+        | r.code == cst_code_ce_gep_with_inrange_index_old:
+            if ((f[1] :~ Int) bits.and 1) == 1 | Set{#'inbounds} | Set{}
         | has_flags:
             decode_gep_flags(f[1]) || fail("invalid GEP flags", val("flags", f[1]))
         | r.code == cst_code_ce_inbounds_gep: Set{#'inbounds}
@@ -1212,7 +1246,8 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
             type_at(st, f[start + 2 * i], "a GEP constant")
             get(f[start + 2 * i + 1]))
       GepConstant(
-        type_at(st, f[0], "a GEP constant"), operands[0], operands.drop(1), ~flags: flags)
+        type_at(st, f[0], "a GEP constant"), operands[0], operands.drop(1),
+        ~flags: flags, ~inrange: inrange)
   | cst_code_inlineasm:
       check_length(r, 4, "inline asm")
       def fnty:
@@ -1233,12 +1268,61 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
         chars_string(f, 4 + asm_len, n, "inline asm constraints"),
         ~side_effects: (flags bits.and 1) != 0, ~align_stack: (flags bits.and 2) != 0,
         ~intel_dialect: (flags bits.and 4) != 0, ~can_throw: (flags bits.and 8) != 0)
-  | cst_code_blockaddress: unsupported("blockaddress constant")
-  | cst_code_dso_local_equivalent: unsupported("dso_local_equivalent constant")
-  | cst_code_no_cfi_value: unsupported("no_cfi constant")
-  | cst_code_ptrauth || cst_code_ptrauth2: unsupported("ptrauth constant")
-  | cst_code_ce_gep_with_inrange || cst_code_ce_gep_with_inrange_index_old:
-      unsupported("GEP constant with inrange")
+  | cst_code_blockaddress:
+      // [fnty, fn, block index]
+      check_length(r, 3, "blockaddress")
+      type_at(st, f[0], "a blockaddress")
+      def fr = function_of(st, f[1], "blockaddress")
+      when fr.is_proto
+      | fail("blockaddress of a function declaration", val("function", st.vals.get(f[1])))
+      def names = function_layout(st, fr).block_names
+      def index = f[2]
+      when index == 0
+      | fail("blockaddress of a function's entry block")
+      unless index is_a Int && (index :~ Int) < names.length()
+      | fail("invalid block index in a blockaddress", val("block", index))
+      unless t == PtrType(fr.addrspace)
+      | fail("blockaddress of the wrong type", val("type", t))
+      BlockAddressConstant(st.vals.get(f[1]), names[index])
+  | cst_code_dso_local_equivalent || cst_code_no_cfi_value:
+      // [gvty, gv]
+      def what:
+        if r.code == cst_code_no_cfi_value | "no_cfi constant" | "dso_local_equivalent constant"
+      check_length(r, 2, what)
+      type_at(st, f[0], "a " +& what)
+      def id = f[1]
+      unless id is_a Int && (id :~ Int) < st.global_recs.count
+      | fail(what +& " of a value that is not a global value", val("value ID", id))
+      unless t == st.vtys.get(id)
+      | fail(what +& " of the wrong type", val("type", t))
+      if r.code == cst_code_no_cfi_value
+      | NoCfiConstant(st.vals.get(id))
+      | DsoLocalEquivalent(st.vals.get(id))
+  | cst_code_ptrauth || cst_code_ptrauth2:
+      // [ptr, key, disc, addrdisc] and, for PTRAUTH2, the deactivation symbol.
+      def full = r.code == cst_code_ptrauth2
+      check_length(r, if full | 5 | 4, "ptrauth constant")
+      fun pointer(id) :~ Constant:
+        def c = get(id)
+        unless st.vtys.get(id) is_a PtrType
+        | fail("ptrauth constant operand is not a pointer", val("operand", c))
+        c
+      fun int_operand(id, it :~ IntType, what :~ String) :~ Int:
+        match get(id)
+        | k :: IntConstant when k.type == it: k.value
+        | c:
+            fail(
+              "ptrauth " +& what +& " is not an i" +& to_string(it.bits) +& " constant",
+              val(what, c))
+      def p = pointer(f[0])
+      unless t == st.vtys.get(f[0])
+      | fail("ptrauth constant of the wrong type", val("type", t))
+      def addr = pointer(f[3])
+      PtrAuthConstant(
+        p, int_operand(f[1], i32, "key"),
+        ~discriminator: int_operand(f[2], i64, "discriminator"),
+        ~addr_discriminator: addr,
+        ~deactivation_symbol: if full | pointer(f[4]) | NullConstant(st.vtys.get(f[3])))
   | cst_code_ce_select: unsupported("select constant expression")
   | cst_code_ce_cmp: unsupported("comparison constant expression")
   | cst_code_ce_extractelt: unsupported("extractelement constant expression")
@@ -1248,6 +1332,37 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
   | cst_code_inlineasm_old || cst_code_inlineasm_old2 || cst_code_inlineasm_old3:
       unsupported("old-style inline asm (typed pointers)")
   | code: fail("unknown constant record", val("code", code))
+
+// The inrange of a GEP_WITH_INRANGE record, which starts at its third field,
+// and the index of the field after it.
+fun inrange_of(f :~ Array, n :~ Int) :~ values(InRange, Int):
+  unless n >= 5
+  | fail("GEP constant record is too short")
+  def w = f[2]
+  unless w is_a Int && (w :~ Int) >= 1 && (w :~ Int) <= max_int_bits
+  | fail("invalid inrange width", val("width", w))
+  def (lo :~ Int, hi :~ Int, next :~ Int):
+    if w <= 64
+    | values(
+        bs.to_signed(bs.decode_signed(f[3]), w), bs.to_signed(bs.decode_signed(f[4]), w), 5)
+    | def h :~ Int = f[3]
+      def nlo = h bits.and mask32
+      def nhi = (h bits.(>>) 32) bits.and mask32
+      unless 4 + nlo + nhi <= n
+      | fail("GEP constant record ends inside its inrange")
+      values(
+        bs.to_signed(bs.wide_value(f.copy(4, 4 + nlo), w), w),
+        bs.to_signed(bs.wide_value(f.copy(4 + nlo, 4 + nlo + nhi), w), w),
+        4 + nlo + nhi)
+  unless lo < hi
+  | unsupported("inrange that is empty or wraps around", val("lower", lo), val("upper", hi))
+  values(InRange(lo, hi, ~bits: w), next)
+
+// The record of the function whose value ID is `id`.
+fun function_of(st :~ St, id, what :~ String) :~ FnRec:
+  match id is_a Int && (id :~ Int) < st.global_recs.count && st.global_recs.get(id)
+  | fr :: FnRec: fr
+  | ~else: fail(what +& " of a value that is not a function", val("value ID", id))
 
 // Resolves the initializers, aliasees, and personalities, which are module
 // values.
@@ -1499,9 +1614,36 @@ class Plan(
   ninsts :~ Int,
 )
 
-fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
-  def vals = st.vals
-  def vtys = st.vtys
+// The layout of a function's body, from its block: the names of its
+// parameters, blocks, and instructions' results, and its instruction
+// records and their roles. It's computed before the function's constants
+// are decoded, so that a blockaddress constant can refer to a block of its
+// own function or of a later one; `nmod` is the number of module values
+// that it assumes.
+class Layout(
+  nmod :~ Int,
+  param_names :~ List,
+  recs :~ Vec,
+  plan :~ Plan,
+  block_names :~ Array,
+  // The names of the instructions' results, in order.
+  inst_names :~ Array,
+)
+
+// A function's layout, computed once (unless the number of module values
+// changes, which it doesn't in files that LLVM writes) when its block is
+// decoded or a blockaddress constant first refers to it.
+fun function_layout(st :~ St, fr :~ FnRec) :~ Layout:
+  match fr.layout
+  | l :: Layout when l.nmod == st.module_values: l
+  | ~else:
+      unless fr.body_index < st.fn_bodies.length()
+      | fail("missing function bodies", val("function blocks", st.fn_bodies.length()))
+      def l = layout_function(st, fr, st.fn_bodies[fr.body_index])
+      fr.layout := l
+      l
+
+fun layout_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Layout:
   def nmod = st.module_values
   // The symbol table, for the names of parameters, instructions, and blocks.
   def value_names = MutableMap{}
@@ -1531,19 +1673,15 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
     match value_names.get(id, #false)
     | s :: String: s
     | ~else: next_number()
-  def params = fr.type.params
+  def nparams = fr.type.params.length()
   def param_names:
-    for List (p in params):
-      def name = local_name(vals.count)
-      vals.add(LocalRef(name))
-      vtys.add(p)
-      name
-  fr.param_names := param_names
-  // The blocks, records, and sub-blocks.
+    for List (i in 0 .. nparams):
+      local_name(nmod + i)
+  // The blocks, the records, and the number of constants, whose values come
+  // before the instructions' results.
   def mutable nblocks :~ Int = 0
+  def mutable nconsts :~ Int = 0
   def recs = Vec()
-  def md_blocks = Vec()
-  def mutable attachment_block = #false
   for (item in b.items):
     match item
     | r :: bs.Record:
@@ -1558,28 +1696,31 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
         | constants_block_id:
             unless recs.count == 0
             | fail("constants block after a function's instructions")
-            decode_constants(st, sb)
+            for (it in sb.items):
+              match it
+              | r :: bs.Record when r.code != cst_code_settype: nconsts := nconsts + 1
+              | ~else: #void
         | metadata_block_id:
             unless recs.count == 0
             | fail("metadata block after a function's instructions")
-            // Decoded once every value has a name, since locals as
-            // metadata can refer to later instructions.
-            md_blocks.add(sb)
-        | metadata_attachment_id: attachment_block := sb
         | ~else: #void
   when nblocks == 0
   | fail("function block without a DECLAREBLOCKS record")
   // Every block ends with a terminator.
   unless nblocks <= recs.count
   | fail("more blocks than instructions in a function", val("blocks", nblocks))
-  // The first pass: which records are instructions, which produce values,
-  // and which end blocks; and so the names of blocks and values.
+  // Which records are instructions, which produce values, and which end
+  // blocks; and so the names of blocks and values.
   def nrecs = recs.count
   def plan = plan_function(st, recs, nrecs)
   def block_names = Array.make(nblocks, #false)
+  def inst_names:
+    Array.make(for values(n :~ Int = 0) (k in 0 .. nrecs): if plan.produces[k] | n + 1 | n)
   block:
     def mutable bb :~ Int = 0
     def mutable started = #false
+    def first = nmod + nparams + nconsts
+    def mutable id :~ Int = first
     for (k in 0 .. nrecs):
       when (plan.inst_index[k] :~ Int) >= 0
       | unless bb < nblocks
@@ -1588,15 +1729,48 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
         | block_names[bb] := block_name(block_names_raw, bb, next_number)
           started := #true
         when plan.produces[k]
-        | def id = vals.count
-          vals.add(LocalRef(local_name(id)))
-          vtys.add(#false)
+        | inst_names[id - first] := local_name(id)
+          id := id + 1
         when plan.terminator[k]
         | bb := bb + 1
           started := #false
     for (i in bb .. nblocks):
       skip_when i == bb && started
       block_names[i] := block_name(block_names_raw, i, next_number)
+  Layout(nmod, param_names, recs, plan, block_names, inst_names)
+
+fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
+  def vals = st.vals
+  def vtys = st.vtys
+  def layout = function_layout(st, fr)
+  // The parameters.
+  for (name in layout.param_names, p in fr.type.params):
+    vals.add(LocalRef(name))
+    vtys.add(p)
+  fr.param_names := layout.param_names
+  // The constants and metadata, and then the instructions' results.
+  def md_blocks = Vec()
+  def mutable attachment_block = #false
+  for (item in b.items):
+    match item
+    | sb :: bs.Block:
+        match sb.id
+        | constants_block_id: decode_constants(st, sb)
+        | metadata_block_id:
+            // Decoded once every value has a name, since locals as
+            // metadata can refer to later instructions.
+            md_blocks.add(sb)
+        | metadata_attachment_id: attachment_block := sb
+        | ~else: #void
+    | ~else: #void
+  for (name in layout.inst_names):
+    vals.add(LocalRef(name))
+    vtys.add(#false)
+  def recs = layout.recs
+  def nrecs = recs.count
+  def plan = layout.plan
+  def block_names = layout.block_names
+  def nblocks = block_names.length()
   // The function's metadata, and the debug locations and records of the
   // instructions.
   st.local_md_types.truncate(0)
@@ -1646,9 +1820,11 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
     | def name = plan.produces[k] && (vals.get(cur_id) :~ LocalRef).name
       def md = inst_md.get(index, empty_map)
       cx.reset(r, cur_id)
-      def is_call = r.code == func_code_inst_call || r.code == func_code_inst_invoke
+      def is_call:
+        r.code == func_code_inst_call || r.code == func_code_inst_invoke
+          || r.code == func_code_inst_callbr
       unless is_call || bundles == []
-      | fail("operand bundle not followed by a call or invoke")
+      | fail("operand bundle not followed by a call, invoke, or callbr")
       def inst:
         decode_instruction(cx, r, name, md, debug_locs[index], debug_records[index], bundles)
       bundles := []
@@ -1663,7 +1839,7 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
         insts := []
         bb := bb + 1
   unless bundles == []
-  | fail("operand bundle not followed by a call or invoke")
+  | fail("operand bundle not followed by a call, invoke, or callbr")
   when insts != []
   | fail("function's last block has no terminator")
   for (i in 0 .. st.local_md_types.count):
@@ -1722,14 +1898,18 @@ fun plan_function(st :~ St, recs :~ Vec, nrecs :~ Int) :~ Plan:
           || func_code_debug_record_value_simple || func_code_debug_record_label
           || func_code_debug_record_declare_value:
           values(#false, #false, #false)
-      | func_code_inst_callbr: unsupported("callbr instruction")
-      | func_code_inst_catchswitch || func_code_inst_catchpad || func_code_inst_cleanuppad
-          || func_code_inst_catchret || func_code_inst_cleanupret:
-          unsupported("Windows exception-handling instruction", val("record code", r.code))
       | func_code_inst_gep_old || func_code_inst_inbounds_gep_old || func_code_inst_store_old
           || func_code_inst_storeatomic_old || func_code_inst_cmpxchg_old
           || func_code_inst_atomicrmw_old || func_code_inst_landingpad_old:
           unsupported("old-style instruction record", val("record code", r.code))
+      | func_code_inst_callbr:
+          values(#true, #true, callbr_type(st, r).ret != #'void)
+      | func_code_inst_catchswitch:
+          values(#true, #true, #true)
+      | func_code_inst_catchret || func_code_inst_cleanupret:
+          values(#true, #true, #false)
+      | func_code_inst_catchpad || func_code_inst_cleanuppad:
+          values(#true, #false, #true)
       | code: fail("unknown instruction record", val("code", code))
     when inst
     | inst_index[k] := ninsts
@@ -1888,6 +2068,20 @@ fun call_type(st :~ St, r :~ bs.Record, invoke :~ Boolean) :~ FunctionType:
   match type_at(st, f[index], "a call")
   | t :: FunctionType: t
   | t: fail("call type is not a function type", val("type", t))
+
+// The explicit function type of a CALLBR record.
+fun callbr_type(st :~ St, r :~ bs.Record) :~ FunctionType:
+  def f = r.fields
+  check_length(r, 4, "callbr")
+  def cc :~ Int = f[1]
+  unless (cc bits.and (1 bits.(<<) call_explicit_type)) != 0
+  | unsupported("callbr without an explicit function type (typed pointers)")
+  def index = 4 + (f[3] :~ Int)
+  unless index < f.length()
+  | fail("callbr record is too short")
+  match type_at(st, f[index], "a callbr")
+  | t :: FunctionType: t
+  | t: fail("callbr type is not a function type", val("type", t))
 
 //==============================================================================
 // Instructions
@@ -2417,6 +2611,67 @@ fun decode_instruction(
       cx.done()
       cx.result := cx.last
       Freeze(a, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+  | func_code_inst_catchswitch:
+      // [parent, n, handler*, unwind?]
+      def parent = cx.v(#'token)
+      def n = cx.next()
+      unless n <= cx.left()
+      | fail("catchswitch record is too short")
+      def handlers = build_list(n, fun (_): cx.block(cx.next()))
+      def unwind = cx.left() > 0 && cx.block(cx.next())
+      cx.done()
+      cx.result := #'token
+      CatchSwitch(
+        parent, handlers,
+        ~unwind: unwind, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+  | func_code_inst_catchpad || func_code_inst_cleanuppad:
+      // [parent, n, (value and type)*]
+      def parent = cx.v(#'token)
+      def n = cx.next()
+      unless n <= cx.left()
+      | fail("catchpad or cleanuppad record is too short")
+      def args = build_list(n, fun (_): cx.vt())
+      cx.done()
+      cx.result := #'token
+      if r.code == func_code_inst_catchpad
+      | CatchPad(parent, args, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      | CleanupPad(parent, args, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+  | func_code_inst_catchret:
+      def pad = cx.v(#'token)
+      def dest = cx.block(cx.next())
+      cx.done()
+      CatchRet(pad, dest, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+  | func_code_inst_cleanupret:
+      def pad = cx.v(#'token)
+      def unwind = cx.left() > 0 && cx.block(cx.next())
+      cx.done()
+      CleanupRet(pad, ~unwind: unwind, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+  | func_code_inst_callbr:
+      // [attrs, cc, default, n, indirect*, fnty, callee, args...]
+      def attrs = attribute_list(st, cx.next())
+      def ccinfo = cx.next()
+      unless (ccinfo bits.and (bits.not (0x7FE bits.or (1 bits.(<<) call_explicit_type)))) == 0
+      | fail("invalid callbr flags", val("flags", ccinfo))
+      def default = cx.block(cx.next())
+      def n = cx.next()
+      unless n <= cx.left()
+      | fail("callbr record is too short")
+      def indirect = build_list(n, fun (_): cx.block(cx.next()))
+      def fnty :~ FunctionType = cx.type(cx.next())
+      def callee = cx.vt()
+      def args = call_args(cx, fnty)
+      // LLVM's reader turns the blockaddress arguments of older files into
+      // label constraints (`!i`).
+      match callee
+      | asm :: InlineAsm when indirect != [] && !(for any (c in asm.constraints): c == Char"!"):
+          unsupported("callbr with blockaddress arguments (instead of label constraints)")
+      | ~else: #void
+      cx.result := fnty.ret
+      CallBr(
+        fnty, callee, args, default, indirect,
+        ~cc: decode_calling_conv((ccinfo bits.and 0x7FF) bits.(>>) call_cconv),
+        ~attributes: attrs, ~bundles: bundles, ~name: name, ~metadata: md,
+        ~debug_loc: dl, ~debug_records: drs)
   | code: fail("unknown instruction record", val("code", code))
 
 // The bits that a CALL record's flags may have.
@@ -2636,6 +2891,10 @@ class Finder(st :~ St, metadata :~ Array):
               type(k.source_type)
               value(k.base)
               for (e in k.indices): value(e)
+          | k :: PtrAuthConstant:
+              value(k.pointer)
+              value(k.addr_discriminator)
+              value(k.deactivation_symbol)
           | ~else: #void
 
   method node(n :~ Int) :~ Void:
@@ -2747,12 +3006,26 @@ class Finder(st :~ St, metadata :~ Array):
         value(i.v2)
     | i :: VaArg: value(i.list)
     | i :: Freeze: value(i.value)
+    | i :: CatchSwitch: value(i.parent)
+    | i :: CatchPad:
+        vs(i.args)
+        value(i.parent)
+    | i :: CleanupPad:
+        vs(i.args)
+        value(i.parent)
+    | i :: CatchRet: value(i.pad)
+    | i :: CleanupRet: value(i.pad)
+    | i :: CallBr:
+        vs(i.args)
+        bundles(i.bundles)
+        value(i.callee)
     | ~else: #void
     match inst
     | i :: Gep: type(i.source_type)
     | i :: Alloca: type(i.type)
     | i :: Call: attributes(i.attributes)
     | i :: Invoke: attributes(i.attributes)
+    | i :: CallBr: attributes(i.attributes)
     | ~else: #void
     attachments(inst.metadata)
     for (r in inst.debug_records):

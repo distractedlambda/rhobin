@@ -46,7 +46,7 @@ block:
   Closeable.let tmp = filesystem.make_temporary(~as: #'directory)
   for (name in ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc",
                 "program.bc", "exceptions.bc", "extras.bc", "types.bc", "ifunc.bc",
-                "sanitizer.bc"]):
+                "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc"]):
     def bstr = fixture_bytes(name)
     def path = Path.add(tmp.path, name)
     // `read` from a file gives what `from_bytes` gives.
@@ -847,3 +847,152 @@ block:
               llvm.Select(
                 local("c"), llvm.UndefConstant(custom), llvm.PoisonConstant(custom), ~name: "s"),
               llvm.Ret(local("s"))])])]))
+
+//==============================================================================
+// Funclet-based exception handling: catchswitches within none and within a
+// catchpad, unwinding to a block and to the caller; catchpads and
+// cleanuppads with arguments; catchret; cleanuprets of both kinds; and calls
+// and invokes with "funclet" bundles.
+check_round_trip(
+  llvm.Module(
+    ~triple: "x86_64-pc-windows-msvc",
+    ~globals: [llvm.GlobalVariable("typeinfo", ptr, ~constant: #true)],
+    ~functions: [
+      llvm.Function("__CxxFrameHandler3", fn(i32, [], ~vararg: #true)),
+      llvm.Function("may_throw", fn(#'void, [i32])),
+      define(
+        "funclets", fn(i32, [i32]),
+        ["x"],
+        [bb(
+           "entry",
+           [llvm.Invoke(fn(#'void, [i32]), global("may_throw"), [local("x")], "ok", "cleanup")]),
+         bb(
+           "ok",
+           [llvm.Invoke(fn(#'void, [i32]), global("may_throw"), [int(i32, 1)], "done", "dispatch")]),
+         bb(
+           "cleanup",
+           [llvm.CleanupPad(llvm.NullConstant(#'token), [local("x")], ~name: "cl"),
+            llvm.Call(
+              fn(#'void, [i32]), global("may_throw"), [int(i32, 2)],
+              ~bundles: [llvm.OperandBundle("funclet", [local("cl")])]),
+            llvm.CleanupRet(local("cl"), ~unwind: "dispatch")]),
+         bb(
+           "dispatch",
+           [llvm.CatchSwitch(
+              llvm.NullConstant(#'token), ["handler", "all"], ~unwind: "outer", ~name: "cs")]),
+         bb(
+           "handler",
+           [llvm.CatchPad(
+              local("cs"), [global("typeinfo"), int(i32, 8), llvm.NullConstant(ptr)],
+              ~name: "cp"),
+            llvm.Invoke(
+              fn(#'void, [i32]), global("may_throw"), [int(i32, 3)], "caught", "nested",
+              ~bundles: [llvm.OperandBundle("funclet", [local("cp")])])]),
+         bb("caught", [llvm.CatchRet(local("cp"), "done")]),
+         bb("nested", [llvm.CatchSwitch(local("cp"), ["rethrow"], ~name: "cs2")]),
+         bb(
+           "rethrow",
+           [llvm.CatchPad(local("cs2"), [], ~name: "cp2"),
+            llvm.CatchRet(local("cp2"), "done")]),
+         bb(
+           "all",
+           [llvm.CatchPad(
+              local("cs"), [llvm.NullConstant(ptr), int(i32, 64), llvm.NullConstant(ptr)],
+              ~name: "cp3"),
+            llvm.CatchRet(local("cp3"), "done")]),
+         bb(
+           "outer",
+           [llvm.CleanupPad(llvm.NullConstant(#'token), [], ~name: "cl2"),
+            llvm.CleanupRet(local("cl2"))]),
+         bb("done", [llvm.Ret(int(i32, 0))])],
+        ~personality: global("__CxxFrameHandler3"))]))
+
+// Block addresses: of a later function's blocks, from an initializer, from
+// a ptrauth constant, and from another function (which LLVM's writer lists
+// in the later function's BLOCKADDR_USERS record); and of a function's own
+// block, as an indirectbr's address. Also callbr of inline asm with label
+// constraints, with a result, attributes, and a bundle, and without
+// indirect destinations; and the other constants of global values, and a
+// GEP with inrange.
+block:
+  def vt_type = llvm.StructType([llvm.ArrayType(4, ptr)])
+  def asm_type = fn(i32, [i32])
+  check_round_trip(
+    llvm.Module(
+      ~triple: triple,
+      ~datalayout: datalayout,
+      ~globals: [
+        llvm.GlobalVariable(
+          "table", llvm.ArrayType(2, ptr),
+          ~initializer: llvm.AggregateConstant(
+            llvm.ArrayType(2, ptr),
+            [llvm.BlockAddressConstant(global("later"), "one"),
+             llvm.BlockAddressConstant(global("later"), 0)])),
+        llvm.GlobalVariable(
+          "signed", ptr,
+          ~initializer: llvm.PtrAuthConstant(
+            llvm.BlockAddressConstant(global("later"), "one"), 3,
+            ~discriminator: (1 bits.(<<) 64) - 1, ~addr_discriminator: global("table"),
+            ~deactivation_symbol: global("vt"))),
+        llvm.GlobalVariable(
+          "vt", vt_type, ~initializer: llvm.NullConstant(vt_type), ~constant: #true),
+        llvm.GlobalVariable(
+          "vptr", ptr,
+          ~initializer: llvm.GepConstant(
+            vt_type, global("vt"), [int(i64, 0), int(i32, 0), int(i64, 2)],
+            ~flags: {#'inbounds, #'nuw}, ~inrange: llvm.InRange(-16, 16))),
+        llvm.GlobalVariable(
+          "equiv", ptr, ~initializer: llvm.DsoLocalEquivalent(global("earlier")),
+          ~constant: #true),
+        llvm.GlobalVariable("nocfi", ptr, ~initializer: llvm.NoCfiConstant(global("earlier")))],
+      ~functions: [
+        define(
+          "earlier", fn(ptr, [i1]),
+          ["c"],
+          [bb(
+             "entry",
+             [llvm.Select(
+                local("c"), llvm.BlockAddressConstant(global("later"), "one"),
+                llvm.GepConstant(
+                  i8, llvm.BlockAddressConstant(global("later"), 0), [int(i64, 0)]),
+                ~name: "p"),
+              llvm.Ret(local("p"))])]),
+        define(
+          "later", fn(i32, [ptr]),
+          ["p"],
+          [bb("entry", [llvm.IndirectBr(local("p"), ["one", 0])]),
+           bb("one", [llvm.IndirectBr(llvm.BlockAddressConstant(global("later"), 0), [0])]),
+           bb(0, [llvm.Ret(int(i32, 0))])]),
+        define(
+          "asm_goto", fn(i32, [i32]),
+          ["x"],
+          [bb(
+             "entry",
+             [llvm.CallBr(
+                asm_type,
+                llvm.InlineAsm(asm_type, "cbz $1, ${2:l}", "=r,r,!i", ~side_effects: #true),
+                [local("x")], "fallthrough", ["taken"],
+                ~attributes: llvm.AttributeList(~function: {#'nounwind}),
+                ~bundles: [llvm.OperandBundle("custom", [local("x")])],
+                ~name: "r")]),
+           bb(
+             "fallthrough",
+             [llvm.CallBr(
+                fn(#'void, []), llvm.InlineAsm(fn(#'void, []), "", ~side_effects: #true), [],
+                "taken")]),
+           bb("taken", [llvm.Ret(local("r"))])])]))
+
+// A wide inrange, which `opt` would accept only with an index width of 128
+// in the data layout.
+check:
+  def vt_type = llvm.ArrayType(4, ptr)
+  def m = llvm.Module(
+    ~globals: [
+      llvm.GlobalVariable("vt", vt_type, ~initializer: llvm.NullConstant(vt_type)),
+      llvm.GlobalVariable(
+        "vptr", ptr,
+        ~initializer: llvm.GepConstant(
+          vt_type, global("vt"), [int(i64, 0), int(i64, 1)],
+          ~inrange: llvm.InRange(- (1 bits.(<<) 100), 1 bits.(<<) 90, ~bits: 128)))])
+  llvm.Module.from_bytes(encode(m)) == m
+  ~is #true

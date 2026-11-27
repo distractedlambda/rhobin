@@ -19,7 +19,7 @@ fun decode(name :: String) :: llvm.Module:
 def good_fixtures:
   ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
    "exceptions.bc", "local-metadata.bc", "extras.bc", "types.bc", "ifunc.bc",
-   "sanitizer.bc"]
+   "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc"]
 
 def modules :: Map:
   for Map (name in good_fixtures):
@@ -226,6 +226,12 @@ fun opcode(i :: llvm.Instruction) :: String:
   | _ :: llvm.ShuffleVector: "shufflevector"
   | _ :: llvm.VaArg: "va_arg"
   | _ :: llvm.Freeze: "freeze"
+  | _ :: llvm.CatchSwitch: "catchswitch"
+  | _ :: llvm.CatchPad: "catchpad"
+  | _ :: llvm.CleanupPad: "cleanuppad"
+  | _ :: llvm.CatchRet: "catchret"
+  | _ :: llvm.CleanupRet: "cleanupret"
+  | _ :: llvm.CallBr: "callbr"
 
 fun model_shape(m :: llvm.Module) :: Shape:
   Shape(
@@ -1179,18 +1185,155 @@ block:
   check function(m, "_Z5twiceIiET_S0_").linkage ~is #'linkonce_odr
 
 //==============================================================================
-// Errors: unsupported features
+// Funclet-based exception handling, block addresses, callbr, inrange, and
+// the constants of global values
 
-fun unsupported(name :: String, what :: String):
-  check decode(name) ~throws values("llvm.Module.from_bytes: unsupported", what)
+def token_none = llvm.NullConstant(#'token)
 
-unsupported("unsupported-callbr.bc", "callbr")
-unsupported("unsupported-blockaddress.bc", "blockaddress")
-unsupported("unsupported-catchswitch.bc", "Windows exception-handling")
-unsupported("unsupported-dso-local-equivalent.bc", "dso_local_equivalent")
-unsupported("unsupported-inrange.bc", "inrange")
-unsupported("unsupported-ptrauth.bc", "ptrauth")
-unsupported("unsupported-no-cfi.bc", "no_cfi")
+fun blockaddress(f, b) :: llvm.BlockAddressConstant:
+  llvm.BlockAddressConstant(llvm.GlobalRef(f), b)
+
+block:
+  def m :: llvm.Module = modules["special.bc"]
+  def vt_type = llvm.StructType([llvm.ArrayType(4, ptr), llvm.ArrayType(2, ptr)])
+  check:
+    global(m, "vptr").initializer
+    ~is llvm.GepConstant(
+      vt_type, llvm.GlobalRef("vt"), [int(i64, 0), int(i32, 0), int(i64, 1)],
+      ~flags: {#'inbounds}, ~inrange: llvm.InRange(-8, 24))
+  check:
+    global(m, "vptr2").initializer
+    ~is llvm.GepConstant(
+      vt_type, llvm.GlobalRef("vt"), [int(i64, 0), int(i32, 1), int(i64, 0)],
+      ~inrange: llvm.InRange(0, 16, ~bits: 64))
+  check global(m, "equiv").initializer ~is llvm.DsoLocalEquivalent(llvm.GlobalRef("callee"))
+  check global(m, "nocfi").initializer ~is llvm.NoCfiConstant(llvm.GlobalRef("callee"))
+  check global(m, "auth").initializer ~is llvm.PtrAuthConstant(llvm.GlobalRef("g"), 2)
+  check:
+    global(m, "auth_full").initializer
+    ~is llvm.PtrAuthConstant(
+      llvm.GlobalRef("g"), 1,
+      ~discriminator: 1234, ~addr_discriminator: llvm.GlobalRef("disc"),
+      ~deactivation_symbol: llvm.GlobalRef("ds"))
+  // Blocks of a function whose body comes later, from an initializer and
+  // from another function.
+  check:
+    global(m, "targets").initializer
+    ~is llvm.AggregateConstant(
+      llvm.ArrayType(2, ptr), [blockaddress("later", "one"), blockaddress("later", "two")])
+  check insts(function(m, "earlier")) ~is [llvm.Ret(blockaddress("later", "two"))]
+  check:
+    insts(function(m, "later"))[0]
+    ~is llvm.IndirectBr(local("p"), ["one", "two"])
+  def f = function(m, "funclets")
+  check:
+    insts(f)
+    ~is [llvm.Invoke(llvm.FunctionType(#'void), llvm.GlobalRef("callee"), [], "done", "dispatch"),
+         llvm.CatchSwitch(token_none, ["handler"], ~unwind: "cleanup", ~name: "cs"),
+         llvm.CatchPad(
+           local("cs"), [llvm.NullConstant(ptr), int(i32, 64), llvm.NullConstant(ptr)],
+           ~name: "cp"),
+         llvm.CatchRet(local("cp"), "done"),
+         llvm.CleanupPad(token_none, [int(i32, 7), llvm.GlobalRef("g")], ~name: "cl"),
+         llvm.CleanupRet(local("cl")),
+         llvm.Ret()]
+  check:
+    insts(function(m, "asm_goto"))[0]
+    ~is llvm.CallBr(
+      llvm.FunctionType(#'void),
+      llvm.InlineAsm(llvm.FunctionType(#'void), "b ${0:l}", "!i", ~side_effects: #true),
+      [], "fallthrough", ["taken"])
+
+fun of_class(lst :: List, pred) :: List:
+  for List (x in lst):
+    skip_when !pred(x)
+    x
+
+// Windows C++: catchswitches (including a nested one, and ones with several
+// handlers), catchpads with the type descriptors of their handlers,
+// cleanuppads, catchrets, cleanuprets with and without unwind destinations,
+// and calls in funclets with "funclet" operand bundles.
+block:
+  def m :: llvm.Module = modules["funclets.bc"]
+  def f = function(m, "?handle@@YAHH@Z")
+  check f.personality ~is llvm.GlobalRef("__CxxFrameHandler3")
+  def all = all_insts(m)
+  def switches = of_class(all, fun (i): i is_a llvm.CatchSwitch)
+  check:
+    for any (cs :: llvm.CatchSwitch in switches):
+      cs.parent == token_none && cs.handlers.length() == 2 && !cs.unwind
+    ~is #true
+  check:
+    for any (cs :: llvm.CatchSwitch in switches): cs.parent is_a llvm.LocalRef
+    ~is #true
+  check:
+    for any (cp :: llvm.CatchPad in of_class(all, fun (i): i is_a llvm.CatchPad)):
+      cp.args.length() == 3 && cp.args[0] == llvm.GlobalRef("??_R0H@8")
+    ~is #true
+  check (for any (i in all): i is_a llvm.CleanupPad) ~is #true
+  check (for any (i in all): i is_a llvm.CatchRet) ~is #true
+  def rets = of_class(all, fun (i): i is_a llvm.CleanupRet)
+  check (for any (r :: llvm.CleanupRet in rets): r.unwind is_a llvm.LocalName) ~is #true
+  check (for any (r :: llvm.CleanupRet in rets): !r.unwind) ~is #true
+  check:
+    for any (i in all):
+      match i
+      | c :: (llvm.Call || llvm.Invoke):
+          for any (b :: llvm.OperandBundle in (if c is_a llvm.Call
+                                               | (c :~ llvm.Call).bundles
+                                               | (c :~ llvm.Invoke).bundles)):
+            b.tag == "funclet"
+      | ~else: #false
+    ~is #true
+
+// GNU C: a static table of labels' addresses, and so of the blocks of a
+// function whose body comes later; labels' addresses as instructions'
+// operands; and asm goto.
+block:
+  def m :: llvm.Module = modules["labels.bc"]
+  def run = function(m, "run")
+  def table = global(m, "run.table").initializer :~ llvm.AggregateConstant
+  def targets:
+    for List (e in table.elements):
+      match e
+      | ba :: llvm.BlockAddressConstant when ba.function == llvm.GlobalRef("run"): ba.block
+      | ~else: error("not a blockaddress of @run", e)
+  check targets.length() ~is 4
+  def names = for List (b :: llvm.Block in run.blocks): b.name
+  check (for all (t in targets): t in names.drop(1)) ~is #true
+  check:
+    for any (i in insts(run)):
+      i is_a llvm.IndirectBr
+        && (for Set (d in (i :~ llvm.IndirectBr).dests): d) == (for Set (t in targets): t)
+    ~is #true
+  check:
+    for any (i in insts(function(m, "jump"))):
+      i is_a llvm.Select && (i :~ llvm.Select).then is_a llvm.BlockAddressConstant
+    ~is #true
+  def cb :: llvm.CallBr:
+    (for any (i in insts(function(m, "check_bit"))): i is_a llvm.CallBr && i)
+      || error("no callbr")
+  check cb.indirect.length() ~is 2
+  check cb.name is_a llvm.LocalName ~is #true
+  check (cb.callee :~ llvm.InlineAsm).constraints ~is "=r,r,i,!i,!i"
+
+// Optimized C++ with virtual functions: stores of vtable pointers, which are
+// GEPs with inrange.
+block:
+  def m :: llvm.Module = modules["vtables.bc"]
+  def geps:
+    for List (i in all_insts(m)):
+      skip_when !(i is_a llvm.Store && (i :~ llvm.Store).value is_a llvm.GepConstant)
+      (i :~ llvm.Store).value :~ llvm.GepConstant
+  check (for any (g :: llvm.GepConstant in geps): g.inrange && #true) ~is #true
+  check:
+    for all (g :: llvm.GepConstant in geps):
+      !g.inrange
+        || ((g.inrange :~ llvm.InRange).bits == 64
+              && (g.inrange :~ llvm.InRange).start < 0
+              && (g.base :~ llvm.GlobalRef).name is_a String
+              && ((g.base :~ llvm.GlobalRef).name :~ String).substring(0, 4) == "_ZTV")
+    ~is #true
 
 //==============================================================================
 // Errors: malformed input
@@ -1251,6 +1394,115 @@ block:
                         | bs.Record(25, [0, r.fields[1]])
                         | r)
     ~throws values("llvm.Module.from_bytes: unsupported constant expression", "op: #'fneg")
+
+// Block addresses, inrange, ptrauth, and callbr: older forms and malformed
+// records, by rewriting `special.bc`, in whose module block (8) the
+// constants block is 11 and the function blocks 12.
+block:
+  fun special(code, f, ~in: block_ids = [8, 11]) :: Bytes:
+    rewrite(
+      "special.bc",
+      fun (r :: bs.Record, ids): if r.code == code && ids == block_ids | f(r) | r)
+  fun set_field(r :: bs.Record, j, v) :: bs.Record:
+    bs.Record(r.code, for List (x in r.fields, i in 0 ..): if i == j | v | x)
+  fun setter(j, v):
+    fun (r): set_field(r, j, v)
+  // The value IDs of @callee and @g, from the dso_local_equivalent of
+  // @callee and the ptrauth of @g.
+  def records:
+    recur walk(items :: List = bs.read_bitcode(fixture_bytes("special.bc"))) :: List:
+      for List:
+        each item in items
+        each r in (match item
+                   | b :: bs.Block: walk(b.items)
+                   | r: [r]) :~ List
+        r
+  def callee_id = (for any (r :: bs.Record in records): r.code == 27 && r.fields[1])
+  def g_id = (for any (r :: bs.Record in records): r.code == 34 && r.fields[0])
+  // blockaddress: [fnty, fn, block index].
+  check:
+    from_bytes(special(21, setter(2, 0)))
+    ~throws "llvm.Module.from_bytes: blockaddress of a function's entry block"
+  check:
+    from_bytes(special(21, setter(2, 3)))
+    ~throws values("llvm.Module.from_bytes: invalid block index in a blockaddress", "block: 3")
+  check:
+    from_bytes(special(21, setter(1, callee_id)))
+    ~throws "llvm.Module.from_bytes: blockaddress of a function declaration"
+  check:
+    from_bytes(special(21, setter(1, g_id)))
+    ~throws "llvm.Module.from_bytes: blockaddress of a value that is not a function"
+  check:
+    from_bytes(special(27, setter(1, 1000)))
+    ~throws "llvm.Module.from_bytes: dso_local_equivalent constant of a value that is not a global"
+  // The older ptrauth record, without a deactivation symbol, which is then
+  // null.
+  check:
+    def m = from_bytes(special(34, fun (r :: bs.Record): bs.Record(33, r.fields.take(4))))
+    [global(m, "auth").initializer, global(m, "auth_full").initializer]
+    ~is [llvm.PtrAuthConstant(llvm.GlobalRef("g"), 2),
+         llvm.PtrAuthConstant(
+           llvm.GlobalRef("g"), 1,
+           ~discriminator: 1234, ~addr_discriminator: llvm.GlobalRef("disc"))]
+  // A ptrauth key that is the discriminator (an i64), and an address
+  // discriminator that is the key (an i32).
+  check:
+    from_bytes(special(34, fun (r :: bs.Record): set_field(r, 1, r.fields[2])))
+    ~throws "llvm.Module.from_bytes: ptrauth key is not an i32 constant"
+  check:
+    from_bytes(special(34, fun (r :: bs.Record): set_field(r, 3, r.fields[1])))
+    ~throws "llvm.Module.from_bytes: ptrauth constant operand is not a pointer"
+  // inrange: [srcty, flags, width, lower, upper, (ty, id)*]. An empty one is
+  // unsupported, and LLVM's reader drops the older form, an index.
+  def vt_type = llvm.StructType([llvm.ArrayType(4, ptr), llvm.ArrayType(2, ptr)])
+  check:
+    from_bytes(special(31, fun (r :: bs.Record): set_field(r, 3, r.fields[4])))
+    ~throws "llvm.Module.from_bytes: unsupported inrange that is empty or wraps around"
+  check:
+    from_bytes(special(31, setter(2, 0)))
+    ~throws "llvm.Module.from_bytes: invalid inrange width"
+  check:
+    def m:
+      from_bytes(
+        special(
+          31,
+          fun (r :: bs.Record):
+            def inbounds = (r.fields[1] :~ Int) bits.and 1
+            bs.Record(24, [r.fields[0], 2 + inbounds] ++ r.fields.drop(5).to_list())))
+    [global(m, "vptr").initializer, global(m, "vptr2").initializer]
+    ~is [llvm.GepConstant(
+           vt_type, llvm.GlobalRef("vt"), [int(i64, 0), int(i32, 0), int(i64, 1)],
+           ~flags: {#'inbounds}),
+         llvm.GepConstant(vt_type, llvm.GlobalRef("vt"), [int(i64, 0), int(i32, 1), int(i64, 0)])]
+  // A callbr of inline asm without label constraints, whose indirect
+  // destinations older versions of LLVM passed as blockaddress arguments.
+  check:
+    from_bytes(
+      special(
+        30,
+        fun (r :: bs.Record): bs.Record(30, for List (x in r.fields): if x == 33 | 105 | x),
+        ~in: [8, 12, 11]))
+    ~throws "llvm.Module.from_bytes: unsupported callbr with blockaddress arguments"
+  // catchswitch: [parent, n, handler*, unwind?]; catchpad and cleanuppad:
+  // [parent, n, (value and type)*]; cleanupret: [pad, unwind?]; and callbr:
+  // [attrs, flags, default, n, indirect*, fnty, callee, args...].
+  check:
+    from_bytes(special(52, setter(1, 5), ~in: [8, 12]))
+    ~throws "llvm.Module.from_bytes: catchswitch record is too short"
+  check:
+    from_bytes(special(51, setter(1, 3), ~in: [8, 12]))
+    ~throws "llvm.Module.from_bytes: catchpad or cleanuppad record is too short"
+  check:
+    from_bytes(
+      special(
+        48, fun (r :: bs.Record): bs.Record(48, r.fields.to_list() ++ [0, 0]), ~in: [8, 12]))
+    ~throws "llvm.Module.from_bytes: instruction record has extra fields"
+  check:
+    from_bytes(special(57, setter(1, 1), ~in: [8, 12]))
+    ~throws "llvm.Module.from_bytes: unsupported callbr without an explicit function type"
+  check:
+    from_bytes(special(57, setter(1, (1 bits.(<<) 15) + (1 bits.(<<) 14)), ~in: [8, 12]))
+    ~throws "llvm.Module.from_bytes: invalid callbr flags"
 
 // Other unsupported features, which LLVM 23 can't write (or rarely does).
 block:

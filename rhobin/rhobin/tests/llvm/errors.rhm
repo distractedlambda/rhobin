@@ -510,3 +510,104 @@ check:
   def t = llvm.StructType([llvm.TargetExtType("aarch64.svcount")])
   llvm.GepConstant(t, llvm.GlobalRef("x"))
   ~throws "source type is scalable"
+
+//==============================================================================
+// Block addresses, ptrauth, funclet-based exception handling, and callbr
+
+// A module in which `f` has the blocks `entry` and `next`, and whose global
+// `x` (of `ptr`) is initialized by `init`.
+fun ba_module(init :: llvm.Constant) :: llvm.Module:
+  llvm.Module(
+    ~globals: [llvm.GlobalVariable("g", i32), llvm.GlobalVariable("x", ptr, ~initializer: init)],
+    ~functions: [
+      llvm.Function(
+        "f", void_fn,
+        ~blocks: [llvm.Block("entry", [llvm.Br("next")]), llvm.Block("next", [llvm.Ret()])]),
+      llvm.Function("h", void_fn)])
+
+fun ba(f, b) :: llvm.BlockAddressConstant:
+  llvm.BlockAddressConstant(llvm.GlobalRef(f), b)
+
+check encode(ba_module(ba("f", "next"))) ~is encode(ba_module(ba("f", "next")))
+check encode(ba_module(ba("f", "entry"))) ~throws "blockaddress of a function's entry block"
+check encode(ba_module(ba("f", "none"))) ~throws "blockaddress of an undefined block"
+check encode(ba_module(ba("h", "next"))) ~throws "blockaddress of a function declaration"
+check encode(ba_module(ba("g", "next"))) ~throws "blockaddress of a global value that is not a function"
+check encode(ba_module(ba("missing", "next"))) ~throws "reference to an undefined global value"
+check:
+  encode(ba_module(llvm.GepConstant(i8, ba("f", "entry"), [int(i64, 1)])))
+  ~throws "blockaddress of a function's entry block"
+check:
+  encode(ba_module(llvm.DsoLocalEquivalent(llvm.GlobalRef("missing"))))
+  ~throws "reference to an undefined global value"
+check:
+  encode(ba_module(llvm.NoCfiConstant(llvm.GlobalRef("missing"))))
+  ~throws "reference to an undefined global value"
+check:
+  encode(ba_module(llvm.PtrAuthConstant(int(i64, 0), 0)))
+  ~throws "ptrauth constant's pointer is not a pointer"
+check:
+  encode(ba_module(llvm.PtrAuthConstant(g, 0, ~addr_discriminator: int(i64, 0))))
+  ~throws "ptrauth constant's address discriminator is not a pointer"
+check:
+  encode(ba_module(llvm.PtrAuthConstant(g, 0, ~deactivation_symbol: int(i64, 0))))
+  ~throws "ptrauth constant's deactivation symbol is not a pointer"
+
+def none = llvm.NullConstant(#'token)
+
+// The new terminators must end blocks, and the pads must not.
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CatchSwitch(none, ["entry"]), llvm.Ret(x)])]))
+  ~throws "terminator before the end of a block"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CleanupRet(none), llvm.Ret(x)])]))
+  ~throws "terminator before the end of a block"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CatchRet(none, "entry"), llvm.Ret(x)])]))
+  ~throws "terminator before the end of a block"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CallBr(void_fn, h, [], "entry"), llvm.Ret(x)])]))
+  ~throws "terminator before the end of a block"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CleanupPad(none, [], ~name: "p")])]))
+  ~throws "block does not end with a terminator"
+// Parents and pads must be tokens.
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CatchSwitch(x, ["entry"], ~name: "cs")])]))
+  ~throws values("operand type mismatch in a catchswitch", "expected type: #'token")
+check:
+  encode(y_module([llvm.CatchPad(g, [], ~name: "y")]))
+  ~throws "operand type mismatch in a catchpad"
+check:
+  encode(y_module([llvm.CleanupPad(int(i32, 0), [], ~name: "y")]))
+  ~throws "operand type mismatch in a cleanuppad"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CatchRet(x, "entry")])]))
+  ~throws "operand type mismatch in a catchret"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CleanupRet(x)])]))
+  ~throws "operand type mismatch in a cleanupret"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CleanupRet(none, ~unwind: "nowhere")])]))
+  ~throws "reference to an undefined block"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CatchSwitch(none, ["nowhere"], ~name: "cs")])]))
+  ~throws "reference to an undefined block"
+check:
+  encode(y_module([llvm.CleanupPad(none, [llvm.MetadataValue("md")], ~name: "y")]))
+  ~throws "metadata used as an operand other than an argument"
+// callbr: as for calls.
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CallBr(void_fn, x, [], "entry")])]))
+  ~throws "callee is not a pointer"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CallBr(void_fn, h, [x], "entry")])]))
+  ~throws "wrong number of arguments for the function type"
+check:
+  encode(fn_module([llvm.Block("entry", [llvm.CallBr(void_fn, h, [], "entry", ["nowhere"])])]))
+  ~throws "reference to an undefined block"
+check:
+  encode(
+    fn_module(
+      [llvm.Block("entry", [llvm.CallBr(void_fn, h, [], "entry", ~name: "y")])]))
+  ~throws "instruction without a result has a name"

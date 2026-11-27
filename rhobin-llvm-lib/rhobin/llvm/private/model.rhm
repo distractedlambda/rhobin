@@ -128,6 +128,19 @@ export:
   scalar_type
   max_int_bits
   is_scalable
+  // Block addresses, other constants of global values, inrange, funclet-based
+  // exception handling, and callbr.
+  InRange
+  BlockAddressConstant
+  DsoLocalEquivalent
+  NoCfiConstant
+  PtrAuthConstant
+  CatchSwitch
+  CatchPad
+  CleanupPad
+  CatchRet
+  CleanupRet
+  CallBr
 
 //==============================================================================
 // Helpers. A variable named `bits` would hide `bits.(<<)`, which is why the
@@ -360,7 +373,8 @@ interface Constant:
 // A reference to a parameter or to the result of an instruction by its name.
 // It cannot refer to a block: the only operands that do (those of a call's
 // `label` parameters) are unsupported, since function types reject `label`
-// parameters.
+// parameters. (A block's address, as an indirectbr's operand for instance,
+// is a `BlockAddressConstant`.)
 class LocalRef(name :: LocalName):
   implements Value
 
@@ -550,6 +564,24 @@ class BinaryConstant(
     check_binary_flags("llvm.BinaryConstant", op, flags, Set{})
     super(op, lhs, rhs, ~flags: flags)
 
+// The `inrange` of a GEP constant: the offsets from its result, from `start`
+// (inclusive) to `end` (exclusive), as signed `bits`-bit integers (where
+// `bits` is the index width of the base's address space), at which loads and
+// stores through the result are defined. Unlike in a `RangeAttr`, the bounds
+// are signed, and the range can't be empty or wrap around, as in textual IR.
+class InRange(start :: Int, end :: Int, ~bits: bits :: Int.in(1, max_int_bits) = 64):
+  constructor (start :: Int, end :: Int, ~bits: bits :: Int.in(1, max_int_bits) = 64):
+    unless start < end
+    | invalid(
+        "llvm.InRange", "start is not less than end",
+        error.val(~label: "start", start), error.val(~label: "end", end))
+    unless start >= - pow2(bits - 1) && end <= pow2(bits - 1) - 1
+    | invalid(
+        "llvm.InRange", "bounds do not fit the width",
+        error.val(~label: "start", start), error.val(~label: "end", end),
+        error.val(~label: "bits", bits))
+    super(start, end, ~bits: bits)
+
 // The `base` is the first operand (a pointer or vector of pointers), and the
 // `indices` the rest. LLVM 23 has no constant expressions of GEPs whose
 // source type is scalable; the constructor rejects the ones it can see
@@ -560,6 +592,7 @@ class GepConstant(
   base :: Constant,
   indices :: List.of(Constant) = [],
   ~flags: flags :: Set.of(GepFlag) = Set{},
+  ~inrange: inrange :: maybe(InRange) = #false,
 ):
   implements Constant
   constructor (
@@ -567,12 +600,13 @@ class GepConstant(
     base :: Constant,
     indices :: List.of(Constant) = [],
     ~flags: flags :: Set.of(GepFlag) = Set{},
+    ~inrange: inrange :: maybe(InRange) = #false,
   ):
     when is_scalable(source_type, fun (_): #false)
     | invalid(
         "llvm.GepConstant", "source type is scalable",
         error.val(~label: "type", source_type))
-    super(source_type, base, indices, ~flags: flags)
+    super(source_type, base, indices, ~flags: flags, ~inrange: inrange)
 
 // Inline assembly, which can only be the callee of a call or invoke.
 class InlineAsm(
@@ -1142,3 +1176,67 @@ class AsmFragment(
   ~target_cpu: target_cpu :: String = "",
   ~target_features: target_features :: String = "",
 )
+
+//==============================================================================
+// Constants of block addresses and of global values. Each has the type of
+// the pointer that it wraps or refers to.
+
+// The address of a block (by its name) of a function, which must be a
+// definition, and whose entry block it can't be; the encoder checks both.
+class BlockAddressConstant(function :: GlobalRef, block :: LocalName):
+  implements Constant
+
+// `dso_local_equivalent @f`, and `no_cfi @f`.
+class DsoLocalEquivalent(global :: GlobalRef):
+  implements Constant
+
+class NoCfiConstant(global :: GlobalRef):
+  implements Constant
+
+// A signed pointer (`ptrauth`), of the `pointer` with the `key` (an `i32` in
+// IR) and discriminators (an `i64`, and a pointer); the encoder checks that
+// the constants are pointers.
+class PtrAuthConstant(
+  pointer :: Constant,
+  key :: Int.in(0, 0xFFFFFFFF),
+  ~discriminator: discriminator :: Int.in(0, (1 bits.(<<) 64) - 1) = 0,
+  ~addr_discriminator: addr_discriminator :: Constant = NullConstant(ptr),
+  ~deactivation_symbol: deactivation_symbol :: Constant = NullConstant(ptr),
+):
+  implements Constant
+
+//==============================================================================
+// Instructions of funclet-based (Windows) exception handling, and callbr. A
+// `parent` of `NullConstant(#'token)` is `none`, and an `unwind` of `#false`
+// unwinds to the caller.
+
+class CatchSwitch(
+  parent :: Value,
+  handlers :: List.of(LocalName),
+  ~unwind: unwind :: maybe(LocalName) = #false,
+):
+  extends Instruction
+
+class CatchPad(parent :: Value, args :: List.of(Value) = []):
+  extends Instruction
+
+class CleanupPad(parent :: Value, args :: List.of(Value) = []):
+  extends Instruction
+
+class CatchRet(pad :: Value, dest :: LocalName):
+  extends Instruction
+
+class CleanupRet(pad :: Value, ~unwind: unwind :: maybe(LocalName) = #false):
+  extends Instruction
+
+class CallBr(
+  type :: FunctionType,
+  callee :: Value,
+  args :: List.of(Value),
+  default :: LocalName,
+  indirect :: List.of(LocalName) = [],
+  ~cc: cc :: CallingConv = #'ccc,
+  ~attributes: attributes :: AttributeList = AttributeList(),
+  ~bundles: bundles :: List.of(OperandBundle) = [],
+):
+  extends Instruction

@@ -150,6 +150,19 @@ export:
   ByteType
   TargetExtType
   ByteConstant
+  // Block addresses, other constants of global values, inrange, funclet-based
+  // exception handling, and callbr
+  InRange
+  BlockAddressConstant
+  DsoLocalEquivalent
+  NoCfiConstant
+  PtrAuthConstant
+  CatchSwitch
+  CatchPad
+  CleanupPad
+  CatchRet
+  CleanupRet
+  CallBr
 
 annot.delayed_declare AModule
 

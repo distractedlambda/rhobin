@@ -125,6 +125,15 @@ check:
    result(VaArg(i32, local("p"))), result(Freeze(local("fv")))]
   ~is [VectorType(4, i64), #'float, i64, ptr, i32, ptr, PtrType(5), #'double, i32,
        StructType([ptr, i32]), #'float, VectorType(4, i64), i32, VectorType(4, #'float)]
+// Funclet-based exception handling and callbr: pads and catchswitch produce
+// tokens.
+check:
+  [result(CatchSwitch(NullConstant(#'token), ["h"])), result(CatchPad(local("cs"), [local("x")])),
+   result(CleanupPad(NullConstant(#'token))), result(CatchRet(local("cp"), "a")),
+   result(CleanupRet(local("cp"))), result(CleanupRet(local("cp"), ~unwind: "b")),
+   result(CallBr(FunctionType(i32, [i64]), GlobalRef("f"), [local("i")], "a", ["b"])),
+   result(CallBr(FunctionType(#'void), GlobalRef("f"), [], "a"))]
+  ~is [#'token, #'token, #'token, #'void, #'void, #'void, i32, #'void]
 check result(ExtractElement(local("x"), zero)) ~throws "extractelement operand is not a vector"
 check result(ExtractElement(local("x"), zero)) ~throws "llvm.result_type"
 check:
@@ -144,11 +153,16 @@ check:
                   AggregateConstant(NamedType("pair"), []),
                   DataConstant(ArrayType(2, #'half), [0, 0]),
                   ByteConstant(VectorType(2, ByteType(8)), 1),
-                  NullConstant(TargetExtType("spirv.Event"))]):
+                  NullConstant(TargetExtType("spirv.Event")),
+                  BlockAddressConstant(GlobalRef("tls"), "bb"),
+                  DsoLocalEquivalent(GlobalRef("g")), NoCfiConstant(GlobalRef("tls")),
+                  PtrAuthConstant(GlobalRef("tls"), 0, ~addr_discriminator: GlobalRef("g")),
+                  GepConstant(i8, GlobalRef("tls"), [zero], ~inrange: InRange(0, 8))]):
     constant_type(c, global_type)
   ~is [ptr, PtrType(5), VectorType(2, i8), ArrayType(4, i8), i64, i64, PtrType(5),
        VectorType(2, ptr), ptr, NamedType("pair"), ArrayType(2, #'half),
-       VectorType(2, ByteType(8)), TargetExtType("spirv.Event")]
+       VectorType(2, ByteType(8)), TargetExtType("spirv.Event"), PtrType(5), ptr, PtrType(5),
+       PtrType(5), PtrType(5)]
 check:
   [type_of(local("agg")), type_of(MetadataValue(3)), type_of(zero)]
   ~is [NamedType("pair"), #'metadata, i64]
