@@ -1130,7 +1130,7 @@ block:
         match (body[0] :~ llvm.Instruction).debug_records
         | [r :: llvm.DbgValue]: r.value
         | rs: rs
-        ~is local("x")
+        ~is local(0)
       check llvm.Module.from_bytes(m.to_bytes()) ~is m
   | ~else: #void
 

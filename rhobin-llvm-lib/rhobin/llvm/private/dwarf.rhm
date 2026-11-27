@@ -1,0 +1,569 @@
+#lang rhombus/static/and_meta
+
+// The enumerations and flags of debug-info metadata, each paired with
+// functions that convert between the enumeration's symbols and the numbers
+// stored in a file, as in `codes.rhm`.
+//
+// The DWARF enumerations (tags, languages, base-type encodings, and calling
+// conventions) are generated from LLVM 23.1's `Dwarf.def`, with the names
+// that it gives (i.e., without their `DW_TAG_` and similar prefixes); they are
+// open, so other numbers stand for themselves, within the range of the field
+// that holds them. The enumerations that LLVM defines itself are closed.
+
+import:
+  rhobin/common/coded_enum open
+
+export:
+  DwarfTag
+  DwarfLang
+  DwarfLName
+  DwarfEncoding
+  DwarfCC
+  DwarfMacinfo
+  DwarfEnumKind
+  DwarfDialect
+  DIEmissionKind
+  DINameTableKind
+  DIChecksumKind
+  DIFixedPointKind
+  DIFlag
+  DISPFlag
+  encode_dwarf_tag
+  decode_dwarf_tag
+  encode_dwarf_lang
+  decode_dwarf_lang
+  encode_dwarf_lname
+  decode_dwarf_lname
+  encode_dwarf_encoding
+  decode_dwarf_encoding
+  encode_dwarf_cc
+  decode_dwarf_cc
+  encode_dwarf_macinfo
+  decode_dwarf_macinfo
+  encode_dwarf_enum_kind
+  decode_dwarf_enum_kind
+  encode_dwarf_dialect
+  decode_dwarf_dialect
+  encode_emission_kind
+  decode_emission_kind
+  encode_name_table_kind
+  decode_name_table_kind
+  encode_checksum_kind
+  decode_checksum_kind
+  encode_fixed_point_kind
+  decode_fixed_point_kind
+  encode_di_flags
+  decode_di_flags
+  is_di_flags
+  encode_sp_flags
+  decode_sp_flags
+  is_sp_flags
+
+//==============================================================================
+// DWARF enumerations, generated from `Dwarf.def`. A compile unit's language
+// is at most 0xFFFF, but a composite type's runtime language can be larger.
+
+coded_enum DwarfTag (encode_dwarf_tag, decode_dwarf_tag, Int.in(0, 0xFFFF)):
+  null = 0x0000
+  array_type = 0x0001
+  class_type = 0x0002
+  entry_point = 0x0003
+  enumeration_type = 0x0004
+  formal_parameter = 0x0005
+  imported_declaration = 0x0008
+  label = 0x000a
+  lexical_block = 0x000b
+  member = 0x000d
+  pointer_type = 0x000f
+  reference_type = 0x0010
+  compile_unit = 0x0011
+  string_type = 0x0012
+  structure_type = 0x0013
+  subroutine_type = 0x0015
+  typedef = 0x0016
+  union_type = 0x0017
+  unspecified_parameters = 0x0018
+  variant = 0x0019
+  common_block = 0x001a
+  common_inclusion = 0x001b
+  inheritance = 0x001c
+  inlined_subroutine = 0x001d
+  module = 0x001e
+  ptr_to_member_type = 0x001f
+  set_type = 0x0020
+  subrange_type = 0x0021
+  with_stmt = 0x0022
+  access_declaration = 0x0023
+  base_type = 0x0024
+  catch_block = 0x0025
+  const_type = 0x0026
+  constant = 0x0027
+  enumerator = 0x0028
+  file_type = 0x0029
+  friend = 0x002a
+  namelist = 0x002b
+  namelist_item = 0x002c
+  packed_type = 0x002d
+  subprogram = 0x002e
+  template_type_parameter = 0x002f
+  template_value_parameter = 0x0030
+  thrown_type = 0x0031
+  try_block = 0x0032
+  variant_part = 0x0033
+  variable = 0x0034
+  volatile_type = 0x0035
+  dwarf_procedure = 0x0036
+  restrict_type = 0x0037
+  interface_type = 0x0038
+  namespace = 0x0039
+  imported_module = 0x003a
+  unspecified_type = 0x003b
+  partial_unit = 0x003c
+  imported_unit = 0x003d
+  condition = 0x003f
+  shared_type = 0x0040
+  type_unit = 0x0041
+  rvalue_reference_type = 0x0042
+  template_alias = 0x0043
+  coarray_type = 0x0044
+  generic_subrange = 0x0045
+  dynamic_type = 0x0046
+  atomic_type = 0x0047
+  call_site = 0x0048
+  call_site_parameter = 0x0049
+  skeleton_unit = 0x004a
+  immutable_type = 0x004b
+  MIPS_loop = 0x4081
+  format_label = 0x4101
+  function_template = 0x4102
+  class_template = 0x4103
+  GNU_BINCL = 0x4104
+  GNU_EINCL = 0x4105
+  GNU_template_template_param = 0x4106
+  GNU_template_parameter_pack = 0x4107
+  GNU_formal_parameter_pack = 0x4108
+  GNU_call_site = 0x4109
+  GNU_call_site_parameter = 0x410a
+  APPLE_property = 0x4200
+  SUN_function_template = 0x4201
+  SUN_class_template = 0x4202
+  SUN_struct_template = 0x4203
+  SUN_union_template = 0x4204
+  SUN_indirect_inheritance = 0x4205
+  SUN_codeflags = 0x4206
+  SUN_memop_info = 0x4207
+  SUN_omp_child_func = 0x4208
+  SUN_rtti_descriptor = 0x4209
+  SUN_dtor_info = 0x420a
+  SUN_dtor = 0x420b
+  SUN_f90_interface = 0x420c
+  SUN_fortran_vax_structure = 0x420d
+  SUN_hi = 0x42ff
+  LLVM_ptrauth_type = 0x4300
+  ALTIUM_circ_type = 0x5101
+  ALTIUM_mwa_circ_type = 0x5102
+  ALTIUM_rev_carry_type = 0x5103
+  ALTIUM_rom = 0x5111
+  LLVM_annotation = 0x6000
+  GHS_namespace = 0x8004
+  GHS_using_namespace = 0x8005
+  GHS_using_declaration = 0x8006
+  GHS_template_templ_param = 0x8007
+  UPC_shared_type = 0x8765
+  UPC_strict_type = 0x8766
+  UPC_relaxed = 0x8767
+  PGI_kanji_type = 0xa000
+  PGI_interface_block = 0xa020
+  BORLAND_property = 0xb000
+  BORLAND_Delphi_string = 0xb001
+  BORLAND_Delphi_dynamic_array = 0xb002
+  BORLAND_Delphi_set = 0xb003
+  BORLAND_Delphi_variant = 0xb004
+
+coded_enum DwarfLang (encode_dwarf_lang, decode_dwarf_lang, Int.in(0, 0xFFFFFFFF)):
+  C89 = 0x0001
+  C = 0x0002
+  Ada83 = 0x0003
+  C_plus_plus = 0x0004
+  Cobol74 = 0x0005
+  Cobol85 = 0x0006
+  Fortran77 = 0x0007
+  Fortran90 = 0x0008
+  Pascal83 = 0x0009
+  Modula2 = 0x000a
+  Java = 0x000b
+  C99 = 0x000c
+  Ada95 = 0x000d
+  Fortran95 = 0x000e
+  PLI = 0x000f
+  ObjC = 0x0010
+  ObjC_plus_plus = 0x0011
+  UPC = 0x0012
+  D = 0x0013
+  Python = 0x0014
+  OpenCL = 0x0015
+  Go = 0x0016
+  Modula3 = 0x0017
+  Haskell = 0x0018
+  C_plus_plus_03 = 0x0019
+  C_plus_plus_11 = 0x001a
+  OCaml = 0x001b
+  Rust = 0x001c
+  C11 = 0x001d
+  Swift = 0x001e
+  Julia = 0x001f
+  Dylan = 0x0020
+  C_plus_plus_14 = 0x0021
+  Fortran03 = 0x0022
+  Fortran08 = 0x0023
+  RenderScript = 0x0024
+  BLISS = 0x0025
+  Kotlin = 0x0026
+  Zig = 0x0027
+  Crystal = 0x0028
+  C_plus_plus_17 = 0x002a
+  C_plus_plus_20 = 0x002b
+  C17 = 0x002c
+  Fortran18 = 0x002d
+  Ada2005 = 0x002e
+  Ada2012 = 0x002f
+  HIP = 0x0030
+  Assembly = 0x0031
+  C_sharp = 0x0032
+  Mojo = 0x0033
+  GLSL = 0x0034
+  GLSL_ES = 0x0035
+  HLSL = 0x0036
+  OpenCL_CPP = 0x0037
+  CPP_for_OpenCL = 0x0038
+  SYCL = 0x0039
+  Metal = 0x003d
+  Ruby = 0x0040
+  Move = 0x0041
+  Hylo = 0x0042
+  Mips_Assembler = 0x8001
+  GOOGLE_RenderScript = 0x8e57
+  BORLAND_Delphi = 0xb000
+
+coded_enum DwarfLName (encode_dwarf_lname, decode_dwarf_lname, Int.in(0, 0xFFFF)):
+  Ada = 0x0001
+  BLISS = 0x0002
+  C = 0x0003
+  C_plus_plus = 0x0004
+  Cobol = 0x0005
+  Crystal = 0x0006
+  D = 0x0007
+  Dylan = 0x0008
+  Fortran = 0x0009
+  Go = 0x000a
+  Haskell = 0x000b
+  Java = 0x000c
+  Julia = 0x000d
+  Kotlin = 0x000e
+  Modula2 = 0x000f
+  Modula3 = 0x0010
+  ObjC = 0x0011
+  ObjC_plus_plus = 0x0012
+  OCaml = 0x0013
+  OpenCL_C = 0x0014
+  Pascal = 0x0015
+  PLI = 0x0016
+  Python = 0x0017
+  RenderScript = 0x0018
+  Rust = 0x0019
+  Swift = 0x001a
+  UPC = 0x001b
+  Zig = 0x001c
+  Assembly = 0x001d
+  C_sharp = 0x001e
+  Mojo = 0x001f
+  GLSL = 0x0020
+  GLSL_ES = 0x0021
+  HLSL = 0x0022
+  OpenCL_CPP = 0x0023
+  CPP_for_OpenCL = 0x0024
+  SYCL = 0x0025
+  Ruby = 0x0026
+  Move = 0x0027
+  Hylo = 0x0028
+  HIP = 0x0029
+  Metal = 0x002c
+
+coded_enum DwarfEncoding (encode_dwarf_encoding, decode_dwarf_encoding, Int.in(0, 0xFFFFFFFF)):
+  address = 0x01
+  boolean = 0x02
+  complex_float = 0x03
+  float = 0x04
+  signed = 0x05
+  signed_char = 0x06
+  unsigned = 0x07
+  unsigned_char = 0x08
+  imaginary_float = 0x09
+  packed_decimal = 0x0a
+  numeric_string = 0x0b
+  edited = 0x0c
+  signed_fixed = 0x0d
+  unsigned_fixed = 0x0e
+  decimal_float = 0x0f
+  UTF = 0x10
+  UCS = 0x11
+  ASCII = 0x12
+  HP_complex_float = 0x81
+  HP_float128 = 0x82
+  HP_complex_float128 = 0x83
+  HP_floathpintel = 0x84
+  HP_imaginary_float90 = 0x85
+  HP_imaginary_float128 = 0x86
+
+coded_enum DwarfCC (encode_dwarf_cc, decode_dwarf_cc, Int.in(0, 0xFF)):
+  normal = 0x01
+  program = 0x02
+  nocall = 0x03
+  pass_by_reference = 0x04
+  pass_by_value = 0x05
+  GNU_renesas_sh = 0x40
+  GNU_borland_fastcall_i386 = 0x41
+  BORLAND_safecall = 0xb0
+  BORLAND_stdcall = 0xb1
+  BORLAND_pascal = 0xb2
+  BORLAND_msfastcall = 0xb3
+  BORLAND_msreturn = 0xb4
+  BORLAND_thiscall = 0xb5
+  BORLAND_fastcall = 0xb6
+  LLVM_vectorcall = 0xc0
+  LLVM_Win64 = 0xc1
+  LLVM_X86_64SysV = 0xc2
+  LLVM_AAPCS = 0xc3
+  LLVM_AAPCS_VFP = 0xc4
+  LLVM_IntelOclBicc = 0xc5
+  LLVM_SpirFunction = 0xc6
+  LLVM_DeviceKernel = 0xc7
+  LLVM_Swift = 0xc8
+  LLVM_PreserveMost = 0xc9
+  LLVM_PreserveAll = 0xca
+  LLVM_X86RegCall = 0xcb
+  LLVM_M68kRTD = 0xcc
+  LLVM_PreserveNone = 0xcd
+  LLVM_RISCVVectorCall = 0xce
+  LLVM_SwiftTail = 0xcf
+  LLVM_RISCVVLSCall = 0xd0
+  GDB_IBM_OpenCL = 0xff
+
+//==============================================================================
+// Other DWARF enumerations, which `Dwarf.h` defines without `Dwarf.def`.
+
+coded_enum DwarfMacinfo (encode_dwarf_macinfo, decode_dwarf_macinfo, Int.in(0, 0xFFFF)):
+  define = 0x01
+  undef = 0x02
+  start_file = 0x03
+  end_file = 0x04
+  vendor_ext = 0xff
+
+// The value 0xFFFFFFFF, which LLVM writes for ``none'', is not a member.
+coded_enum DwarfEnumKind (encode_dwarf_enum_kind, decode_dwarf_enum_kind, Int.in(0, 0xFFFFFFFE)):
+  Closed = 0x00
+  Open = 0x01
+
+// The value 0, which LLVM writes for ``none'', is not a member.
+coded_enum DwarfDialect (encode_dwarf_dialect, decode_dwarf_dialect):
+  simt = 0x01
+  tile = 0x02
+
+//==============================================================================
+// LLVM's own enumerations.
+
+coded_enum DIEmissionKind (encode_emission_kind, decode_emission_kind):
+  no_debug = 0
+  full_debug = 1
+  line_tables_only = 2
+  debug_directives_only = 3
+
+coded_enum DINameTableKind (encode_name_table_kind, decode_name_table_kind):
+  default = 0
+  gnu = 1
+  none = 2
+  apple = 3
+
+coded_enum DIChecksumKind (encode_checksum_kind, decode_checksum_kind):
+  md5 = 1
+  sha1 = 2
+  sha256 = 3
+
+coded_enum DIFixedPointKind (encode_fixed_point_kind, decode_fixed_point_kind):
+  binary = 0
+  decimal = 1
+  rational = 2
+
+//==============================================================================
+// Flags. A set of flags is a 32-bit field; an unnamed bit stands for itself
+// (as a power of two), but the bits that LLVM names, and so decodes as
+// symbols, can't also be numbers.
+
+// DIFlags. Two fields of it have more than one bit: the accessibility
+// (bits 0 and 1), where `public` is both bits, and the pointer-to-member
+// representation (bits 16 and 17), where `virtual_inheritance` is both bits;
+// a set has at most one member of each. Bit 21 (which old versions of LLVM
+// used for `main_subprogram`, now a DISPFlag) is not allowed, since LLVM's
+// reader moves it out of the flags of a subprogram.
+enum DIFlag
+| private
+| protected
+| public
+| fwd_decl
+| apple_block
+| reserved_bit4
+| virtual
+| artificial
+| explicit
+| prototyped
+| objc_class_complete
+| object_pointer
+| vector
+| static_member
+| lvalue_reference
+| rvalue_reference
+| export_symbols
+| single_inheritance
+| multiple_inheritance
+| virtual_inheritance
+| introduced_virtual
+| bit_field
+| no_return
+| type_pass_by_value
+| type_pass_by_reference
+| enum_class
+| thunk
+| non_trivial
+| big_endian
+| little_endian
+| all_calls_described
+| name_is_simplified
+| ~is_a PosInt
+
+fun di_flag_bits(flag :~ DIFlag) :~ Int:
+  match flag
+  | #'private: 1
+  | #'protected: 2
+  | #'public: 3
+  | #'fwd_decl: 1 bits.(<<) 2
+  | #'apple_block: 1 bits.(<<) 3
+  | #'reserved_bit4: 1 bits.(<<) 4
+  | #'virtual: 1 bits.(<<) 5
+  | #'artificial: 1 bits.(<<) 6
+  | #'explicit: 1 bits.(<<) 7
+  | #'prototyped: 1 bits.(<<) 8
+  | #'objc_class_complete: 1 bits.(<<) 9
+  | #'object_pointer: 1 bits.(<<) 10
+  | #'vector: 1 bits.(<<) 11
+  | #'static_member: 1 bits.(<<) 12
+  | #'lvalue_reference: 1 bits.(<<) 13
+  | #'rvalue_reference: 1 bits.(<<) 14
+  | #'export_symbols: 1 bits.(<<) 15
+  | #'single_inheritance: 1 bits.(<<) 16
+  | #'multiple_inheritance: 2 bits.(<<) 16
+  | #'virtual_inheritance: 3 bits.(<<) 16
+  | #'introduced_virtual: 1 bits.(<<) 18
+  | #'bit_field: 1 bits.(<<) 19
+  | #'no_return: 1 bits.(<<) 20
+  | #'type_pass_by_value: 1 bits.(<<) 22
+  | #'type_pass_by_reference: 1 bits.(<<) 23
+  | #'enum_class: 1 bits.(<<) 24
+  | #'thunk: 1 bits.(<<) 25
+  | #'non_trivial: 1 bits.(<<) 26
+  | #'big_endian: 1 bits.(<<) 27
+  | #'little_endian: 1 bits.(<<) 28
+  | #'all_calls_described: 1 bits.(<<) 29
+  | #'name_is_simplified: 1 bits.(<<) 30
+  | n :~ Int: n
+
+// The single bits that LLVM names; the others (21 and 31) are numbers.
+def di_single_bits :: List:
+  [#'fwd_decl, #'apple_block, #'reserved_bit4, #'virtual, #'artificial, #'explicit,
+   #'prototyped, #'objc_class_complete, #'object_pointer, #'vector, #'static_member,
+   #'lvalue_reference, #'rvalue_reference, #'export_symbols, #'introduced_virtual,
+   #'bit_field, #'no_return, #'type_pass_by_value, #'type_pass_by_reference, #'enum_class,
+   #'thunk, #'non_trivial, #'big_endian, #'little_endian, #'all_calls_described,
+   #'name_is_simplified]
+
+def di_named_mask :: Int:
+  for values(acc = 0x30003) (f in di_single_bits):
+    acc bits.or di_flag_bits(f)
+
+def main_subprogram_bit = 1 bits.(<<) 21
+
+fun count_in(s :~ Set, members :~ List) :~ Int:
+  for values(k = 0) (m in members):
+    if m in s | k + 1 | k
+
+fun is_di_flags(flags) :~ Boolean:
+  match flags
+  | s :: Set.of(DIFlag):
+      count_in(s, [#'private, #'protected, #'public]) <= 1
+        && count_in(s, [#'single_inheritance, #'multiple_inheritance, #'virtual_inheritance]) <= 1
+        && for all (f in s):
+             match f
+             | n :: PosInt:
+                 n <= 0xFFFFFFFF
+                   && (n bits.and (n - 1)) == 0
+                   && (n bits.and di_named_mask) == 0
+                   && n != main_subprogram_bit
+             | ~else: #true
+  | ~else: #false
+
+fun encode_di_flags(flags :~ Set.of(DIFlag)) :~ Int:
+  for values(acc = 0) (f in flags):
+    acc bits.or di_flag_bits(f)
+
+// Decodes a 32-bit field, or returns `#false` if bit 21 is set.
+fun decode_di_flags(n :~ Nat) :~ maybe(Set.of(DIFlag)):
+  if (n bits.and main_subprogram_bit) != 0
+  | #false
+  | def access :~ Set:
+      match n bits.and 3
+      | 0: Set{}
+      | 1: Set{#'private}
+      | 2: Set{#'protected}
+      | 3: Set{#'public}
+    def inherit:
+      match (n bits.(>>) 16) bits.and 3
+      | 0: Set{}
+      | 1: Set{#'single_inheritance}
+      | 2: Set{#'multiple_inheritance}
+      | 3: Set{#'virtual_inheritance}
+    def named:
+      for Set (f in di_single_bits):
+        skip_when (n bits.and di_flag_bits(f)) == 0
+        f
+    def others:
+      for Set (i in 0 .. bits.length(n)):
+        def bit = 1 bits.(<<) i
+        skip_when (n bits.and bit) == 0 || (bit bits.and di_named_mask) != 0
+        bit
+    access ++ inherit ++ named ++ others
+
+// DISPFlags. The virtuality (bits 0 and 1) is the only field of more than
+// one bit, and its values are single bits.
+coded_flags DISPFlag (encode_sp_flags, decode_sp_flags):
+  virtual = 0x1
+  pure_virtual = 0x2
+  local_to_unit = 0x4
+  definition = 0x8
+  optimized = 0x10
+  pure = 0x20
+  elemental = 0x40
+  recursive = 0x80
+  main_subprogram = 0x100
+  deleted = 0x200
+  objc_direct = 0x800
+
+def sp_named_mask = 0xBFF
+
+fun is_sp_flags(flags) :~ Boolean:
+  match flags
+  | s :: Set.of(DISPFlag):
+      for all (f in s):
+        match f
+        | n :: PosInt:
+            n <= 0xFFFFFFFF && (n bits.and (n - 1)) == 0 && (n bits.and sp_named_mask) == 0
+        | ~else: #true
+  | ~else: #false

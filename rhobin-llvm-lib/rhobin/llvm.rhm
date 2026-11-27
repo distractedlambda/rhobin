@@ -10,6 +10,7 @@
 
 import:
   "llvm/private/codes.rhm" open
+  "llvm/private/dwarf.rhm" open
   "llvm/private/decode.rhm" open
   "llvm/private/encode.rhm" open
   "llvm/private/model.rhm" open
@@ -163,6 +164,56 @@ export:
   CatchRet
   CleanupRet
   CallBr
+  // Debug-info metadata
+  SpecializedMDNode
+  AnyMDNode
+  DILocation
+  GenericDINode
+  DISubrange
+  DIGenericSubrange
+  DIEnumerator
+  DIBasicType
+  DIFixedPointType
+  DIStringType
+  DIPtrAuthData
+  DIDerivedType
+  DISubrangeType
+  DICompositeType
+  DISubroutineType
+  DIFile
+  DICompileUnit
+  DISubprogram
+  DILexicalBlock
+  DILexicalBlockFile
+  DICommonBlock
+  DINamespace
+  DIMacro
+  DIMacroFile
+  DIModule
+  DIAssignID
+  DITemplateTypeParameter
+  DITemplateValueParameter
+  DIGlobalVariable
+  DILocalVariable
+  DILabel
+  DIExpression
+  DIGlobalVariableExpression
+  DIObjCProperty
+  DIImportedEntity
+  DIFlag
+  DISPFlag
+  DwarfTag
+  DwarfLang
+  DwarfLName
+  DwarfEncoding
+  DwarfCC
+  DwarfMacinfo
+  DwarfEnumKind
+  DwarfDialect
+  DIEmissionKind
+  DINameTableKind
+  DIChecksumKind
+  DIFixedPointKind
 
 annot.delayed_declare AModule
 
@@ -177,7 +228,7 @@ class Module(
   ~functions: functions :: List.of(Function) = [],
   ~aliases: aliases :: List.of(Alias) = [],
   ~ifuncs: ifuncs :: List.of(IFunc) = [],
-  ~metadata: metadata :: List.of(MDNode) = [],
+  ~metadata: metadata :: List.of(AnyMDNode) = [],
   ~named_metadata: named_metadata :: List.of(NamedMetadata) = [],
 ):
   export:

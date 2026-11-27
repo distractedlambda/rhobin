@@ -12,6 +12,7 @@
 
 import:
   "codes.rhm" open
+  "dwarf.rhm" open
 
 export:
   LocalName
@@ -141,6 +142,42 @@ export:
   CatchRet
   CleanupRet
   CallBr
+  // Debug-info metadata.
+  SpecializedMDNode
+  AnyMDNode
+  DILocation
+  GenericDINode
+  DISubrange
+  DIGenericSubrange
+  DIEnumerator
+  DIBasicType
+  DIFixedPointType
+  DIStringType
+  DIPtrAuthData
+  DIDerivedType
+  DISubrangeType
+  DICompositeType
+  DISubroutineType
+  DIFile
+  DICompileUnit
+  DISubprogram
+  DILexicalBlock
+  DILexicalBlockFile
+  DICommonBlock
+  DINamespace
+  DIMacro
+  DIMacroFile
+  DIModule
+  DIAssignID
+  DITemplateTypeParameter
+  DITemplateValueParameter
+  DIGlobalVariable
+  DILocalVariable
+  DILabel
+  DIExpression
+  DIGlobalVariableExpression
+  DIObjCProperty
+  DIImportedEntity
 
 //==============================================================================
 // Helpers. A variable named `bits` would hide `bits.(<<)`, which is why the
@@ -1240,3 +1277,608 @@ class CallBr(
   ~bundles: bundles :: List.of(OperandBundle) = [],
 ):
   extends Instruction
+
+//==============================================================================
+// Debug-info metadata: the specialized nodes, which `Module.metadata` holds
+// beside `MDNode`s. Their fields are named after those of textual IR (in
+// snake case); the required fields of textual IR are positional, and the
+// others are keywords, with LLVM's defaults.
+//
+// Metadata operands are `MDElement`s, with `#false` for null, except that
+// strings, which LLVM keeps canonical (i.e., null rather than empty), are
+// `String`s, where "" means null. Sizes and offsets are operands too, since
+// LLVM holds them as metadata, so a number is an `IntConstant` of type `i64`.
+
+interface SpecializedMDNode
+
+annot.macro 'AnyMDNode': 'MDNode || SpecializedMDNode'
+
+// An operand that can't be null.
+annot.macro 'MDRef': 'String || Nat || Constant'
+
+annot.macro 'UInt16': 'Int.in(0, 0xFFFF)'
+annot.macro 'UInt32': 'Int.in(0, 0xFFFFFFFF)'
+annot.macro 'UInt64': 'Int.in(0, 0xFFFFFFFFFFFFFFFF)'
+annot.macro 'Int32': 'Int.in(-0x80000000, 0x7FFFFFFF)'
+annot.macro 'DIFlags': 'satisfying(is_di_flags)'
+annot.macro 'DISPFlags': 'satisfying(is_sp_flags)'
+
+// An integer of a given width, as LLVM's `APInt`: an `IntConstant` of an
+// integer type.
+annot.macro 'APInt': 'satisfying(is_apint)'
+
+fun is_apint(v) :~ Boolean:
+  match v
+  | c :: IntConstant: c.type is_a IntType
+  | ~else: #false
+
+class DILocation(
+  scope :: MDRef,
+  ~line: line :: UInt32 = 0,
+  ~column: column :: UInt16 = 0,
+  ~inlined_at: inlined_at :: MDElement = #false,
+  ~is_implicit_code: is_implicit_code :: Boolean = #false,
+  ~atom_group: atom_group :: Int.in(0, 0x1FFFFFFFFFFFFFFF) = 0,
+  ~atom_rank: atom_rank :: Int.in(0, 7) = 0,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class GenericDINode(
+  tag :: DwarfTag,
+  ~header: header :: String = "",
+  ~operands: operands :: List.of(MDElement) = [],
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DISubrange(
+  ~count: count :: MDElement = #false,
+  ~lower_bound: lower_bound :: MDElement = #false,
+  ~upper_bound: upper_bound :: MDElement = #false,
+  ~stride: stride :: MDElement = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIGenericSubrange(
+  ~count: count :: MDElement = #false,
+  ~lower_bound: lower_bound :: MDElement = #false,
+  ~upper_bound: upper_bound :: MDElement = #false,
+  ~stride: stride :: MDElement = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIEnumerator(
+  name :: String,
+  value :: APInt,
+  ~is_unsigned: is_unsigned :: Boolean = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIBasicType(
+  ~tag: tag :: DwarfTag = #'base_type,
+  ~name: name :: String = "",
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~scope: scope :: MDElement = #false,
+  ~size: size :: MDElement = #false,
+  ~align: align :: UInt32 = 0,
+  ~data_size: data_size :: UInt32 = 0,
+  ~encoding: encoding :: DwarfEncoding = 0,
+  ~num_extra_inhabitants: num_extra_inhabitants :: UInt32 = 0,
+  ~flags: flags :: DIFlags = Set{},
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIFixedPointType(
+  ~tag: tag :: DwarfTag = #'base_type,
+  ~name: name :: String = "",
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~scope: scope :: MDElement = #false,
+  ~size: size :: MDElement = #false,
+  ~align: align :: UInt32 = 0,
+  ~encoding: encoding :: DwarfEncoding = 0,
+  ~flags: flags :: DIFlags = Set{},
+  ~kind: kind :: DIFixedPointKind = #'binary,
+  ~factor: factor :: Int32 = 0,
+  ~numerator: numerator :: APInt = IntConstant(i1, 0),
+  ~denominator: denominator :: APInt = IntConstant(i1, 0),
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIStringType(
+  ~tag: tag :: DwarfTag = #'string_type,
+  ~name: name :: String = "",
+  ~string_length: string_length :: MDElement = #false,
+  ~string_length_expression: string_length_expression :: MDElement = #false,
+  ~string_location_expression: string_location_expression :: MDElement = #false,
+  ~size: size :: MDElement = #false,
+  ~align: align :: UInt32 = 0,
+  ~encoding: encoding :: DwarfEncoding = 0,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+// The pointer-authentication data of a derived type, which bitcode stores
+// as a 32-bit number where 0 means none; so it can't be all zero.
+class DIPtrAuthData(
+  key :: Int.in(0, 15),
+  ~is_address_discriminated: is_address_discriminated :: Boolean = #false,
+  ~extra_discriminator: extra_discriminator :: UInt16 = 0,
+  ~isa_pointer: isa_pointer :: Boolean = #false,
+  ~authenticates_null_values: authenticates_null_values :: Boolean = #false,
+):
+  constructor (
+    key :: Int.in(0, 15),
+    ~is_address_discriminated: is_address_discriminated :: Boolean = #false,
+    ~extra_discriminator: extra_discriminator :: UInt16 = 0,
+    ~isa_pointer: isa_pointer :: Boolean = #false,
+    ~authenticates_null_values: authenticates_null_values :: Boolean = #false,
+  ):
+    when key == 0 && !is_address_discriminated && extra_discriminator == 0 && !isa_pointer
+      && !authenticates_null_values
+    | invalid("llvm.DIPtrAuthData", "all-zero data is indistinguishable from none in bitcode")
+    super(
+      key,
+      ~is_address_discriminated: is_address_discriminated,
+      ~extra_discriminator: extra_discriminator, ~isa_pointer: isa_pointer,
+      ~authenticates_null_values: authenticates_null_values)
+
+class DIDerivedType(
+  tag :: DwarfTag,
+  base_type :: MDElement,
+  ~name: name :: String = "",
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~scope: scope :: MDElement = #false,
+  ~size: size :: MDElement = #false,
+  ~align: align :: UInt32 = 0,
+  ~offset: offset :: MDElement = #false,
+  ~flags: flags :: DIFlags = Set{},
+  ~extra_data: extra_data :: MDElement = #false,
+  ~dwarf_address_space: dwarf_address_space :: maybe(UInt32) = #false,
+  ~annotations: annotations :: MDElement = #false,
+  ~ptr_auth: ptr_auth :: maybe(DIPtrAuthData) = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+  // LLVM keeps the pointer-authentication data in place of the alignment,
+  // and only for a `LLVM_ptrauth_type`, whose alignment is therefore 0.
+  constructor (
+    tag :: DwarfTag,
+    base_type :: MDElement,
+    ~name: name :: String = "",
+    ~file: file :: MDElement = #false,
+    ~line: line :: UInt32 = 0,
+    ~scope: scope :: MDElement = #false,
+    ~size: size :: MDElement = #false,
+    ~align: align :: UInt32 = 0,
+    ~offset: offset :: MDElement = #false,
+    ~flags: flags :: DIFlags = Set{},
+    ~extra_data: extra_data :: MDElement = #false,
+    ~dwarf_address_space: dwarf_address_space :: maybe(UInt32) = #false,
+    ~annotations: annotations :: MDElement = #false,
+    ~ptr_auth: ptr_auth :: maybe(DIPtrAuthData) = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    if encode_dwarf_tag(tag) == 0x4300
+    | unless align == 0
+      | invalid(
+          "llvm.DIDerivedType", "a pointer-authentication type has no alignment",
+          error.val(~label: "align", align))
+    | when ptr_auth
+      | invalid(
+          "llvm.DIDerivedType", "only a pointer-authentication type has pointer-authentication data",
+          error.val(~label: "tag", tag))
+    super(
+      tag, base_type,
+      ~name: name, ~file: file, ~line: line, ~scope: scope, ~size: size, ~align: align,
+      ~offset: offset, ~flags: flags, ~extra_data: extra_data,
+      ~dwarf_address_space: dwarf_address_space, ~annotations: annotations,
+      ~ptr_auth: ptr_auth, ~distinct: distinct)
+
+class DISubrangeType(
+  ~name: name :: String = "",
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~scope: scope :: MDElement = #false,
+  ~base_type: base_type :: MDElement = #false,
+  ~size: size :: MDElement = #false,
+  ~align: align :: UInt32 = 0,
+  ~flags: flags :: DIFlags = Set{},
+  ~lower_bound: lower_bound :: MDElement = #false,
+  ~upper_bound: upper_bound :: MDElement = #false,
+  ~stride: stride :: MDElement = #false,
+  ~bias: bias :: MDElement = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DICompositeType(
+  tag :: DwarfTag,
+  ~name: name :: String = "",
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~scope: scope :: MDElement = #false,
+  ~base_type: base_type :: MDElement = #false,
+  ~size: size :: MDElement = #false,
+  ~align: align :: UInt32 = 0,
+  ~offset: offset :: MDElement = #false,
+  ~flags: flags :: DIFlags = Set{},
+  ~elements: elements :: MDElement = #false,
+  ~runtime_lang: runtime_lang :: DwarfLang = 0,
+  ~enum_kind: enum_kind :: maybe(DwarfEnumKind) = #false,
+  ~vtable_holder: vtable_holder :: MDElement = #false,
+  ~template_params: template_params :: MDElement = #false,
+  ~identifier: identifier :: String = "",
+  ~discriminator: discriminator :: MDElement = #false,
+  ~data_location: data_location :: MDElement = #false,
+  ~associated: associated :: MDElement = #false,
+  ~allocated: allocated :: MDElement = #false,
+  ~rank: rank :: MDElement = #false,
+  ~annotations: annotations :: MDElement = #false,
+  ~num_extra_inhabitants: num_extra_inhabitants :: UInt32 = 0,
+  ~specification: specification :: MDElement = #false,
+  ~bit_stride: bit_stride :: MDElement = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DISubroutineType(
+  types :: MDElement,
+  ~flags: flags :: DIFlags = Set{},
+  ~cc: cc :: DwarfCC = 0,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+// A checksum has both a kind and a value, or neither. Unlike other strings,
+// the `source` distinguishes "" (an empty file) from `#false` (none).
+class DIFile(
+  filename :: String,
+  directory :: String,
+  ~checksum_kind: checksum_kind :: maybe(DIChecksumKind) = #false,
+  ~checksum: checksum :: String = "",
+  ~source: source :: maybe(String) = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+  constructor (
+    filename :: String,
+    directory :: String,
+    ~checksum_kind: checksum_kind :: maybe(DIChecksumKind) = #false,
+    ~checksum: checksum :: String = "",
+    ~source: source :: maybe(String) = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    unless (checksum_kind == #false) == (checksum == "")
+    | invalid(
+        "llvm.DIFile", "a checksum needs both a kind and a value",
+        error.val(~label: "checksum kind", checksum_kind),
+        error.val(~label: "checksum", checksum))
+    super(
+      filename, directory,
+      ~checksum_kind: checksum_kind, ~checksum: checksum, ~source: source,
+      ~distinct: distinct)
+
+// Always distinct. The language is either an unversioned name
+// (`language`) or a versioned one (`source_language_name`, with its
+// `source_language_version`), exactly one of which must be given.
+class DICompileUnit(
+  file :: MDElement,
+  ~language: language :: maybe(DwarfLang) = #false,
+  ~source_language_name: source_language_name :: maybe(DwarfLName) = #false,
+  ~source_language_version: source_language_version :: UInt32 = 0,
+  ~producer: producer :: String = "",
+  ~is_optimized: is_optimized :: Boolean = #false,
+  ~flags: flags :: String = "",
+  ~runtime_version: runtime_version :: UInt32 = 0,
+  ~split_debug_filename: split_debug_filename :: String = "",
+  ~emission_kind: emission_kind :: DIEmissionKind = #'no_debug,
+  ~enums: enums :: MDElement = #false,
+  ~retained_types: retained_types :: MDElement = #false,
+  ~globals: globals :: MDElement = #false,
+  ~imports: imports :: MDElement = #false,
+  ~macros: macros :: MDElement = #false,
+  ~dwo_id: dwo_id :: UInt64 = 0,
+  ~split_debug_inlining: split_debug_inlining :: Boolean = #true,
+  ~debug_info_for_profiling: debug_info_for_profiling :: Boolean = #false,
+  ~name_table_kind: name_table_kind :: DINameTableKind = #'default,
+  ~ranges_base_address: ranges_base_address :: Boolean = #false,
+  ~sysroot: sysroot :: String = "",
+  ~sdk: sdk :: String = "",
+  ~dialect: dialect :: maybe(DwarfDialect) = #false,
+):
+  implements SpecializedMDNode
+  constructor (
+    file :: MDElement,
+    ~language: language :: maybe(DwarfLang) = #false,
+    ~source_language_name: source_language_name :: maybe(DwarfLName) = #false,
+    ~source_language_version: source_language_version :: UInt32 = 0,
+    ~producer: producer :: String = "",
+    ~is_optimized: is_optimized :: Boolean = #false,
+    ~flags: flags :: String = "",
+    ~runtime_version: runtime_version :: UInt32 = 0,
+    ~split_debug_filename: split_debug_filename :: String = "",
+    ~emission_kind: emission_kind :: DIEmissionKind = #'no_debug,
+    ~enums: enums :: MDElement = #false,
+    ~retained_types: retained_types :: MDElement = #false,
+    ~globals: globals :: MDElement = #false,
+    ~imports: imports :: MDElement = #false,
+    ~macros: macros :: MDElement = #false,
+    ~dwo_id: dwo_id :: UInt64 = 0,
+    ~split_debug_inlining: split_debug_inlining :: Boolean = #true,
+    ~debug_info_for_profiling: debug_info_for_profiling :: Boolean = #false,
+    ~name_table_kind: name_table_kind :: DINameTableKind = #'default,
+    ~ranges_base_address: ranges_base_address :: Boolean = #false,
+    ~sysroot: sysroot :: String = "",
+    ~sdk: sdk :: String = "",
+    ~dialect: dialect :: maybe(DwarfDialect) = #false,
+  ):
+    unless (language == #false) != (source_language_name == #false)
+    | invalid(
+        "llvm.DICompileUnit", "needs exactly one of a language and a source language name",
+        error.val(~label: "language", language),
+        error.val(~label: "source language name", source_language_name))
+    when language && encode_dwarf_lang(language) > 0xFFFF
+    | invalid(
+        "llvm.DICompileUnit", "language is not a 16-bit number",
+        error.val(~label: "language", language))
+    when !source_language_name && source_language_version != 0
+    | invalid(
+        "llvm.DICompileUnit", "a source language version needs a source language name",
+        error.val(~label: "source language version", source_language_version))
+    super(
+      file,
+      ~language: language, ~source_language_name: source_language_name,
+      ~source_language_version: source_language_version, ~producer: producer,
+      ~is_optimized: is_optimized, ~flags: flags, ~runtime_version: runtime_version,
+      ~split_debug_filename: split_debug_filename, ~emission_kind: emission_kind,
+      ~enums: enums, ~retained_types: retained_types, ~globals: globals, ~imports: imports,
+      ~macros: macros, ~dwo_id: dwo_id, ~split_debug_inlining: split_debug_inlining,
+      ~debug_info_for_profiling: debug_info_for_profiling,
+      ~name_table_kind: name_table_kind, ~ranges_base_address: ranges_base_address,
+      ~sysroot: sysroot, ~sdk: sdk, ~dialect: dialect)
+
+  property distinct :: Boolean: #true
+
+// A definition (with `#'definition` in its `sp_flags`) must be distinct.
+class DISubprogram(
+  type :: MDElement,
+  ~scope: scope :: MDElement = #false,
+  ~name: name :: String = "",
+  ~linkage_name: linkage_name :: String = "",
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~scope_line: scope_line :: UInt32 = 0,
+  ~containing_type: containing_type :: MDElement = #false,
+  ~virtual_index: virtual_index :: UInt32 = 0,
+  ~this_adjustment: this_adjustment :: Int32 = 0,
+  ~flags: flags :: DIFlags = Set{},
+  ~sp_flags: sp_flags :: DISPFlags = Set{},
+  ~unit: unit :: MDElement = #false,
+  ~template_params: template_params :: MDElement = #false,
+  ~declaration: declaration :: MDElement = #false,
+  ~retained_nodes: retained_nodes :: MDElement = #false,
+  ~thrown_types: thrown_types :: MDElement = #false,
+  ~annotations: annotations :: MDElement = #false,
+  ~target_func_name: target_func_name :: String = "",
+  ~key_instructions: key_instructions :: Boolean = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+  constructor (
+    type :: MDElement,
+    ~scope: scope :: MDElement = #false,
+    ~name: name :: String = "",
+    ~linkage_name: linkage_name :: String = "",
+    ~file: file :: MDElement = #false,
+    ~line: line :: UInt32 = 0,
+    ~scope_line: scope_line :: UInt32 = 0,
+    ~containing_type: containing_type :: MDElement = #false,
+    ~virtual_index: virtual_index :: UInt32 = 0,
+    ~this_adjustment: this_adjustment :: Int32 = 0,
+    ~flags: flags :: DIFlags = Set{},
+    ~sp_flags: sp_flags :: DISPFlags = Set{},
+    ~unit: unit :: MDElement = #false,
+    ~template_params: template_params :: MDElement = #false,
+    ~declaration: declaration :: MDElement = #false,
+    ~retained_nodes: retained_nodes :: MDElement = #false,
+    ~thrown_types: thrown_types :: MDElement = #false,
+    ~annotations: annotations :: MDElement = #false,
+    ~target_func_name: target_func_name :: String = "",
+    ~key_instructions: key_instructions :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    when #'definition in (sp_flags :~ Set) && !distinct
+    | invalid(
+        "llvm.DISubprogram", "a definition must be distinct",
+        error.val(~label: "name", name))
+    super(
+      type,
+      ~scope: scope, ~name: name, ~linkage_name: linkage_name, ~file: file, ~line: line,
+      ~scope_line: scope_line, ~containing_type: containing_type,
+      ~virtual_index: virtual_index, ~this_adjustment: this_adjustment, ~flags: flags,
+      ~sp_flags: sp_flags, ~unit: unit, ~template_params: template_params,
+      ~declaration: declaration, ~retained_nodes: retained_nodes,
+      ~thrown_types: thrown_types, ~annotations: annotations,
+      ~target_func_name: target_func_name, ~key_instructions: key_instructions,
+      ~distinct: distinct)
+
+class DILexicalBlock(
+  scope :: MDElement,
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~column: column :: UInt16 = 0,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DILexicalBlockFile(
+  scope :: MDElement,
+  discriminator :: UInt32,
+  ~file: file :: MDElement = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DICommonBlock(
+  scope :: MDElement,
+  ~declaration: declaration :: MDElement = #false,
+  ~name: name :: String = "",
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DINamespace(
+  scope :: MDElement,
+  ~name: name :: String = "",
+  ~export_symbols: export_symbols :: Boolean = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIMacro(
+  type :: DwarfMacinfo,
+  name :: String,
+  ~line: line :: UInt32 = 0,
+  ~value: value :: String = "",
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIMacroFile(
+  file :: MDElement,
+  ~type: type :: DwarfMacinfo = #'start_file,
+  ~line: line :: UInt32 = 0,
+  ~nodes: nodes :: MDElement = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIModule(
+  scope :: MDElement,
+  name :: String,
+  ~config_macros: config_macros :: String = "",
+  ~include_path: include_path :: String = "",
+  ~apinotes: apinotes :: String = "",
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~is_decl: is_decl :: Boolean = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+// Always distinct; LLVM tells them apart by identity, as the separate nodes
+// of a module are.
+class DIAssignID():
+  implements SpecializedMDNode
+  property distinct :: Boolean: #true
+
+class DITemplateTypeParameter(
+  type :: MDElement,
+  ~name: name :: String = "",
+  ~defaulted: defaulted :: Boolean = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DITemplateValueParameter(
+  value :: MDElement,
+  ~tag: tag :: DwarfTag = #'template_value_parameter,
+  ~name: name :: String = "",
+  ~type: type :: MDElement = #false,
+  ~defaulted: defaulted :: Boolean = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIGlobalVariable(
+  ~name: name :: String = "",
+  ~scope: scope :: MDElement = #false,
+  ~linkage_name: linkage_name :: String = "",
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~type: type :: MDElement = #false,
+  ~is_local: is_local :: Boolean = #false,
+  ~is_definition: is_definition :: Boolean = #true,
+  ~template_params: template_params :: MDElement = #false,
+  ~declaration: declaration :: MDElement = #false,
+  ~align: align :: UInt32 = 0,
+  ~annotations: annotations :: MDElement = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DILocalVariable(
+  scope :: MDElement,
+  ~name: name :: String = "",
+  ~arg: arg :: UInt16 = 0,
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~type: type :: MDElement = #false,
+  ~flags: flags :: DIFlags = Set{},
+  ~align: align :: UInt32 = 0,
+  ~annotations: annotations :: MDElement = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DILabel(
+  scope :: MDElement,
+  name :: String,
+  file :: MDElement,
+  line :: UInt32,
+  ~column: column :: UInt32 = 0,
+  ~is_artificial: is_artificial :: Boolean = #false,
+  ~coro_suspend_idx: coro_suspend_idx :: maybe(UInt32) = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIExpression(
+  elements :: List.of(UInt64) = [],
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+// LLVM's reader replaces a null `expr` with an empty expression, so it can't
+// be null.
+class DIGlobalVariableExpression(
+  var :: MDElement,
+  expr :: MDRef,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIObjCProperty(
+  ~name: name :: String = "",
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~setter: setter :: String = "",
+  ~getter: getter :: String = "",
+  ~attributes: attributes :: UInt32 = 0,
+  ~type: type :: MDElement = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode
+
+class DIImportedEntity(
+  tag :: DwarfTag,
+  scope :: MDElement,
+  ~entity: entity :: MDElement = #false,
+  ~file: file :: MDElement = #false,
+  ~line: line :: UInt32 = 0,
+  ~name: name :: String = "",
+  ~elements: elements :: MDElement = #false,
+  ~distinct: distinct :: Boolean = #false,
+):
+  implements SpecializedMDNode

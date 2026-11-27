@@ -40,6 +40,7 @@
 import:
   "bitstream.rhm" as bs
   "codes.rhm" open
+  "dwarf.rhm" open
   "model.rhm":
     open
     except: Function Block Alias IFunc
@@ -959,22 +960,39 @@ fun md_code(en :~ En, md) :~ Int:
 // equal: LLVM's reader would merge them, so decoding would not give the same
 // list of nodes. Each uniqued node is hashed by its elements' codes (which,
 // unlike hashing the elements themselves, involves all of a long string), and
-// only nodes with the same hash are compared.
+// only nodes with the same hash are compared. A uniqued specialized node is
+// keyed by its record, with operands as codes, or by its ODR key.
 fun use_nodes(en :~ En, metadata :~ List) :~ Void:
   def by_hash = MutableMap{}
+  def di_keys = MutableMap{}
+  def f = Fields()
+  fun code(e) :~ Int:
+    md_code(en, e)
   fun codes(node :~ MDNode) :~ List:
     for List (e in node.elements): md_code(en, e)
-  for (node :~ MDNode in metadata, i in 0 ..):
-    if node.distinct
-    | for (e in node.elements): use_md(en, e)
-    | def h:
-        for values(h = node.elements.length()) (e in node.elements):
-          (h * 31 + md_code(en, e)) bits.and hash_mask
-      def same :~ List = by_hash.get(h, [])
-      for (j :~ Int in same):
-        when codes(metadata[j]) == codes(node)
-        | fail("duplicate uniqued metadata node", val("index", j), val("other index", i))
-      by_hash[h] := same.add(i)
+  for (node in metadata, i in 0 ..):
+    match node
+    | node :: MDNode:
+        if node.distinct
+        | for (e in node.elements): use_md(en, e)
+        | def h:
+            for values(h = node.elements.length()) (e in node.elements):
+              (h * 31 + md_code(en, e)) bits.and hash_mask
+          def same :~ List = by_hash.get(h, [])
+          for (j :~ Int in same):
+            when codes(metadata[j]) == codes(node)
+            | fail("duplicate uniqued metadata node", val("index", j), val("other index", i))
+          by_hash[h] := same.add(i)
+    | ~else:
+        def (rcode, distinct) = di_record(node, f, code)
+        def fields = f.take()
+        unless distinct
+        | def key = odr_key(metadata, node, code) || [rcode] ++ array_to_list(fields)
+          match di_keys.get(key, #false)
+          | j :: Int:
+              fail("duplicate uniqued metadata node", val("index", j), val("other index", i))
+          | ~else:
+              di_keys[key] := i
 
 // Keeps the hash of a node a fixnum.
 def hash_mask = (1 bits.(<<) 48) - 1
@@ -1089,10 +1107,17 @@ fun write_metadata(
     for (i in 0 .. nvalues):
       def c = en.md_values.get(i)
       w.record(metadata_value, [type_id(en, const_type(en, c)), const_id(en, #false, 0, c)])
-    for (node :~ MDNode in metadata):
-      for (e in node.elements):
-        f.add(if e | md_id(en, e) + 1 | 0)
-      w.record(if node.distinct | metadata_distinct_node | metadata_node, f.take())
+    fun id(e) :~ Int:
+      if e | md_id(en, e) + 1 | 0
+    for (node in metadata):
+      match node
+      | node :: MDNode:
+          for (e in node.elements):
+            f.add(id(e))
+          w.record(if node.distinct | metadata_distinct_node | metadata_node, f.take())
+      | ~else:
+          def (code, _) = di_record(node, f, id)
+          w.record(code, f.take())
     for (nm :~ NamedMetadata in named):
       w.record(metadata_name, string_fields(nm.name))
       for (n in nm.nodes):
@@ -1112,6 +1137,225 @@ fun write_metadata(
     for (ifn :~ model.IFunc in ifuncs, vid in ifunc_base ..):
       attach(vid, ifn.metadata)
     w.exit_block()
+
+//==============================================================================
+// Debug-info metadata
+
+// A 64-bit signed number as LLVM writes it in a record (sign-extended to 64
+// bits, unlike a sign-rotated VBR field).
+fun signed64(v :~ Int) :~ Int:
+  if v < 0 | v + (1 bits.(<<) 64) | v
+
+// The 32-bit form of a derived type's pointer-authentication data, or 0 for
+// none.
+fun ptr_auth_bits(ptr_auth :~ maybe(DIPtrAuthData)) :~ Int:
+  match ptr_auth
+  | p :: DIPtrAuthData:
+      def low = p.key bits.or (bool(p.is_address_discriminated) bits.(<<) 4)
+      def high:
+        (bool(p.isa_pointer) bits.(<<) 21) bits.or (bool(p.authenticates_null_values) bits.(<<) 22)
+      low bits.or (p.extra_discriminator bits.(<<) 5) bits.or high
+  | ~else: 0
+
+// The record of a specialized node, as LLVM 23's writer writes it: adds its
+// fields to `f`, where `md` gives the field of an operand (0 for null, and
+// otherwise one more than its metadata ID), and returns its code and whether
+// the node is distinct.
+fun di_record(node, f :~ Fields, md :~ Function) :~ values(Int, Boolean):
+  fun add(v :~ List) :~ Void:
+    for (x in v): f.add(x)
+  // A canonical string, where "" means null.
+  fun s(str :~ String) :~ Int:
+    md(if str == "" | #false | str)
+  fun wide(c :~ IntConstant) :~ List:
+    bs.wide_words(c.value, (c.type :~ IntType).bits)
+  match node
+  | n :: DILocation:
+      add([bool(n.distinct), n.line, n.column, md(n.scope) - 1, md(n.inlined_at),
+           bool(n.is_implicit_code), n.atom_group, n.atom_rank])
+      values(metadata_location, n.distinct)
+  | n :: GenericDINode:
+      add([bool(n.distinct), encode_dwarf_tag(n.tag), 0, s(n.header)])
+      for (e in n.operands): f.add(md(e))
+      values(metadata_generic_debug, n.distinct)
+  | n :: DISubrange:
+      add([bool(n.distinct) bits.or 4, md(n.count), md(n.lower_bound), md(n.upper_bound),
+           md(n.stride)])
+      values(metadata_subrange, n.distinct)
+  | n :: DIGenericSubrange:
+      add([bool(n.distinct), md(n.count), md(n.lower_bound), md(n.upper_bound), md(n.stride)])
+      values(metadata_generic_subrange, n.distinct)
+  | n :: DIEnumerator:
+      def c :~ IntConstant = n.value
+      add([4 bits.or (bool(n.is_unsigned) * 2) bits.or bool(n.distinct),
+           (c.type :~ IntType).bits, s(n.name)])
+      add(wide(c))
+      values(metadata_enumerator, n.distinct)
+  | n :: DIBasicType:
+      add([2 bits.or bool(n.distinct), encode_dwarf_tag(n.tag), s(n.name), md(n.size), n.align,
+           encode_dwarf_encoding(n.encoding), encode_di_flags(n.flags),
+           n.num_extra_inhabitants, n.data_size, md(n.file), n.line, md(n.scope)])
+      values(metadata_basic_type, n.distinct)
+  | n :: DIFixedPointType:
+      add([2 bits.or bool(n.distinct), encode_dwarf_tag(n.tag), s(n.name), md(n.size), n.align,
+           encode_dwarf_encoding(n.encoding), encode_di_flags(n.flags),
+           encode_fixed_point_kind(n.kind), signed64(n.factor)])
+      for (c :~ IntConstant in [n.numerator, n.denominator]):
+        def words = wide(c)
+        f.add((words.length() bits.(<<) 32) bits.or (c.type :~ IntType).bits)
+        add(words)
+      add([md(n.file), n.line, md(n.scope)])
+      values(metadata_fixed_point_type, n.distinct)
+  | n :: DIStringType:
+      add([2 bits.or bool(n.distinct), encode_dwarf_tag(n.tag), s(n.name), md(n.string_length),
+           md(n.string_length_expression), md(n.string_location_expression), md(n.size),
+           n.align, encode_dwarf_encoding(n.encoding)])
+      values(metadata_string_type, n.distinct)
+  | n :: DIDerivedType:
+      add([2 bits.or bool(n.distinct), encode_dwarf_tag(n.tag), s(n.name), md(n.file), n.line,
+           md(n.scope), md(n.base_type), md(n.size), n.align, md(n.offset),
+           encode_di_flags(n.flags), md(n.extra_data),
+           match n.dwarf_address_space | a :: Int: a + 1 | ~else: 0,
+           md(n.annotations), ptr_auth_bits(n.ptr_auth)])
+      values(metadata_derived_type, n.distinct)
+  | n :: DISubrangeType:
+      add([2 bits.or bool(n.distinct), s(n.name), md(n.file), n.line, md(n.scope), md(n.size),
+           n.align, encode_di_flags(n.flags), md(n.base_type), md(n.lower_bound),
+           md(n.upper_bound), md(n.stride), md(n.bias)])
+      values(metadata_subrange_type, n.distinct)
+  | n :: DICompositeType:
+      add([6 bits.or bool(n.distinct), encode_dwarf_tag(n.tag), s(n.name), md(n.file), n.line,
+           md(n.scope), md(n.base_type), md(n.size), n.align, md(n.offset),
+           encode_di_flags(n.flags), md(n.elements), encode_dwarf_lang(n.runtime_lang),
+           md(n.vtable_holder), md(n.template_params), s(n.identifier), md(n.discriminator),
+           md(n.data_location), md(n.associated), md(n.allocated), md(n.rank),
+           md(n.annotations), n.num_extra_inhabitants, md(n.specification),
+           match n.enum_kind | k :: DwarfEnumKind: encode_dwarf_enum_kind(k) | ~else: mask32,
+           md(n.bit_stride)])
+      values(metadata_composite_type, n.distinct)
+  | n :: DISubroutineType:
+      add([2 bits.or bool(n.distinct), encode_di_flags(n.flags), md(n.types),
+           encode_dwarf_cc(n.cc)])
+      values(metadata_subroutine_type, n.distinct)
+  | n :: DIFile:
+      add([bool(n.distinct), s(n.filename), s(n.directory),
+           match n.checksum_kind | k :: DIChecksumKind: encode_checksum_kind(k) | ~else: 0,
+           s(n.checksum)])
+      match n.source
+      | src :: String: f.add(md(src))
+      | ~else: #void
+      values(metadata_file, n.distinct)
+  | n :: DICompileUnit:
+      def lang:
+        match n.source_language_name
+        | name :: DwarfLName: encode_dwarf_lname(name) bits.or (1 bits.(<<) 63)
+        | ~else: encode_dwarf_lang(n.language)
+      add([1, lang, md(n.file), s(n.producer), bool(n.is_optimized), s(n.flags),
+           n.runtime_version, s(n.split_debug_filename), encode_emission_kind(n.emission_kind),
+           md(n.enums), md(n.retained_types), 0, md(n.globals), md(n.imports), n.dwo_id,
+           md(n.macros), bool(n.split_debug_inlining), bool(n.debug_info_for_profiling),
+           encode_name_table_kind(n.name_table_kind), bool(n.ranges_base_address),
+           s(n.sysroot), s(n.sdk), n.source_language_version,
+           match n.dialect | d :: DwarfDialect: encode_dwarf_dialect(d) | ~else: 0])
+      values(metadata_compile_unit, #true)
+  | n :: DISubprogram:
+      add([6 bits.or bool(n.distinct), md(n.scope), s(n.name), s(n.linkage_name), md(n.file),
+           n.line, md(n.type), n.scope_line, md(n.containing_type), encode_sp_flags(n.sp_flags),
+           n.virtual_index, encode_di_flags(n.flags), md(n.unit), md(n.template_params),
+           md(n.declaration), md(n.retained_nodes), signed64(n.this_adjustment),
+           md(n.thrown_types), md(n.annotations), s(n.target_func_name),
+           bool(n.key_instructions)])
+      values(metadata_subprogram, n.distinct)
+  | n :: DILexicalBlock:
+      add([bool(n.distinct), md(n.scope), md(n.file), n.line, n.column])
+      values(metadata_lexical_block, n.distinct)
+  | n :: DILexicalBlockFile:
+      add([bool(n.distinct), md(n.scope), md(n.file), n.discriminator])
+      values(metadata_lexical_block_file, n.distinct)
+  | n :: DICommonBlock:
+      add([bool(n.distinct), md(n.scope), md(n.declaration), s(n.name), md(n.file), n.line])
+      values(metadata_common_block, n.distinct)
+  | n :: DINamespace:
+      add([bool(n.distinct) bits.or (bool(n.export_symbols) * 2), md(n.scope), s(n.name)])
+      values(metadata_namespace, n.distinct)
+  | n :: DIMacro:
+      add([bool(n.distinct), encode_dwarf_macinfo(n.type), n.line, s(n.name), s(n.value)])
+      values(metadata_macro, n.distinct)
+  | n :: DIMacroFile:
+      add([bool(n.distinct), encode_dwarf_macinfo(n.type), n.line, md(n.file), md(n.nodes)])
+      values(metadata_macro_file, n.distinct)
+  | n :: DIModule:
+      add([bool(n.distinct), md(n.file), md(n.scope), s(n.name), s(n.config_macros),
+           s(n.include_path), s(n.apinotes), n.line, bool(n.is_decl)])
+      values(metadata_module, n.distinct)
+  | n :: DIAssignID:
+      f.add(1)
+      values(metadata_assign_id, #true)
+  | n :: DITemplateTypeParameter:
+      add([bool(n.distinct), s(n.name), md(n.type), bool(n.defaulted)])
+      values(metadata_template_type, n.distinct)
+  | n :: DITemplateValueParameter:
+      add([bool(n.distinct), encode_dwarf_tag(n.tag), s(n.name), md(n.type), bool(n.defaulted),
+           md(n.value)])
+      values(metadata_template_value, n.distinct)
+  | n :: DIGlobalVariable:
+      add([4 bits.or bool(n.distinct), md(n.scope), s(n.name), s(n.linkage_name), md(n.file),
+           n.line, md(n.type), bool(n.is_local), bool(n.is_definition), md(n.declaration),
+           md(n.template_params), n.align, md(n.annotations)])
+      values(metadata_global_var, n.distinct)
+  | n :: DILocalVariable:
+      add([2 bits.or bool(n.distinct), md(n.scope), s(n.name), md(n.file), n.line, md(n.type),
+           n.arg, encode_di_flags(n.flags), n.align, md(n.annotations)])
+      values(metadata_local_var, n.distinct)
+  | n :: DILabel:
+      add([bool(n.distinct) bits.or (bool(n.is_artificial) * 2), md(n.scope), s(n.name),
+           md(n.file), n.line, n.column,
+           match n.coro_suspend_idx | i :: Int: i | ~else: mask64])
+      values(metadata_label, n.distinct)
+  | n :: DIExpression:
+      f.add(6 bits.or bool(n.distinct))
+      add(n.elements)
+      values(metadata_expression, n.distinct)
+  | n :: DIGlobalVariableExpression:
+      add([bool(n.distinct), md(n.var), md(n.expr)])
+      values(metadata_global_var_expr, n.distinct)
+  | n :: DIObjCProperty:
+      add([bool(n.distinct), s(n.name), md(n.file), n.line, s(n.setter), s(n.getter),
+           n.attributes, md(n.type)])
+      values(metadata_objc_property, n.distinct)
+  | n :: DIImportedEntity:
+      add([bool(n.distinct), encode_dwarf_tag(n.tag), md(n.scope), md(n.entity), n.line,
+           s(n.name), md(n.file), md(n.elements)])
+      values(metadata_imported_entity, n.distinct)
+
+// Whether a node is a DICompositeType with an identifier, which makes some
+// of the nodes that it scopes ODR members.
+fun is_odr_type(metadata :~ List, scope) :~ Boolean:
+  match scope
+  | i :: Nat:
+      match metadata[i]
+      | t :: DICompositeType: t.identifier != ""
+      | ~else: #false
+  | ~else: #false
+
+// The part of a uniqued node that LLVM compares when it is an ODR member,
+// which LLVM uniques by that part alone (as its `MDNodeSubsetEqualImpl`
+// does): a member of an identified composite type, by its name and scope,
+// and a declaration of a function in one, by its scope, linkage name, and
+// template parameters. `code` gives the code of an operand.
+fun odr_key(metadata :~ List, node, code :~ Function) :~ maybe(List):
+  match node
+  | n :: DIDerivedType:
+      encode_dwarf_tag(n.tag) == 0x0d
+        && n.name != ""
+        && is_odr_type(metadata, n.scope)
+        && [-1, code(n.name), code(n.scope)]
+  | n :: DISubprogram:
+      !(#'definition in (n.sp_flags :~ Set))
+        && n.linkage_name != ""
+        && is_odr_type(metadata, n.scope)
+        && [-2, code(n.scope), code(n.linkage_name), code(n.template_params)]
+  | ~else: #false
 
 //==============================================================================
 // Operand bundle tags and sync scopes
