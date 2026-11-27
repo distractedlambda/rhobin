@@ -2069,14 +2069,12 @@ def known_call_bits:
   ):
     m bits.or (1 bits.(<<) b)
 
-// A call's arguments: the fixed ones by the function type's parameter types
-// (and blocks for `label` parameters), then varargs with their types.
+// A call's arguments: the fixed ones by the function type's parameter types,
+// then varargs with their types.
 fun call_args(cx :~ Cx, fnty :~ FunctionType) :~ List:
   def fixed:
     for List (p in fnty.params):
-      if p == #'label
-      | LocalRef(cx.block(cx.next()))
-      | cx.v(p)
+      cx.v(p)
   if fnty.vararg
   | fixed ++ (for List (_ in 0 ..):
                 break_when cx.left() == 0

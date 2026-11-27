@@ -268,8 +268,10 @@ interface Value
 interface Constant:
   extends Value
 
-// A reference to a parameter or to the result of an instruction (or, as the
-// operand of a call's `label` parameter, to a block) by its name.
+// A reference to a parameter or to the result of an instruction by its name.
+// It cannot refer to a block: the only operands that do (those of a call's
+// `label` parameters) are unsupported, since function types reject `label`
+// parameters.
 class LocalRef(name :: LocalName):
   implements Value
 
