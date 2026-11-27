@@ -27,28 +27,30 @@ class Export(name :: String, address :: Int, weak :: Boolean)
 
 // Where a symbol ends up: within a block of the region, at an address outside
 // the region, or nowhere (with the reason, for when something refers to it).
-class InBlock(block :: Nat, offset :: Int)
-class External(address :: Int)
-class Unavailable(reason :: String)
+class InBlock(block :~ Nat, offset :~ Int)
+class External(address :~ Int)
+class Unavailable(reason :~ String)
 
+// The arrays are not mutated once the plan is made.
 class Plan(
-  arch :: Arch,
-  graph :: Graph,
+  arch :~ Arch,
+  graph :~ Graph,
   // The graph's blocks, followed by blocks allocated for common symbols.
-  blocks :: List.of(Block),
-  block_offsets :: List.of(Nat),
-  locations :: List,
+  blocks :~ Array.now_of(Block),
+  block_offsets :~ Array.now_of(Nat),
+  // For each symbol, an `InBlock`, `External`, or `Unavailable`.
+  locations :~ Array,
   // Maps a symbol index to its stub's offset.
-  stubs :: Map,
+  stubs :~ Map,
   // Maps a symbol index and an addend to the offset of its GOT entry.
-  got :: Map,
+  got :~ Map,
   // The global and weak symbols defined, as [name, symbol index, weak].
-  exports :: List,
-  segments :: List.of(Segment),
+  exports :~ List,
+  segments :~ List.of(Segment),
   // The size of the region, a multiple of the page size.
-  size :: Nat,
+  size :~ Nat,
   // The size of the region's prefix that has nonzero contents.
-  image_size :: Nat)
+  image_size :~ Nat)
 
 fun round_up(n :: Nat, alignment :: PosInt) :: Nat:
   ((n + alignment - 1) div alignment) * alignment
@@ -74,42 +76,45 @@ fun plan(
   // has no existing definition.
   def common_blocks = MutableList()
   def undefined = MutableList()
-  def locations :: List:
-    for List (sym in graph.symbols):
-      match sym.definition
-      | Defined(block, offset):
-          (sym.scope == #'weak && defined(sym.name) && External(defined(sym.name)))
-            || InBlock(block, offset)
-      | Absolute(value):
-          External(value)
-      | Common(size, alignment):
-          (defined(sym.name) && External(defined(sym.name)))
-            || block:
-                 def block = graph.blocks.length() + common_blocks.length()
-                 common_blocks.add(Block(sym.name, #'zero, #false, size, alignment))
-                 InBlock(block, 0)
-      | Unloaded(section):
-          Unavailable("symbol is defined in a section that is not loaded: " +& section)
-      | #'undefined:
-          cond
-          | sym.scope == #'local:
-              Unavailable("local symbol is undefined")
-          | lookup(sym.name):
-              External(lookup(sym.name))
-          | sym.scope == #'weak:
-              External(0)
-          | ~else:
-              undefined.add(sym.name)
-              Unavailable("symbol is undefined")
+  fun locate(sym :: LinkSymbol):
+    match sym.definition
+    | Defined(block, offset):
+        (sym.scope == #'weak && defined(sym.name) && External(defined(sym.name)))
+          || InBlock(block, offset)
+    | Absolute(value):
+        External(value)
+    | Common(size, alignment):
+        (defined(sym.name) && External(defined(sym.name)))
+          || block:
+               def block = graph.blocks.length() + common_blocks.length()
+               common_blocks.add(Block(sym.name, #'zero, #false, size, alignment))
+               InBlock(block, 0)
+    | Unloaded(section):
+        Unavailable("symbol is defined in a section that is not loaded: " +& section)
+    | #'undefined:
+        cond
+        | sym.scope == #'local:
+            Unavailable("local symbol is undefined")
+        | lookup(sym.name):
+            External(lookup(sym.name))
+        | sym.scope == #'weak:
+            External(0)
+        | ~else:
+            undefined.add(sym.name)
+            Unavailable("symbol is undefined")
+  def symbols = graph.symbols
+  def locations = Array.make(symbols.length(), #false)
+  for (sym :~ LinkSymbol in symbols, i in 0 ..):
+    locations[i] := locate(sym)
   unless undefined.length() == 0
   | fail(
       "undefined " +& (if undefined.length() == 1 | "symbol" | "symbols"),
       error.val(~label: "names", undefined.snapshot()))
-  def blocks = graph.blocks ++ common_blocks.snapshot()
+  def blocks = Array.append(graph.blocks, list_to_array(common_blocks.snapshot()))
 
   // Exports.
   def exports :: List:
-    for List (sym in graph.symbols, loc in locations, i in 0 ..):
+    for List (sym :~ LinkSymbol in graph.symbols, loc in locations, i in 0 ..):
       skip_when sym.scope == #'local || sym.name == ""
       skip_when loc is_a External && !(sym.definition is_a Absolute)
       when loc is_a Unavailable
@@ -201,7 +206,7 @@ fun plan(
   | image_size := pos
 
   Plan(
-    graph.arch, graph, blocks, offsets.to_list(), locations, stubs.snapshot(),
+    graph.arch, graph, blocks, offsets, locations, stubs.snapshot(),
     got.snapshot(), exports, segments.snapshot(), round_up(pos, page_size),
     math.min(image_size, pos))
 

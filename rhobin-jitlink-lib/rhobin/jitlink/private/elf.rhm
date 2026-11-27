@@ -103,45 +103,47 @@ fun elf_graph(obj :: elf.Object, ~who: who :: String) :: Graph:
     if symtab_index
     | (sections[symtab_index] :~ elf.SymbolTableSection).symbols
     | []
-  def symbols :: List:
-    def converted:
-      for List (sym in elf_symbols):
-        def scope:
-          match sym.binding
-          | #'local: #'local
-          | #'global || #'gnu_unique: #'global
-          | #'weak: #'weak
-          | b: fail("unsupported symbol binding", error.val(~label: "symbol", sym.name),
-                    error.val(~label: "binding", b))
-        match sym.type
-        | #'tls:
-            fail("thread-local storage is not supported", error.val(~label: "symbol", sym.name))
-        | #'gnu_ifunc:
-            fail("indirect functions are not supported", error.val(~label: "symbol", sym.name))
-        | ~else: #void
-        def definition:
-          match sym.section
-          | #'undefined: #'undefined
-          | #'absolute: Absolute(sym.value)
-          | #'common: Common(sym.size, math.max(sym.value, 1))
-          | i :: Nat:
-              if i in block_of
-              | Defined(block_of[i], sym.value)
-              | Unloaded(if i < sections.length() | (sections[i] :~ elf.Section).name | "?")
-          | _:
-              fail("unsupported symbol section", error.val(~label: "symbol", sym.name))
-        // A section symbol has an empty name, but its section's name is more
-        // useful in errors.
-        def name:
-          if sym.type == #'section && sym.section is_a Nat && sym.section < sections.length()
-          | (sections[sym.section] :~ elf.Section).name
-          | sym.name
-        LinkSymbol(name, scope, definition)
-    converted ++ [LinkSymbol("", #'local, Absolute(0))]
-  def no_symbol = symbols.length() - 1
+  fun convert(sym :: elf.Symbol) :: LinkSymbol:
+    def scope:
+      match sym.binding
+      | #'local: #'local
+      | #'global || #'gnu_unique: #'global
+      | #'weak: #'weak
+      | b: fail("unsupported symbol binding", error.val(~label: "symbol", sym.name),
+                error.val(~label: "binding", b))
+    match sym.type
+    | #'tls:
+        fail("thread-local storage is not supported", error.val(~label: "symbol", sym.name))
+    | #'gnu_ifunc:
+        fail("indirect functions are not supported", error.val(~label: "symbol", sym.name))
+    | ~else: #void
+    def definition:
+      match sym.section
+      | #'undefined: #'undefined
+      | #'absolute: Absolute(sym.value)
+      | #'common: Common(sym.size, math.max(sym.value, 1))
+      | i :: Nat:
+          if i in block_of
+          | Defined(block_of[i], sym.value)
+          | Unloaded(if i < sections.length() | (sections[i] :~ elf.Section).name | "?")
+      | _:
+          fail("unsupported symbol section", error.val(~label: "symbol", sym.name))
+    // A section symbol has an empty name, but its section's name is more
+    // useful in errors.
+    def name:
+      if sym.type == #'section && sym.section is_a Nat && sym.section < sections.length()
+      | (sections[sym.section] :~ elf.Section).name
+      | sym.name
+    LinkSymbol(name, scope, definition)
+  def symbols = Array.make(elf_symbols.length() + 1, #false)
+  for (sym in elf_symbols, i in 0 ..):
+    symbols[i] := convert(sym)
+  def no_symbol = elf_symbols.length()
+  symbols[no_symbol] := LinkSymbol("", #'local, Absolute(0))
 
   // Fixups, from relocation sections for loaded sections.
-  def fixups = MutableList()
+  // Accumulated in reverse, since adding to a `List` copies part of it.
+  def mutable fixups :~ PairList = PairList[]
   for (s in sections):
     skip_when !(s is_a elf.RelocationSection)
     def r :~ elf.RelocationSection = s
@@ -162,6 +164,8 @@ fun elf_graph(obj :: elf.Object, ~who: who :: String) :: Graph:
       skip_when kind == #'none
       unless !rel.symbol || rel.symbol < no_symbol
       | fail("relocation symbol index is out of range", error.val(~label: "index", rel.symbol))
-      fixups.add(Fixup(block, rel.offset, kind, rel.symbol || no_symbol, rel.addend))
+      fixups := PairList.cons(
+        Fixup(block, rel.offset, kind, rel.symbol || no_symbol, rel.addend),
+        fixups)
 
-  Graph(arch, blocks.snapshot(), symbols, fixups.snapshot())
+  Graph(arch, list_to_array(blocks.snapshot()), symbols, fixups.reverse())

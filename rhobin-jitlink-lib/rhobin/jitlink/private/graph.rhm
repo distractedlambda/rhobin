@@ -3,6 +3,11 @@
 // A link graph: the parts of an object file that matter for loading it, in a
 // form independent of the object's format. The ELF and Mach-O front ends
 // produce graphs, and `link.rhm` lays them out and applies their fixups.
+//
+// Graphs are internal, and the front ends construct their parts only from
+// valid values, so the annotations on fields are static only (`:~`); they are
+// constructed once per section, symbol, or relocation, which makes checking
+// noticeably costly.
 
 export:
   Arch
@@ -18,6 +23,7 @@ export:
   FixupKind
   Fixup
   Graph
+  list_to_array
 
 enum Arch
 | aarch64
@@ -37,11 +43,11 @@ enum BlockKind
 // A loaded section. A `#'zero` block has no content, only a size; any other
 // block's size is that of its content.
 class Block(
-  name :: String,
-  kind :: BlockKind,
-  content :: maybe(Bytes),
-  size :: Nat,
-  alignment :: PosInt)
+  name :~ String,
+  kind :~ BlockKind,
+  content :~ maybe(Bytes),
+  size :~ Nat,
+  alignment :~ PosInt)
 
 //==============================================================================
 // Symbols
@@ -55,18 +61,18 @@ enum Scope
 | weak
 
 // A definition at `offset` within a block.
-class Defined(block :: Nat, offset :: Int)
+class Defined(block :~ Nat, offset :~ Int)
 
 // A definition at an address independent of where the object is loaded.
-class Absolute(value :: Int)
+class Absolute(value :~ Int)
 
 // A tentative definition of zero-filled data, which is allocated unless a
 // definition already exists.
-class Common(size :: Nat, alignment :: PosInt)
+class Common(size :~ Nat, alignment :~ PosInt)
 
 // A definition in a section that is not loaded (such as debug information);
 // it is an error to refer to such a symbol, or to define a global one.
-class Unloaded(section :: String)
+class Unloaded(section :~ String)
 
 enum Definition
 | undefined
@@ -78,7 +84,7 @@ enum Definition
 // The name of a global or weak symbol is the name it has for the linker (so,
 // for example, without Mach-O's leading underscore); a local symbol's name is
 // used only in error messages, and can be empty.
-class LinkSymbol(name :: String, scope :: Scope, definition :: Definition)
+class LinkSymbol(name :~ String, scope :~ Scope, definition :~ Definition)
 
 //==============================================================================
 // Fixups
@@ -145,16 +151,24 @@ enum FixupKind
 
 // A fixup at `offset` within a block, referring to symbols by index.
 class Fixup(
-  block :: Nat,
-  offset :: Nat,
-  kind :: FixupKind,
-  target :: Nat,
-  addend :: Int = 0,
-  minus :: maybe(Nat) = #false)
+  block :~ Nat,
+  offset :~ Nat,
+  kind :~ FixupKind,
+  target :~ Nat,
+  addend :~ Int = 0,
+  minus :~ maybe(Nat) = #false)
 
 //==============================================================================
+// The blocks and symbols are in arrays, since fixups refer to them by index;
+// neither is mutated once the graph is made.
 class Graph(
-  arch :: Arch,
-  blocks :: List.of(Block),
-  symbols :: List.of(LinkSymbol),
-  fixups :: List.of(Fixup))
+  arch :~ Arch,
+  blocks :~ Array.now_of(Block),
+  symbols :~ Array.now_of(LinkSymbol),
+  fixups :~ PairList.of(Fixup))
+
+fun list_to_array(lst :~ List) :~ Array:
+  def arr = Array.make(lst.length(), #false)
+  for (v in lst, i in 0 ..):
+    arr[i] := v
+  arr

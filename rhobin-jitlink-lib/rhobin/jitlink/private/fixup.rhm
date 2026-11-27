@@ -15,7 +15,7 @@ export:
   write_stub
 
 // The number of bytes a fixup of `kind` overwrites.
-fun fixup_width(kind :: FixupKind) :: PosInt:
+fun fixup_width(kind :~ FixupKind) :~ PosInt:
   match kind
   | #'abs64 || #'delta64: 8
   | #'abs16 || #'delta16: 2
@@ -36,14 +36,17 @@ fun fits(v :: Int, width :: PosInt) :: Boolean:
 // described for `FixupKind`) and P. A GOT kind has already been rewritten to
 // the kind it is transformed to, and X refers to the GOT entry. Calls `fail`
 // with a description of the problem if the result does not fit.
+//
+// This runs once per fixup, and its callers pass only valid arguments, so its
+// annotations are static only.
 fun apply_fixup(
-  image :: MutableBytes,
-  pos :: Nat,
-  kind :: FixupKind,
-  x :: Int,
-  p :: Int,
-  fail :: Function.of_arity(2),
-) :: Void:
+  image :~ MutableBytes,
+  pos :~ Nat,
+  kind :~ FixupKind,
+  x :~ Int,
+  p :~ Int,
+  fail :~ Function.of_arity(2),
+) :~ Void:
   fun store(v :: Int, bytes :: PosInt):
     def n = v mod (2 ** (8 * bytes))
     match bytes
