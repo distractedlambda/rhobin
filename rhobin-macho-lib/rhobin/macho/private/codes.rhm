@@ -1,8 +1,11 @@
-#lang rhombus/static/and_meta
+#lang rhombus/static
 
 // Enumerations of Mach-O constants, each paired with functions that convert
 // between the enumeration's symbols and the numeric values stored in a file.
 // Numeric values without a name are represented by the number itself.
+
+import:
+  rhobin/common/coded_enum open
 
 export:
   Class
@@ -31,66 +34,6 @@ export:
   decode_tool
   encode_stab_type
   decode_stab_type
-
-//==============================================================================
-// An enumeration whose symbols name some of the values satisfying `fallback`;
-// other values satisfying `fallback` stand for themselves.
-defn.macro 'coded_enum $(name :: Identifier) (
-              $(encode :: Identifier),
-              $(decode :: Identifier),
-              $(fallback :: Group),
-            ):
-              $(alt :: Identifier) = $(val :: Int)
-              ...':
-  'enum $name
-   | $alt
-   | ...
-   | ~is_a $fallback
-
-   // The functions are internal, and their callers have checked or
-   // constructed their arguments, so the annotations are not checked.
-   fun $encode(v :~ $name) :~ Int:
-     match v
-     | #'$alt: $val
-     | ...
-     | n :~ Int: n
-
-   fun $decode(n :~ Int) :~ $name:
-     match n
-     | $val: #'$alt
-     | ...
-     | _: n'
-
-// Like `coded_enum`, but for single-bit flags, which are combined into sets.
-defn.macro 'coded_flags $(name :: Identifier) (
-              $(encode :: Identifier),
-              $(decode :: Identifier),
-            ):
-              $(alt :: Identifier) = $(val :: Int)
-              ...':
-  'enum $name
-   | $alt
-   | ...
-   | ~is_a PosInt
-
-   // The functions are internal, and their callers have checked or
-   // constructed their arguments, so the annotations are not checked.
-   fun $encode(flags :~ Set.of($name)) :~ Int:
-     for values(acc = 0) (flag in flags):
-       acc bits.or (
-         match flag
-         | #'$alt: $val
-         | ...
-         | n :~ Int: n)
-
-   fun $decode(n :~ Nat) :~ Set.of($name):
-     for Set (i in 0 .. bits.length(n)):
-       def bit = 1 bits.(<<) i
-       skip_when (n bits.and bit) == 0
-       match bit
-       | $val: #'$alt
-       | ...
-       | _: bit'
 
 //==============================================================================
 // The word size and byte order together determine the magic number, so they

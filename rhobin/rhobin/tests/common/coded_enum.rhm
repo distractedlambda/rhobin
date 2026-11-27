@@ -1,0 +1,39 @@
+#lang rhombus/static
+
+// The open and closed forms of `coded_enum` and `coded_flags`.
+
+import:
+  rhobin/common/coded_enum open
+
+coded_enum Open (encode_open, decode_open, Int.in(0, 255)):
+  zero = 0
+  two = 2
+
+coded_enum Closed (encode_closed, decode_closed):
+  one = 1
+  three = 3
+
+coded_flags OpenFlag (encode_open_flags, decode_open_flags):
+  a = 0x1
+  c = 0x4
+
+coded_flags ClosedFlag (encode_closed_flags, decode_closed_flags, ~closed):
+  a = 0x1
+  c = 0x4
+
+check:
+  [encode_open(#'two), encode_open(7), decode_open(0), decode_open(7), 7 is_a Open]
+  ~is [2, 7, #'zero, 7, #true]
+
+check:
+  [encode_closed(#'three), decode_closed(1), decode_closed(2), 2 is_a Closed, #'one is_a Closed]
+  ~is [3, #'one, #false, #false, #true]
+
+check:
+  [encode_open_flags(Set{#'a, 2}), decode_open_flags(7)]
+  ~is [3, Set{#'a, 2, #'c}]
+
+check:
+  [encode_closed_flags(Set{#'a, #'c}), decode_closed_flags(5), decode_closed_flags(0),
+   decode_closed_flags(7), decode_closed_flags(8)]
+  ~is [5, Set{#'a, #'c}, Set{}, #false, #false]

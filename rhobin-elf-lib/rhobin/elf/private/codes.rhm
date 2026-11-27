@@ -1,4 +1,4 @@
-#lang rhombus/static/and_meta
+#lang rhombus/static
 
 // Enumerations of ELF constants, each paired with functions that convert
 // between the enumeration's symbols and the numeric values stored in a file.
@@ -6,6 +6,9 @@
 //
 // The conversion functions run once per section or symbol, and their callers
 // pass only valid arguments, so their annotations are static only (`:~`).
+
+import:
+  rhobin/common/coded_enum open
 
 export:
   Class
@@ -35,62 +38,6 @@ export:
   decode_symbol_binding
   encode_symbol_visibility
   decode_symbol_visibility
-
-//==============================================================================
-// An enumeration whose symbols name some of the values satisfying `fallback`;
-// other values satisfying `fallback` stand for themselves.
-defn.macro 'coded_enum $(name :: Identifier) (
-              $(encode :: Identifier),
-              $(decode :: Identifier),
-              $(fallback :: Group),
-            ):
-              $(alt :: Identifier) = $(val :: Int)
-              ...':
-  'enum $name
-   | $alt
-   | ...
-   | ~is_a $fallback
-
-   fun $encode(v :~ $name) :~ Int:
-     match v
-     | #'$alt: $val
-     | ...
-     | n :~ Int: n
-
-   fun $decode(n :~ Int) :~ $name:
-     match n
-     | $val: #'$alt
-     | ...
-     | _: n'
-
-// Like `coded_enum`, but for single-bit flags, which are combined into sets.
-defn.macro 'coded_flags $(name :: Identifier) (
-              $(encode :: Identifier),
-              $(decode :: Identifier),
-            ):
-              $(alt :: Identifier) = $(val :: Int)
-              ...':
-  'enum $name
-   | $alt
-   | ...
-   | ~is_a PosInt
-
-   fun $encode(flags :~ Set) :~ Int:
-     for values(acc = 0) (flag in flags):
-       acc bits.or (
-         match flag
-         | #'$alt: $val
-         | ...
-         | n :~ Int: n)
-
-   fun $decode(n :~ Nat) :~ Set:
-     for Set (i in 0 .. bits.length(n)):
-       def bit = 1 bits.(<<) i
-       skip_when (n bits.and bit) .= 0
-       match bit
-       | $val: #'$alt
-       | ...
-       | _: bit'
 
 //==============================================================================
 enum Class

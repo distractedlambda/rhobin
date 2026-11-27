@@ -1,0 +1,125 @@
+#lang rhombus/static/and_meta
+
+// Enumerations of a format's numeric constants, each paired with functions
+// that convert between the enumeration's symbols and the numbers stored in a
+// file.
+//
+// The conversion functions are internal, and their callers have checked or
+// constructed their arguments, so their annotations are static only (`:~`).
+
+export:
+  coded_enum
+  coded_flags
+
+//==============================================================================
+// An enumeration whose symbols name some numbers. In the open form (with a
+// `fallback` annotation), the numbers without a name that satisfy `fallback`
+// stand for themselves, so `decode` is total. In the closed form (without
+// one), there are no other members, and `decode` returns `#false` for a
+// number without a name.
+defn.macro
+| 'coded_enum $(name :: Identifier) (
+     $(encode :: Identifier),
+     $(decode :: Identifier),
+     $(fallback :: Group),
+   ):
+     $(alt :: Identifier) = $(val :: Int)
+     ...':
+    'enum $name
+     | $alt
+     | ...
+     | ~is_a $fallback
+
+     fun $encode(v :~ $name) :~ Int:
+       match v
+       | #'$alt: $val
+       | ...
+       | n :~ Int: n
+
+     fun $decode(n :~ Int) :~ $name:
+       match n
+       | $val: #'$alt
+       | ...
+       | _: n'
+| 'coded_enum $(name :: Identifier) (
+     $(encode :: Identifier),
+     $(decode :: Identifier),
+   ):
+     $(alt :: Identifier) = $(val :: Int)
+     ...':
+    'enum $name
+     | $alt
+     | ...
+
+     fun $encode(v :~ $name) :~ Int:
+       match v
+       | #'$alt: $val
+       | ...
+
+     fun $decode(n :~ Int) :~ maybe($name):
+       match n
+       | $val: #'$alt
+       | ...
+       | _: #false'
+
+// Like `coded_enum`, but for single-bit flags, which are combined into sets.
+// In the open form, an unnamed bit stands for itself (as a power of two). In
+// the `~closed` form, `decode` returns `#false` when any unnamed bit is set.
+defn.macro
+| 'coded_flags $(name :: Identifier) (
+     $(encode :: Identifier),
+     $(decode :: Identifier),
+   ):
+     $(alt :: Identifier) = $(val :: Int)
+     ...':
+    'enum $name
+     | $alt
+     | ...
+     | ~is_a PosInt
+
+     fun $encode(flags :~ Set.of($name)) :~ Int:
+       for values(acc = 0) (flag in flags):
+         acc bits.or (
+           match flag
+           | #'$alt: $val
+           | ...
+           | n :~ Int: n)
+
+     fun $decode(n :~ Nat) :~ Set.of($name):
+       for Set (i in 0 .. bits.length(n)):
+         def bit = 1 bits.(<<) i
+         skip_when (n bits.and bit) == 0
+         match bit
+         | $val: #'$alt
+         | ...
+         | _: bit'
+| 'coded_flags $(name :: Identifier) (
+     $(encode :: Identifier),
+     $(decode :: Identifier),
+     ~closed,
+   ):
+     $(alt :: Identifier) = $(val :: Int)
+     ...':
+    def mask:
+      for values(acc = 0) (v in [val, ...]):
+        acc bits.or (v.unwrap() :~ Int)
+    'enum $name
+     | $alt
+     | ...
+
+     fun $encode(flags :~ Set.of($name)) :~ Int:
+       for values(acc = 0) (flag in flags):
+         acc bits.or (
+           match flag
+           | #'$alt: $val
+           | ...)
+
+     fun $decode(n :~ Nat) :~ maybe(Set.of($name)):
+       if (n bits.or $mask) != $mask
+       | #false
+       | for Set (i in 0 .. bits.length(n)):
+           def bit = 1 bits.(<<) i
+           skip_when (n bits.and bit) == 0
+           match bit
+           | $val: #'$alt
+           | ...'
