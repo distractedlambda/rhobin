@@ -146,11 +146,10 @@ metadata}, which is not a node, but is represented where it
 is used (see @secref("llvm-debug")); encoding writes it into
 that function's block, as LLVM does.
 
-Only generic metadata nodes are supported (i.e., tuples,
-strings, and constants), not debug information or other
-specialized nodes; the debug locations and debug records of
-instructions are supported, however, and refer to such
-nodes by their metadata indices.
+Besides generic metadata (i.e., tuples, strings, and
+constants), a module's nodes can be the @tech{specialized
+nodes} of debug information, which
+@secref("llvm-debug-info") describes.
 
 @//=============================================================================
 @subsection(~tag: "llvm-normalization"){Normalization}
@@ -258,6 +257,31 @@ nothing uses), and moreover:
   produces @rhombus(#'fastcc), for instance, where
   @rhombus(8) would encode the same convention.},
 
+  @item{The strings of @tech{specialized nodes} (other than
+  the source of an @rhombus(llvm.DIFile, ~class)) are
+  @tech{canonical}; decoding gives @rhombus("") for either
+  an empty string or null, and encoding writes @rhombus("")
+  as null.},
+
+  @item{Decoding gives a specialized node in the current
+  form whatever the layout of its record, including the
+  older layouts that LLVM fills in with defaults; in
+  particular, a size or offset that a record holds as a
+  number, rather than as metadata, decodes as an
+  @rhombus(llvm.IntConstant, ~class) of type @tt{i64}. Like
+  LLVM's reader, decoding also makes a subprogram distinct
+  when it is a definition, and moves bit 21 of a
+  subprogram's DIFlags (the old @tt{main_subprogram} flag)
+  into its DISPFlags.},
+
+  @item{LLVM keeps the pointer-authentication data of a
+  derived type in place of its alignment, and decoding a
+  record that has both fails with an error; otherwise, as
+  LLVM reads them, the data of a type whose tag is not
+  @rhombus(#'LLVM_ptrauth_type) decodes as its alignment,
+  and the alignment of a type with that tag decodes as its
+  data.},
+
   @item{Synchronization scopes (as in
   @rhombus(llvm.Load.syncscope)) and metadata kinds are
   strings, which bitcode stores in tables; their numbering
@@ -294,10 +318,15 @@ begins with ``unsupported'', unless noted otherwise:
 @itemlist(
   @item{The textual format (@filepath{.ll} files).},
 
-  @item{Debug information (as produced by @tt{clang -g});
-  that is, specialized metadata nodes (such as
-  @tt{DILocation} and @tt{DISubprogram}), which the debug
-  locations of instructions and debug records refer to.},
+  @item{The layouts of debug-information records that
+  versions of LLVM before 8 wrote and that LLVM's reader
+  upgrades by rewriting them (rather than only by filling in
+  defaults), all of which predate opaque pointers;
+  similarly, a field of such a record that LLVM's reader
+  ignores in some layout but that is not 0, bit 21 of the
+  DIFlags of a node other than a subprogram (see
+  @rhombus(llvm.DIFlag, ~annot)), and a
+  @tt{DIGlobalVariableExpression} without an expression.},
 
   @item{The constant expressions that LLVM 23 no longer has
   (although older versions wrote them), which are those
@@ -351,7 +380,7 @@ begins with ``unsupported'', unless noted otherwise:
     ~functions: functions :: List.of(llvm.Function) = [],
     ~aliases: aliases :: List.of(llvm.Alias) = [],
     ~ifuncs: ifuncs :: List.of(llvm.IFunc) = [],
-    ~metadata: metadata :: List.of(llvm.MDNode) = [],
+    ~metadata: metadata :: List.of(llvm.AnyMDNode) = [],
     ~named_metadata: named_metadata :: List.of(llvm.NamedMetadata) = [])
 ){
   Represents an LLVM module.
@@ -1479,6 +1508,1134 @@ begins with ``unsupported'', unless noted otherwise:
   of type @rhombus(#'metadata), but it can also be a
   variadic argument, with the caveat described for
   @rhombus(llvm.Call, ~class).
+}
+
+@//=============================================================================
+@section(~tag: "llvm-debug-info"){Debug Information}
+
+Debug information (as produced by @tt{clang -g}) is metadata
+in the form of @deftech{specialized nodes}, such as
+@tt{!DISubprogram(...)} and @tt{!DILocation(...)} in textual
+IR, each of which this library represents as an instance of
+the class of the same name (e.g.,
+@rhombus(llvm.DISubprogram, ~class)). A specialized node is
+kept in @rhombus(llvm.Module.metadata) like any other node,
+and is referred to by its @tech{metadata index} in the same
+way; in particular, the @tt{!dbg} attachments of global
+variables and functions are ordinary attachments, of the
+kind @rhombus("dbg"). The debug locations of instructions
+and debug records are not currently supported, however (see
+@secref("llvm-unsupported")).
+
+The fields of each class correspond to those of the node in
+textual IR, in snake case (e.g., @rhombus(inlined_at) for
+@tt{inlinedAt}); the fields that textual IR requires are
+positional arguments of a constructor, and the others are
+keyword arguments, whose defaults are LLVM's. More
+specifically:
+@itemlist(
+  @item{A field that refers to other metadata is an
+  @rhombus(llvm.MDElement, ~annot), as for the elements of
+  an @rhombus(llvm.MDNode, ~class), with @rhombus(#false)
+  for @tt{null}; textual IR spells most of them as
+  @tt{!@italic{n}}, but some (such as @tt{extraData}) can
+  also be constants, and some (such as the scopes and base
+  types of types) can also be strings, which identify types
+  by their @tt{identifier}s.},
+
+  @item{A field that LLVM keeps as a string is a
+  @rhombus(String), where @rhombus("") means @tt{null}; LLVM
+  keeps such strings @deftech{canonical}, i.e., null rather
+  than empty. The @rhombus(llvm.DIFile.source) is an
+  exception, since it distinguishes an empty file from
+  none.},
+
+  @item{Sizes and offsets (as well as the bounds of
+  subranges) are metadata, rather than numbers, so that they
+  can also be variables or expressions; a number of bits is
+  therefore an @rhombus(llvm.IntConstant, ~class) of type
+  @tt{i64}, such as @rhombus(llvm.IntConstant(llvm.i64, 32))
+  for @tt{size: 32}.},
+
+  @item{Other numbers are natural numbers of at most 32
+  bits, unless their annotations say otherwise; DWARF
+  constants (such as tags) are symbols where LLVM names
+  them, and flags are sets of symbols (see
+  @secref("llvm-debug-info-enums")).})
+
+Each node is uniqued, unless its @rhombus(distinct) field is
+@rhombus(#true) (for @tt{distinct !DI@italic{...}(...)}),
+except that an @rhombus(llvm.DICompileUnit, ~class) and an
+@rhombus(llvm.DIAssignID, ~class) are always distinct, and a
+definition (i.e., an @rhombus(llvm.DISubprogram, ~class)
+whose flags include @rhombus(#'definition)) must be
+distinct. As with tuples, LLVM merges equal uniqued nodes,
+and encoding therefore fails with an error if a module has
+two at different @tech(~key: "metadata index"){metadata
+indices}. LLVM's notion of equality is broader for an ``ODR
+member'' of a composite type with an @tt{identifier} (i.e.,
+whose name is unique across a program, by C++'s
+one-definition rule), however: it considers equal two
+@rhombus(#'member)s of such a type with the same name, and
+two declarations of subprograms in such a type with the same
+linkage name and template parameters, whatever their other
+fields, and encoding likewise fails with an error for two
+such members or declarations.
+
+Encoding checks specialized nodes only as far as their
+records require, like the other parts of a module; that is,
+it checks that each operand refers to something, but not
+that it refers to something of the right class, which LLVM's
+verifier (e.g., @tt{opt -passes=verify}) reports.
+
+@doc(
+  interface llvm.SpecializedMDNode
+  annot.macro 'llvm.AnyMDNode'
+){
+  An interface that every class of a @tech{specialized node}
+  implements, and an annotation that is satisfied by a node
+  of either form: an @rhombus(llvm.MDNode, ~class), or an
+  @rhombus(llvm.SpecializedMDNode, ~annot).
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-debug-info-scopes"){Compile Units, Files, and Scopes}
+
+@doc(
+  class llvm.DICompileUnit(
+    file :: llvm.MDElement,
+    ~language: language :: maybe(llvm.DwarfLang) = #false,
+    ~source_language_name: source_language_name :: maybe(llvm.DwarfLName) = #false,
+    ~source_language_version: source_language_version :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~producer: producer :: String = "",
+    ~is_optimized: is_optimized :: Boolean = #false,
+    ~flags: flags :: String = "",
+    ~runtime_version: runtime_version :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~split_debug_filename: split_debug_filename :: String = "",
+    ~emission_kind: emission_kind :: llvm.DIEmissionKind = #'no_debug,
+    ~enums: enums :: llvm.MDElement = #false,
+    ~retained_types: retained_types :: llvm.MDElement = #false,
+    ~globals: globals :: llvm.MDElement = #false,
+    ~imports: imports :: llvm.MDElement = #false,
+    ~macros: macros :: llvm.MDElement = #false,
+    ~dwo_id: dwo_id :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
+    ~split_debug_inlining: split_debug_inlining :: Boolean = #true,
+    ~debug_info_for_profiling: debug_info_for_profiling :: Boolean = #false,
+    ~name_table_kind: name_table_kind :: llvm.DINameTableKind = #'default,
+    ~ranges_base_address: ranges_base_address :: Boolean = #false,
+    ~sysroot: sysroot :: String = "",
+    ~sdk: sdk :: String = "",
+    ~dialect: dialect :: maybe(llvm.DwarfDialect) = #false)
+  property (cu :: llvm.DICompileUnit).distinct :: Boolean
+){
+  A compile unit (@tt{!DICompileUnit(...)}), which is always
+  distinct; the @rhombus(llvm.DICompileUnit.distinct)
+  property is therefore always @rhombus(#true). The
+  @rhombus(enums), @rhombus(retained_types),
+  @rhombus(globals), @rhombus(imports), and @rhombus(macros)
+  are tuples of the corresponding nodes, and the
+  @rhombus(flags) is the string of command-line flags (not
+  DIFlags).
+
+  The source language is either an unversioned DWARF
+  language (the @rhombus(language), such as @rhombus(#'C11))
+  or a versioned name (the @rhombus(source_language_name),
+  such as @rhombus(#'C), with its
+  @rhombus(source_language_version), as in DWARF 6), and the
+  constructor requires exactly one of them; it also requires
+  the @rhombus(language), if any, to be at most
+  @rhombus(0xFFFF), and the
+  @rhombus(source_language_version) to be 0 without a
+  @rhombus(source_language_name).
+}
+
+@doc(
+  class llvm.DIFile(
+    filename :: String,
+    directory :: String,
+    ~checksum_kind: checksum_kind :: maybe(llvm.DIChecksumKind) = #false,
+    ~checksum: checksum :: String = "",
+    ~source: source :: maybe(String) = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A source file (@tt{!DIFile(...)}). A checksum has both a
+  kind and a value, or neither, and the constructor rejects
+  a @rhombus(checksum_kind) without a @rhombus(checksum) (or
+  vice versa). Unlike other strings, the @rhombus(source)
+  (the file's contents, as embedded with @tt{clang
+  -gembed-source}) distinguishes @rhombus("") (an empty
+  file) from @rhombus(#false) (none).
+}
+
+@doc(
+  class llvm.DISubprogram(
+    type :: llvm.MDElement,
+    ~scope: scope :: llvm.MDElement = #false,
+    ~name: name :: String = "",
+    ~linkage_name: linkage_name :: String = "",
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~scope_line: scope_line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~containing_type: containing_type :: llvm.MDElement = #false,
+    ~virtual_index: virtual_index :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~this_adjustment: this_adjustment :: Int.in(-0x80000000, 0x7FFFFFFF) = 0,
+    ~flags: flags :: Set.of(llvm.DIFlag) = Set{},
+    ~sp_flags: sp_flags :: Set.of(llvm.DISPFlag) = Set{},
+    ~unit: unit :: llvm.MDElement = #false,
+    ~template_params: template_params :: llvm.MDElement = #false,
+    ~declaration: declaration :: llvm.MDElement = #false,
+    ~retained_nodes: retained_nodes :: llvm.MDElement = #false,
+    ~thrown_types: thrown_types :: llvm.MDElement = #false,
+    ~annotations: annotations :: llvm.MDElement = #false,
+    ~target_func_name: target_func_name :: String = "",
+    ~key_instructions: key_instructions :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A subprogram (@tt{!DISubprogram(...)}), i.e., a function,
+  which is attached to the function that it describes (as
+  @rhombus("dbg")) when it is a definition. The
+  @rhombus(type) is its
+  @rhombus(llvm.DISubroutineType, ~class); the
+  @rhombus(sp_flags) are its subprogram-specific flags
+  (@tt{spFlags}), which subsume the @tt{isLocal},
+  @tt{isDefinition}, @tt{isOptimized}, and @tt{virtuality}
+  fields that textual IR also accepts; and the
+  @rhombus(retained_nodes) are the local variables, labels,
+  and the like that it keeps.
+
+  A definition, whose @rhombus(sp_flags) include
+  @rhombus(#'definition), must be distinct (as LLVM
+  requires), and the constructor rejects one that isn't.
+}
+
+@doc(
+  class llvm.DILexicalBlock(
+    scope :: llvm.MDElement,
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~column: column :: Int.in(0, 0xFFFF) = 0,
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DILexicalBlockFile(
+    scope :: llvm.MDElement,
+    discriminator :: Int.in(0, 0xFFFFFFFF),
+    ~file: file :: llvm.MDElement = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A lexical block (@tt{!DILexicalBlock(...)}), and a part of
+  one in another file or with a discriminator
+  (@tt{!DILexicalBlockFile(...)}).
+}
+
+@doc(
+  class llvm.DINamespace(
+    scope :: llvm.MDElement,
+    ~name: name :: String = "",
+    ~export_symbols: export_symbols :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DIModule(
+    scope :: llvm.MDElement,
+    name :: String,
+    ~config_macros: config_macros :: String = "",
+    ~include_path: include_path :: String = "",
+    ~apinotes: apinotes :: String = "",
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~is_decl: is_decl :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DICommonBlock(
+    scope :: llvm.MDElement,
+    ~declaration: declaration :: llvm.MDElement = #false,
+    ~name: name :: String = "",
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A namespace (@tt{!DINamespace(...)}), where
+  @rhombus(export_symbols) is for an inline namespace; a
+  module (@tt{!DIModule(...)}), as of Clang or Fortran; and
+  a Fortran common block (@tt{!DICommonBlock(...)}).
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-debug-info-types"){Types}
+
+@doc(
+  class llvm.DIBasicType(
+    ~tag: tag :: llvm.DwarfTag = #'base_type,
+    ~name: name :: String = "",
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~scope: scope :: llvm.MDElement = #false,
+    ~size: size :: llvm.MDElement = #false,
+    ~align: align :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~data_size: data_size :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~encoding: encoding :: llvm.DwarfEncoding = 0,
+    ~num_extra_inhabitants: num_extra_inhabitants :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~flags: flags :: Set.of(llvm.DIFlag) = Set{},
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DIFixedPointType(
+    ~tag: tag :: llvm.DwarfTag = #'base_type,
+    ~name: name :: String = "",
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~scope: scope :: llvm.MDElement = #false,
+    ~size: size :: llvm.MDElement = #false,
+    ~align: align :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~encoding: encoding :: llvm.DwarfEncoding = 0,
+    ~flags: flags :: Set.of(llvm.DIFlag) = Set{},
+    ~kind: kind :: llvm.DIFixedPointKind = #'binary,
+    ~factor: factor :: Int.in(-0x80000000, 0x7FFFFFFF) = 0,
+    ~numerator: numerator :: llvm.IntConstant = llvm.IntConstant(llvm.i1, 0),
+    ~denominator: denominator :: llvm.IntConstant = llvm.IntConstant(llvm.i1, 0),
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DIStringType(
+    ~tag: tag :: llvm.DwarfTag = #'string_type,
+    ~name: name :: String = "",
+    ~string_length: string_length :: llvm.MDElement = #false,
+    ~string_length_expression: string_length_expression :: llvm.MDElement = #false,
+    ~string_location_expression: string_location_expression :: llvm.MDElement = #false,
+    ~size: size :: llvm.MDElement = #false,
+    ~align: align :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~encoding: encoding :: llvm.DwarfEncoding = 0,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A basic type (@tt{!DIBasicType(...)}), such as @tt{int}; a
+  fixed-point type (@tt{!DIFixedPointType(...)}), as of Ada;
+  and a string type (@tt{!DIStringType(...)}), as of
+  Fortran.
+
+  The @rhombus(numerator) and @rhombus(denominator) of a
+  rational fixed-point type are integers of a width, as LLVM
+  keeps them (its @tt{APInt}s): each is an
+  @rhombus(llvm.IntConstant, ~class) of an
+  @rhombus(llvm.IntType, ~class), whose value is unsigned,
+  as usual (see @rhombus(llvm.IntConstant.signed_value)),
+  and the constructor rejects one of another type. The width
+  is part of the value; for instance, @tt{llvm-as} gives
+  @tt{numerator: 1234} the width 11, as the defaults of 0
+  have the width 1.
+}
+
+@doc(
+  class llvm.DIDerivedType(
+    tag :: llvm.DwarfTag,
+    base_type :: llvm.MDElement,
+    ~name: name :: String = "",
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~scope: scope :: llvm.MDElement = #false,
+    ~size: size :: llvm.MDElement = #false,
+    ~align: align :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~offset: offset :: llvm.MDElement = #false,
+    ~flags: flags :: Set.of(llvm.DIFlag) = Set{},
+    ~extra_data: extra_data :: llvm.MDElement = #false,
+    ~dwarf_address_space: dwarf_address_space :: maybe(Int.in(0, 0xFFFFFFFF)) = #false,
+    ~annotations: annotations :: llvm.MDElement = #false,
+    ~ptr_auth: ptr_auth :: maybe(llvm.DIPtrAuthData) = #false,
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DIPtrAuthData(
+    key :: Int.in(0, 15),
+    ~is_address_discriminated: is_address_discriminated :: Boolean = #false,
+    ~extra_discriminator: extra_discriminator :: Int.in(0, 0xFFFF) = 0,
+    ~isa_pointer: isa_pointer :: Boolean = #false,
+    ~authenticates_null_values: authenticates_null_values :: Boolean = #false)
+){
+  A type derived from another (@tt{!DIDerivedType(...)}),
+  which is its @rhombus(base_type); depending on its
+  @rhombus(tag), it is a pointer, reference, @tt{typedef},
+  qualified type, member, inheritance, or the like. The
+  @rhombus(dwarf_address_space), if any, is that of the
+  memory that a pointer refers to.
+
+  The @rhombus(ptr_auth) is the pointer-authentication data
+  of an @rhombus(#'LLVM_ptrauth_type) (whose fields are the
+  @tt{ptrAuth@italic{...}} fields of textual IR), which LLVM
+  keeps @italic{in place of} the alignment; accordingly, the
+  constructor of @rhombus(llvm.DIDerivedType, ~class)
+  rejects pointer-authentication data with another tag, and
+  an alignment other than 0 with that tag. Bitcode
+  represents the absence of the data as 0, so the
+  constructor of @rhombus(llvm.DIPtrAuthData, ~class)
+  rejects data whose fields are all zero (or
+  @rhombus(#false)).
+}
+
+@doc(
+  class llvm.DICompositeType(
+    tag :: llvm.DwarfTag,
+    ~name: name :: String = "",
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~scope: scope :: llvm.MDElement = #false,
+    ~base_type: base_type :: llvm.MDElement = #false,
+    ~size: size :: llvm.MDElement = #false,
+    ~align: align :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~offset: offset :: llvm.MDElement = #false,
+    ~flags: flags :: Set.of(llvm.DIFlag) = Set{},
+    ~elements: elements :: llvm.MDElement = #false,
+    ~runtime_lang: runtime_lang :: llvm.DwarfLang = 0,
+    ~enum_kind: enum_kind :: maybe(llvm.DwarfEnumKind) = #false,
+    ~vtable_holder: vtable_holder :: llvm.MDElement = #false,
+    ~template_params: template_params :: llvm.MDElement = #false,
+    ~identifier: identifier :: String = "",
+    ~discriminator: discriminator :: llvm.MDElement = #false,
+    ~data_location: data_location :: llvm.MDElement = #false,
+    ~associated: associated :: llvm.MDElement = #false,
+    ~allocated: allocated :: llvm.MDElement = #false,
+    ~rank: rank :: llvm.MDElement = #false,
+    ~annotations: annotations :: llvm.MDElement = #false,
+    ~num_extra_inhabitants: num_extra_inhabitants :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~specification: specification :: llvm.MDElement = #false,
+    ~bit_stride: bit_stride :: llvm.MDElement = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A composite type (@tt{!DICompositeType(...)}): depending
+  on its @rhombus(tag), a structure, class, union,
+  enumeration, array, variant part, or the like, whose
+  @rhombus(elements) is a tuple of its members, enumerators,
+  or subranges. The @rhombus(identifier), if any, is a name
+  of the type that is unique across a program (such as the
+  mangled name of a C++ class), by which other nodes can
+  refer to it as a string, and which makes the type's
+  members ODR members.
+}
+
+@doc(
+  class llvm.DISubroutineType(
+    types :: llvm.MDElement,
+    ~flags: flags :: Set.of(llvm.DIFlag) = Set{},
+    ~cc: cc :: llvm.DwarfCC = 0,
+    ~distinct: distinct :: Boolean = #false)
+){
+  The type of a subprogram (@tt{!DISubroutineType(...)}),
+  whose @rhombus(types) is a tuple of its result type (or
+  @rhombus(#false) for @tt{void}) followed by its
+  parameters' types.
+}
+
+@doc(
+  class llvm.DISubrange(
+    ~count: count :: llvm.MDElement = #false,
+    ~lower_bound: lower_bound :: llvm.MDElement = #false,
+    ~upper_bound: upper_bound :: llvm.MDElement = #false,
+    ~stride: stride :: llvm.MDElement = #false,
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DIGenericSubrange(
+    ~count: count :: llvm.MDElement = #false,
+    ~lower_bound: lower_bound :: llvm.MDElement = #false,
+    ~upper_bound: upper_bound :: llvm.MDElement = #false,
+    ~stride: stride :: llvm.MDElement = #false,
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DISubrangeType(
+    ~name: name :: String = "",
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~scope: scope :: llvm.MDElement = #false,
+    ~base_type: base_type :: llvm.MDElement = #false,
+    ~size: size :: llvm.MDElement = #false,
+    ~align: align :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~flags: flags :: Set.of(llvm.DIFlag) = Set{},
+    ~lower_bound: lower_bound :: llvm.MDElement = #false,
+    ~upper_bound: upper_bound :: llvm.MDElement = #false,
+    ~stride: stride :: llvm.MDElement = #false,
+    ~bias: bias :: llvm.MDElement = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A subrange of an array type (@tt{!DISubrange(...)}), a
+  generic one, whose bounds are expressions
+  (@tt{!DIGenericSubrange(...)}), and a subrange type, as of
+  Ada or Pascal (@tt{!DISubrangeType(...)}). Each bound is a
+  variable, an expression, or a number, which is an
+  @rhombus(llvm.IntConstant, ~class) of type @tt{i64} (and,
+  for @tt{count: 4} in textual IR,
+  @rhombus(llvm.IntConstant(llvm.i64, 4))).
+}
+
+@doc(
+  class llvm.DIEnumerator(
+    name :: String,
+    value :: llvm.IntConstant,
+    ~is_unsigned: is_unsigned :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  An enumerator of an enumeration (@tt{!DIEnumerator(...)}),
+  whose @rhombus(value) is an integer of a width, as for the
+  numerator of an @rhombus(llvm.DIFixedPointType, ~class);
+  that is, an @rhombus(llvm.IntConstant, ~class) of an
+  @rhombus(llvm.IntType, ~class), whose value is unsigned
+  (but which @rhombus(is_unsigned) says how to interpret).
+  The width is part of the value; Clang gives an enumerator
+  the width of its enumeration's underlying type, whereas
+  @tt{llvm-as} gives it the fewest bits that hold its value.
+}
+
+@doc(
+  class llvm.DITemplateTypeParameter(
+    type :: llvm.MDElement,
+    ~name: name :: String = "",
+    ~defaulted: defaulted :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DITemplateValueParameter(
+    value :: llvm.MDElement,
+    ~tag: tag :: llvm.DwarfTag = #'template_value_parameter,
+    ~name: name :: String = "",
+    ~type: type :: llvm.MDElement = #false,
+    ~defaulted: defaulted :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A template type parameter
+  (@tt{!DITemplateTypeParameter(...)}) and a template value
+  parameter (@tt{!DITemplateValueParameter(...)}), which,
+  depending on its @rhombus(tag), can also be a template
+  template parameter or a parameter pack.
+}
+
+@doc(
+  class llvm.DIObjCProperty(
+    ~name: name :: String = "",
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~setter: setter :: String = "",
+    ~getter: getter :: String = "",
+    ~attributes: attributes :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~type: type :: llvm.MDElement = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  An Objective-C property (@tt{!DIObjCProperty(...)}).
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-debug-info-variables"){Variables, Locations, and Other Nodes}
+
+@doc(
+  class llvm.DIGlobalVariable(
+    ~name: name :: String = "",
+    ~scope: scope :: llvm.MDElement = #false,
+    ~linkage_name: linkage_name :: String = "",
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~type: type :: llvm.MDElement = #false,
+    ~is_local: is_local :: Boolean = #false,
+    ~is_definition: is_definition :: Boolean = #true,
+    ~template_params: template_params :: llvm.MDElement = #false,
+    ~declaration: declaration :: llvm.MDElement = #false,
+    ~align: align :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~annotations: annotations :: llvm.MDElement = #false,
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DIGlobalVariableExpression(
+    var :: llvm.MDElement,
+    expr :: String || Nat || llvm.Constant,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A global variable (@tt{!DIGlobalVariable(...)}), and the
+  pairing of one with an expression for its value or
+  location (@tt{!DIGlobalVariableExpression(...)}), which is
+  what a global variable has as its @rhombus("dbg")
+  attachment, and what a compile unit lists among its
+  @rhombus(globals).
+
+  LLVM's reader replaces a null @rhombus(expr) with an empty
+  @rhombus(llvm.DIExpression, ~class), so the @rhombus(expr)
+  cannot be @rhombus(#false).
+}
+
+@doc(
+  class llvm.DILocalVariable(
+    scope :: llvm.MDElement,
+    ~name: name :: String = "",
+    ~arg: arg :: Int.in(0, 0xFFFF) = 0,
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~type: type :: llvm.MDElement = #false,
+    ~flags: flags :: Set.of(llvm.DIFlag) = Set{},
+    ~align: align :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~annotations: annotations :: llvm.MDElement = #false,
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DILabel(
+    scope :: llvm.MDElement,
+    name :: String,
+    file :: llvm.MDElement,
+    line :: Int.in(0, 0xFFFFFFFF),
+    ~column: column :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~is_artificial: is_artificial :: Boolean = #false,
+    ~coro_suspend_idx: coro_suspend_idx :: maybe(Int.in(0, 0xFFFFFFFF)) = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A local variable (@tt{!DILocalVariable(...)}), which is
+  the parameter numbered @rhombus(arg) (from 1) unless
+  @rhombus(arg) is 0, and a label (@tt{!DILabel(...)}).
+}
+
+@doc(
+  class llvm.DILocation(
+    scope :: String || Nat || llvm.Constant,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~column: column :: Int.in(0, 0xFFFF) = 0,
+    ~inlined_at: inlined_at :: llvm.MDElement = #false,
+    ~is_implicit_code: is_implicit_code :: Boolean = #false,
+    ~atom_group: atom_group :: Int.in(0, 0x1FFFFFFFFFFFFFFF) = 0,
+    ~atom_rank: atom_rank :: Int.in(0, 7) = 0,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A source location (@tt{!DILocation(...)}) within a
+  @rhombus(scope), which bitcode cannot represent as null;
+  the @rhombus(inlined_at) is the location into which the
+  scope was inlined, if any. The @rhombus(atom_group) and
+  @rhombus(atom_rank) are those of ``key instructions''.
+
+  A location node can be in a module's metadata in its own
+  right (e.g., as the @rhombus(inlined_at) of another), but
+  the debug locations of instructions, which refer to such
+  nodes, are not currently supported.
+}
+
+@doc(
+  class llvm.DIExpression(
+    elements :: List.of(Int.in(0, 0xFFFFFFFFFFFFFFFF)) = [],
+    ~distinct: distinct :: Boolean = #false)
+){
+  A DWARF expression (@tt{!DIExpression(...)}), whose
+  @rhombus(elements) are its operations and their operands,
+  as numbers; for instance, @tt{!DIExpression(DW_OP_constu,
+  42, DW_OP_stack_value)} has the elements
+  @rhombus([0x10, 42, 0x9F]). @tt{llvm-dis} prints an
+  expression where it is used, rather than as a numbered
+  node; an expression nevertheless has a @tech{metadata
+  index} of its own.
+}
+
+@doc(
+  class llvm.DIImportedEntity(
+    tag :: llvm.DwarfTag,
+    scope :: llvm.MDElement,
+    ~entity: entity :: llvm.MDElement = #false,
+    ~file: file :: llvm.MDElement = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~name: name :: String = "",
+    ~elements: elements :: llvm.MDElement = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  An imported entity (@tt{!DIImportedEntity(...)}), such as
+  a C++ @tt{using} declaration or directive, depending on
+  its @rhombus(tag).
+}
+
+@doc(
+  class llvm.DIMacro(
+    type :: llvm.DwarfMacinfo,
+    name :: String,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~value: value :: String = "",
+    ~distinct: distinct :: Boolean = #false)
+  class llvm.DIMacroFile(
+    file :: llvm.MDElement,
+    ~type: type :: llvm.DwarfMacinfo = #'start_file,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~nodes: nodes :: llvm.MDElement = #false,
+    ~distinct: distinct :: Boolean = #false)
+){
+  A macro definition or undefinition (@tt{!DIMacro(...)}),
+  and the macros of an included file
+  (@tt{!DIMacroFile(...)}), whose @rhombus(nodes) is a tuple
+  of them.
+}
+
+@doc(
+  class llvm.DIAssignID()
+  property (id :: llvm.DIAssignID).distinct :: Boolean
+){
+  An assignment ID (@tt{distinct !DIAssignID()}), which
+  links stores to the debug records of the assignments that
+  they implement, and is attached to the former (as
+  @rhombus("DIAssignID")). It is always distinct, so the
+  @rhombus(llvm.DIAssignID.distinct) property is always
+  @rhombus(#true), and has no fields; LLVM tells assignment
+  IDs apart by identity alone, as the different
+  @tech(~key: "metadata index"){metadata indices} of a
+  module do, so all @rhombus(llvm.DIAssignID, ~class)s are
+  equal.
+}
+
+@doc(
+  class llvm.GenericDINode(
+    tag :: llvm.DwarfTag,
+    ~header: header :: String = "",
+    ~operands: operands :: List.of(llvm.MDElement) = [],
+    ~distinct: distinct :: Boolean = #false)
+){
+  A node with a DWARF tag but no specialized form
+  (@tt{!GenericDINode(...)}), which LLVM reserves for
+  experiments.
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-debug-info-enums"){Flags and Enumerations}
+
+The DWARF enumerations (@rhombus(llvm.DwarfTag, ~annot),
+@rhombus(llvm.DwarfLang, ~annot),
+@rhombus(llvm.DwarfLName, ~annot),
+@rhombus(llvm.DwarfEncoding, ~annot), and
+@rhombus(llvm.DwarfCC, ~annot)) name the constants that LLVM
+23's @filepath{Dwarf.def} names, without their prefixes
+(e.g., @rhombus(#'pointer_type) for
+@tt{DW_TAG_pointer_type}, and @rhombus(#'C_plus_plus) for
+@tt{DW_LANG_C_plus_plus}); other constants are represented
+by their numbers, within the range of the field that holds
+them. As with calling conventions, a constant that has a
+name is a symbol in @tech{normal form}.
+
+@doc(
+  enum llvm.DIFlag
+  | ~is_a PosInt
+  | private
+  | protected
+  | public
+  | fwd_decl
+  | apple_block
+  | reserved_bit4
+  | virtual
+  | artificial
+  | explicit
+  | prototyped
+  | objc_class_complete
+  | object_pointer
+  | vector
+  | static_member
+  | lvalue_reference
+  | rvalue_reference
+  | export_symbols
+  | single_inheritance
+  | multiple_inheritance
+  | virtual_inheritance
+  | introduced_virtual
+  | bit_field
+  | no_return
+  | type_pass_by_value
+  | type_pass_by_reference
+  | enum_class
+  | thunk
+  | non_trivial
+  | big_endian
+  | little_endian
+  | all_calls_described
+  | name_is_simplified
+){
+  A flag of a node's @tt{flags} (a @tt{DIFlag@italic{...}}
+  of textual IR, in snake case), where an unnamed bit is a
+  number (its power of two). The accessibility
+  (@rhombus(#'private), @rhombus(#'protected), and
+  @rhombus(#'public)) and the representation of pointers to
+  members (@rhombus(#'single_inheritance),
+  @rhombus(#'multiple_inheritance), and
+  @rhombus(#'virtual_inheritance)) are fields of two bits
+  each, so a set of flags has at most one of each group;
+  LLVM's @tt{DIFlagIndirectVirtualBase} is the combination
+  of @rhombus(#'fwd_decl) and @rhombus(#'virtual).
+
+  A number in a set must be one of the bits that LLVM does
+  not name, other than bit 21: older versions of LLVM used
+  that bit for what is now the @rhombus(#'main_subprogram)
+  of @rhombus(llvm.DISPFlag, ~annot), and LLVM's reader
+  moves it there. A set that breaks these rules does not
+  satisfy the annotation
+  @rhombus(Set.of(llvm.DIFlag), ~annot) of a constructor.
+}
+
+@doc(
+  enum llvm.DISPFlag
+  | ~is_a PosInt
+  | virtual
+  | pure_virtual
+  | local_to_unit
+  | definition
+  | optimized
+  | pure
+  | elemental
+  | recursive
+  | main_subprogram
+  | deleted
+  | objc_direct
+){
+  A flag of a subprogram's @tt{spFlags} (a
+  @tt{DISPFlag@italic{...}} of textual IR, in snake case),
+  where, as for @rhombus(llvm.DIFlag, ~annot), an unnamed
+  bit is a number.
+}
+
+@doc(
+  enum llvm.DIEmissionKind
+  | no_debug
+  | full_debug
+  | line_tables_only
+  | debug_directives_only
+  enum llvm.DINameTableKind
+  | default
+  | gnu
+  | none
+  | apple
+){
+  The kind of debug information that a compile unit emits
+  (its @tt{emissionKind}), and the kind of its name table
+  (its @tt{nameTableKind}).
+}
+
+@doc(
+  enum llvm.DIChecksumKind
+  | md5
+  | sha1
+  | sha256
+  enum llvm.DIFixedPointKind
+  | binary
+  | decimal
+  | rational
+){
+  The kind of a file's checksum (@tt{CSK_MD5},
+  @tt{CSK_SHA1}, or @tt{CSK_SHA256}), and the kind of a
+  fixed-point type, whose scale is 2 or 10 to the power of
+  its @rhombus(factor), or its @rhombus(numerator) over its
+  @rhombus(denominator).
+}
+
+@doc(
+  enum llvm.DwarfMacinfo
+  | ~is_a Int.in(0, 0xFFFF)
+  | define
+  | undef
+  | start_file
+  | end_file
+  | vendor_ext
+  enum llvm.DwarfEnumKind
+  | ~is_a Int.in(0, 0xFFFFFFFE)
+  | Closed
+  | Open
+  enum llvm.DwarfDialect
+  | simt
+  | tile
+){
+  The type of a macro (a @tt{DW_MACINFO_@italic{...}}), the
+  kind of an enumeration, as of Swift (a
+  @tt{DW_APPLE_ENUM_KIND_@italic{...}}), and the dialect of
+  a compile unit's language (a
+  @tt{DW_LLVM_LANG_DIALECT_@italic{...}}).
+}
+
+@doc(
+  enum llvm.DwarfTag
+  | ~is_a Int.in(0, 0xFFFF)
+  | null
+  | array_type
+  | class_type
+  | entry_point
+  | enumeration_type
+  | formal_parameter
+  | imported_declaration
+  | label
+  | lexical_block
+  | member
+  | pointer_type
+  | reference_type
+  | compile_unit
+  | string_type
+  | structure_type
+  | subroutine_type
+  | typedef
+  | union_type
+  | unspecified_parameters
+  | variant
+  | common_block
+  | common_inclusion
+  | inheritance
+  | inlined_subroutine
+  | module
+  | ptr_to_member_type
+  | set_type
+  | subrange_type
+  | with_stmt
+  | access_declaration
+  | base_type
+  | catch_block
+  | const_type
+  | constant
+  | enumerator
+  | file_type
+  | friend
+  | namelist
+  | namelist_item
+  | packed_type
+  | subprogram
+  | template_type_parameter
+  | template_value_parameter
+  | thrown_type
+  | try_block
+  | variant_part
+  | variable
+  | volatile_type
+  | dwarf_procedure
+  | restrict_type
+  | interface_type
+  | namespace
+  | imported_module
+  | unspecified_type
+  | partial_unit
+  | imported_unit
+  | condition
+  | shared_type
+  | type_unit
+  | rvalue_reference_type
+  | template_alias
+  | coarray_type
+  | generic_subrange
+  | dynamic_type
+  | atomic_type
+  | call_site
+  | call_site_parameter
+  | skeleton_unit
+  | immutable_type
+  | MIPS_loop
+  | format_label
+  | function_template
+  | class_template
+  | GNU_BINCL
+  | GNU_EINCL
+  | GNU_template_template_param
+  | GNU_template_parameter_pack
+  | GNU_formal_parameter_pack
+  | GNU_call_site
+  | GNU_call_site_parameter
+  | APPLE_property
+  | SUN_function_template
+  | SUN_class_template
+  | SUN_struct_template
+  | SUN_union_template
+  | SUN_indirect_inheritance
+  | SUN_codeflags
+  | SUN_memop_info
+  | SUN_omp_child_func
+  | SUN_rtti_descriptor
+  | SUN_dtor_info
+  | SUN_dtor
+  | SUN_f90_interface
+  | SUN_fortran_vax_structure
+  | SUN_hi
+  | LLVM_ptrauth_type
+  | ALTIUM_circ_type
+  | ALTIUM_mwa_circ_type
+  | ALTIUM_rev_carry_type
+  | ALTIUM_rom
+  | LLVM_annotation
+  | GHS_namespace
+  | GHS_using_namespace
+  | GHS_using_declaration
+  | GHS_template_templ_param
+  | UPC_shared_type
+  | UPC_strict_type
+  | UPC_relaxed
+  | PGI_kanji_type
+  | PGI_interface_block
+  | BORLAND_property
+  | BORLAND_Delphi_string
+  | BORLAND_Delphi_dynamic_array
+  | BORLAND_Delphi_set
+  | BORLAND_Delphi_variant
+){
+  A DWARF tag (a @tt{DW_TAG_@italic{...}}), such as the
+  @rhombus(tag) of a type.
+}
+
+@doc(
+  enum llvm.DwarfLang
+  | ~is_a Int.in(0, 0xFFFFFFFF)
+  | C89
+  | C
+  | Ada83
+  | C_plus_plus
+  | Cobol74
+  | Cobol85
+  | Fortran77
+  | Fortran90
+  | Pascal83
+  | Modula2
+  | Java
+  | C99
+  | Ada95
+  | Fortran95
+  | PLI
+  | ObjC
+  | ObjC_plus_plus
+  | UPC
+  | D
+  | Python
+  | OpenCL
+  | Go
+  | Modula3
+  | Haskell
+  | C_plus_plus_03
+  | C_plus_plus_11
+  | OCaml
+  | Rust
+  | C11
+  | Swift
+  | Julia
+  | Dylan
+  | C_plus_plus_14
+  | Fortran03
+  | Fortran08
+  | RenderScript
+  | BLISS
+  | Kotlin
+  | Zig
+  | Crystal
+  | C_plus_plus_17
+  | C_plus_plus_20
+  | C17
+  | Fortran18
+  | Ada2005
+  | Ada2012
+  | HIP
+  | Assembly
+  | C_sharp
+  | Mojo
+  | GLSL
+  | GLSL_ES
+  | HLSL
+  | OpenCL_CPP
+  | CPP_for_OpenCL
+  | SYCL
+  | Metal
+  | Ruby
+  | Move
+  | Hylo
+  | Mips_Assembler
+  | GOOGLE_RenderScript
+  | BORLAND_Delphi
+){
+  An unversioned DWARF source language (a
+  @tt{DW_LANG_@italic{...}}), which is the
+  @rhombus(language) of a compile unit (and then at most
+  @rhombus(0xFFFF)) or the @rhombus(runtime_lang) of a
+  composite type.
+}
+
+@doc(
+  enum llvm.DwarfLName
+  | ~is_a Int.in(0, 0xFFFF)
+  | Ada
+  | BLISS
+  | C
+  | C_plus_plus
+  | Cobol
+  | Crystal
+  | D
+  | Dylan
+  | Fortran
+  | Go
+  | Haskell
+  | Java
+  | Julia
+  | Kotlin
+  | Modula2
+  | Modula3
+  | ObjC
+  | ObjC_plus_plus
+  | OCaml
+  | OpenCL_C
+  | Pascal
+  | PLI
+  | Python
+  | RenderScript
+  | Rust
+  | Swift
+  | UPC
+  | Zig
+  | Assembly
+  | C_sharp
+  | Mojo
+  | GLSL
+  | GLSL_ES
+  | HLSL
+  | OpenCL_CPP
+  | CPP_for_OpenCL
+  | SYCL
+  | Ruby
+  | Move
+  | Hylo
+  | HIP
+  | Metal
+){
+  A versioned DWARF source-language name (a
+  @tt{DW_LNAME_@italic{...}}, as of DWARF 6), which is the
+  @rhombus(source_language_name) of a compile unit.
+}
+
+@doc(
+  enum llvm.DwarfEncoding
+  | ~is_a Int.in(0, 0xFFFFFFFF)
+  | address
+  | boolean
+  | complex_float
+  | float
+  | signed
+  | signed_char
+  | unsigned
+  | unsigned_char
+  | imaginary_float
+  | packed_decimal
+  | numeric_string
+  | edited
+  | signed_fixed
+  | unsigned_fixed
+  | decimal_float
+  | UTF
+  | UCS
+  | ASCII
+  | HP_complex_float
+  | HP_float128
+  | HP_complex_float128
+  | HP_floathpintel
+  | HP_imaginary_float90
+  | HP_imaginary_float128
+){
+  The encoding of a basic type (a @tt{DW_ATE_@italic{...}}).
+}
+
+@doc(
+  enum llvm.DwarfCC
+  | ~is_a Int.in(0, 0xFF)
+  | normal
+  | program
+  | nocall
+  | pass_by_reference
+  | pass_by_value
+  | GNU_renesas_sh
+  | GNU_borland_fastcall_i386
+  | BORLAND_safecall
+  | BORLAND_stdcall
+  | BORLAND_pascal
+  | BORLAND_msfastcall
+  | BORLAND_msreturn
+  | BORLAND_thiscall
+  | BORLAND_fastcall
+  | LLVM_vectorcall
+  | LLVM_Win64
+  | LLVM_X86_64SysV
+  | LLVM_AAPCS
+  | LLVM_AAPCS_VFP
+  | LLVM_IntelOclBicc
+  | LLVM_SpirFunction
+  | LLVM_DeviceKernel
+  | LLVM_Swift
+  | LLVM_PreserveMost
+  | LLVM_PreserveAll
+  | LLVM_X86RegCall
+  | LLVM_M68kRTD
+  | LLVM_PreserveNone
+  | LLVM_RISCVVectorCall
+  | LLVM_SwiftTail
+  | LLVM_RISCVVLSCall
+  | GDB_IBM_OpenCL
+){
+  The calling convention of a subroutine type (a
+  @tt{DW_CC_@italic{...}}).
 }
 
 @//=============================================================================
