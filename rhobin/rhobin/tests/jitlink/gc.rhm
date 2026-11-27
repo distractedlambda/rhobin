@@ -5,6 +5,7 @@
 
 import:
   ffi open
+  rhobin/jitlink
   rhombus/memory
   rhombus/thread open
   "common.rhm" open
@@ -17,17 +18,26 @@ fun mapped(address :: Int) :: Boolean:
       def [start, end] = range.split("-")
       String.to_int(start, ~radix: 16) <= address && address < String.to_int(end, ~radix: 16)
 
+// Links the basic fixture, and returns the address of a function in it. When
+// `cyclic`, the callback refers to the linker.
+fun load(cyclic :: Boolean) :: Int:
+  def linker = jitlink.Linker()
+  linker.add_library(Lib.load(#false))
+  fun callback(x):
+    if cyclic && linker | x + 1 | x + 1
+  linker.define("callback", cast ~from ((int_t) -> int_t) ~to (ptr_t) callback)
+  linker.add_object(fixture_bytes(host_fixture("basic", "elf")))
+  check int_fun(linker, "selftest")() ~is 0
+  ptr_to_uintptr(linker.resolve("selftest"))
+
 when system.os() == #'linux
-| def address:
-    def linker = new_linker()
-    linker.add_object(fixture_bytes(host_fixture("basic", "elf")))
-    check int_fun(linker, "selftest")() ~is 0
-    ptr_to_uintptr(linker.resolve("selftest"))
-  check mapped(address) ~is #true
-  // Finalizers run in their own thread after a collection, so wait a bit.
-  check:
-    for any (i in 0 .. 100):
-      memory.gc()
-      Thread.sleep(0.01)
-      !mapped(address)
-    ~is #true
+| for (cyclic in [#false, #true]):
+    def address = load(cyclic)
+    check mapped(address) ~is #true
+    // Finalizers run in their own thread after a collection, so wait a bit.
+    check:
+      for any (i in 0 .. 100):
+        memory.gc()
+        Thread.sleep(0.01)
+        !mapped(address)
+      ~is #true

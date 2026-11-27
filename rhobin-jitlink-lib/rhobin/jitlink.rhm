@@ -22,43 +22,52 @@ class Entry(address :: Int, weak :: Boolean, pointer :: maybe(ptr_t))
 // A mapped region of memory.
 class Region(address :: Int, size :: PosInt)
 
-// The mutable state of a linker, which is separate from the `Linker` itself so
-// that its finalizer can refer to it without keeping the linker reachable.
-// Each field holds an immutable value, which is replaced only in atomic mode;
-// reading a field therefore takes a consistent snapshot without locking.
+// The regions of a linker, all unmapped together.
+class Regions(mutable list :: List.of(Region))
+
+// The mutable state of a linker. Each field holds an immutable value, which
+// is replaced only in atomic mode; reading a field therefore takes a
+// consistent snapshot without locking.
+//
+// The finalizer that unmaps a linker's memory is registered for its
+// `Regions`, which only the state refers to, rather than for the linker
+// itself. A callback defined with `Linker.define` might refer to the linker,
+// and (at least with Racket CS 9.4) a linker with a finalizer of its own is
+// then never collected, even though the callback is reachable only from the
+// linker; nothing refers to the regions, by contrast, but the state.
 class State(
   mutable symbols :: Map.of(String, Entry),
   mutable libraries :: List.of(Lib),
-  mutable regions :: List.of(Region),
+  regions :: Regions,
 ):
   constructor ():
-    super({}, [], [])
+    super({}, [], Regions([]))
 
 fun find_in_libraries(libraries :: List.of(Lib), name :: String) :: maybe(ptr_t):
   for any (lib in libraries):
     lib.find(name, ~fail: fun (): #false)
 
-fun allocate_region(state :: State, size :: PosInt) :: Int:
+fun allocate_region(regions :: Regions, size :: PosInt) :: Int:
   atomic.atomically:
     def address = map_region(size)
-    state.regions := state.regions.add(Region(address, size))
+    regions.list := regions.list.add(Region(address, size))
     address
 
-fun release_region(state :: State, address :: Int) :: Void:
+fun release_region(regions :: Regions, address :: Int) :: Void:
   atomic.atomically:
-    def regions = state.regions
-    state.regions := for List (r in regions):
+    def list = regions.list
+    regions.list := for List (r in list):
       skip_when r.address == address
       r
-    for (r in regions):
+    for (r in list):
       when r.address == address
       | unmap_region(r.address, r.size)
 
-fun release_all(state :: State) :: Void:
+fun release_all(regions :: Regions) :: Void:
   atomic.atomically:
-    for (r in state.regions):
+    for (r in regions.list):
       unmap_region(r.address, r.size)
-    state.regions := []
+    regions.list := []
 
 // Adds definitions, unless one of them conflicts with an existing (or an
 // earlier) definition, in which case nothing is added and the conflicting
@@ -99,9 +108,8 @@ fun is_macho(bstr :: Bytes) :: Boolean:
 class Linker(private state :: State):
   constructor ():
     def state = State()
-    def linker = super(state)
-    finalize.register_finalizer(linker, fun (_): release_all(state))
-    linker
+    finalize.register_finalizer(state.regions, release_all)
+    super(state)
 
   method add_object(obj :: Bytes || elf.Object || macho.Object) :: Void:
     def who = "jitlink.Linker.add_object"
@@ -128,9 +136,11 @@ class Linker(private state :: State):
       | ~else: #false
     fun lookup(name :: String):
       defined(name)
-        || (find_in_libraries(libraries, name) && ptr_to_uintptr(find_in_libraries(libraries, name)))
+        || (match find_in_libraries(libraries, name)
+            | #false: #false
+            | ptr: ptr_to_uintptr(ptr))
     def p = plan(graph, ~defined: defined, ~lookup: lookup, ~page_size: page_size, ~who: who)
-    def base = if p.size == 0 | 0 | allocate_region(state, p.size)
+    def base = if p.size == 0 | 0 | allocate_region(state.regions, p.size)
     try:
       def (image, exports) = build(p, base, ~who: who)
       unless p.size == 0
@@ -153,7 +163,7 @@ class Linker(private state :: State):
       | conflict_error(who, conflicts)
       ~catch exn:
         unless p.size == 0
-        | release_region(state, base)
+        | release_region(state.regions, base)
         throw exn
 
   method add_library(lib :: Lib) :: Void:
