@@ -10,6 +10,7 @@
 
 import:
   "llvm/private/codes.rhm" open
+  "llvm/private/decode.rhm" open
   "llvm/private/model.rhm" open
 
 export:
@@ -155,9 +156,8 @@ class Module(
     in.copy_to(out)
     from_bytes(out.get_bytes())
 
-  // To be `decode(bstr, Module)`, with `decode` from `llvm/private/decode.rhm`.
   fun from_bytes(bstr :: Bytes) :: AModule:
-    error(~who: "llvm.Module.from_bytes", "not implemented yet")
+    decode(bstr, Module)
 
   method write(out :: Port.Output = Port.Output.current()) :: Void:
     out.write_bytes(to_bytes())

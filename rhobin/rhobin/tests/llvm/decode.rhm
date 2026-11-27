@@ -1,0 +1,1062 @@
+#lang rhombus/static
+
+// The decoder: every fixture decodes, and its structure matches what
+// `llvm-dis` prints for it (when `llvm-dis` is on PATH); properties of each
+// kind of instruction, constant, attribute, global value, and metadata form;
+// unnamed values' numbers; and errors for unsupported features and for
+// malformed input.
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/string.rkt") as rstring
+  rhobin/llvm
+  rhobin/llvm/private/bitstream as bs
+  "common.rhm" open
+
+fun decode(name :: String) :: llvm.Module:
+  llvm.Module.from_bytes(fixture_bytes(name))
+
+def good_fixtures:
+  ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
+   "exceptions.bc"]
+
+def modules :: Map:
+  for Map (name in good_fixtures):
+    values(name, decode(name))
+
+fun function(m :: llvm.Module, name) :: llvm.Function:
+  (for any (f :: llvm.Function in m.functions):
+     f.name == name && f)
+    || error("no function", name)
+
+fun global(m :: llvm.Module, name) :: llvm.GlobalVariable:
+  (for any (g :: llvm.GlobalVariable in m.globals):
+     g.name == name && g)
+    || error("no global", name)
+
+// The instruction named `name` in a function.
+fun inst(f :: llvm.Function, name) :: llvm.Instruction:
+  (for any (b :: llvm.Block in f.blocks):
+     for any (i :: llvm.Instruction in b.instructions):
+       i.name == name && i)
+    || error("no instruction", name)
+
+fun insts(f :: llvm.Function) :: List:
+  for List:
+    each b :: llvm.Block in f.blocks
+    each i in b.instructions
+    i
+
+// Every instruction of a module.
+fun all_insts(m :: llvm.Module) :: List:
+  for List:
+    each f :: llvm.Function in m.functions
+    each i in insts(f)
+    i
+
+def all_fast_math = {#'reassoc, #'nnan, #'ninf, #'nsz, #'arcp, #'contract, #'afn}
+
+def i1 = llvm.i1
+def i8 = llvm.i8
+def i32 = llvm.i32
+def i64 = llvm.i64
+def ptr = llvm.ptr
+
+fun local(n) :: llvm.LocalRef:
+  llvm.LocalRef(n)
+
+fun int(t, v) :: llvm.IntConstant:
+  llvm.IntConstant(t, v)
+
+//==============================================================================
+// Comparison with llvm-dis. From its output, the structure that should
+// match: the names of global variables, aliases, and functions (and which
+// are definitions); for each definition, its blocks' names and, for each
+// instruction, its result's name and opcode; the identified structs, named
+// metadata, and the number of metadata nodes.
+
+class Shape(
+  globals :: List,
+  aliases :: List,
+  functions :: List,
+  bodies :: Map,
+  named_structs :: List,
+  unnamed_structs :: List,
+  named_metadata :: List,
+  nodes :: Int,
+)
+
+// A name as printed after `@`, `%`, or `!`, as a model name.
+fun parse_name(s :: String) :: llvm.GlobalName:
+  def t:
+    if s.length() > 1 && s[0] == Char"\""
+    | s.substring(1, s.length() - 1)
+    | s
+  match s[0] != Char"\"" && rkt.#{string->number}(t, 10)
+  | n :: Nat: n
+  | ~else: t
+
+// The name at the start of `s` (after its sigil), up to a character that
+// can't be in an unquoted name.
+fun leading_name(s :: String) :: llvm.GlobalName:
+  def end:
+    if s[0] == Char"\""
+    | (for any (i in 1 .. s.length()): s[i] == Char"\"" && i + 1) || s.length()
+    | (for any (i in 0 .. s.length()):
+         def c = s[i]
+         !(Char.is_alphabetic(c) || Char.is_numeric(c) || c == Char"." || c == Char"_"
+             || c == Char"$" || c == Char"-")
+           && i)
+        || s.length()
+  parse_name(s.substring(0, end))
+
+fun starts(s :: String, prefix :: String) :: Boolean:
+  s.length() >= prefix.length() && s.substring(0, prefix.length()) == prefix
+
+fun after(s :: String, sep :: String) :: String:
+  def i = (for any (i in 0 .. s.length() - sep.length() + 1):
+             s.substring(i, i + sep.length()) == sep && i)
+    || error("no separator", sep, s)
+  s.substring(i + sep.length(), s.length())
+
+fun dis_shape(text :: String) :: Shape:
+  def lines :: List = text.split("\n")
+  def mutable globals :: List = []
+  def mutable aliases :: List = []
+  def mutable functions :: List = []
+  def mutable bodies :: Map = {}
+  def mutable named_structs :: List = []
+  def mutable unnamed_structs :: List = []
+  def mutable named_md :: List = []
+  def mutable nodes = 0
+  def mutable cur = #false
+  def mutable blocks :: List = []
+  def mutable block_insts :: List = []
+  def mutable block_name = #false
+  fun end_block():
+    when block_name || block_insts != []
+    | blocks := blocks.add(Pair(block_name, block_insts))
+    block_insts := []
+    block_name := #false
+  for (line :: String in lines):
+    cond
+    | cur:
+        cond
+        | line == "}":
+            end_block()
+            bodies := bodies ++ { cur: blocks }
+            cur := #false
+            blocks := []
+        | line == "" || starts(line, "  ]") || starts(line, "    ") || starts(line, ";"): #void
+        | starts(line, "  "):
+            def body = line.substring(2, line.length())
+            def (name, rest):
+              if starts(body, "%") && (rstring.#{string-contains?}(body, " = "))
+              | values(leading_name(body.substring(1, body.length())), after(body, " = "))
+              | values(#false, body)
+            def words :: List = rest.split(" ")
+            def op:
+              match words[0]
+              | "tail" || "musttail" || "notail": words[1]
+              | w: w
+            block_insts := block_insts.add(Pair(name, op))
+        | ~else:
+            end_block()
+            block_name := leading_name(line)
+    | starts(line, "define "):
+        def name = leading_name(after(line, " @"))
+        functions := functions.add(Pair(name, #true))
+        cur := name
+    | starts(line, "declare "):
+        functions := functions.add(Pair(leading_name(after(line, " @")), #false))
+    | starts(line, "@"):
+        def name = leading_name(line.substring(1, line.length()))
+        // The first keyword that says what the global value is.
+        def kind:
+          for any (w in after(line, " = ").split(" ")):
+            (w == "alias" || w == "global" || w == "constant") && w
+        if kind == "alias"
+        | aliases := aliases.add(name)
+        | globals := globals.add(name)
+    | starts(line, "%") && rstring.#{string-contains?}(line, " = type "):
+        match leading_name(line.substring(1, line.length()))
+        | n :: Nat: unnamed_structs := unnamed_structs.add(n)
+        | n: named_structs := named_structs.add(n)
+    | starts(line, "!"):
+        match leading_name(line.substring(1, line.length()))
+        | n :: Nat: nodes := nodes + 1
+        | n: named_md := named_md.add(n)
+    | ~else: #void
+  Shape(globals, aliases, functions, bodies, named_structs, unnamed_structs, named_md, nodes)
+
+fun opcode(i :: llvm.Instruction) :: String:
+  match i
+  | b :: llvm.Binary: to_string(b.op)
+  | c :: llvm.Cast: to_string(c.op)
+  | _ :: llvm.Ret: "ret"
+  | _ :: (llvm.Br || llvm.CondBr): "br"
+  | _ :: llvm.Switch: "switch"
+  | _ :: llvm.IndirectBr: "indirectbr"
+  | _ :: llvm.Invoke: "invoke"
+  | _ :: llvm.Resume: "resume"
+  | _ :: llvm.Unreachable: "unreachable"
+  | _ :: llvm.FNeg: "fneg"
+  | _ :: llvm.ICmp: "icmp"
+  | _ :: llvm.FCmp: "fcmp"
+  | _ :: llvm.Select: "select"
+  | _ :: llvm.Phi: "phi"
+  | _ :: llvm.Alloca: "alloca"
+  | _ :: llvm.Load: "load"
+  | _ :: llvm.Store: "store"
+  | _ :: llvm.Fence: "fence"
+  | _ :: llvm.CmpXchg: "cmpxchg"
+  | _ :: llvm.AtomicRmw: "atomicrmw"
+  | _ :: llvm.Gep: "getelementptr"
+  | _ :: llvm.Call: "call"
+  | _ :: llvm.LandingPad: "landingpad"
+  | _ :: llvm.ExtractValue: "extractvalue"
+  | _ :: llvm.InsertValue: "insertvalue"
+  | _ :: llvm.ExtractElement: "extractelement"
+  | _ :: llvm.InsertElement: "insertelement"
+  | _ :: llvm.ShuffleVector: "shufflevector"
+  | _ :: llvm.VaArg: "va_arg"
+  | _ :: llvm.Freeze: "freeze"
+
+fun model_shape(m :: llvm.Module) :: Shape:
+  Shape(
+    for List (g :: llvm.GlobalVariable in m.globals): g.name,
+    for List (a :: llvm.Alias in m.aliases): a.name,
+    for List (f :: llvm.Function in m.functions): Pair(f.name, !f.is_declaration),
+    for Map (f :: llvm.Function in m.functions):
+      skip_when f.is_declaration
+      values(
+        f.name,
+        for List (b :: llvm.Block in f.blocks, j in 0 ..):
+          Pair(
+            // llvm-dis leaves out the label of an unnamed entry block.
+            if j == 0 && b.name is_a Nat | #false | b.name,
+            for List (i :: llvm.Instruction in b.instructions):
+              Pair(i.name, opcode(i)))),
+    for List (s :: llvm.NamedStruct in m.structs):
+      skip_when !(s.name is_a String)
+      s.name,
+    for List (s :: llvm.NamedStruct in m.structs):
+      skip_when s.name is_a String
+      s.name,
+    for List (nm :: llvm.NamedMetadata in m.named_metadata): nm.name,
+    m.metadata.length())
+
+def llvm_dis = find_tool("llvm-dis")
+
+fun check_against_llvm_dis(name :: String):
+  match llvm_dis
+  | exe :: Path:
+      def text = run_tool(exe, ["-o", "-", "-"], ~input: fixture_bytes(name))
+      unless text
+      | error("llvm-dis failed", name)
+      def expected = dis_shape(Bytes.utf8_string(text))
+      def actual = model_shape(modules[name])
+      check:
+        actual.globals
+        ~is expected.globals
+      check:
+        actual.aliases
+        ~is expected.aliases
+      check:
+        actual.functions
+        ~is expected.functions
+      check:
+        actual.bodies
+        ~is expected.bodies
+      check:
+        actual.named_structs
+        ~is expected.named_structs
+      // Numbered structs come in the order that llvm-dis finds them.
+      check:
+        actual.unnamed_structs
+        ~is expected.unnamed_structs
+      check:
+        actual.named_metadata
+        ~is expected.named_metadata
+      check:
+        actual.nodes
+        ~is expected.nodes
+  | ~else: #void
+
+for (name in good_fixtures):
+  check_against_llvm_dis(name)
+
+//==============================================================================
+// Modules
+
+block:
+  def m :: llvm.Module = modules["hello.bc"]
+  check m.source_filename ~is "hello.c"
+  check m.triple ~is "aarch64-unknown-linux-gnu"
+  check m.datalayout ~is "e-m:e-i64:64-i128:128-n32:64-S128"
+  check m.asm ~is ""
+  check m.named_metadata ~is [llvm.NamedMetadata("llvm.ident", [0])]
+  check m.metadata[0] ~is llvm.MDNode(["rhobin test fixture"])
+  check:
+    global(m, "wide").initializer
+    ~is int(llvm.IntType(128), (1 bits.(<<) 127) - 1)
+  check:
+    global(m, "greeting").initializer
+    ~is llvm.StringConstant(#"Hello, world!\0".snapshot())
+
+// `read` agrees with `from_bytes`.
+check:
+  llvm.Module.read(Port.Input.open_bytes(fixture_bytes("hello.bc")))
+  ~is modules["hello.bc"]
+
+//==============================================================================
+// Instructions
+
+block:
+  def m :: llvm.Module = modules["instructions.bc"]
+  def arith = function(m, "arith")
+  check arith.param_names ~is ["a", "b", "x", "y", "v"]
+  check:
+    inst(arith, "add")
+    ~is llvm.Binary(#'add, local("a"), local("b"), ~name: "add")
+  check (inst(arith, "sub") :~ llvm.Binary).flags ~is {#'nuw, #'nsw}
+  check (inst(arith, "shl") :~ llvm.Binary).rhs ~is int(i32, 3)
+  check (inst(arith, "udiv") :~ llvm.Binary).flags ~is {#'exact}
+  check (inst(arith, "or") :~ llvm.Binary).flags ~is {#'disjoint}
+  check (inst(arith, "xor") :~ llvm.Binary).rhs ~is int(i32, -1)
+  check:
+    (inst(arith, "vadd") :~ llvm.Binary).rhs
+    ~is llvm.DataConstant(llvm.VectorType(4, i32), [1, 1, 1, 1])
+  check (inst(arith, "fadd") :~ llvm.Binary).fast_math ~is all_fast_math
+  check (inst(arith, "fsub") :~ llvm.Binary).fast_math ~is {#'nnan, #'ninf}
+  check (inst(arith, "frem") :~ llvm.Binary).op ~is #'frem
+  check (inst(arith, "fneg") :~ llvm.FNeg).fast_math ~is {#'nnan}
+
+  def casts = function(m, "casts")
+  check:
+    for List (i :: llvm.Cast in insts(casts).take(18)): i.op
+    ~is [#'trunc, #'trunc, #'zext, #'zext, #'sext, #'fptoui, #'fptosi, #'uitofp, #'uitofp,
+         #'sitofp, #'fptrunc, #'fpext, #'ptrtoint, #'inttoptr, #'bitcast, #'addrspacecast,
+         #'ptrtoaddr, #'uitofp]
+  check (inst(casts, 2) :~ llvm.Cast).flags ~is {#'nuw, #'nsw}
+  check (inst(casts, 4) :~ llvm.Cast).flags ~is {#'nneg}
+  check (inst(casts, 8) :~ llvm.Cast).flags ~is {#'nneg}
+  check (inst(casts, 10) :~ llvm.Cast).fast_math ~is {#'ninf}
+  check (inst(casts, 16) :~ llvm.Cast).type ~is llvm.PtrType(1)
+  check (inst(casts, 18) :~ llvm.Cast) ~is llvm.Cast(#'uitofp, local("j"), #'float, ~flags: {#'nneg}, ~fast_math: {#'ninf}, ~name: 18)
+
+  def compares = function(m, "compares")
+  check (inst(compares, "ugt") :~ llvm.ICmp).samesign ~is #true
+  check (inst(compares, "ne") :~ llvm.ICmp).samesign ~is #false
+  check:
+    for List (i in insts(compares).take(26)):
+      match i
+      | c :: llvm.ICmp: c.pred
+      | c :: llvm.FCmp: c.pred
+    ~is [#'eq, #'ne, #'ugt, #'uge, #'ult, #'ule, #'sgt, #'sge, #'slt, #'sle,
+         #'false, #'oeq, #'ogt, #'oge, #'olt, #'ole, #'one, #'ord, #'uno, #'ueq, #'ugt, #'uge,
+         #'ult, #'ule, #'une, #'true]
+  check (inst(compares, "f2") :~ llvm.FCmp).fast_math ~is {#'nnan}
+  check:
+    inst(compares, "vc")
+    ~is llvm.FCmp(
+      #'olt, local("v"), llvm.NullConstant(llvm.VectorType(4, #'float)),
+      ~fast_math: all_fast_math, ~name: "vc")
+  check:
+    inst(compares, "sel")
+    ~is llvm.Select(local("eq"), local("a"), local("b"), ~name: "sel")
+  check (inst(compares, "fsel") :~ llvm.Select).fast_math ~is {#'nnan}
+
+  def control = function(m, "control")
+  check:
+    for List (b :: llvm.Block in control.blocks): b.name
+    ~is ["entry", "zero", "one", "loop", "default"]
+  check:
+    (control.blocks[0] :~ llvm.Block).instructions
+    ~is [llvm.Switch(
+           local("n"), "default",
+           [llvm.SwitchCase(int(i32, 0), "zero"), llvm.SwitchCase(int(i32, 1), "one"),
+            llvm.SwitchCase(int(i32, -7), "one")])]
+  check:
+    (control.blocks[2] :~ llvm.Block).instructions
+    ~is [llvm.IndirectBr(local("addr"), ["zero", "default"])]
+  // A phi's operand refers to a later instruction.
+  check:
+    inst(control, "i")
+    ~is llvm.Phi(
+      i32, [llvm.PhiIncoming(int(i32, 0), "zero"), llvm.PhiIncoming(local("next"), "loop")],
+      ~name: "i")
+  check:
+    (control.blocks[3] :~ llvm.Block).instructions[3]
+    ~is llvm.CondBr(local("done"), "default", "loop")
+  check (inst(function(m, "fphi"), "p") :~ llvm.Phi).fast_math ~is {#'nnan}
+
+  // Unnamed parameters, blocks, and instructions share one counter.
+  def unnamed = function(m, "unnamed")
+  check unnamed.param_names ~is [0, 1]
+  check:
+    for List (b :: llvm.Block in unnamed.blocks): b.name
+    ~is [2, 4, "named"]
+  check:
+    for List (i :: llvm.Instruction in insts(unnamed)): i.name
+    ~is [3, #false, #false, 5, #false, #false, 6, #false]
+  check (inst(unnamed, 3) :~ llvm.Binary).lhs ~is local(0)
+  check:
+    (unnamed.blocks[1] :~ llvm.Block).instructions[0]
+    ~is llvm.Store(local(3), local(1), ~align: 4)
+
+  def memory = function(m, "memory")
+  check inst(memory, "a1") ~is llvm.Alloca(i32, ~align: 4, ~name: "a1")
+  check (inst(memory, "a3") :~ llvm.Alloca).count ~is local("n")
+  check (inst(memory, "a4") :~ llvm.Alloca).addrspace ~is 5
+  check (inst(memory, "a4") :~ llvm.Alloca).count ~is int(i32, 4)
+  check (inst(memory, "a5") :~ llvm.Alloca).inalloca ~is #true
+  check (inst(memory, "a6") :~ llvm.Alloca).swifterror ~is #true
+  check (inst(memory, "l2") :~ llvm.Load).volatile ~is #true
+  check (inst(memory, "l3") :~ llvm.Load).ordering ~is #'unordered
+  check:
+    inst(memory, "l4")
+    ~is llvm.Load(
+      i32, local("p"), ~align: 4, ~volatile: #true, ~ordering: #'acquire,
+      ~syncscope: "singlethread", ~name: "l4")
+  check (inst(memory, "l5") :~ llvm.Load).syncscope ~is "agent"
+  def stores = for List (i in insts(memory)):
+    skip_when !(i is_a llvm.Store)
+    i
+  check:
+    stores
+    ~is [llvm.Store(local("v"), local("p"), ~align: 4),
+         llvm.Store(local("v"), local("p"), ~align: 2, ~volatile: #true),
+         llvm.Store(local("v"), local("p"), ~align: 4, ~ordering: #'monotonic),
+         llvm.Store(
+           local("v"), local("p"), ~align: 4, ~volatile: #true, ~ordering: #'release,
+           ~syncscope: "agent")]
+  check:
+    for List (i in insts(memory)):
+      skip_when !(i is_a llvm.Fence)
+      i
+    ~is [llvm.Fence(#'acquire), llvm.Fence(#'release, ~syncscope: "singlethread"),
+         llvm.Fence(#'acq_rel), llvm.Fence(#'seq_cst, ~syncscope: "agent")]
+  check:
+    inst(memory, "x2")
+    ~is llvm.CmpXchg(
+      local("p"), int(i32, 0), local("v"), #'acq_rel, #'monotonic, ~weak: #true,
+      ~volatile: #true, ~syncscope: "singlethread", ~align: 8, ~name: "x2")
+  check:
+    for List (i in insts(memory)):
+      skip_when !(i is_a llvm.AtomicRmw)
+      (i :~ llvm.AtomicRmw).op
+    ~is [#'xchg, #'add, #'sub, #'and, #'nand, #'or, #'xor, #'max, #'min, #'umax, #'umin,
+         #'uinc_wrap, #'udec_wrap, #'usub_cond, #'usub_sat, #'fadd, #'fsub, #'fmax, #'fmin,
+         #'fmaximum, #'fminimum, #'fmaximumnum, #'fminimumnum]
+  check:
+    inst(memory, "r11")
+    ~is llvm.AtomicRmw(
+      #'uinc_wrap, local("p"), local("v"), #'seq_cst, ~volatile: #true, ~syncscope: "agent",
+      ~align: 8, ~name: "r11")
+  check (inst(memory, "f0") :~ llvm.AtomicRmw).value ~is llvm.FloatConstant(#'float, 0x3F800000)
+
+  def geps = function(m, "geps")
+  check:
+    inst(geps, "g2")
+    ~is llvm.Gep(
+      llvm.NamedType("pair"), local("p"), [local("i"), int(i32, 1)], ~flags: {#'inbounds},
+      ~name: "g2")
+  check (inst(geps, "g3") :~ llvm.Gep).flags ~is {#'nusw, #'nuw}
+  check (inst(geps, "g4") :~ llvm.Gep).flags ~is {#'inbounds, #'nuw}
+  check (inst(geps, "g7") :~ llvm.Gep).indices ~is []
+
+  def aggregates = function(m, "aggregates")
+  check inst(aggregates, "e1") ~is llvm.ExtractValue(local("s"), [1], ~name: "e1")
+  check:
+    inst(aggregates, "i2")
+    ~is llvm.InsertValue(
+      llvm.PoisonConstant(llvm.StructType([i32, llvm.StructType([i8, i64])])),
+      int(i64, 3), [1, 1], ~name: "i2")
+  check (inst(aggregates, "e3") :~ llvm.ExtractValue).indices ~is [1, 0]
+  check:
+    inst(aggregates, "x2")
+    ~is llvm.InsertElement(local("v"), int(i32, 9), int(i64, 0), ~name: "x2")
+  check (inst(aggregates, "s1") :~ llvm.ShuffleVector).mask ~is [3, #false]
+  check (inst(aggregates, "s2") :~ llvm.ShuffleVector).mask ~is [0, 1, 2, 3, 4, 5, 6, 7]
+  check (inst(aggregates, "s3") :~ llvm.ShuffleVector).mask ~is [0, 0, 0, 0]
+  check (inst(aggregates, "s4") :~ llvm.ShuffleVector).mask ~is [0, 0, 0, 0]
+  check (inst(aggregates, "s5") :~ llvm.ShuffleVector).mask ~is [#false, #false, #false]
+  check inst(aggregates, "fr") ~is llvm.Freeze(local("e2"), ~name: "fr")
+
+  def calls = function(m, "calls")
+  def callee_type = llvm.FunctionType(i32, [i32, ptr])
+  check:
+    inst(calls, "c1")
+    ~is llvm.Call(callee_type, llvm.GlobalRef("callee"), [local("a"), local("p")], ~name: "c1")
+  check:
+    inst(calls, "c2")
+    ~is llvm.Call(
+      callee_type, llvm.GlobalRef("callee"), [int(i32, 1), llvm.NullConstant(ptr)],
+      ~cc: #'fastcc, ~tail: #'tail, ~name: "c2")
+  check (inst(calls, "c3") :~ llvm.Call).tail ~is #'notail
+  check (inst(calls, "c3") :~ llvm.Call).attributes ~is llvm.AttributeList(~function: {#'nounwind})
+  check (inst(calls, "c4") :~ llvm.Call).fast_math ~is {#'nnan}
+  check (inst(calls, "c5") :~ llvm.Call).callee ~is local("p")
+  check:
+    (inst(calls, "c6") :~ llvm.Call).callee
+    ~is llvm.InlineAsm(llvm.FunctionType(i32, [i32]), "mov $0, $1", "=r,r", ~side_effects: #true)
+  check:
+    (inst(calls, "c7") :~ llvm.Call).callee
+    ~is llvm.InlineAsm(
+      llvm.FunctionType(i32, []), "nop", "=r", ~align_stack: #true, ~intel_dialect: #true)
+  check:
+    (inst(calls, "c8") :~ llvm.Call).bundles
+    ~is [llvm.OperandBundle("deopt", [local("a"), int(i32, 7)]), llvm.OperandBundle("custom")]
+  check:
+    (insts(calls)[3] :~ llvm.Call).args
+    ~is [local("a"), local("p"), llvm.FloatConstant(#'float, 0x3F800000)]
+  check:
+    (insts(calls)[8] :~ llvm.Call).bundles
+    ~is [llvm.OperandBundle("align", [local("p"), int(i64, 8)]),
+         llvm.OperandBundle("nonnull", [local("p")])]
+  check inst(calls, "va") ~is llvm.VaArg(i32, local("ap"), ~name: "va")
+  check (inst(function(m, "forward"), "r") :~ llvm.Call).tail ~is #'musttail
+
+  def exceptions = function(m, "exceptions")
+  check exceptions.personality ~is llvm.GlobalRef("__gxx_personality_v0")
+  check:
+    inst(exceptions, "r")
+    ~is llvm.Invoke(
+      callee_type, llvm.GlobalRef("callee"), [int(i32, 1), local("p")], "ok", "bad",
+      ~bundles: [llvm.OperandBundle("deopt", [int(i32, 1)])], ~name: "r")
+  check:
+    inst(exceptions, "lp")
+    ~is llvm.LandingPad(
+      llvm.StructType([ptr, i32]),
+      [llvm.CatchClause(llvm.GlobalRef("g")),
+       llvm.FilterClause(llvm.AggregateConstant(llvm.ArrayType(1, ptr), [llvm.GlobalRef("g")]))],
+      ~cleanup: #true, ~name: "lp")
+  check (exceptions.blocks[3] :~ llvm.Block).instructions[1] ~is llvm.Resume(local("lp2"))
+  check (inst(exceptions, "r2") :~ llvm.Invoke).cc ~is #'coldcc
+
+//==============================================================================
+// Constants
+
+block:
+  def m :: llvm.Module = modules["constants.bc"]
+  fun init(name) :: llvm.Constant:
+    global(m, name).initializer
+  check init("i1") ~is int(i1, 1)
+  check init("i8") ~is int(i8, 255)
+  check (init("i8") :~ llvm.IntConstant).signed_value ~is -1
+  check init("i16") ~is int(llvm.i16, 1234)
+  // LLVM writes integer zeros as null constants.
+  check init("i32.zero") ~is int(i32, 0)
+  check (init("i32.neg") :~ llvm.IntConstant).signed_value ~is -(1 bits.(<<) 31)
+  check (init("i64") :~ llvm.IntConstant).signed_value ~is -(1 bits.(<<) 63)
+  check init("i64.max") ~is int(i64, (1 bits.(<<) 63) - 1)
+  check (init("i128") :~ llvm.IntConstant).signed_value ~is -(1 bits.(<<) 127)
+  check init("i128.big") ~is int(llvm.IntType(128), 1 bits.(<<) 64)
+  check init("i200") ~is int(llvm.IntType(200), -1)
+  check init("i33") ~is int(llvm.IntType(33), 1 bits.(<<) 32)
+  check init("half") ~is llvm.FloatConstant(#'half, 0x3C00)
+  check init("bfloat") ~is llvm.FloatConstant(#'bfloat, 0x3F80)
+  check init("float") ~is llvm.FloatConstant(#'float, 0x3FC00000)
+  check init("float.zero") ~is llvm.FloatConstant(#'float, 0)
+  check init("float.negzero") ~is llvm.FloatConstant(#'float, 0x80000000)
+  check init("double") ~is llvm.FloatConstant(#'double, 0xC002000000000000)
+  check init("x86_fp80") ~is llvm.FloatConstant(#'x86_fp80, 0x4000C000000000000000)
+  check init("fp128") ~is llvm.FloatConstant(#'fp128, 0x40008000000000000000000000000000)
+  check init("ppc_fp128") ~is llvm.FloatConstant(#'ppc_fp128, 0x3FF0000000000000)
+  check init("ptr.null") ~is llvm.NullConstant(ptr)
+  check init("ptr.as") ~is llvm.NullConstant(llvm.PtrType(2))
+  check init("zero.struct") ~is llvm.NullConstant(llvm.NamedType("struct"))
+  check init("zero.array") ~is llvm.NullConstant(llvm.ArrayType(4, i32))
+  check init("zero.vector") ~is llvm.NullConstant(llvm.VectorType(4, #'float))
+  check init("undef") ~is llvm.UndefConstant(i32)
+  check init("poison") ~is llvm.PoisonConstant(i32)
+  check:
+    init("struct")
+    ~is llvm.AggregateConstant(
+      llvm.NamedType("struct"), [int(i8, 1), int(i32, 2), llvm.GlobalRef("i32.zero")])
+  check:
+    init("literal")
+    ~is llvm.AggregateConstant(
+      llvm.StructType([i32, #'float]), [int(i32, 3), llvm.FloatConstant(#'float, 0x40800000)])
+  check:
+    (init("packed") :~ llvm.AggregateConstant).type
+    ~is llvm.StructType([i8, llvm.i16], ~packed: #true)
+  check:
+    init("array.nested")
+    ~is llvm.AggregateConstant(
+      llvm.ArrayType(2, llvm.ArrayType(2, i32)),
+      [llvm.DataConstant(llvm.ArrayType(2, i32), [1, 2]),
+       llvm.DataConstant(llvm.ArrayType(2, i32), [3, 4])])
+  check:
+    init("array.mixed")
+    ~is llvm.AggregateConstant(
+      llvm.ArrayType(2, llvm.NamedType("struct")),
+      [llvm.AggregateConstant(
+         llvm.NamedType("struct"), [int(i8, 7), llvm.UndefConstant(i32), llvm.NullConstant(ptr)]),
+       llvm.NullConstant(llvm.NamedType("struct"))])
+  check init("data.i8") ~is llvm.StringConstant(#"\1\2\3".snapshot())
+  check init("data.i16") ~is llvm.DataConstant(llvm.ArrayType(3, llvm.i16), [1, 0xFFFE, 3])
+  check init("data.i64") ~is llvm.DataConstant(llvm.ArrayType(2, i64), [(1 bits.(<<) 64) - 1, 2])
+  check:
+    init("data.float")
+    ~is llvm.DataConstant(llvm.ArrayType(2, #'float), [0x3F800000, 0x40000000])
+  check:
+    init("data.double")
+    ~is llvm.DataConstant(llvm.ArrayType(2, #'double), [0x3FF0000000000000, 1 bits.(<<) 63])
+  check init("data.half") ~is llvm.DataConstant(llvm.ArrayType(2, #'half), [0x3C00, 0x4000])
+  check init("data.vector") ~is llvm.DataConstant(llvm.VectorType(4, i32), [1, 2, 3, 4])
+  check:
+    init("vector.ptrs")
+    ~is llvm.AggregateConstant(llvm.VectorType(2, ptr), [llvm.GlobalRef("i8"), llvm.NullConstant(ptr)])
+  check init("string") ~is llvm.StringConstant(#"hello\0".snapshot())
+  check init("string.nonul") ~is llvm.StringConstant(#"hello".snapshot())
+  check init("string.inner") ~is llvm.StringConstant(#"a\0b\0".snapshot())
+  check init("string.empty") ~is llvm.NullConstant(llvm.ArrayType(0, i8))
+  check init("empty.struct") ~is llvm.NullConstant(llvm.StructType([]))
+  check:
+    init("cast.ptrtoint")
+    ~is llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("i32.zero"), i64)
+  check:
+    init("cast.addrspace")
+    ~is llvm.CastConstant(#'addrspacecast, llvm.GlobalRef("i32.zero"), llvm.PtrType(2))
+  def ptrtoint_i8 = llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("i8"), i64)
+  check init("binop") ~is llvm.BinaryConstant(#'add, ptrtoint_i8, int(i64, 1))
+  check:
+    init("binop.nsw")
+    ~is llvm.BinaryConstant(
+      #'sub, ptrtoint_i8, llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("i16"), i64),
+      ~flags: {#'nuw, #'nsw})
+  check init("binop.xor") ~is llvm.BinaryConstant(#'xor, ptrtoint_i8, int(i64, -1))
+  check init("gep") ~is llvm.GepConstant(i8, llvm.GlobalRef("data.i8"), [int(i64, 1)])
+  check:
+    init("gep.inbounds")
+    ~is llvm.GepConstant(
+      llvm.NamedType("struct"), llvm.GlobalRef("struct"), [int(i64, 0), int(i32, 2)],
+      ~flags: {#'inbounds})
+  check (init("gep.flags") :~ llvm.GepConstant).flags ~is {#'nusw, #'nuw}
+  check:
+    init("gep.vector")
+    ~is llvm.GepConstant(
+      i8, llvm.AggregateConstant(llvm.VectorType(2, ptr), [llvm.GlobalRef("i8"), llvm.GlobalRef("i16")]),
+      [llvm.DataConstant(llvm.VectorType(2, i64), [1, 2])])
+  // Constants that refer to later globals, and to themselves through a
+  // global.
+  check init("forward") ~is llvm.GlobalRef("later")
+  check:
+    init("later")
+    ~is llvm.AggregateConstant(
+      llvm.ArrayType(2, ptr),
+      [llvm.GlobalRef("forward"), llvm.GepConstant(i8, llvm.GlobalRef("forward"), [int(i64, 8)])])
+  check init("self") ~is llvm.GlobalRef("self")
+  // Constants in a function's own constants block.
+  def f = function(m, "local_constants")
+  check (inst(f, "a") :~ llvm.Binary).rhs ~is int(i32, 100000)
+  check (inst(f, "b") :~ llvm.Binary).rhs ~is llvm.FloatConstant(#'float, 0x3DCCCCCD)
+  check:
+    (inst(f, "d") :~ llvm.ICmp).lhs
+    ~is llvm.GepConstant(i8, llvm.GlobalRef("i8"), [int(i64, 2)])
+  check (inst(f, "j") :~ llvm.Binary).rhs ~is int(llvm.IntType(128), -1)
+  check (inst(f, "k") :~ llvm.Binary).lhs ~is llvm.FloatConstant(#'x86_fp80, 0x3FFF8000000000000000)
+  check:
+    (inst(f, "l") :~ llvm.ExtractElement).vec
+    ~is llvm.AggregateConstant(
+      llvm.VectorType(4, #'float),
+      [llvm.FloatConstant(#'float, 0x3F800000), llvm.PoisonConstant(#'float),
+       llvm.UndefConstant(#'float), llvm.FloatConstant(#'float, 0x40000000)])
+
+//==============================================================================
+// Global values, types, and attributes
+
+block:
+  def m :: llvm.Module = modules["globals.bc"]
+  check m.asm ~is "  .text\n  .globl asm_symbol\n"
+  check:
+    m.comdats
+    ~is [llvm.Comdat("any", #'any), llvm.Comdat("exact", #'exactmatch),
+         llvm.Comdat("largest", #'largest), llvm.Comdat("nodup", #'nodeduplicate),
+         llvm.Comdat("same", #'samesize)]
+  // Structs in the order that llvm-dis finds them, with unnamed ones numbered
+  // in that order (the type table lists %1 first).
+  check:
+    m.structs
+    ~is [llvm.NamedStruct("opaque"),
+         llvm.NamedStruct("node", ~body: [i32, ptr, llvm.NamedType("node.inner")]),
+         llvm.NamedStruct("node.inner", ~body: [i8, i32], ~packed: #true),
+         llvm.NamedStruct(0, ~body: [i64, llvm.NamedType(1)]),
+         llvm.NamedStruct(1, ~body: [#'float]),
+         llvm.NamedStruct("list", ~body: [ptr, llvm.NamedType("list.body")]),
+         llvm.NamedStruct("list.body", ~body: [llvm.ArrayType(2, llvm.NamedType("list.body2"))]),
+         llvm.NamedStruct("list.body2", ~body: [llvm.i16])]
+  fun linkage(name) :: llvm.Linkage:
+    global(m, name).linkage
+  check:
+    for List (n in ["external", "internal", "private", "appending", "linkonce", "linkonce_odr",
+                    "weak", "weak_odr", "common", "extern_weak", "available"]):
+      linkage(n)
+    ~is [#'external, #'internal, #'private, #'appending, #'linkonce, #'linkonce_odr, #'weak,
+         #'weak_odr, #'common, #'extern_weak, #'available_externally]
+  check global(m, "linkonce").comdat ~is "any"
+  check global(m, "dllexport").comdat ~is "same"
+  check global(m, "external").initializer ~is int(i32, 1)
+  check global(m, "extern_weak").initializer ~is #false
+  check global(m, "declared").type ~is llvm.NamedType("opaque")
+  check global(m, "private").constant ~is #true
+  check global(m, "hidden").visibility ~is #'hidden
+  check global(m, "protected").visibility ~is #'protected
+  check global(m, "dllimport").dll_storage ~is #'dllimport
+  check global(m, "dllexport").dll_storage ~is #'dllexport
+  check:
+    for List (n in ["external", "tls", "tls.ld", "tls.ie", "tls.le"]): global(m, n).thread_local
+    ~is [#'none, #'general, #'localdynamic, #'initialexec, #'localexec]
+  check global(m, "ua").unnamed_addr ~is #'global
+  check global(m, "lua").unnamed_addr ~is #'local
+  check global(m, "ext_init").externally_initialized ~is #true
+  check global(m, "aligned").alignment ~is 32
+  check global(m, "common").alignment ~is 4
+  check global(m, "external").alignment ~is #false
+  check global(m, "sectioned").section ~is "mysection"
+  check global(m, "sectioned2").section ~is "mysection"
+  check global(m, "sectioned2").alignment ~is 8
+  check global(m, "gc.root").section ~is "other"
+  check global(m, "addrspace").addrspace ~is 3
+  check global(m, "dso").dso_local ~is #true
+  check global(m, "external").dso_local ~is #false
+  // LLVM's implicit dso_local, for local linkage and non-default visibility.
+  check global(m, "internal").dso_local ~is #true
+  check global(m, "hidden").dso_local ~is #true
+  // Unnamed globals, aliases, and functions are numbered in that order.
+  check global(m, 0).initializer ~is int(i32, 25)
+  check global(m, 1).initializer ~is llvm.GlobalRef(0)
+  check:
+    m.aliases[0]
+    ~is llvm.Alias("alias", i32, llvm.GlobalRef("external"))
+  check:
+    for List (a :: llvm.Alias in m.aliases): a.name
+    ~is ["alias", "alias.internal", "alias.hidden", "alias.tls", "alias.ua", "alias.gep",
+         "alias.as", 2, "alias.dllexport"]
+  check (m.aliases[1] :~ llvm.Alias).linkage ~is #'internal
+  check (m.aliases[2] :~ llvm.Alias).visibility ~is #'hidden
+  check (m.aliases[3] :~ llvm.Alias).thread_local ~is #'localdynamic
+  check (m.aliases[4] :~ llvm.Alias).unnamed_addr ~is #'global
+  check (m.aliases[4] :~ llvm.Alias).linkage ~is #'weak
+  check:
+    (m.aliases[5] :~ llvm.Alias).aliasee
+    ~is llvm.GepConstant(i8, llvm.GlobalRef("external"), [int(i64, 1)])
+  check (m.aliases[6] :~ llvm.Alias).addrspace ~is 3
+  check (m.aliases[7] :~ llvm.Alias).aliasee ~is llvm.GlobalRef(0)
+  check (m.aliases[8] :~ llvm.Alias).dll_storage ~is #'dllexport
+  check function(m, "weak_fn").linkage ~is #'extern_weak
+  check function(m, "imported").dll_storage ~is #'dllimport
+  def with_gc = function(m, "with_gc")
+  check [with_gc.gc, with_gc.section, with_gc.alignment] ~is ["shadow-stack", "text.gc", 16]
+  check function(m, "with_gc2").gc ~is "statepoint-example"
+  check [function(m, "same_gc").gc, function(m, "same_gc").comdat] ~is ["shadow-stack", "any"]
+  check:
+    [function(m, "internal_fn").cc, function(m, "internal_fn").unnamed_addr]
+    ~is [#'fastcc, #'global]
+  check function(m, "private_fn").unnamed_addr ~is #'local
+  check [function(m, "hidden_fn").cc, function(m, "hidden_fn").visibility] ~is [#'coldcc, #'hidden]
+  check function(m, "protected_fn").cc ~is #'intel_ocl_bicc
+  check function(m, "exported").dll_storage ~is #'dllexport
+  check function(m, "linkonce_fn").comdat ~is "exact"
+  check function(m, 3).linkage ~is #'internal
+  check (insts(function(m, "unnamed_user"))[0] :~ llvm.Call).callee ~is llvm.GlobalRef(3)
+  check [function(m, "dso_fn").dso_local, function(m, "dso_fn").addrspace] ~is [#true, 1]
+  // Attributes of every kind.
+  def attrs = function(m, "attrs").attributes
+  check:
+    attrs.function
+    ~is {#'nounwind, #'ssp, llvm.IntAttr(#'uwtable, 1), llvm.IntAttr(#'memory, (2 bits.(<<) 56) + 3),
+         llvm.IntAttr(#'alignstack, 16), llvm.IntAttr(#'allockind, 17),
+         llvm.IntAttr(#'vscale_range, (1 bits.(<<) 32) + 16),
+         llvm.StringAttr("frame-pointer", "non-leaf"), llvm.StringAttr("no-trapping-math")}
+  check attrs.ret ~is {#'noundef, llvm.RangeAttr(#'range, 32, 0, 10)}
+  check attrs.params.length() ~is 13
+  check:
+    attrs.params[0]
+    ~is {#'noalias, #'noundef, #'nonnull, #'readonly, llvm.IntAttr(#'align, 8),
+         llvm.IntAttr(#'captures, 0), llvm.IntAttr(#'dereferenceable, 16)}
+  check:
+    attrs.params[1]
+    ~is {llvm.TypeAttr(#'byval, llvm.NamedType("node")), llvm.IntAttr(#'align, 4)}
+  check attrs.params[2] ~is Set{}
+  check attrs.params[3] ~is {llvm.TypeAttr(#'byref, i32)}
+  check attrs.params[6] ~is {#'signext, llvm.RangeAttr(#'range, 32, -5, 5)}
+  check:
+    attrs.params[7]
+    ~is {llvm.RangeAttr(#'range, 128, -(1 bits.(<<) 127), (1 bits.(<<) 127) - 1)}
+  check:
+    attrs.params[8]
+    ~is {llvm.RangeListAttr(#'initializes, 64, [Pair(0, 4), Pair(8, 12)])}
+  check:
+    attrs.params[9]
+    ~is {llvm.RangeListAttr(#'initializes, 64, [Pair(0, 8)]), #'dead_on_unwind, #'writable}
+  check attrs.params[10] ~is {llvm.IntAttr(#'nofpclass, 519)}
+  check:
+    attrs.params[12]
+    ~is {llvm.IntAttr(#'dereferenceable_or_null, 8), llvm.TypeAttr(#'preallocated, i32)}
+  check:
+    function(m, "sret_fn").attributes
+    ~is llvm.AttributeList(~params: [{llvm.TypeAttr(#'sret, llvm.NamedType(0))}])
+  check:
+    function(m, "alloc").attributes.function
+    ~is {#'mustprogress, llvm.IntAttr(#'allocsize, 1), llvm.StringAttr("alloc-family", "malloc")}
+  def call_attrs = insts(function(m, "call_attrs"))
+  check:
+    (call_attrs[0] :~ llvm.Call).attributes
+    ~is llvm.AttributeList(
+      ~function: {#'builtin, #'nounwind, llvm.IntAttr(#'memory, 2 bits.(<<) 56)},
+      ~ret: {#'noalias}, ~params: [{#'noundef}])
+  check:
+    (call_attrs[1] :~ llvm.Call).attributes
+    ~is llvm.AttributeList(~function: {llvm.StringAttr("call-string", "x")})
+  check:
+    (call_attrs[2] :~ llvm.Call).attributes
+    ~is llvm.AttributeList(~params: [{llvm.TypeAttr(#'elementtype, i32)}])
+
+//==============================================================================
+// Metadata
+
+block:
+  def m :: llvm.Module = modules["metadata.bc"]
+  def md = m.metadata
+  fun node(i) :: llvm.MDNode:
+    md[i]
+  check:
+    for List (nm :: llvm.NamedMetadata in m.named_metadata): nm.name
+    ~is ["llvm.ident", "named.empty", "named.many", "llvm.module.flags"]
+  def named :: Map.of(String, List) = for Map (nm :: llvm.NamedMetadata in m.named_metadata): values(nm.name, nm.nodes)
+  check node(named["llvm.ident"][0]) ~is llvm.MDNode(["metadata fixture"])
+  check named["named.empty"] ~is []
+  def many = named["named.many"]
+  check many.length() ~is 4
+  check many[2] ~is many[3]
+  check node(many[1]) ~is llvm.MDNode([])
+  def distinct_named = node(many[2])
+  check distinct_named.distinct ~is #true
+  check distinct_named.elements[0] ~is "distinct named"
+  check node(distinct_named.elements[1]) ~is llvm.MDNode(["forward reference target"])
+  check:
+    for List (n in named["llvm.module.flags"]): node(n)
+    ~is [llvm.MDNode([int(i32, 1), "wchar_size", int(i32, 4)]),
+         llvm.MDNode([int(i32, 7), "frame-pointer", int(i32, 1)])]
+  // Attachments to global variables and function declarations.
+  def counter = global(m, "counter")
+  check counter.metadata.keys().sort() ~is ["annotation", "custom"]
+  check node(counter.metadata["annotation"]) ~is llvm.MDNode(["annotation text"])
+  check node(counter.metadata["custom"]) ~is llvm.MDNode([], ~distinct: #true)
+  check global(m, "other").metadata ~is { "custom": counter.metadata["custom"] }
+  def external = function(m, "external")
+  check:
+    node(external.metadata["custom"])
+    ~is llvm.MDNode(["declaration", #false, counter.metadata["custom"]])
+  // Attachments to a function definition and its instructions.
+  def attached = function(m, "attached")
+  check attached.metadata["annotation"] ~is counter.metadata["annotation"]
+  check:
+    node(attached.metadata["custom"])
+    ~is llvm.MDNode(
+      ["definition", int(i64, -1), llvm.FloatConstant(#'float, 0x3FC00000),
+       llvm.GlobalRef("counter"), llvm.NullConstant(ptr)])
+  def v = inst(attached, "v")
+  check v.metadata.keys().sort() ~is ["noundef", "range", "tbaa"]
+  check node(v.metadata["noundef"]) ~is llvm.MDNode([])
+  check node(v.metadata["range"]) ~is llvm.MDNode([int(i32, 0), int(i32, 100)])
+  def tbaa = node(v.metadata["tbaa"])
+  check tbaa.elements[0] ~is tbaa.elements[1]
+  check tbaa.elements[2] ~is int(i64, 0)
+  def int_node = node(tbaa.elements[0])
+  check int_node.elements[0] ~is "int"
+  check node(node(int_node.elements[1]).elements[1]) ~is llvm.MDNode(["Simple C/C++ TBAA"])
+  // A self-referential node is distinct.
+  def next = inst(attached, "next")
+  check node(next.metadata["custom"]) ~is llvm.MDNode([next.metadata["custom"]], ~distinct: #true)
+  def br = (attached.blocks[1] :~ llvm.Block).instructions[3]
+  def loop = node(br.metadata["llvm.loop"])
+  check loop.distinct ~is #true
+  check loop.elements[0] ~is br.metadata["llvm.loop"]
+  check node(loop.elements[1]) ~is llvm.MDNode(["llvm.loop.mustprogress"])
+  check:
+    node(br.metadata["prof"])
+    ~is llvm.MDNode(["branch_weights", int(i32, 1), int(i32, 2000)])
+  // Metadata as call arguments.
+  def calls = for List (i in insts(attached)):
+    skip_when !(i is_a llvm.Call)
+    i :~ llvm.Call
+  check (calls[0] :~ llvm.Call).args ~is [llvm.MetadataValue("a string")]
+  def arg_node = ((calls[1] :~ llvm.Call).args[0] :~ llvm.MetadataValue).md
+  check node(arg_node) ~is llvm.MDNode(["call argument node"])
+  check (calls[2] :~ llvm.Call).args ~is [llvm.MetadataValue(int(i32, 42))]
+  def bar_args = (calls[3] :~ llvm.Call).args
+  check bar_args[1] ~is llvm.MetadataValue(llvm.GlobalRef("counter"))
+  // Nodes that only one function uses come from that function's metadata
+  // block, after the module's nodes.
+  def local_node = node((bar_args[0] :~ llvm.MetadataValue).md)
+  check local_node.elements[0] ~is "function-local node"
+  def only_attached = (calls[4] :~ llvm.Call).metadata["local"]
+  check local_node.elements[1] ~is only_attached
+  check:
+    node(only_attached)
+    ~is llvm.MDNode(["only used in @attached", node(only_attached).elements[1]])
+  check node(node(only_attached).elements[1]) ~is llvm.MDNode(["another local string"])
+  def second = (insts(function(m, "second"))[0] :~ llvm.Call).metadata["local"]
+  check node(second) ~is llvm.MDNode(["only used in @second"], ~distinct: #true)
+  check second ~is md.length() - 1
+
+//==============================================================================
+// Compiled C and C++
+
+block:
+  def m :: llvm.Module = modules["program.bc"]
+  check function(m, "sum").param_names ~is [0, 1]
+  def classify = function(m, "classify")
+  check classify.attributes.ret ~is {llvm.RangeAttr(#'range, 32, 0, 6)}
+  def init = function(m, "init")
+  check:
+    for any (a in init.attributes.params[0]):
+      a is_a llvm.RangeListAttr && (a :~ llvm.RangeListAttr).kind == #'initializes
+    ~is #true
+  // TBAA and loop metadata.
+  def loads = for List (i in all_insts(m)):
+    skip_when !(i is_a llvm.Load)
+    i
+  check:
+    for any (i :: llvm.Instruction in loads): i.metadata.has_key("tbaa")
+    ~is #true
+  check:
+    for any (i :: llvm.Instruction in all_insts(m)):
+      i.metadata.has_key("llvm.loop")
+    ~is #true
+  check:
+    for any (i in all_insts(m)):
+      i is_a llvm.VaArg || (i is_a llvm.Call && (i :~ llvm.Call).callee == llvm.GlobalRef("llvm.va_start.p0"))
+    ~is #true
+
+block:
+  def m :: llvm.Module = modules["exceptions.bc"]
+  def all = all_insts(m)
+  check (for any (i in all): i is_a llvm.Invoke) ~is #true
+  check (for any (i in all): i is_a llvm.Resume) ~is #true
+  def pads = for List (i in all):
+    skip_when !(i is_a llvm.LandingPad)
+    i :~ llvm.LandingPad
+  check (for any (p :: llvm.LandingPad in pads): p.cleanup) ~is #true
+  check:
+    for any (p :: llvm.LandingPad in pads):
+      p.clauses == [llvm.CatchClause(llvm.GlobalRef("_ZTISt13runtime_error")),
+                    llvm.CatchClause(llvm.NullConstant(ptr))]
+    ~is #true
+  check:
+    (function(m, "_Z4safei").personality)
+    ~is llvm.GlobalRef("__gxx_personality_v0")
+  check (for any (c :: llvm.Comdat in m.comdats): c.name == "_Z5twiceIiET_S0_") ~is #true
+  check function(m, "_Z5twiceIiET_S0_").comdat ~is "_Z5twiceIiET_S0_"
+  check function(m, "_Z5twiceIiET_S0_").linkage ~is #'linkonce_odr
+
+//==============================================================================
+// Errors: unsupported features
+
+fun unsupported(name :: String, what :: String):
+  check decode(name) ~throws values("llvm.Module.from_bytes: unsupported", what)
+
+unsupported("debug.bc", "debug info")
+unsupported("unsupported-ifunc.bc", "ifunc")
+unsupported("unsupported-callbr.bc", "callbr")
+unsupported("unsupported-blockaddress.bc", "blockaddress")
+unsupported("unsupported-local-metadata.bc", "function-local metadata")
+unsupported("unsupported-catchswitch.bc", "Windows exception-handling")
+unsupported("unsupported-prefix.bc", "prefix data")
+unsupported("unsupported-partition.bc", "partition")
+unsupported("unsupported-target-type.bc", "target extension type")
+unsupported("unsupported-global-attributes.bc", "attributes on a global variable")
+unsupported("unsupported-sanitizer.bc", "sanitizer metadata")
+unsupported("unsupported-code-model.bc", "code model")
+unsupported("unsupported-dso-local-equivalent.bc", "dso_local_equivalent")
+unsupported("unsupported-inrange.bc", "inrange")
+unsupported("unsupported-ptrauth.bc", "ptrauth")
+
+//==============================================================================
+// Errors: malformed input
+
+// Rewrites the records of a fixture's tree, by a function from a record and
+// the IDs of its enclosing blocks to a replacement record.
+fun rewrite(name :: String, f) :: Bytes:
+  fun walk(items :: List, ids :: List) :: List:
+    for List (item in items):
+      match item
+      | b :: bs.Block: bs.Block(b.id, walk(b.items, ids.add(b.id)))
+      | r :: bs.Record: f(r, ids)
+  bs.write_bitcode(walk(bs.read_bitcode(fixture_bytes(name)), []))
+
+fun from_bytes(bstr :: Bytes):
+  llvm.Module.from_bytes(bstr)
+
+// A rewrite that keeps everything gives the same module.
+check from_bytes(rewrite("instructions.bc", fun (r, ids): r)) ~is modules["instructions.bc"]
+
+check:
+  from_bytes(rewrite("hello.bc", fun (r :: bs.Record, ids):
+                                   if r.code == 1 && ids == [8] | bs.Record(1, [1]) | r))
+  ~throws values("llvm.Module.from_bytes: unsupported bitcode version", "version: 1")
+
+check:
+  from_bytes(rewrite("hello.bc", fun (r :: bs.Record, ids):
+                                   if r.code == 1 && ids == [8] | bs.Record(1, [3]) | r))
+  ~throws "unsupported bitcode version"
+
+check from_bytes(#"") ~throws "llvm.Module.from_bytes"
+check from_bytes(#"BC\xC0\xDE") ~throws "llvm.Module.from_bytes: no module block"
+check from_bytes(#"not bitcode at all") ~throws "llvm.Module.from_bytes"
+
+// Every truncation fails with a decoder error.
+block:
+  def bstr = fixture_bytes("hello.bc")
+  for (i in 0 .. bstr.length() div 3):
+    check from_bytes(rkt.subbytes(bstr, 0, 3 * i)) ~throws "llvm.Module.from_bytes:"
+
+// Changing or dropping a field of any record either decodes or fails with a
+// decoder error, never another exception. The mutations are pseudo-random,
+// from a fixed seed.
+block:
+  def interesting:
+    [0, 1, 2, 3, 5, 8, 16, 31, 32, 33, 34, 64, 255, 256, 65535, 0xFFFFFFFF, 0x80000000,
+     1 bits.(<<) 40, 1 bits.(<<) 64]
+  def mutable seed = 12345
+  fun random(n :: PosInt) :: Nat:
+    seed := (seed * 1103515245 + 12345) mod (1 bits.(<<) 31)
+    (seed bits.(>>) 8) mod n
+  fun count_records(items :: List) :: Int:
+    for values(n = 0) (it in items):
+      match it
+      | _ :: bs.Record: n + 1
+      | b :: bs.Block: n + count_records(b.items)
+  for (name in ["instructions.bc", "constants.bc", "globals.bc", "metadata.bc"]):
+    def total = count_records(bs.read_bitcode(fixture_bytes(name)))
+    for (_ in 0 .. 150):
+      def target = random(total)
+      def j = random(8)
+      def v = interesting[random(interesting.length())]
+      def drop = random(4) == 0
+      def mutable k = -1
+      def bstr:
+        rewrite(
+          name,
+          fun (r :: bs.Record, ids):
+            k := k + 1
+            if k == target
+            | bs.Record(
+                r.code,
+                for List (x in r.fields, i in 0 ..):
+                  skip_when drop && i == j
+                  if i == j | v | x,
+                ~blob: r.blob)
+            | r)
+      def ok:
+        try:
+          from_bytes(bstr)
+          #true
+          ~catch e :: Exn:
+            def msg = Exn.message(e)
+            msg.length() > 23 && msg.substring(0, 23) == "llvm.Module.from_bytes:"
+      check ok ~is #true
