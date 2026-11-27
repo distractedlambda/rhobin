@@ -1,0 +1,160 @@
+#lang rhombus/static
+
+// A link graph: the parts of an object file that matter for loading it, in a
+// form independent of the object's format. The ELF and Mach-O front ends
+// produce graphs, and `link.rhm` lays them out and applies their fixups.
+
+export:
+  Arch
+  BlockKind
+  Block
+  Scope
+  Definition
+  Defined
+  Absolute
+  Common
+  Unloaded
+  LinkSymbol
+  FixupKind
+  Fixup
+  Graph
+
+enum Arch
+| aarch64
+| x86_64
+
+//==============================================================================
+// Blocks
+
+// Code is mapped readable and executable, read-only data readable, and data
+// (including zero-filled data) readable and writable.
+enum BlockKind
+| code
+| rodata
+| data
+| zero
+
+// A loaded section. A `#'zero` block has no content, only a size; any other
+// block's size is that of its content.
+class Block(
+  name :: String,
+  kind :: BlockKind,
+  content :: maybe(Bytes),
+  size :: Nat,
+  alignment :: PosInt)
+
+//==============================================================================
+// Symbols
+
+// A local symbol is visible only within its object. A global or weak symbol
+// is defined for (or resolved from) the rest of the linker; a weak definition
+// gives way to an existing one, and a weak reference may go unresolved.
+enum Scope
+| local
+| global
+| weak
+
+// A definition at `offset` within a block.
+class Defined(block :: Nat, offset :: Int)
+
+// A definition at an address independent of where the object is loaded.
+class Absolute(value :: Int)
+
+// A tentative definition of zero-filled data, which is allocated unless a
+// definition already exists.
+class Common(size :: Nat, alignment :: PosInt)
+
+// A definition in a section that is not loaded (such as debug information);
+// it is an error to refer to such a symbol, or to define a global one.
+class Unloaded(section :: String)
+
+enum Definition
+| undefined
+| ~is_a Defined
+| ~is_a Absolute
+| ~is_a Common
+| ~is_a Unloaded
+
+// The name of a global or weak symbol is the name it has for the linker (so,
+// for example, without Mach-O's leading underscore); a local symbol's name is
+// used only in error messages, and can be empty.
+class LinkSymbol(name :: String, scope :: Scope, definition :: Definition)
+
+//==============================================================================
+// Fixups
+
+// What a fixup computes, and how it stores the result. In the descriptions
+// below, S is the target symbol's address, A the addend, P the fixup's
+// address, M the address of the `minus` symbol (or 0), X is S + A - M, and
+// Page(x) is x with its low 12 bits cleared.
+//
+// Data, stored little-endian:
+//   abs64, abs32, abs32u, abs32s, abs16: X, which must fit as unsigned or
+//     signed (abs32 and abs16), unsigned (abs32u), or signed (abs32s).
+//   delta64, delta32, delta16: X - P, which must fit as signed.
+//
+// Branches to the target, through a stub when the target is not in the same
+// object (since it may be out of range):
+//   branch32: as delta32, for x86-64 `call` and `jmp`.
+//   branch26: (X - P) >> 2 in the imm26 field of an AArch64 B or BL.
+//
+// Indirection through a GOT entry G holding the address S + A (for the GOT
+// kinds of AArch64) or S (for got_delta32), in place of X:
+//   got_delta32: G + A - P, as delta32.
+//   got_page21: as page21, with G in place of X.
+//   got_pageoff12: as pageoff12, with G in place of X.
+//
+// AArch64 instructions:
+//   page21: Page(X) - Page(P), in the immediate of an ADRP.
+//   pageoff12: X & 0xFFF, scaled by the access size, in the imm12 of an
+//     ADD (immediate) or a load or store (unsigned immediate).
+//   adr21: X - P in the immediate of an ADR.
+//   condbr19, ldlit19: (X - P) >> 2 in the imm19 of a B.cond, CBZ, CBNZ, or
+//     LDR (literal).
+//   tstbr14: (X - P) >> 2 in the imm14 of a TBZ or TBNZ.
+//   movw_g0 ... movw_g3: bits 16n through 16n + 15 of X in the imm16 of a
+//     MOVZ or MOVK, where X must fit in 16(n + 1) unsigned bits unless the
+//     kind ends in _nc.
+enum FixupKind
+| abs64
+| abs32
+| abs32u
+| abs32s
+| abs16
+| delta64
+| delta32
+| delta16
+| branch32
+| branch26
+| got_delta32
+| got_page21
+| got_pageoff12
+| page21
+| pageoff12
+| adr21
+| condbr19
+| ldlit19
+| tstbr14
+| movw_g0
+| movw_g0_nc
+| movw_g1
+| movw_g1_nc
+| movw_g2
+| movw_g2_nc
+| movw_g3
+
+// A fixup at `offset` within a block, referring to symbols by index.
+class Fixup(
+  block :: Nat,
+  offset :: Nat,
+  kind :: FixupKind,
+  target :: Nat,
+  addend :: Int = 0,
+  minus :: maybe(Nat) = #false)
+
+//==============================================================================
+class Graph(
+  arch :: Arch,
+  blocks :: List.of(Block),
+  symbols :: List.of(LinkSymbol),
+  fixups :: List.of(Fixup))

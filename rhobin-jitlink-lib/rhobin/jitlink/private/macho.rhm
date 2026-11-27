@@ -1,0 +1,307 @@
+#lang rhombus/static
+
+// Converting a Mach-O relocatable object to a link graph.
+//
+// Mach-O stores most addends in the contents being fixed up, and refers to a
+// target either by symbol (an "extern" relocation) or by section, in which
+// case the contents hold the target's address within the object's original
+// layout. A section reference becomes a reference to an extra symbol at the
+// start of the section, with the target's offset in the addend.
+
+import:
+  rhobin/macho
+  rhobin/common/binary open
+  "graph.rhm" open
+
+export:
+  macho_graph
+
+// Sections that are not loaded, by segment and by name: data that only a
+// static linker consumes, and unwind information, which would be useful only
+// if it were registered with an unwinder.
+def skipped_segments = {"__LD", "__LLVM", "__DWARF"}
+def skipped_sections = {"__eh_frame"}
+
+def unsupported_section_types = {
+  #'non_lazy_symbol_pointers,
+  #'lazy_symbol_pointers,
+  #'symbol_stubs,
+  #'lazy_dylib_symbol_pointers,
+  #'interposing,
+  #'init_func_offsets,
+  #'dtrace_dof}
+
+def thread_local_section_types = {
+  #'thread_local_regular,
+  #'thread_local_zerofill,
+  #'thread_local_variables,
+  #'thread_local_variable_pointers,
+  #'thread_local_init_function_pointers}
+
+// Symbol description bits.
+def N_WEAK_REF = 0x40
+def N_WEAK_DEF = 0x80
+
+// The name of an external symbol for the linker, without the leading
+// underscore of C names.
+fun link_name(name :: String) :: String:
+  if name.length() > 0 && name[0] == Char"_"
+  | name.substring(1, name.length())
+  | name
+
+fun macho_graph(obj :: macho.Object, ~who: who :: String) :: Graph:
+  fun fail(msg, detail, ...):
+    error(~who: who, msg, detail, ...)
+  unless obj.cls == #'macho64 && obj.byte_order == #'little
+  | fail("Mach-O object is not 64-bit and little-endian")
+  def arch :: Arch:
+    match obj.cpu_type
+    | #'x86_64: #'x86_64
+    | #'arm64: #'aarch64
+    | t: fail("unsupported Mach-O CPU type", error.val(~label: "CPU type", t))
+  def sections :: List.of(macho.Section) = obj.sections
+  fun section_name(s :: macho.Section) :: String:
+    s.segment +& "," +& s.name
+
+  // Blocks, one for each loaded section.
+  def blocks = MutableList()
+  def block_of = MutableMap()
+  for (s in sections, i in 0 ..):
+    skip_when s.segment in skipped_segments || s.name in skipped_sections
+    skip_when #'debug in s.attributes
+    def type = s.section_type
+    when type in thread_local_section_types
+    | fail("thread-local storage is not supported", error.val(~label: "section", section_name(s)))
+    when type in unsupported_section_types
+    | fail(
+        "unsupported section type",
+        error.val(~label: "section", section_name(s)),
+        error.val(~label: "type", type))
+    def block:
+      match s
+      | z :: macho.ZeroFillSection:
+          Block(section_name(s), #'zero, #false, z.size, s.alignment)
+      | c :: macho.ContentSection:
+          def kind:
+            cond
+            | #'pure_instructions in s.attributes || #'some_instructions in s.attributes:
+                #'code
+            | s.segment == "__TEXT" || s.segment == "__DATA_CONST":
+                #'rodata
+            | ~else:
+                #'data
+          Block(section_name(s), kind, c.content, c.content.length(), s.alignment)
+    block_of[i] := blocks.length()
+    blocks.add(block)
+
+  // Symbols, followed by one at the start of each block.
+  def entries :: List.of(macho.SymbolEntry) = obj.symbols
+  def converted :: List:
+    for List (e in entries):
+      match e
+      | sym :: macho.Symbol:
+          def scope:
+            cond
+            | !sym.external: #'local
+            | sym.section == #'undefined:
+                if sym.description bits.and N_WEAK_REF != 0 | #'weak | #'global
+            | sym.description bits.and N_WEAK_DEF != 0: #'weak
+            | ~else: #'global
+          def definition:
+            match sym.section
+            | #'undefined:
+                if sym.external && sym.value > 0
+                | Common(sym.value, 2 ** ((sym.description bits.(>>) 8) bits.and 0xF))
+                | #'undefined
+            | #'absolute: Absolute(sym.value)
+            | i :: Nat:
+                cond
+                | i in block_of:
+                    Defined(block_of[i], sym.value - sections[i].address)
+                | i < sections.length():
+                    Unloaded(section_name(sections[i]))
+                | ~else:
+                    fail("symbol section is out of range", error.val(~label: "symbol", sym.name))
+            | _:
+                fail(
+                  "unsupported kind of symbol",
+                  error.val(~label: "symbol", sym.name),
+                  error.val(~label: "section", sym.section))
+          LinkSymbol(if sym.external | link_name(sym.name) | sym.name, scope, definition)
+      | ~else:
+          // A debugging symbol, which relocations do not refer to.
+          LinkSymbol(e.name, #'local, Unloaded("(stab)"))
+  def symbols:
+    converted
+      ++ (for List (b :~ Block in blocks.snapshot(), i in 0 ..):
+            LinkSymbol(b.name, #'local, Defined(i, 0)))
+  fun section_symbol(n :: Int) :: Nat:
+    // `n` is a section ordinal, one more than an index.
+    unless (n - 1) in block_of
+    | fail("relocation refers to a section that is not loaded", error.val(~label: "ordinal", n))
+    converted.length() + block_of[n - 1]
+
+  // Fixups, from the relocations of loaded sections.
+  def fixups = MutableList()
+  for (s in sections, i in 0 ..):
+    skip_when !(i in block_of) || !(s is_a macho.ContentSection)
+    def block = block_of[i]
+    def c :~ macho.ContentSection = s
+    def content = c.content
+    def relocs :: List = c.relocations
+    fun reloc_fail(msg :: String, r :: macho.RelocationEntry):
+      fail(
+        msg,
+        error.val(~label: "section", section_name(s)),
+        error.val(~label: "offset", r.offset),
+        error.val(~label: "type", r.type))
+    fun plain(r :: macho.RelocationEntry) :: macho.Relocation:
+      match r
+      | r :: macho.Relocation: r
+      | ~else: reloc_fail("scattered relocations are not supported", r)
+    fun check_span(r :: macho.RelocationEntry):
+      unless r.offset + (2 ** r.length) <= content.length()
+      | reloc_fail("relocation is outside its section", r)
+    // The contents at a relocation, as a signed integer of its length.
+    fun stored(r :: macho.RelocationEntry) :: Int:
+      check_span(r)
+      match r.length
+      | 3: s64_ref(content, r.offset, #false)
+      | 2: s32_ref(content, r.offset, #false)
+      | _: reloc_fail("unsupported relocation length", r)
+    fun symbol_index(r :: macho.Relocation) :: Nat:
+      unless r.symbol_number < converted.length()
+      | reloc_fail("relocation symbol index is out of range", r)
+      r.symbol_number
+    fun extern_symbol(r :: macho.Relocation) :: Nat:
+      unless r.extern
+      | reloc_fail("relocation must refer to a symbol", r)
+      symbol_index(r)
+    fun add(r :: macho.RelocationEntry, kind, target, addend, minus = #false):
+      fixups.add(Fixup(block, r.offset, kind, target, addend, minus))
+    // An absolute pointer to a target, with an addend in the contents.
+    fun pointer(r :: macho.Relocation, minus :: maybe(Nat)):
+      def kind:
+        match r.length
+        | 3: #'abs64
+        | 2: #'abs32
+        | _: reloc_fail("unsupported relocation length", r)
+      when r.pc_relative
+      | reloc_fail("unsupported PC-relative relocation", r)
+      def value = stored(r)
+      if r.extern
+      | add(r, kind, symbol_index(r), value, minus)
+      | def target = section_symbol(r.symbol_number)
+        add(r, kind, target, value - sections[r.symbol_number - 1].address, minus)
+    fun check(r :: macho.RelocationEntry, pc_relative :: Boolean, length :: Int):
+      unless r.pc_relative == pc_relative && r.length == length
+      | reloc_fail("unsupported relocation form", r)
+    // Handles an AArch64 relocation, possibly paired with the next one in
+    // `rest`, and returns the relocations that remain.
+    fun aarch64_reloc(r :: macho.Relocation, rest :: List) :: List:
+      fun instruction(r :: macho.Relocation, kind, addend):
+        check_span(r)
+        def pc_relative = kind == #'branch26 || kind == #'page21
+        check(r, pc_relative, 2)
+        add(r, kind, extern_symbol(r), addend)
+      match r.type
+      // ADDEND, followed by the relocation it applies to.
+      | 10:
+          def addend:
+            def n = r.symbol_number
+            if n >= 2 ** 23 | n - 2 ** 24 | n
+          match rest
+          | [next, & rest]:
+              def n = plain(next)
+              unless n.offset == r.offset && (n.type == 2 || n.type == 3 || n.type == 4)
+              | reloc_fail("ADDEND relocation is not followed by a matching relocation", r)
+              instruction(
+                n,
+                match n.type
+                | 2: #'branch26
+                | 3: #'page21
+                | 4: #'pageoff12,
+                addend)
+              rest
+          | ~else:
+              reloc_fail("ADDEND relocation is not followed by a matching relocation", r)
+      | 2: instruction(r, #'branch26, 0); rest
+      | 3: instruction(r, #'page21, 0); rest
+      | 4: instruction(r, #'pageoff12, 0); rest
+      | 5:
+          check(r, #true, 2)
+          check_span(r)
+          add(r, #'got_page21, extern_symbol(r), 0)
+          rest
+      | 6:
+          check(r, #false, 2)
+          check_span(r)
+          add(r, #'got_pageoff12, extern_symbol(r), 0)
+          rest
+      | 7:
+          check(r, #true, 2)
+          check_span(r)
+          add(r, #'got_delta32, extern_symbol(r), 0)
+          rest
+      | 8 || 9:
+          reloc_fail("thread-local storage is not supported", r)
+      | _:
+          reloc_fail("unsupported relocation type", r)
+
+    // Handles an x86-64 relocation other than UNSIGNED and SUBTRACTOR. Each is
+    // PC-relative and 32 bits; the contents hold an addend, which (in the
+    // form of `FixupKind`) is relative to the end of the 32-bit field.
+    fun x86_64_reloc(r :: macho.Relocation) :: Void:
+      check(r, #true, 2)
+      def value = stored(r)
+      match r.type
+      | 2: add(r, #'branch32, extern_symbol(r), value - 4)
+      | 3 || 4: add(r, #'got_delta32, extern_symbol(r), value - 4)
+      // SIGNED, SIGNED_1, SIGNED_2, and SIGNED_4, where SIGNED_n has n bytes
+      // of the instruction after the field, so that a section-relative
+      // target is n bytes further away.
+      | 1 || 6 || 7 || 8:
+          if r.extern
+          | add(r, #'delta32, symbol_index(r), value - 4)
+          | def n:
+              match r.type
+              | 1: 0
+              | 6: 1
+              | 7: 2
+              | 8: 4
+            def target = section_symbol(r.symbol_number)
+            def target_address = s.address + r.offset + 4 + n + value
+            def target_section_address = sections[r.symbol_number - 1].address
+            add(r, #'delta32, target, target_address - target_section_address - 4 - n)
+      | 9:
+          reloc_fail("thread-local storage is not supported", r)
+      | _:
+          reloc_fail("unsupported relocation type", r)
+
+    recur loop (relocs :~ List = relocs):
+      match relocs
+      | []: #void
+      | [r, & rest]:
+          def r_ = plain(r)
+          match [arch, r_.type]
+          // SUBTRACTOR, followed by the UNSIGNED it subtracts from.
+          | [#'aarch64, 1] || [#'x86_64, 5]:
+              match rest
+              | [u, & rest]:
+                  def u_ = plain(u)
+                  unless u_.type == 0 && u_.offset == r_.offset && u_.length == r_.length
+                  | reloc_fail("SUBTRACTOR relocation is not followed by a matching UNSIGNED", r_)
+                  pointer(u_, extern_symbol(r_))
+                  loop(rest)
+              | ~else:
+                  reloc_fail("SUBTRACTOR relocation is not followed by a matching UNSIGNED", r_)
+          | [_, 0]:
+              pointer(r_, #false)
+              loop(rest)
+          | [#'aarch64, _]:
+              loop(aarch64_reloc(r_, rest))
+          | [#'x86_64, _]:
+              x86_64_reloc(r_)
+              loop(rest)
+
+  Graph(arch, blocks.snapshot(), symbols, fixups.snapshot())

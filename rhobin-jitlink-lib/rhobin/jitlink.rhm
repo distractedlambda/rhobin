@@ -1,0 +1,183 @@
+#lang rhombus/static
+
+import:
+  ffi open
+  ffi/atomic
+  ffi/finalize
+  rhobin/elf
+  rhobin/macho
+  "jitlink/private/elf.rhm" open
+  "jitlink/private/graph.rhm".Graph
+  "jitlink/private/link.rhm" open
+  "jitlink/private/macho.rhm" open
+  "jitlink/private/native.rhm" open
+
+export:
+  Linker
+
+// A symbol in a linker's namespace. A symbol defined with `Linker.define`
+// keeps its pointer, both to return it and to keep it reachable.
+class Entry(address :: Int, weak :: Boolean, pointer :: maybe(ptr_t))
+
+// A mapped region of memory.
+class Region(address :: Int, size :: PosInt)
+
+// The mutable state of a linker, which is separate from the `Linker` itself so
+// that its finalizer can refer to it without keeping the linker reachable.
+// Each field holds an immutable value, which is replaced only in atomic mode;
+// reading a field therefore takes a consistent snapshot without locking.
+class State(
+  mutable symbols :: Map.of(String, Entry),
+  mutable libraries :: List.of(Lib),
+  mutable regions :: List.of(Region),
+):
+  constructor ():
+    super({}, [], [])
+
+fun find_in_libraries(libraries :: List.of(Lib), name :: String) :: maybe(ptr_t):
+  for any (lib in libraries):
+    lib.find(name, ~fail: fun (): #false)
+
+fun allocate_region(state :: State, size :: PosInt) :: Int:
+  atomic.atomically:
+    def address = map_region(size)
+    state.regions := state.regions.add(Region(address, size))
+    address
+
+fun release_region(state :: State, address :: Int) :: Void:
+  atomic.atomically:
+    def regions = state.regions
+    state.regions := for List (r in regions):
+      skip_when r.address == address
+      r
+    for (r in regions):
+      when r.address == address
+      | unmap_region(r.address, r.size)
+
+fun release_all(state :: State) :: Void:
+  atomic.atomically:
+    for (r in state.regions):
+      unmap_region(r.address, r.size)
+    state.regions := []
+
+// Adds definitions, unless one of them conflicts with an existing (or an
+// earlier) definition, in which case nothing is added and the conflicting
+// names are returned. A weak definition gives way to an existing one, rather
+// than conflicting.
+fun commit(state :: State, entries :: List.of(Pair.of(String, Entry))) :: List.of(String):
+  atomic.atomically:
+    def (symbols, conflicts):
+      for values(symbols :~ Map = state.symbols, conflicts :~ List = []) (Pair(name, e) in entries):
+        def new :~ Entry = e
+        match symbols.get(name, #false)
+        | _ :: Entry:
+            values(symbols, if new.weak | conflicts | conflicts.add(name))
+        | ~else:
+            values(symbols ++ {name: new}, conflicts)
+    when conflicts == []
+    | state.symbols := symbols
+    conflicts
+
+fun conflict_error(who :: String, names :: List.of(String)):
+  error(
+    ~who: who,
+    if names.length() == 1
+    | "symbol is already defined"
+    | "symbols are already defined",
+    error.val(~label: "names", names))
+
+fun is_elf(bstr :: Bytes) :: Boolean:
+  bstr.length() >= 4 && bstr.subbytes(0, 4).snapshot() == #"\x7FELF"
+
+def macho_magics = {
+  #"\xCF\xFA\xED\xFE", #"\xCE\xFA\xED\xFE", #"\xFE\xED\xFA\xCF", #"\xFE\xED\xFA\xCE"}
+
+fun is_macho(bstr :: Bytes) :: Boolean:
+  bstr.length() >= 4 && bstr.subbytes(0, 4).snapshot() in macho_magics
+
+//==============================================================================
+class Linker(private state :: State):
+  constructor ():
+    def state = State()
+    def linker = super(state)
+    finalize.register_finalizer(linker, fun (_): release_all(state))
+    linker
+
+  method add_object(obj :: Bytes || elf.Object || macho.Object) :: Void:
+    def who = "jitlink.Linker.add_object"
+    def graph :: Graph:
+      match obj
+      | o :: elf.Object: elf_graph(o, ~who: who)
+      | o :: macho.Object: macho_graph(o, ~who: who)
+      | b :: Bytes:
+          cond
+          | is_elf(b): elf_graph(elf.Object.from_bytes(b), ~who: who)
+          | is_macho(b): macho_graph(macho.Object.from_bytes(b), ~who: who)
+          | ~else: error(~who: who, "not an ELF or Mach-O object file")
+    unless graph.arch == host_arch
+    | error(
+        ~who: who,
+        "object is for a different architecture",
+        error.val(~label: "object architecture", graph.arch),
+        error.val(~label: "host architecture", host_arch))
+    def symbols = state.symbols
+    def libraries = state.libraries
+    fun defined(name :: String):
+      match symbols.get(name, #false)
+      | e :: Entry: e.address
+      | ~else: #false
+    fun lookup(name :: String):
+      defined(name)
+        || (find_in_libraries(libraries, name) && ptr_to_uintptr(find_in_libraries(libraries, name)))
+    def p = plan(graph, ~defined: defined, ~lookup: lookup, ~page_size: page_size, ~who: who)
+    def base = if p.size == 0 | 0 | allocate_region(state, p.size)
+    try:
+      def (image, exports) = build(p, base, ~who: who)
+      unless p.size == 0
+      | copy_to_region(base, image)
+        for (seg in p.segments):
+          match seg.protection
+          | #'read_execute:
+              protect_region(base + seg.offset, seg.size, #'read_execute)
+              flush_instruction_cache(base + seg.offset, seg.size)
+          | #'read:
+              protect_region(base + seg.offset, seg.size, #'read)
+          | #'read_write:
+              #void
+      def conflicts:
+        commit(
+          state,
+          for List (e in exports):
+            Pair(e.name, Entry(e.address, e.weak, #false)))
+      unless conflicts == []
+      | conflict_error(who, conflicts)
+      ~catch exn:
+        unless p.size == 0
+        | release_region(state, base)
+        throw exn
+
+  method add_library(lib :: Lib) :: Void:
+    atomic.atomically:
+      state.libraries := state.libraries.add(lib)
+    #void
+
+  method define(name :: String, ptr :: ptr_t) :: Void:
+    def conflicts = commit(state, [Pair(name, Entry(ptr_to_uintptr(ptr), #false, ptr))])
+    unless conflicts == []
+    | conflict_error("jitlink.Linker.define", conflicts)
+
+  method resolve(
+    name :: String,
+    ~fail: fail :: maybe(() -> maybe(ptr_t)) = #false,
+  ) :: maybe(ptr_t):
+    match state.symbols.get(name, #false)
+    | e :: Entry:
+        e.pointer || uintptr_to_ptr(e.address)
+    | ~else:
+        find_in_libraries(state.libraries, name)
+          || (if fail
+              | fail()
+              | error(
+                  ~who: "jitlink.Linker.resolve",
+                  "symbol is not defined",
+                  error.val(~label: "name", name)))

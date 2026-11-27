@@ -1,0 +1,118 @@
+#lang rhombus/static
+
+// The operating-system interface: mapping, protecting, and unmapping memory,
+// copying into it, and making the instruction cache see what was copied.
+//
+// This is the library's only use of `ffi` beyond converting addresses to
+// pointers, and the only place where a mistake could corrupt memory outside the
+// regions that the linker owns. Addresses are integers here; callers convert
+// them to pointers only when handing them to Rhombus code.
+
+import:
+  ffi open
+
+export:
+  host_arch
+  page_size
+  map_region
+  protect_region
+  unmap_region
+  copy_to_region
+  flush_instruction_cache
+  Protection
+
+enum Protection
+| read
+| read_execute
+| read_write
+
+def macos = system.type() == #'macosx
+
+unless macos || system.os() == #'linux
+| error(
+    ~who: "rhobin/jitlink",
+    "unsupported operating system",
+    error.val(~label: "system", system.os()))
+
+// The architecture whose code this host runs, as named by a link graph.
+def host_arch :: Symbol:
+  match system.arch()
+  | #'aarch64: #'aarch64
+  | #'x86_64: #'x86_64
+  | arch:
+      error(
+        ~who: "rhobin/jitlink",
+        "unsupported architecture",
+        error.val(~label: "arch", arch))
+
+foreign.linker libc:
+  ~lib: Lib.load(#false)
+
+libc.fun getpagesize() :: int_t
+libc.fun mmap(uintptr_t, size_t, int_t, int_t, int_t, int64_t) :: uintptr_t
+libc.fun mprotect(uintptr_t, size_t, int_t) :: int_t
+libc.fun munmap(uintptr_t, size_t) :: int_t
+
+def page_size :: PosInt = getpagesize()
+
+def PROT_READ = 1
+def PROT_WRITE = 2
+def PROT_EXEC = 4
+def MAP_PRIVATE = 0x2
+def MAP_ANONYMOUS = if macos | 0x1000 | 0x20
+def MAP_FAILED = 2 ** system.word() - 1
+
+// Maps `size` bytes (a multiple of the page size) of fresh, zeroed,
+// readable and writable memory, and returns its address.
+fun map_region(size :: PosInt) :: Int:
+  def addr = mmap(0, size, PROT_READ + PROT_WRITE, MAP_PRIVATE + MAP_ANONYMOUS, -1, 0)
+  when addr == MAP_FAILED
+  | error(
+      ~who: "jitlink.Linker",
+      "could not map memory",
+      error.val(~label: "size", size))
+  addr
+
+fun protect_region(addr :: Int, size :: Nat, prot :: Protection) :: Void:
+  def bits:
+    match prot
+    | #'read: PROT_READ
+    | #'read_execute: PROT_READ + PROT_EXEC
+    | #'read_write: PROT_READ + PROT_WRITE
+  unless size == 0 || mprotect(addr, size, bits) == 0
+  | error(
+      ~who: "jitlink.Linker",
+      "could not change the protection of memory",
+      error.val(~label: "address", addr),
+      error.val(~label: "size", size))
+
+fun unmap_region(addr :: Int, size :: PosInt) :: Void:
+  munmap(addr, size)
+  #void
+
+// Copies all of `bstr` to `addr`. The copy is a single foreign call, so the
+// garbage collector cannot move `bstr` during it.
+fun copy_to_region(addr :: Int, bstr :: Bytes) :: Void:
+  memcpy(uintptr_to_ptr(addr), cast ~from (bytes_ptr_t) ~to (ptr_t) bstr, bstr.length())
+
+// Makes instructions written to `size` bytes at `addr` visible to instruction
+// fetch. Nothing is needed on x86-64; elsewhere, this uses libSystem's
+// `sys_icache_invalidate` on macOS and libgcc's `__clear_cache` on Linux.
+// Other threads need nothing more, since the code is in fresh pages that
+// they can find only through synchronization that follows the flush.
+fun flush_instruction_cache(addr :: Int, size :: Nat) :: Void:
+  when size > 0
+  | flush(addr, size)
+
+def flush :: Function.of_arity(2):
+  cond
+  | host_arch == #'x86_64:
+      fun (addr, size): #void
+  | macos:
+      def ptr = Lib.load(#false).find("sys_icache_invalidate")
+      def invalidate = cast ((uintptr_t, size_t) -> void_t) ptr
+      fun (addr, size): invalidate(addr, size)
+  | ~else:
+      def ptr = Lib.load("libgcc_s", ["1", #false]).find("__clear_cache")
+      def clear_cache = cast ((uintptr_t, uintptr_t) -> void_t) ptr
+      fun (addr, size): clear_cache(addr, addr + size)

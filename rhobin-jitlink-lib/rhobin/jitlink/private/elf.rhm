@@ -1,0 +1,167 @@
+#lang rhombus/static
+
+// Converting an ELF relocatable object to a link graph.
+
+import:
+  rhobin/elf
+  "graph.rhm" open
+
+export:
+  elf_graph
+
+// The fixup kind for each supported relocation type, or #'none for one that
+// does nothing.
+def x86_64_kinds :: Map:
+  {0: #'none,
+   1: #'abs64,           // R_X86_64_64
+   2: #'delta32,         // R_X86_64_PC32
+   4: #'branch32,        // R_X86_64_PLT32
+   9: #'got_delta32,     // R_X86_64_GOTPCREL
+   10: #'abs32u,         // R_X86_64_32
+   11: #'abs32s,         // R_X86_64_32S
+   24: #'delta64,        // R_X86_64_PC64
+   41: #'got_delta32,    // R_X86_64_GOTPCRELX
+   42: #'got_delta32,    // R_X86_64_REX_GOTPCRELX
+   43: #'got_delta32}    // R_X86_64_CODE_4_GOTPCRELX
+
+def aarch64_kinds :: Map:
+  {0: #'none,
+   0x101: #'abs64,         // R_AARCH64_ABS64
+   0x102: #'abs32,         // R_AARCH64_ABS32
+   0x103: #'abs16,         // R_AARCH64_ABS16
+   0x104: #'delta64,       // R_AARCH64_PREL64
+   0x105: #'delta32,       // R_AARCH64_PREL32
+   0x106: #'delta16,       // R_AARCH64_PREL16
+   0x107: #'movw_g0,       // R_AARCH64_MOVW_UABS_G0
+   0x108: #'movw_g0_nc,    // R_AARCH64_MOVW_UABS_G0_NC
+   0x109: #'movw_g1,       // R_AARCH64_MOVW_UABS_G1
+   0x10A: #'movw_g1_nc,    // R_AARCH64_MOVW_UABS_G1_NC
+   0x10B: #'movw_g2,       // R_AARCH64_MOVW_UABS_G2
+   0x10C: #'movw_g2_nc,    // R_AARCH64_MOVW_UABS_G2_NC
+   0x10D: #'movw_g3,       // R_AARCH64_MOVW_UABS_G3
+   0x111: #'ldlit19,       // R_AARCH64_LD_PREL_LO19
+   0x112: #'adr21,         // R_AARCH64_ADR_PREL_LO21
+   0x113: #'page21,        // R_AARCH64_ADR_PREL_PG_HI21
+   0x115: #'pageoff12,     // R_AARCH64_ADD_ABS_LO12_NC
+   0x116: #'pageoff12,     // R_AARCH64_LDST8_ABS_LO12_NC
+   0x117: #'tstbr14,       // R_AARCH64_TSTBR14
+   0x118: #'condbr19,      // R_AARCH64_CONDBR19
+   0x11A: #'branch26,      // R_AARCH64_JUMP26
+   0x11B: #'branch26,      // R_AARCH64_CALL26
+   0x11C: #'pageoff12,     // R_AARCH64_LDST16_ABS_LO12_NC
+   0x11D: #'pageoff12,     // R_AARCH64_LDST32_ABS_LO12_NC
+   0x11E: #'pageoff12,     // R_AARCH64_LDST64_ABS_LO12_NC
+   0x12B: #'pageoff12,     // R_AARCH64_LDST128_ABS_LO12_NC
+   0x137: #'got_page21,    // R_AARCH64_ADR_GOT_PAGE
+   0x138: #'got_pageoff12} // R_AARCH64_LD64_GOT_LO12_NC
+
+// Allocated sections that are not loaded: unwind information, which would be
+// useful only if it were registered with an unwinder.
+def skipped_sections = {".eh_frame"}
+
+fun elf_graph(obj :: elf.Object, ~who: who :: String) :: Graph:
+  fun fail(msg, detail, ...):
+    error(~who: who, msg, detail, ...)
+  unless obj.cls == #'elf64 && obj.byte_order == #'little
+  | fail("ELF object is not 64-bit and little-endian")
+  def arch :: Arch:
+    match obj.machine
+    | #'x86_64: #'x86_64
+    | #'aarch64: #'aarch64
+    | m: fail("unsupported ELF machine", error.val(~label: "machine", m))
+  def kinds = if arch == #'x86_64 | x86_64_kinds | aarch64_kinds
+  def sections = obj.sections
+
+  // Blocks, one for each loaded section.
+  def blocks = MutableList()
+  def block_of = MutableMap()
+  for (s in sections, i in 0 ..):
+    def (kind, content, size):
+      match s
+      | s :: elf.RawSection: values(#false, s.content, s.content.length())
+      | s :: elf.NoBitsSection: values(#'zero, #false, s.size)
+      | ~else: values(#false, #false, 0)
+    skip_when !(content || kind)
+    skip_when !(#'alloc in s.flags) || s.name in skipped_sections
+    when #'tls in s.flags
+    | fail("thread-local storage is not supported", error.val(~label: "section", s.name))
+    def block_kind:
+      cond
+      | kind: kind
+      | #'execinstr in s.flags: #'code
+      | #'write in s.flags: #'data
+      | ~else: #'rodata
+    block_of[i] := blocks.length()
+    blocks.add(Block(s.name, block_kind, content, size, math.max(s.alignment, 1)))
+
+  // Symbols, from the only symbol table (if any). A relocation without a
+  // symbol refers to an extra one at address 0.
+  def symtab_index:
+    for any (s in sections, i in 0 ..):
+      s is_a elf.SymbolTableSection && i
+  def elf_symbols :: List.of(elf.Symbol):
+    if symtab_index
+    | (sections[symtab_index] :~ elf.SymbolTableSection).symbols
+    | []
+  def symbols :: List:
+    def converted:
+      for List (sym in elf_symbols):
+        def scope:
+          match sym.binding
+          | #'local: #'local
+          | #'global || #'gnu_unique: #'global
+          | #'weak: #'weak
+          | b: fail("unsupported symbol binding", error.val(~label: "symbol", sym.name),
+                    error.val(~label: "binding", b))
+        match sym.type
+        | #'tls:
+            fail("thread-local storage is not supported", error.val(~label: "symbol", sym.name))
+        | #'gnu_ifunc:
+            fail("indirect functions are not supported", error.val(~label: "symbol", sym.name))
+        | ~else: #void
+        def definition:
+          match sym.section
+          | #'undefined: #'undefined
+          | #'absolute: Absolute(sym.value)
+          | #'common: Common(sym.size, math.max(sym.value, 1))
+          | i :: Nat:
+              if i in block_of
+              | Defined(block_of[i], sym.value)
+              | Unloaded(if i < sections.length() | (sections[i] :~ elf.Section).name | "?")
+          | _:
+              fail("unsupported symbol section", error.val(~label: "symbol", sym.name))
+        // A section symbol has an empty name, but its section's name is more
+        // useful in errors.
+        def name:
+          if sym.type == #'section && sym.section is_a Nat && sym.section < sections.length()
+          | (sections[sym.section] :~ elf.Section).name
+          | sym.name
+        LinkSymbol(name, scope, definition)
+    converted ++ [LinkSymbol("", #'local, Absolute(0))]
+  def no_symbol = symbols.length() - 1
+
+  // Fixups, from relocation sections for loaded sections.
+  def fixups = MutableList()
+  for (s in sections):
+    skip_when !(s is_a elf.RelocationSection)
+    def r :~ elf.RelocationSection = s
+    skip_when !(r.target in block_of)
+    def block = block_of[r.target]
+    unless r.rela
+    | fail("relocations without addends are not supported", error.val(~label: "section", r.name))
+    unless r.symbol_table == symtab_index
+    | fail("relocations refer to an unexpected symbol table", error.val(~label: "section", r.name))
+    for (rel in r.relocations):
+      def kind = kinds.get(rel.type, #false)
+      unless kind
+      | fail(
+          "unsupported relocation type",
+          error.val(~label: "type", rel.type),
+          error.val(~label: "section", (sections[r.target] :~ elf.Section).name),
+          error.val(~label: "offset", rel.offset))
+      skip_when kind == #'none
+      unless !rel.symbol || rel.symbol < no_symbol
+      | fail("relocation symbol index is out of range", error.val(~label: "index", rel.symbol))
+      fixups.add(Fixup(block, rel.offset, kind, rel.symbol || no_symbol, rel.addend))
+
+  Graph(arch, blocks.snapshot(), symbols, fixups.snapshot())

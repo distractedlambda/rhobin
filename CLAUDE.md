@@ -85,6 +85,9 @@ result files out of the repository: timings are particular to a machine.
 - No unsafe operations (`racket/unsafe/ops`, `rhombus/unsafe`, `unsafe-*` functions) and no Chez
   Scheme primitives (`ffi/unsafe/vm`), even where a check proves them safe. `rhombus/fixnum`'s
   checked operations are fine.
+  - The exception is `rhobin-jitlink-lib`, which can't work without `ffi`. Keep its foreign calls
+    and memory access in `rhobin/jitlink/private/native.rhm`, and everything else (parsing,
+    layout, relocation) on plain byte strings, so the rest stays safe.
 - Write Rhombus, preferring `#lang rhombus/static`. Docs use `#lang rhombus/scribble/manual`.
 - Test fixtures (e.g., object files) live beside the tests that use them, with the sources and a
   script that regenerates them; tests check properties that survive regeneration, not exact bytes.

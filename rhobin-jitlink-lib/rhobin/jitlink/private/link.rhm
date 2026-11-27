@@ -1,0 +1,265 @@
+#lang rhombus/static
+
+// Linking a graph: resolving its symbols, laying out its blocks (plus stubs
+// and GOT entries) in a region, and building the region's contents for a
+// given base address.
+//
+// None of this touches native memory, so a graph can be linked for any
+// architecture at any address; `Linker` does the mapping and copying.
+
+import:
+  "graph.rhm" open
+  "fixup.rhm" open
+  rhobin/common/binary open
+
+export:
+  Segment
+  Export
+  Plan
+  plan
+  build
+
+// A page-aligned span of a region, at an offset from its base.
+class Segment(offset :: Nat, size :: Nat, protection :: Symbol)
+
+// A global or weak symbol that a linked object defines.
+class Export(name :: String, address :: Int, weak :: Boolean)
+
+// Where a symbol ends up: within a block of the region, at an address outside
+// the region, or nowhere (with the reason, for when something refers to it).
+class InBlock(block :: Nat, offset :: Int)
+class External(address :: Int)
+class Unavailable(reason :: String)
+
+class Plan(
+  arch :: Arch,
+  graph :: Graph,
+  // The graph's blocks, followed by blocks allocated for common symbols.
+  blocks :: List.of(Block),
+  block_offsets :: List.of(Nat),
+  locations :: List,
+  // Maps a symbol index to its stub's offset.
+  stubs :: Map,
+  // Maps a symbol index and an addend to the offset of its GOT entry.
+  got :: Map,
+  // The global and weak symbols defined, as [name, symbol index, weak].
+  exports :: List,
+  segments :: List.of(Segment),
+  // The size of the region, a multiple of the page size.
+  size :: Nat,
+  // The size of the region's prefix that has nonzero contents.
+  image_size :: Nat)
+
+fun round_up(n :: Nat, alignment :: PosInt) :: Nat:
+  ((n + alignment - 1) div alignment) * alignment
+
+fun symbol_description(sym :: LinkSymbol) :: String:
+  if sym.name == "" | "(unnamed)" | sym.name
+
+//==============================================================================
+// Resolves the symbols of `graph` and lays it out. A weak or common definition
+// gives way to one that `defined` finds, and an undefined symbol is resolved
+// by `lookup`; both take a name and return an address or `#false`.
+fun plan(
+  graph :: Graph,
+  ~defined: defined :: Function.of_arity(1),
+  ~lookup: lookup :: Function.of_arity(1),
+  ~page_size: page_size :: PosInt,
+  ~who: who :: String,
+) :: Plan:
+  fun fail(msg, detail, ...):
+    error(~who: who, msg, detail, ...)
+
+  // Symbol resolution, which allocates a block for each common symbol that
+  // has no existing definition.
+  def common_blocks = MutableList()
+  def undefined = MutableList()
+  def locations :: List:
+    for List (sym in graph.symbols):
+      match sym.definition
+      | Defined(block, offset):
+          (sym.scope == #'weak && defined(sym.name) && External(defined(sym.name)))
+            || InBlock(block, offset)
+      | Absolute(value):
+          External(value)
+      | Common(size, alignment):
+          (defined(sym.name) && External(defined(sym.name)))
+            || block:
+                 def block = graph.blocks.length() + common_blocks.length()
+                 common_blocks.add(Block(sym.name, #'zero, #false, size, alignment))
+                 InBlock(block, 0)
+      | Unloaded(section):
+          Unavailable("symbol is defined in a section that is not loaded: " +& section)
+      | #'undefined:
+          cond
+          | sym.scope == #'local:
+              Unavailable("local symbol is undefined")
+          | lookup(sym.name):
+              External(lookup(sym.name))
+          | sym.scope == #'weak:
+              External(0)
+          | ~else:
+              undefined.add(sym.name)
+              Unavailable("symbol is undefined")
+  unless undefined.length() == 0
+  | fail(
+      "undefined " +& (if undefined.length() == 1 | "symbol" | "symbols"),
+      error.val(~label: "names", undefined.snapshot()))
+  def blocks = graph.blocks ++ common_blocks.snapshot()
+
+  // Exports.
+  def exports :: List:
+    for List (sym in graph.symbols, loc in locations, i in 0 ..):
+      skip_when sym.scope == #'local || sym.name == ""
+      skip_when loc is_a External && !(sym.definition is_a Absolute)
+      when loc is_a Unavailable
+      | fail(
+          "global symbol is defined in a section that is not loaded",
+          error.val(~label: "symbol", sym.name))
+      [sym.name, i, sym.scope == #'weak || sym.definition is_a Common]
+
+  // The stubs and GOT entries that fixups need, in order of first use.
+  def stub_targets = MutableList()
+  def stub_set = MutableSet()
+  def got_keys = MutableList()
+  def got_set = MutableSet()
+  for (f in graph.fixups):
+    def block :: Block = blocks[f.block]
+    fun fixup_fail(msg :: String):
+      fail(
+        msg,
+        error.val(~label: "section", block.name),
+        error.val(~label: "offset", f.offset),
+        error.val(~label: "kind", f.kind))
+    unless block.kind != #'zero && f.offset + fixup_width(f.kind) <= block.size
+    | fixup_fail("relocation is outside its section")
+    for (i in [f.target, f.minus]):
+      skip_when !i
+      match locations[i]
+      | Unavailable(reason):
+          fixup_fail("relocation refers to an unusable symbol (" +& reason +& "): "
+                       +& symbol_description(graph.symbols[i]))
+      | ~else: #void
+    match f.kind
+    | #'branch32 || #'branch26:
+        when locations[f.target] is_a External && !(f.target in stub_set)
+        | stub_set.add(f.target)
+          stub_targets.add(f.target)
+    | #'got_delta32 || #'got_page21 || #'got_pageoff12:
+        def key = [f.target, if f.kind == #'got_delta32 | 0 | f.addend]
+        unless key in got_set
+        | got_set.add(key)
+          got_keys.add(key)
+    | ~else: #void
+
+  // Layout: code and stubs, then read-only data and the GOT, then data and
+  // zero-filled data, each kind of protection starting on a fresh page.
+  def offsets = Array.make(blocks.length(), 0)
+  def mutable pos :: Nat = 0
+  fun place(size :: Nat, alignment :: PosInt) :: Nat:
+    def at = round_up(pos, alignment)
+    pos := at + size
+    at
+  fun place_blocks(kind :: BlockKind):
+    for (b :~ Block in blocks, i in 0 ..):
+      when b.kind == kind
+      | unless b.alignment <= page_size
+        | fail(
+            "section alignment is larger than the page size",
+            error.val(~label: "section", b.name),
+            error.val(~label: "alignment", b.alignment))
+        offsets[i] := place(b.size, b.alignment)
+  def segments = MutableList()
+  fun segment(protection :: Symbol, body :: Function.of_arity(0)):
+    def start = round_up(pos, page_size)
+    pos := start
+    body()
+    unless pos == start
+    | segments.add(Segment(start, pos - start, protection))
+  def stubs = MutableMap()
+  def got = MutableMap()
+  segment(
+    #'read_execute,
+    fun ():
+      place_blocks(#'code)
+      for (t in stub_targets):
+        stubs[t] := place(stub_size, stub_alignment))
+  segment(
+    #'read,
+    fun ():
+      place_blocks(#'rodata)
+      for (key in got_keys):
+        got[key] := place(8, 8))
+  def mutable image_size = 0
+  segment(
+    #'read_write,
+    fun ():
+      place_blocks(#'data)
+      image_size := pos
+      place_blocks(#'zero))
+  when image_size == 0
+  | image_size := pos
+
+  Plan(
+    graph.arch, graph, blocks, offsets.to_list(), locations, stubs.snapshot(),
+    got.snapshot(), exports, segments.snapshot(), round_up(pos, page_size),
+    math.min(image_size, pos))
+
+//==============================================================================
+// Builds the contents of the region for the plan when it starts at `base`,
+// returning them along with the plan's exports. The contents cover only the
+// first `image_size` bytes; the rest of the region is zero.
+fun build(p :: Plan, base :: Int, ~who: who :: String) :: values(Bytes, List.of(Export)):
+  def image = Bytes.make(p.image_size, 0)
+  def blocks = p.blocks
+  def offsets = p.block_offsets
+  def locations = p.locations
+  for (b :~ Block in blocks, offset in offsets):
+    when b.content
+    | image.copy_from(offset, b.content)
+  fun address(i :: Nat) :: Int:
+    match locations[i]
+    | InBlock(block, offset): base + offsets[block] + offset
+    | External(address): address
+  for ((t, offset) in p.stubs):
+    write_stub(p.arch, image, offset, address(t))
+  for (([t, addend], offset) in p.got):
+    u64_set(image, offset, (address(t) + addend) mod (2 ** 64), #false)
+  for (f in p.graph.fixups):
+    def pos = offsets[f.block] + f.offset
+    def m = if f.minus | address(f.minus) | 0
+    def (kind, x):
+      match f.kind
+      | #'branch32 || #'branch26:
+          def s = if f.target in p.stubs | base + p.stubs[f.target] | address(f.target)
+          values(f.kind, s + f.addend - m)
+      | #'got_delta32:
+          values(#'delta32, base + p.got[[f.target, 0]] + f.addend - m)
+      | #'got_page21:
+          values(#'page21, base + p.got[[f.target, f.addend]])
+      | #'got_pageoff12:
+          values(#'pageoff12, base + p.got[[f.target, f.addend]])
+      | ~else:
+          values(f.kind, address(f.target) + f.addend - m)
+    fun fail(msg :: String, value :: Int):
+      def sym :: LinkSymbol = p.graph.symbols[f.target]
+      def external = locations[f.target] is_a External
+      error(
+        ~who: who,
+        "relocation " +& msg,
+        error.val(~label: "symbol", symbol_description(sym)),
+        error.val(~label: "section", (blocks[f.block] :~ Block).name),
+        error.val(~label: "offset", f.offset),
+        error.val(~label: "kind", f.kind),
+        error.val(~label: "value", value),
+        & (if external
+           | [error.text(
+                ~label: "note",
+                "the symbol is not in the same object; code that refers to data "
+                  +& "in another object should be compiled as position-independent")]
+           | []))
+    apply_fixup(image, pos, kind, x, base + pos, fail)
+  def exports:
+    for List ([name, i, weak] in p.exports):
+      Export(name, address(i), weak)
+  values(image, exports)
