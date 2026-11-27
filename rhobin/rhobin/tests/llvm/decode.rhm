@@ -19,7 +19,8 @@ fun decode(name :: String) :: llvm.Module:
 def good_fixtures:
   ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
    "exceptions.bc", "local-metadata.bc", "extras.bc", "types.bc", "ifunc.bc",
-   "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc", "debug-info.bc"]
+   "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc", "debug-info.bc",
+   "debug.bc", "debug-O0.bc"]
 
 def modules :: Map:
   for Map (name in good_fixtures):
@@ -256,9 +257,34 @@ fun model_shape(m :: llvm.Module) :: Shape:
       skip_when s.name is_a String
       s.name,
     for List (nm :: llvm.NamedMetadata in m.named_metadata): nm.name,
-    // llvm-dis prints each DIExpression where it's used, not as a node.
-    for values(k = 0) (n in m.metadata):
-      if n is_a llvm.DIExpression | k | k + 1)
+    // llvm-dis prints each DIExpression where it's used, not as a node; and
+    // it prints each instruction's debug location as a uniqued DILocation,
+    // which is a node unless an equal one already is.
+    block:
+      fun key(line, column, scope, inlined_at, implicit, group, rank):
+        [line, column, scope, inlined_at, implicit, group, rank]
+      def node_keys:
+        for Set (n in m.metadata):
+          skip_when !(n is_a llvm.DILocation) || (n :~ llvm.DILocation).distinct
+          def l :: llvm.DILocation = n
+          key(
+            l.line, l.column, l.scope, l.inlined_at, l.is_implicit_code, l.atom_group,
+            l.atom_rank)
+      def loc_keys:
+        for Set:
+          each f :: llvm.Function: m.functions
+          each b :: llvm.Block: f.blocks
+          each i :: llvm.Instruction: b.instructions
+          def dl = i.debug_loc
+          skip_when !dl
+          def d :: llvm.DebugLoc = dl
+          key(
+            d.line, d.column, d.scope, d.inlined_at, d.implicit_code, d.atom_group,
+            d.atom_rank)
+      def nodes:
+        for values(k = 0) (n in m.metadata):
+          if n is_a llvm.DIExpression | k | k + 1
+      nodes + (for values(k = 0) (l in loc_keys): if l in node_keys | k | k + 1))
 
 def llvm_dis = find_tool("llvm-dis")
 
@@ -1112,29 +1138,50 @@ block:
            0xFFFFFFFF, 0xFFFF, scope,
            ~inlined_at: index(llvm.MDNode(["not a DILocation"])))]
 
-// Debug records, which `debug.bc` (compiled with `clang -g`) has; but it
-// also has debug info nodes, which the decoder doesn't support yet. Once it
-// does, this checks the records and locations.
+// Code compiled with `clang -g`: at -O2, debug values (including one of a
+// DIArgList), assignments, and locations inlined from `square`; at -O0,
+// declarations.
 block:
-  def m:
-    try:
-      decode("debug.bc")
-      ~catch e :: Exn:
-        check:
-          rstring.#{string-contains?}(Exn.message(e), "unsupported debug info metadata")
-          ~is #true
-        #false
-  match m
-  | m :: llvm.Module:
-      def body = insts(function(m, "square"))
-      check (for all (i :: llvm.Instruction in body): i.debug_loc && #true) ~is #true
-      check:
-        match (body[0] :~ llvm.Instruction).debug_records
-        | [r :: llvm.DbgValue]: r.value
-        | rs: rs
-        ~is local(0)
-      check llvm.Module.from_bytes(m.to_bytes()) ~is m
-  | ~else: #void
+  def m :: llvm.Module = modules["debug.bc"]
+  def md = m.metadata
+  def body = all_insts(m)
+  fun records(pred) :: List:
+    for List:
+      each i :: llvm.Instruction: body
+      each r: i.debug_records
+      skip_when !pred(r)
+      r
+  check:
+    for any (i :: llvm.Instruction in insts(function(m, "norm2"))): i.debug_loc && #true
+    ~is #true
+  check:
+    for any (i :: llvm.Instruction in body):
+      match i.debug_loc
+      | dl :: llvm.DebugLoc: dl.inlined_at && md[dl.scope] is_a llvm.DISubprogram
+      | ~else: #false
+    ~is #true
+  check:
+    for any (r :: llvm.DbgValue in records(fun (r): r is_a llvm.DbgValue)):
+      r.value is_a llvm.DIArgList
+    ~is #true
+  check:
+    for all (r :: llvm.DbgValue in records(fun (r): r is_a llvm.DbgValue)):
+      md[r.variable] is_a llvm.DILocalVariable && md[r.expression] is_a llvm.DIExpression
+        && md[r.location] is_a llvm.DILocation
+    ~is #true
+  check (records(fun (r): r is_a llvm.DbgAssign).length() > 0) ~is #true
+  check:
+    for all (r :: llvm.DbgAssign in records(fun (r): r is_a llvm.DbgAssign)):
+      md[r.assign_id] is_a llvm.DIAssignID
+    ~is #true
+  def m0 :: llvm.Module = modules["debug-O0.bc"]
+  check:
+    for Set:
+      each i :: llvm.Instruction: all_insts(m0)
+      each r: i.debug_records
+      skip_when !(r is_a llvm.DbgDeclare)
+      (m0.metadata[(r :~ llvm.DbgDeclare).variable] :~ llvm.DILocalVariable).name
+    ~is {"p", "xs", "n", "total", "i", "buf", "a", "b", "d", "unused", "local", "v"}
 
 //==============================================================================
 // Debug-info metadata
