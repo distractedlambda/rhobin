@@ -1,0 +1,924 @@
+#lang rhombus/static/and_meta
+
+// The numeric codes of LLVM bitcode (from LLVM's `LLVMBitCodes.h`), and
+// enumerations of IR constants, each paired with functions that convert
+// between the enumeration's symbols and the numbers stored in a file.
+//
+// Block IDs and record codes are named after their C++ enumerators, in lower
+// case (e.g., `func_code_inst_binop` for `FUNC_CODE_INST_BINOP`). Each name
+// works both as an expression and as a `match` pattern.
+//
+// The conversion functions are internal, and their callers have checked or
+// constructed their arguments, so their annotations are static only (`:~`).
+// Decoding functions of closed enumerations return `#false` for an unknown
+// number, which a decoder reports as an error.
+
+import:
+  rhobin/common/coded_enum open
+
+export:
+  Linkage
+  Visibility
+  DllStorage
+  ThreadLocal
+  UnnamedAddr
+  ComdatSelection
+  CallingConv
+  CastOp
+  BinaryOp
+  RmwOp
+  Ordering
+  ICmpPredicate
+  FCmpPredicate
+  AttrKind
+  FastMathFlag
+  BinaryFlag
+  CastFlag
+  GepFlag
+  encode_linkage
+  decode_linkage
+  encode_visibility
+  decode_visibility
+  encode_dll_storage
+  decode_dll_storage
+  encode_thread_local
+  decode_thread_local
+  encode_unnamed_addr
+  decode_unnamed_addr
+  encode_comdat_selection
+  decode_comdat_selection
+  encode_calling_conv
+  decode_calling_conv
+  encode_cast_op
+  decode_cast_op
+  encode_binary_op
+  decode_binary_op
+  is_fp_binary_op
+  encode_rmw_op
+  decode_rmw_op
+  encode_ordering
+  decode_ordering
+  encode_icmp_predicate
+  decode_icmp_predicate
+  encode_fcmp_predicate
+  decode_fcmp_predicate
+  encode_attr_kind
+  decode_attr_kind
+  encode_fast_math
+  decode_fast_math
+  all_fast_math
+  binary_flags_allowed
+  binary_allows_fast_math
+  encode_binary_flags
+  decode_binary_flags
+  cast_flags_allowed
+  cast_allows_fast_math
+  encode_cast_flags
+  decode_cast_flags
+  encode_gep_flags
+  decode_gep_flags
+  encode_alignment
+  decode_alignment
+
+// Defines and exports each `name` as an expression and a binding (a literal
+// pattern) for the number `val`.
+decl.macro 'def_codes:
+              $(name :: Identifier) = $(val :: Int)
+              ...':
+  '«export:
+      $name
+      ...
+    expr.macro '$name': '$val'
+    ...
+    bind.macro '$name': '$val'
+    ...»'
+
+//==============================================================================
+// Codes of LLVMBitCodes.h's enumerations, generated from the header of LLVM
+// 23.1. The summary blocks' codes are omitted.
+
+// Block IDs.
+def_codes:
+  module_block_id = 8
+  paramattr_block_id = 9
+  paramattr_group_block_id = 10
+  constants_block_id = 11
+  function_block_id = 12
+  identification_block_id = 13
+  value_symtab_block_id = 14
+  metadata_block_id = 15
+  metadata_attachment_id = 16
+  type_block_id_new = 17
+  uselist_block_id = 18
+  module_strtab_block_id = 19
+  globalval_summary_block_id = 20
+  operand_bundle_tags_block_id = 21
+  metadata_kind_block_id = 22
+  strtab_block_id = 23
+  full_lto_globalval_summary_block_id = 24
+  symtab_block_id = 25
+  sync_scope_names_block_id = 26
+
+// IDENTIFICATION records.
+def_codes:
+  identification_code_string = 1
+  identification_code_epoch = 2
+
+// MODULE records.
+def_codes:
+  module_code_version = 1
+  module_code_triple = 2
+  module_code_datalayout = 3
+  module_code_asm = 4
+  module_code_sectionname = 5
+  module_code_deplib = 6
+  module_code_globalvar = 7
+  module_code_function = 8
+  module_code_alias_old = 9
+  module_code_gcname = 11
+  module_code_comdat = 12
+  module_code_vstoffset = 13
+  module_code_alias = 14
+  module_code_metadata_values_unused = 15
+  module_code_source_filename = 16
+  module_code_hash = 17
+  module_code_ifunc = 18
+  module_code_asm_property = 19
+  module_code_guidlist = 20
+
+// PARAMATTR and PARAMATTR_GROUP records.
+def_codes:
+  paramattr_code_entry_old = 1
+  paramattr_code_entry = 2
+  paramattr_grp_code_entry = 3
+
+// TYPE_NEW records.
+def_codes:
+  type_code_numentry = 1
+  type_code_void = 2
+  type_code_float = 3
+  type_code_double = 4
+  type_code_label = 5
+  type_code_opaque = 6
+  type_code_integer = 7
+  type_code_pointer = 8
+  type_code_function_old = 9
+  type_code_half = 10
+  type_code_array = 11
+  type_code_vector = 12
+  type_code_x86_fp80 = 13
+  type_code_fp128 = 14
+  type_code_ppc_fp128 = 15
+  type_code_metadata = 16
+  type_code_x86_mmx = 17
+  type_code_struct_anon = 18
+  type_code_struct_name = 19
+  type_code_struct_named = 20
+  type_code_function = 21
+  type_code_token = 22
+  type_code_bfloat = 23
+  type_code_x86_amx = 24
+  type_code_opaque_pointer = 25
+  type_code_target_type = 26
+  type_code_byte = 27
+
+// OPERAND_BUNDLE_TAGS records.
+def_codes:
+  operand_bundle_tag = 1
+
+// SYNC_SCOPE_NAMES records.
+def_codes:
+  sync_scope_name = 1
+
+// VALUE_SYMTAB records.
+def_codes:
+  vst_code_entry = 1
+  vst_code_bbentry = 2
+  vst_code_fnentry = 3
+  vst_code_combined_entry = 5
+
+// METADATA, METADATA_KIND, and METADATA_ATTACHMENT records.
+def_codes:
+  metadata_string_old = 1
+  metadata_value = 2
+  metadata_node = 3
+  metadata_name = 4
+  metadata_distinct_node = 5
+  metadata_kind = 6
+  metadata_location = 7
+  metadata_old_node = 8
+  metadata_old_fn_node = 9
+  metadata_named_node = 10
+  metadata_attachment = 11
+  metadata_generic_debug = 12
+  metadata_subrange = 13
+  metadata_enumerator = 14
+  metadata_basic_type = 15
+  metadata_file = 16
+  metadata_derived_type = 17
+  metadata_composite_type = 18
+  metadata_subroutine_type = 19
+  metadata_compile_unit = 20
+  metadata_subprogram = 21
+  metadata_lexical_block = 22
+  metadata_lexical_block_file = 23
+  metadata_namespace = 24
+  metadata_template_type = 25
+  metadata_template_value = 26
+  metadata_global_var = 27
+  metadata_local_var = 28
+  metadata_expression = 29
+  metadata_objc_property = 30
+  metadata_imported_entity = 31
+  metadata_module = 32
+  metadata_macro = 33
+  metadata_macro_file = 34
+  metadata_strings = 35
+  metadata_global_decl_attachment = 36
+  metadata_global_var_expr = 37
+  metadata_index_offset = 38
+  metadata_index = 39
+  metadata_label = 40
+  metadata_string_type = 41
+  metadata_common_block = 44
+  metadata_generic_subrange = 45
+  metadata_arg_list = 46
+  metadata_assign_id = 47
+  metadata_subrange_type = 48
+  metadata_fixed_point_type = 49
+
+// CONSTANTS records.
+def_codes:
+  cst_code_settype = 1
+  cst_code_null = 2
+  cst_code_undef = 3
+  cst_code_integer = 4
+  cst_code_wide_integer = 5
+  cst_code_float = 6
+  cst_code_aggregate = 7
+  cst_code_string = 8
+  cst_code_cstring = 9
+  cst_code_ce_binop = 10
+  cst_code_ce_cast = 11
+  cst_code_ce_gep_old = 12
+  cst_code_ce_select = 13
+  cst_code_ce_extractelt = 14
+  cst_code_ce_insertelt = 15
+  cst_code_ce_shufflevec = 16
+  cst_code_ce_cmp = 17
+  cst_code_inlineasm_old = 18
+  cst_code_ce_shufvec_ex = 19
+  cst_code_ce_inbounds_gep = 20
+  cst_code_blockaddress = 21
+  cst_code_data = 22
+  cst_code_inlineasm_old2 = 23
+  cst_code_ce_gep_with_inrange_index_old = 24
+  cst_code_ce_unop = 25
+  cst_code_poison = 26
+  cst_code_dso_local_equivalent = 27
+  cst_code_inlineasm_old3 = 28
+  cst_code_no_cfi_value = 29
+  cst_code_inlineasm = 30
+  cst_code_ce_gep_with_inrange = 31
+  cst_code_ce_gep = 32
+  cst_code_ptrauth = 33
+  cst_code_ptrauth2 = 34
+  cst_code_byte = 35
+  cst_code_wide_byte = 36
+
+// FUNCTION records.
+def_codes:
+  func_code_declareblocks = 1
+  func_code_inst_binop = 2
+  func_code_inst_cast = 3
+  func_code_inst_gep_old = 4
+  func_code_inst_select = 5
+  func_code_inst_extractelt = 6
+  func_code_inst_insertelt = 7
+  func_code_inst_shufflevec = 8
+  func_code_inst_cmp = 9
+  func_code_inst_ret = 10
+  func_code_inst_br = 11
+  func_code_inst_switch = 12
+  func_code_inst_invoke = 13
+  func_code_inst_unreachable = 15
+  func_code_inst_phi = 16
+  func_code_inst_alloca = 19
+  func_code_inst_load = 20
+  func_code_inst_vaarg = 23
+  func_code_inst_store_old = 24
+  func_code_inst_extractval = 26
+  func_code_inst_insertval = 27
+  func_code_inst_cmp2 = 28
+  func_code_inst_vselect = 29
+  func_code_inst_inbounds_gep_old = 30
+  func_code_inst_indirectbr = 31
+  func_code_debug_loc_again = 33
+  func_code_inst_call = 34
+  func_code_debug_loc = 35
+  func_code_inst_fence = 36
+  func_code_inst_cmpxchg_old = 37
+  func_code_inst_atomicrmw_old = 38
+  func_code_inst_resume = 39
+  func_code_inst_landingpad_old = 40
+  func_code_inst_loadatomic = 41
+  func_code_inst_storeatomic_old = 42
+  func_code_inst_gep = 43
+  func_code_inst_store = 44
+  func_code_inst_storeatomic = 45
+  func_code_inst_cmpxchg = 46
+  func_code_inst_landingpad = 47
+  func_code_inst_cleanupret = 48
+  func_code_inst_catchret = 49
+  func_code_inst_catchpad = 50
+  func_code_inst_cleanuppad = 51
+  func_code_inst_catchswitch = 52
+  func_code_operand_bundle = 55
+  func_code_inst_unop = 56
+  func_code_inst_callbr = 57
+  func_code_inst_freeze = 58
+  func_code_inst_atomicrmw = 59
+  func_code_blockaddr_users = 60
+  func_code_debug_record_value = 61
+  func_code_debug_record_declare = 62
+  func_code_debug_record_assign = 63
+  func_code_debug_record_value_simple = 64
+  func_code_debug_record_label = 65
+  func_code_debug_record_declare_value = 66
+
+// USELIST records.
+def_codes:
+  uselist_code_default = 1
+  uselist_code_bb = 2
+
+// STRTAB records.
+def_codes:
+  strtab_blob = 1
+
+// SYMTAB records.
+def_codes:
+  symtab_blob = 1
+
+// Bit positions in the flags of CALL records.
+def_codes:
+  call_tail = 0
+  call_cconv = 1
+  call_musttail = 14
+  call_explicit_type = 15
+  call_notail = 16
+  call_fmf = 17
+
+// Markers and values within records.
+def_codes:
+  bitcode_current_epoch = 0
+  ob_metadata = 0x80000000
+  rmw_elementwise_flag = 0x20
+  unop_fneg = 0
+  attr_enum = 0
+  attr_int = 1
+  attr_string = 3
+  attr_string_value = 4
+  attr_type_none = 5
+  attr_type = 6
+  attr_range = 7
+  attr_range_list = 8
+
+//==============================================================================
+// Global values.
+
+coded_enum Linkage (encode_linkage, decode_current_linkage):
+  external = 0
+  appending = 2
+  internal = 3
+  extern_weak = 7
+  common = 8
+  private = 9
+  available_externally = 12
+  weak = 16
+  weak_odr = 17
+  linkonce = 18
+  linkonce_odr = 19
+
+// Also maps the values written by older versions of LLVM. Of these, 1, 4,
+// 10, and 11 implied a comdat, and 5 and 6 a DLL storage class, which LLVM's
+// reader reconstructs; a decoder that accepts them must do the same.
+fun decode_linkage(n :~ Int) :~ maybe(Linkage):
+  match n
+  | 1: #'weak
+  | 4: #'linkonce
+  | 5 || 6 || 15: #'external
+  | 10: #'weak_odr
+  | 11: #'linkonce_odr
+  | 13 || 14: #'private
+  | _: decode_current_linkage(n)
+
+coded_enum Visibility (encode_visibility, decode_visibility):
+  default = 0
+  hidden = 1
+  protected = 2
+
+coded_enum DllStorage (encode_dll_storage, decode_dll_storage):
+  default = 0
+  dllimport = 1
+  dllexport = 2
+
+coded_enum ThreadLocal (encode_thread_local, decode_thread_local):
+  none = 0
+  general = 1
+  localdynamic = 2
+  initialexec = 3
+  localexec = 4
+
+coded_enum UnnamedAddr (encode_unnamed_addr, decode_unnamed_addr):
+  none = 0
+  global = 1
+  local = 2
+
+coded_enum ComdatSelection (encode_comdat_selection, decode_comdat_selection):
+  any = 1
+  exactmatch = 2
+  largest = 3
+  nodeduplicate = 4
+  samesize = 5
+
+// Named as in textual IR; others are numbers (`cc <n>` in textual IR).
+coded_enum CallingConv (encode_calling_conv, decode_calling_conv, Int.in(0, 1023)):
+  ccc = 0
+  fastcc = 8
+  coldcc = 9
+  ghccc = 10
+  anyregcc = 13
+  preserve_mostcc = 14
+  preserve_allcc = 15
+  swiftcc = 16
+  cxx_fast_tlscc = 17
+  tailcc = 18
+  cfguard_checkcc = 19
+  swifttailcc = 20
+  preserve_nonecc = 21
+  x86_stdcallcc = 64
+  x86_fastcallcc = 65
+  arm_apcscc = 66
+  arm_aapcscc = 67
+  arm_aapcs_vfpcc = 68
+  msp430_intrcc = 69
+  x86_thiscallcc = 70
+  ptx_kernel = 71
+  ptx_device = 72
+  spir_func = 75
+  spir_kernel = 76
+  intel_ocl_bicc = 77
+  x86_64_sysvcc = 78
+  win64cc = 79
+  x86_vectorcallcc = 80
+  hhvmcc = 81
+  hhvm_ccc = 82
+  x86_intrcc = 83
+  avr_intrcc = 84
+  avr_signalcc = 85
+  amdgpu_vs = 87
+  amdgpu_gs = 88
+  amdgpu_ps = 89
+  amdgpu_cs = 90
+  amdgpu_kernel = 91
+  x86_regcallcc = 92
+  amdgpu_hs = 93
+  amdgpu_ls = 95
+  amdgpu_es = 96
+  aarch64_vector_pcs = 97
+  aarch64_sve_vector_pcs = 98
+  amdgpu_gfx = 100
+  aarch64_sme_preservemost_from_x0 = 102
+  aarch64_sme_preservemost_from_x2 = 103
+  amdgpu_cs_chain = 104
+  amdgpu_cs_chain_preserve = 105
+  m68k_rtdcc = 106
+  graalcc = 107
+  riscv_vector_cc = 110
+  aarch64_sme_preservemost_from_x1 = 111
+  amdgpu_gfx_whole_wave = 124
+  cheriot_compartmentcallcc = 125
+  cheriot_compartmentcalleecc = 126
+  cheriot_librarycallcc = 127
+
+//==============================================================================
+// Operations.
+
+coded_enum CastOp (encode_cast_op, decode_cast_op):
+  trunc = 0
+  zext = 1
+  sext = 2
+  fptoui = 3
+  fptosi = 4
+  uitofp = 5
+  sitofp = 6
+  fptrunc = 7
+  fpext = 8
+  ptrtoint = 9
+  inttoptr = 10
+  bitcast = 11
+  addrspacecast = 12
+  ptrtoaddr = 13
+
+// The floating-point operations share codes with integer ones, and the type
+// of the operands decides which is meant.
+enum BinaryOp
+| add
+| sub
+| mul
+| udiv
+| sdiv
+| urem
+| srem
+| shl
+| lshr
+| ashr
+| and
+| or
+| xor
+| fadd
+| fsub
+| fmul
+| fdiv
+| frem
+
+fun encode_binary_op(op :~ BinaryOp) :~ Int:
+  match op
+  | #'add || #'fadd: 0
+  | #'sub || #'fsub: 1
+  | #'mul || #'fmul: 2
+  | #'udiv: 3
+  | #'sdiv || #'fdiv: 4
+  | #'urem: 5
+  | #'srem || #'frem: 6
+  | #'shl: 7
+  | #'lshr: 8
+  | #'ashr: 9
+  | #'and: 10
+  | #'or: 11
+  | #'xor: 12
+
+// `fp` says whether the operands are floating-point (scalars or vectors).
+fun decode_binary_op(n :~ Int, fp :~ Boolean) :~ maybe(BinaryOp):
+  if fp
+  | match n
+    | 0: #'fadd
+    | 1: #'fsub
+    | 2: #'fmul
+    | 4: #'fdiv
+    | 6: #'frem
+    | _: #false
+  | match n
+    | 0: #'add
+    | 1: #'sub
+    | 2: #'mul
+    | 3: #'udiv
+    | 4: #'sdiv
+    | 5: #'urem
+    | 6: #'srem
+    | 7: #'shl
+    | 8: #'lshr
+    | 9: #'ashr
+    | 10: #'and
+    | 11: #'or
+    | 12: #'xor
+    | _: #false
+
+fun is_fp_binary_op(op :~ BinaryOp) :~ Boolean:
+  match op
+  | #'fadd || #'fsub || #'fmul || #'fdiv || #'frem: #true
+  | ~else: #false
+
+coded_enum RmwOp (encode_rmw_op, decode_rmw_op):
+  xchg = 0
+  add = 1
+  sub = 2
+  and = 3
+  nand = 4
+  or = 5
+  xor = 6
+  max = 7
+  min = 8
+  umax = 9
+  umin = 10
+  fadd = 11
+  fsub = 12
+  fmax = 13
+  fmin = 14
+  uinc_wrap = 15
+  udec_wrap = 16
+  usub_cond = 17
+  usub_sat = 18
+  fmaximum = 19
+  fminimum = 20
+  fmaximumnum = 21
+  fminimumnum = 22
+
+coded_enum Ordering (encode_ordering, decode_ordering):
+  not_atomic = 0
+  unordered = 1
+  monotonic = 2
+  acquire = 3
+  release = 4
+  acq_rel = 5
+  seq_cst = 6
+
+// LLVM's `CmpInst::Predicate` values, which CMP2 records hold directly.
+coded_enum FCmpPredicate (encode_fcmp_predicate, decode_fcmp_predicate):
+  false = 0
+  oeq = 1
+  ogt = 2
+  oge = 3
+  olt = 4
+  ole = 5
+  one = 6
+  ord = 7
+  uno = 8
+  ueq = 9
+  ugt = 10
+  uge = 11
+  ult = 12
+  ule = 13
+  une = 14
+  true = 15
+
+coded_enum ICmpPredicate (encode_icmp_predicate, decode_icmp_predicate):
+  eq = 32
+  ne = 33
+  ugt = 34
+  uge = 35
+  ult = 36
+  ule = 37
+  sgt = 38
+  sge = 39
+  slt = 40
+  sle = 41
+
+//==============================================================================
+// Attribute kinds, named as in textual IR (from LLVM's `Attributes.td`),
+// including the kinds that LLVM no longer has but still reads: 11
+// (`nocapture`, now `captures`) and 45, 49, and 50 (now `memory`). Unknown
+// kinds are their codes.
+coded_enum AttrKind (encode_attr_kind, decode_attr_kind, PosInt):
+  align = 1
+  alwaysinline = 2
+  byval = 3
+  inlinehint = 4
+  inreg = 5
+  minsize = 6
+  naked = 7
+  nest = 8
+  noalias = 9
+  nobuiltin = 10
+  nocapture = 11
+  noduplicate = 12
+  noimplicitfloat = 13
+  noinline = 14
+  nonlazybind = 15
+  noredzone = 16
+  noreturn = 17
+  nounwind = 18
+  optsize = 19
+  readnone = 20
+  readonly = 21
+  returned = 22
+  returns_twice = 23
+  signext = 24
+  alignstack = 25
+  ssp = 26
+  sspreq = 27
+  sspstrong = 28
+  sret = 29
+  sanitize_address = 30
+  sanitize_thread = 31
+  sanitize_memory = 32
+  uwtable = 33
+  zeroext = 34
+  builtin = 35
+  cold = 36
+  optnone = 37
+  inalloca = 38
+  nonnull = 39
+  jumptable = 40
+  dereferenceable = 41
+  dereferenceable_or_null = 42
+  convergent = 43
+  safestack = 44
+  argmemonly = 45
+  swiftself = 46
+  swifterror = 47
+  norecurse = 48
+  inaccessiblememonly = 49
+  inaccessiblemem_or_argmemonly = 50
+  allocsize = 51
+  writeonly = 52
+  speculatable = 53
+  strictfp = 54
+  sanitize_hwaddress = 55
+  nocf_check = 56
+  optforfuzzing = 57
+  shadowcallstack = 58
+  speculative_load_hardening = 59
+  immarg = 60
+  willreturn = 61
+  nofree = 62
+  nosync = 63
+  sanitize_memtag = 64
+  preallocated = 65
+  nomerge = 66
+  null_pointer_is_valid = 67
+  noundef = 68
+  byref = 69
+  mustprogress = 70
+  nocallback = 71
+  hot = 72
+  noprofile = 73
+  vscale_range = 74
+  swiftasync = 75
+  nosanitize_coverage = 76
+  elementtype = 77
+  disable_sanitizer_instrumentation = 78
+  nosanitize_bounds = 79
+  allocalign = 80
+  allocptr = 81
+  allockind = 82
+  presplitcoroutine = 83
+  fn_ret_thunk_extern = 84
+  skipprofile = 85
+  memory = 86
+  nofpclass = 87
+  optdebug = 88
+  writable = 89
+  coro_only_destroy_when_complete = 90
+  dead_on_unwind = 91
+  range = 92
+  sanitize_numerical_stability = 93
+  initializes = 94
+  hybrid_patchable = 95
+  sanitize_realtime = 96
+  sanitize_realtime_blocking = 97
+  coro_elide_safe = 98
+  noext = 99
+  nodivergencesource = 100
+  sanitize_type = 101
+  captures = 102
+  dead_on_return = 103
+  sanitize_alloc_token = 104
+  nocreateundeforpoison = 105
+  denormal_fpenv = 106
+  nooutline = 107
+  flatten = 108
+  noipa = 109
+
+//==============================================================================
+// Flags. Each set of optional flags is encoded according to the operation
+// that carries it.
+
+coded_flags FastMathFlag (encode_fast_math, decode_current_fast_math, ~closed):
+  nnan = 0x2
+  ninf = 0x4
+  nsz = 0x8
+  arcp = 0x10
+  contract = 0x20
+  afn = 0x40
+  reassoc = 0x80
+
+def all_fast_math :: Set.of(FastMathFlag):
+  Set{#'reassoc, #'nnan, #'ninf, #'nsz, #'arcp, #'contract, #'afn}
+
+// Bit 0 is the legacy ``unsafe algebra'' flag, which implies all the others.
+fun decode_fast_math(n :~ Nat) :~ maybe(Set.of(FastMathFlag)):
+  if (n bits.and 1) == 1
+  | decode_current_fast_math((n bits.or 0xFF) bits.xor 1)
+  | decode_current_fast_math(n)
+
+enum BinaryFlag
+| nuw
+| nsw
+| exact
+| disjoint
+
+enum CastFlag
+| nuw
+| nsw
+| nneg
+
+coded_flags WrapFlag (encode_wrap_flags, decode_wrap_flags, ~closed):
+  nuw = 0x1
+  nsw = 0x2
+
+coded_flags ExactFlag (encode_exact_flag, decode_exact_flag, ~closed):
+  exact = 0x1
+
+coded_flags DisjointFlag (encode_disjoint_flag, decode_disjoint_flag, ~closed):
+  disjoint = 0x1
+
+coded_flags NNegFlag (encode_nneg_flag, decode_nneg_flag, ~closed):
+  nneg = 0x1
+
+// The flags of `inbounds` GEPs always include `nusw` in LLVM, so `encode`
+// adds it and `decode` removes it.
+coded_flags GepFlag (encode_gep_bits, decode_gep_bits, ~closed):
+  inbounds = 0x1
+  nusw = 0x2
+  nuw = 0x4
+
+fun encode_gep_flags(flags :~ Set.of(GepFlag)) :~ Int:
+  if #'inbounds in flags
+  | encode_gep_bits(flags) bits.or 0x2
+  | encode_gep_bits(flags)
+
+fun decode_gep_flags(n :~ Nat) :~ maybe(Set.of(GepFlag)):
+  match decode_gep_bits(n)
+  | flags :: Set when #'inbounds in flags: flags.remove(#'nusw)
+  | flags: flags
+
+fun binary_flags_allowed(op :~ BinaryOp) :~ Set.of(BinaryFlag):
+  match op
+  | #'add || #'sub || #'mul || #'shl: Set{#'nuw, #'nsw}
+  | #'udiv || #'sdiv || #'lshr || #'ashr: Set{#'exact}
+  | #'or: Set{#'disjoint}
+  | ~else: Set{}
+
+fun binary_allows_fast_math(op :~ BinaryOp) :~ Boolean:
+  is_fp_binary_op(op)
+
+// The flags field of a BINOP record (or a CE_BINOP one, with no fast-math
+// flags).
+fun encode_binary_flags(
+  op :~ BinaryOp,
+  flags :~ Set.of(BinaryFlag),
+  fast_math :~ Set.of(FastMathFlag),
+) :~ Int:
+  match op
+  | #'add || #'sub || #'mul || #'shl: encode_wrap_flags(flags)
+  | #'udiv || #'sdiv || #'lshr || #'ashr: encode_exact_flag(flags)
+  | #'or: encode_disjoint_flag(flags)
+  | ~else:
+      if is_fp_binary_op(op) | encode_fast_math(fast_math) | 0
+
+// Returns the flags and fast-math flags, or two `#false`s if `n` has a bit
+// that `op` cannot carry.
+fun decode_binary_flags(op :~ BinaryOp, n :~ Nat) :~ values(maybe(Set), maybe(Set)):
+  def (flags, fast_math):
+    match op
+    | #'add || #'sub || #'mul || #'shl: values(decode_wrap_flags(n), Set{})
+    | #'udiv || #'sdiv || #'lshr || #'ashr: values(decode_exact_flag(n), Set{})
+    | #'or: values(decode_disjoint_flag(n), Set{})
+    | ~else:
+        if is_fp_binary_op(op)
+        | values(Set{}, decode_fast_math(n))
+        | values(n == 0 && Set{}, Set{})
+  if flags && fast_math
+  | values(flags, fast_math)
+  | values(#false, #false)
+
+fun cast_flags_allowed(op :~ CastOp) :~ Set.of(CastFlag):
+  match op
+  | #'trunc: Set{#'nuw, #'nsw}
+  | #'zext || #'uitofp: Set{#'nneg}
+  | ~else: Set{}
+
+fun cast_allows_fast_math(op :~ CastOp) :~ Boolean:
+  match op
+  | #'uitofp || #'sitofp || #'fptrunc || #'fpext: #true
+  | ~else: #false
+
+// The flags field of a CAST record. On `uitofp`, it holds both `nneg` and
+// fast-math flags, shifted left by one.
+fun encode_cast_flags(
+  op :~ CastOp,
+  flags :~ Set.of(CastFlag),
+  fast_math :~ Set.of(FastMathFlag),
+) :~ Int:
+  match op
+  | #'trunc: encode_wrap_flags(flags)
+  | #'zext: encode_nneg_flag(flags)
+  | #'uitofp: (encode_fast_math(fast_math) bits.(<<) 1) bits.or encode_nneg_flag(flags)
+  | #'sitofp || #'fptrunc || #'fpext: encode_fast_math(fast_math)
+  | ~else: 0
+
+// Like `decode_binary_flags`, for casts.
+fun decode_cast_flags(op :~ CastOp, n :~ Nat) :~ values(maybe(Set), maybe(Set)):
+  def (flags, fast_math):
+    match op
+    | #'trunc: values(decode_wrap_flags(n), Set{})
+    | #'zext: values(decode_nneg_flag(n), Set{})
+    | #'uitofp:
+        values(decode_nneg_flag(n bits.and 1), decode_fast_math(n bits.(>>) 1))
+    | #'sitofp || #'fptrunc || #'fpext: values(Set{}, decode_fast_math(n))
+    | ~else: values(n == 0 && Set{}, Set{})
+  if flags && fast_math
+  | values(flags, fast_math)
+  | values(#false, #false)
+
+//==============================================================================
+// An alignment is encoded as its base-2 logarithm plus one, and 0 means none.
+// LLVM's alignments are at most 2^32, so a decoder should reject codes above
+// 33.
+
+fun encode_alignment(align :~ maybe(PosInt)) :~ Int:
+  if align | bits.length(align) | 0
+
+fun decode_alignment(n :~ Nat) :~ maybe(PosInt):
+  if n == 0 | #false | 1 bits.(<<) (n - 1)

@@ -1,0 +1,314 @@
+#lang rhombus/static
+
+// The IR model: constructors' normalization and validation, and structural
+// equality.
+
+import:
+  rhobin/llvm
+
+def i32 = llvm.i32
+def i8 = llvm.i8
+def ptr = llvm.ptr
+def v4i32 = llvm.VectorType(4, i32)
+
+fun local(name :: llvm.LocalName) :: llvm.LocalRef:
+  llvm.LocalRef(name)
+
+//==============================================================================
+// Types
+
+check:
+  [i32, ptr, llvm.i1, llvm.i64]
+  ~is [llvm.IntType(32), llvm.PtrType(0), llvm.IntType(1), llvm.IntType(64)]
+check llvm.IntType(1 bits.(<<) 23).bits ~is 1 bits.(<<) 23
+check llvm.IntType(0) ~throws "does not satisfy annotation"
+check llvm.IntType((1 bits.(<<) 23) + 1) ~throws "does not satisfy annotation"
+check llvm.PtrType(0x1000000) ~throws "does not satisfy annotation"
+check llvm.VectorType(0, i32) ~throws "does not satisfy annotation"
+check llvm.VectorType(4, #'void) ~throws "does not satisfy annotation"
+check llvm.VectorType(4, llvm.ArrayType(2, i32)) ~throws "does not satisfy annotation"
+check llvm.VectorType(4, #'bfloat, ~scalable: #true).scalable ~is #true
+check llvm.FunctionType(#'void, [#'bogus]) ~throws "does not satisfy annotation"
+check:
+  llvm.NamedStruct("pair", ~body: [i32, llvm.NamedType("pair")]).body
+  ~is [i32, llvm.NamedType("pair")]
+check llvm.NamedStruct(0).body ~is #false
+
+//==============================================================================
+// Constants
+
+// Integers are kept unsigned, modulo 2^width.
+check:
+  [llvm.IntConstant(i8, -1).value, llvm.IntConstant(i8, 256).value,
+   llvm.IntConstant(i8, 255).signed_value, llvm.IntConstant(i8, 127).signed_value,
+   llvm.IntConstant(llvm.i1, 1).signed_value]
+  ~is [255, 0, -1, 127, -1]
+check llvm.IntConstant(i8, -1) == llvm.IntConstant(i8, 255) ~is #true
+check llvm.IntConstant(i8, 1) == llvm.IntConstant(llvm.i16, 1) ~is #false
+check:
+  def big = llvm.IntConstant(llvm.IntType(128), -2)
+  [big.value, big.signed_value]
+  ~is [(1 bits.(<<) 128) - 2, -2]
+// A vector type means a splat.
+check llvm.IntConstant(v4i32, -1).value ~is 0xFFFFFFFF
+check llvm.IntConstant(#'float, 1) ~throws "does not satisfy annotation"
+check llvm.IntConstant(llvm.VectorType(2, ptr), 1) ~throws "not an integer or integer vector type"
+
+check llvm.FloatConstant(#'float, 0x3F800000).bits ~is 0x3F800000
+check llvm.FloatConstant(#'x86_fp80, (1 bits.(<<) 80) - 1).bits ~is (1 bits.(<<) 80) - 1
+check llvm.FloatConstant(#'half, 0x10000) ~throws "bits do not fit the type"
+check llvm.FloatConstant(llvm.VectorType(2, #'double), 1).type ~is llvm.VectorType(2, #'double)
+check llvm.FloatConstant(i32, 0) ~throws "does not satisfy annotation"
+
+check:
+  for List (t in [ptr, llvm.PtrType(1), llvm.StructType([i32]), llvm.NamedType("s"),
+                  llvm.ArrayType(2, i8), v4i32, #'token]):
+    llvm.NullConstant(t).type == t
+  ~is [#true, #true, #true, #true, #true, #true, #true]
+check llvm.NullConstant(i32) ~throws "type has no null constant"
+check llvm.NullConstant(#'double) ~throws "type has no null constant"
+check llvm.NullConstant(#'void) ~throws "type has no null constant"
+
+check:
+  llvm.AggregateConstant(llvm.StructType([i32, ptr]), [llvm.IntConstant(i32, 1), llvm.NullConstant(ptr)])
+    == llvm.AggregateConstant(
+      llvm.StructType([i32, ptr]), [llvm.IntConstant(i32, 1), llvm.NullConstant(ptr)])
+  ~is #true
+check:
+  llvm.AggregateConstant(llvm.ArrayType(2, i32), [llvm.IntConstant(i32, 1)])
+  ~throws "wrong number of elements"
+check:
+  llvm.AggregateConstant(llvm.VectorType(1, i32, ~scalable: #true), [llvm.IntConstant(i32, 1)])
+  ~throws "scalable vectors have no aggregate constants"
+// The body of an identified struct isn't known to the constructor.
+check llvm.AggregateConstant(llvm.NamedType("s"), []).elements ~is []
+check:
+  llvm.AggregateConstant(llvm.ArrayType(1, i32), [local("x")])
+  ~throws "does not satisfy annotation"
+
+check llvm.DataConstant(llvm.ArrayType(3, llvm.i16), [1, 2, 0xFFFF]).elements ~is [1, 2, 0xFFFF]
+check llvm.DataConstant(llvm.VectorType(2, #'float), [0, 0x3F800000]).elements ~is [0, 0x3F800000]
+check llvm.DataConstant(llvm.ArrayType(1, i8), [256]) ~throws "element does not fit"
+check llvm.DataConstant(llvm.ArrayType(2, i8), [1]) ~throws "wrong number of elements"
+check llvm.DataConstant(llvm.ArrayType(1, ptr), [0]) ~throws "not an integer or floating-point type"
+
+check llvm.StringConstant(#"hi\0") == llvm.StringConstant(#"hi\0") ~is #true
+check llvm.StringConstant(Bytes.make(2, 0)) ~throws "does not satisfy annotation"
+
+check:
+  llvm.BinaryConstant(
+    #'add, llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("g"), llvm.i64), llvm.IntConstant(llvm.i64, 1),
+    ~flags: Set{#'nsw}).flags
+  ~is Set{#'nsw}
+check:
+  llvm.BinaryConstant(#'xor, llvm.IntConstant(i32, 1), llvm.IntConstant(i32, 2), ~flags: Set{#'nuw})
+  ~throws "flag not allowed on the operation"
+check:
+  llvm.GepConstant(i8, llvm.GlobalRef(0), [llvm.IntConstant(llvm.i64, 4)], ~flags: Set{#'inbounds}).base
+  ~is llvm.GlobalRef(0)
+check:
+  llvm.GepConstant(i8, llvm.GlobalRef(0), [], ~flags: Set{#'exact})
+  ~throws "does not satisfy annotation"
+check:
+  llvm.InlineAsm(llvm.FunctionType(#'void), "nop", "", ~side_effects: #true)
+    == llvm.InlineAsm(llvm.FunctionType(#'void), "nop", ~side_effects: #true)
+  ~is #true
+
+//==============================================================================
+// Metadata
+
+check:
+  llvm.MDNode(["str", 1, llvm.IntConstant(i32, 3), #false], ~distinct: #true)
+    == llvm.MDNode(["str", 1, llvm.IntConstant(i32, 3), #false], ~distinct: #true)
+  ~is #true
+check llvm.MDNode(["a"]) == llvm.MDNode(["a"], ~distinct: #true) ~is #false
+check llvm.MDNode([local("x")]) ~throws "does not satisfy annotation"
+check llvm.MetadataValue(llvm.IntConstant(i32, 1)).md ~is llvm.IntConstant(i32, 1)
+check llvm.NamedMetadata("llvm.ident", [0, 1]).nodes ~is [0, 1]
+
+//==============================================================================
+// Attributes
+
+// Trailing empty parameter sets are dropped.
+check:
+  llvm.AttributeList(~params: [Set{#'nonnull}, Set{}, Set{}])
+  ~is llvm.AttributeList(~params: [Set{#'nonnull}])
+check llvm.AttributeList(~params: [Set{}, Set{}]).is_empty ~is #true
+check:
+  llvm.AttributeList(~params: [Set{}, Set{#'noundef}]).params
+  ~is [Set{}, Set{#'noundef}]
+check:
+  llvm.AttributeList(
+    ~function: Set{#'nounwind, llvm.IntAttr(#'uwtable, 2), llvm.StringAttr("frame-pointer", "all"),
+                   llvm.StringAttr("no-trapping-math")},
+    ~ret: Set{#'noundef, llvm.RangeAttr(#'range, 8, 0, 10)},
+    ~params: [Set{llvm.TypeAttr(#'sret, llvm.StructType([i32])), llvm.IntAttr(#'align, 4)},
+              Set{llvm.TypeAttr(#'byval), 200}])
+    == llvm.AttributeList(
+      ~params: [Set{llvm.IntAttr(#'align, 4), llvm.TypeAttr(#'sret, llvm.StructType([i32]))},
+                Set{200, llvm.TypeAttr(#'byval, #false)}],
+      ~ret: Set{llvm.RangeAttr(#'range, 8, 0, 10), #'noundef},
+      ~function: Set{llvm.StringAttr("no-trapping-math", ""), #'nounwind,
+                     llvm.StringAttr("frame-pointer", "all"), llvm.IntAttr(#'uwtable, 2)})
+  ~is #true
+check llvm.AttributeList(~function: Set{"nounwind"}) ~throws "does not satisfy annotation"
+check llvm.AttributeList(~function: Set{0}) ~throws "does not satisfy annotation"
+
+check:
+  def r = llvm.RangeAttr(#'range, 8, -1, 128)
+  [r.lower, r.upper, r.signed_lower, r.signed_upper]
+  ~is [255, 128, -1, -128]
+check llvm.RangeAttr(#'range, 8, -1, 1) == llvm.RangeAttr(#'range, 8, 255, 1) ~is #true
+check:
+  llvm.RangeListAttr(#'initializes, 64, [Pair(-8, 0), Pair(8, 16)]).ranges
+  ~is [Pair((1 bits.(<<) 64) - 8, 0), Pair(8, 16)]
+
+//==============================================================================
+// Instructions
+
+check:
+  llvm.Binary(#'add, local("a"), local(1), ~flags: Set{#'nuw, #'nsw}, ~name: "sum")
+    == llvm.Binary(#'add, local("a"), local(1), ~name: "sum", ~flags: Set{#'nsw, #'nuw})
+  ~is #true
+check:
+  llvm.Binary(#'add, local("a"), local("b"), ~name: "x")
+    == llvm.Binary(#'add, local("a"), local("b"), ~name: "y")
+  ~is #false
+check:
+  llvm.Load(i32, local("p"), ~metadata: {"tbaa": 3})
+    == llvm.Load(i32, local("p"), ~metadata: {"tbaa": 4})
+  ~is #false
+check llvm.Binary(#'udiv, local("a"), local("b"), ~flags: Set{#'exact}).flags ~is Set{#'exact}
+check llvm.Binary(#'or, local("a"), local("b"), ~flags: Set{#'disjoint}).name ~is #false
+check:
+  llvm.Binary(#'fadd, local("a"), local("b"), ~fast_math: Set{#'nnan, #'ninf}).fast_math
+  ~is Set{#'nnan, #'ninf}
+check llvm.Binary(#'add, local("a"), local("b"), ~flags: Set{#'exact}) ~throws "flag not allowed"
+check llvm.Binary(#'fadd, local("a"), local("b"), ~flags: Set{#'nsw}) ~throws "flag not allowed"
+check:
+  llvm.Binary(#'and, local("a"), local("b"), ~fast_math: Set{#'nnan})
+  ~throws "fast-math flags not allowed"
+check:
+  llvm.Binary(#'add, local("a"), local("b"), ~flags: Set{#'nneg})
+  ~throws "does not satisfy annotation"
+check llvm.Binary(#'add, local("a"), local("b"), ~name: -1) ~throws "does not satisfy annotation"
+
+check llvm.Cast(#'trunc, local("a"), i8, ~flags: Set{#'nuw, #'nsw}).flags ~is Set{#'nuw, #'nsw}
+check:
+  llvm.Cast(#'uitofp, local("a"), #'float, ~flags: Set{#'nneg}, ~fast_math: Set{#'nnan}).fast_math
+  ~is Set{#'nnan}
+check llvm.Cast(#'zext, local("a"), i32, ~flags: Set{#'nsw}) ~throws "flag not allowed"
+check:
+  llvm.Cast(#'bitcast, local("a"), i32, ~fast_math: Set{#'nnan})
+  ~throws "fast-math flags not allowed"
+
+check llvm.Alloca(i32).count ~is llvm.IntConstant(i32, 1)
+check llvm.Alloca(i32, ~align: 16).align ~is 16
+check llvm.Alloca(i32, ~align: 12) ~throws "does not satisfy annotation"
+check llvm.Load(i32, local("p"), ~align: 1 bits.(<<) 32).align ~is 1 bits.(<<) 32
+check llvm.Load(i32, local("p"), ~align: 1 bits.(<<) 33) ~throws "does not satisfy annotation"
+check llvm.Load(i32, local("p")).ordering ~is #'not_atomic
+check llvm.Store(local("v"), local("p"), ~ordering: #'bogus) ~throws "does not satisfy annotation"
+
+check:
+  def br = llvm.CondBr(local("c"), "yes", 3)
+  [br.cond, br.then, br.else]
+  ~is [local("c"), "yes", 3]
+check:
+  def s = llvm.Switch(local("x"), "default", [llvm.SwitchCase(llvm.IntConstant(i32, -1), "neg")])
+  [s.default, s.cases[0].value.value]
+  ~is ["default", 0xFFFFFFFF]
+check:
+  llvm.Switch(local("x"), "d", [llvm.SwitchCase(local("y"), "e")])
+  ~throws "does not satisfy annotation"
+check llvm.Unreachable() == llvm.Unreachable() ~is #true
+check llvm.Ret() == llvm.Ret(#false) ~is #true
+
+check:
+  def call = llvm.Call(
+    llvm.FunctionType(i32, [ptr], ~vararg: #true), llvm.GlobalRef("printf"),
+    [llvm.GlobalRef("fmt"), llvm.IntConstant(i32, 7)],
+    ~tail: #'tail,
+    ~attributes: llvm.AttributeList(~params: [Set{#'noundef}]),
+    ~bundles: [llvm.OperandBundle("deopt", [local("x")])],
+    ~name: "n")
+  [call.tail, call.cc, call.bundles[0].tag, call.name]
+  ~is [#'tail, #'ccc, "deopt", "n"]
+check:
+  llvm.Call(llvm.FunctionType(#'void), llvm.GlobalRef("f"), [], ~tail: #'always)
+  ~throws "does not satisfy annotation"
+check llvm.Call(i32, llvm.GlobalRef("f")) ~throws "does not satisfy annotation"
+check:
+  llvm.Call(
+    llvm.FunctionType(#'void, [#'metadata]), llvm.GlobalRef("llvm.foo"), [llvm.MetadataValue("s")],
+    ~cc: 11).cc
+  ~is 11
+
+check:
+  llvm.LandingPad(
+    llvm.StructType([ptr, i32]),
+    [llvm.CatchClause(llvm.GlobalRef("ti")),
+     llvm.FilterClause(llvm.NullConstant(llvm.ArrayType(0, ptr)))],
+    ~cleanup: #true).cleanup
+  ~is #true
+check llvm.ShuffleVector(local("a"), local("b"), [0, #false, 3]).mask ~is [0, #false, 3]
+check llvm.CmpXchg(local("p"), local("c"), local("n"), #'seq_cst, #'monotonic).new ~is local("n")
+check:
+  llvm.AtomicRmw(#'fmaximumnum, local("p"), local("v"), #'acq_rel, ~elementwise: #true).op
+  ~is #'fmaximumnum
+check llvm.ICmp(#'oeq, local("a"), local("b")) ~throws "does not satisfy annotation"
+check llvm.FCmp(#'true, local("a"), local("b")).pred ~is #'true
+check llvm.Select(local("c"), local("t"), local("f")).else ~is local("f")
+
+//==============================================================================
+// Global values
+
+def fty = llvm.FunctionType(i32, [i32, ptr])
+def body = [llvm.Block("entry", [llvm.Ret(local("argc"))])]
+
+check llvm.Function("main", fty, ~param_names: ["argc", 1], ~blocks: body).is_declaration ~is #false
+check llvm.Function("main", fty).is_declaration ~is #true
+check:
+  llvm.Function("main", fty, ~param_names: ["argc"], ~blocks: body)
+  ~throws "a definition needs one name per parameter"
+check:
+  llvm.Function("main", fty, ~param_names: ["argc", "argv"])
+  ~throws "a declaration has no parameter names"
+check llvm.Function("main", i32) ~throws "does not satisfy annotation"
+check llvm.Function("f", fty, ~alignment: 3) ~throws "does not satisfy annotation"
+check:
+  llvm.Function(
+    "f", fty,
+    ~cc: #'fastcc, ~linkage: #'internal, ~personality: llvm.GlobalRef("p")).personality
+  ~is llvm.GlobalRef("p")
+
+check:
+  llvm.GlobalVariable("g", i32, ~initializer: llvm.IntConstant(i32, 0), ~alignment: 4, ~comdat: "g")
+    == llvm.GlobalVariable("g", i32, ~comdat: "g", ~alignment: 4, ~initializer: llvm.IntConstant(i32, 0))
+  ~is #true
+check llvm.GlobalVariable("g", i32, ~initializer: local("x")) ~throws "does not satisfy annotation"
+check llvm.GlobalVariable("g", i32, ~linkage: #'dllimport) ~throws "does not satisfy annotation"
+check llvm.Alias("a", i32, llvm.GlobalRef("g")).aliasee ~is llvm.GlobalRef("g")
+check llvm.Comdat("c").selection ~is #'any
+
+// Modules compare structurally, all the way down.
+fun sample_module(answer :: Int) :: llvm.Module:
+  llvm.Module(
+    ~source_filename: "sample.c",
+    ~triple: "aarch64-unknown-linux-gnu",
+    ~structs: [llvm.NamedStruct("pair", ~body: [i32, i32])],
+    ~comdats: [llvm.Comdat("g", #'any)],
+    ~globals: [llvm.GlobalVariable("g", i32, ~initializer: llvm.IntConstant(i32, answer), ~comdat: "g")],
+    ~functions: [
+      llvm.Function("main", fty, ~param_names: ["argc", 1], ~blocks: body),
+      llvm.Function(
+        "puts", llvm.FunctionType(i32, [ptr]),
+        ~attributes: llvm.AttributeList(~function: Set{#'nounwind})),
+    ],
+    ~metadata: [llvm.MDNode(["clang"])],
+    ~named_metadata: [llvm.NamedMetadata("llvm.ident", [0])])
+
+check sample_module(42) == sample_module(42) ~is #true
+check sample_module(42) == sample_module(-1) ~is #false
+check sample_module(-1) == sample_module(0xFFFFFFFF) ~is #true
+check llvm.Module(~globals: [llvm.Function("f", fty)]) ~throws "does not satisfy annotation"

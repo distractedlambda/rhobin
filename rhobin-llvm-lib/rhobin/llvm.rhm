@@ -1,5 +1,171 @@
-#lang rhombus/static
+#lang rhombus/static/and_meta
 
-// LLVM IR as Rhombus data, with bitcode reading and writing. So far, the
-// library consists of the bitstream layer in `llvm/private/bitstream.rhm`,
-// and this module exports nothing.
+// LLVM IR as Rhombus data, with bitcode reading and writing.
+//
+// The model is in `llvm/private/model.rhm`, and its enumerations in
+// `llvm/private/codes.rhm`. `Module` is defined here, like `macho.Object`,
+// so that its methods can call the decoder and encoder, which build modules
+// through the constructor passed to them and take modules apart by their
+// fields; that way, neither depends on this module.
+
+import:
+  "llvm/private/codes.rhm" open
+  "llvm/private/model.rhm" open
+
+export:
+  Module
+  // Names
+  LocalName
+  GlobalName
+  Alignment
+  // Types
+  Type
+  PrimitiveType
+  FloatType
+  IntType
+  PtrType
+  FunctionType
+  StructType
+  NamedType
+  ArrayType
+  VectorType
+  NamedStruct
+  i1
+  i8
+  i16
+  i32
+  i64
+  ptr
+  // Values and constants
+  Value
+  Constant
+  LocalRef
+  MetadataValue
+  GlobalRef
+  IntConstant
+  FloatConstant
+  NullConstant
+  UndefConstant
+  PoisonConstant
+  AggregateConstant
+  DataConstant
+  StringConstant
+  CastConstant
+  BinaryConstant
+  FNegConstant
+  GepConstant
+  InlineAsm
+  // Metadata
+  MDElement
+  MDNode
+  NamedMetadata
+  // Attributes
+  Attribute
+  AttrKind
+  IntAttr
+  StringAttr
+  TypeAttr
+  RangeAttr
+  RangeListAttr
+  AttributeList
+  // Instructions
+  Instruction
+  Ret
+  Br
+  CondBr
+  Switch
+  SwitchCase
+  IndirectBr
+  Invoke
+  Resume
+  Unreachable
+  Binary
+  FNeg
+  Cast
+  ICmp
+  FCmp
+  Select
+  Phi
+  PhiIncoming
+  Alloca
+  Load
+  Store
+  Fence
+  CmpXchg
+  AtomicRmw
+  Gep
+  Call
+  OperandBundle
+  LandingPad
+  CatchClause
+  FilterClause
+  ExtractValue
+  InsertValue
+  ExtractElement
+  InsertElement
+  ShuffleVector
+  VaArg
+  Freeze
+  TailKind
+  CastOp
+  BinaryOp
+  RmwOp
+  Ordering
+  ICmpPredicate
+  FCmpPredicate
+  FastMathFlag
+  BinaryFlag
+  CastFlag
+  GepFlag
+  // Global values
+  Comdat
+  ComdatSelection
+  GlobalVariable
+  Function
+  Alias
+  Block
+  Linkage
+  Visibility
+  DllStorage
+  ThreadLocal
+  UnnamedAddr
+  CallingConv
+
+annot.delayed_declare AModule
+
+class Module(
+  ~source_filename: source_filename :: String = "",
+  ~triple: triple :: String = "",
+  ~datalayout: datalayout :: String = "",
+  ~asm: asm :: String = "",
+  ~structs: structs :: List.of(NamedStruct) = [],
+  ~comdats: comdats :: List.of(Comdat) = [],
+  ~globals: globals :: List.of(GlobalVariable) = [],
+  ~functions: functions :: List.of(Function) = [],
+  ~aliases: aliases :: List.of(Alias) = [],
+  ~metadata: metadata :: List.of(MDNode) = [],
+  ~named_metadata: named_metadata :: List.of(NamedMetadata) = [],
+):
+  export:
+    read
+    from_bytes
+
+  fun read(in :: Port.Input = Port.Input.current()) :: AModule:
+    def out = Port.Output.open_bytes()
+    in.copy_to(out)
+    from_bytes(out.get_bytes())
+
+  // To be `decode(bstr, Module)`, with `decode` from `llvm/private/decode.rhm`.
+  fun from_bytes(bstr :: Bytes) :: AModule:
+    error(~who: "llvm.Module.from_bytes", "not implemented yet")
+
+  method write(out :: Port.Output = Port.Output.current()) :: Void:
+    out.write_bytes(to_bytes())
+    #void
+
+  // To be `encode(~source_filename: source_filename, ...)`, passing every
+  // field, with `encode` from `llvm/private/encode.rhm`.
+  method to_bytes() :: Bytes:
+    error(~who: "llvm.Module.to_bytes", "not implemented yet")
+
+annot.delayed_complete AModule: Module

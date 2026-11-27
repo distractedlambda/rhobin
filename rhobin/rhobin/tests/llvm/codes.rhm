@@ -1,0 +1,172 @@
+#lang rhombus/static
+
+// Bitcode codes and the conversions of the IR's enumerations.
+
+import:
+  rhobin/llvm/private/codes open
+
+//==============================================================================
+// Block IDs and record codes, as expressions and as patterns.
+
+check:
+  [module_block_id, paramattr_group_block_id, constants_block_id, function_block_id,
+   value_symtab_block_id, metadata_block_id, metadata_attachment_id, type_block_id_new,
+   operand_bundle_tags_block_id, metadata_kind_block_id, strtab_block_id, symtab_block_id,
+   sync_scope_names_block_id]
+  ~is [8, 10, 11, 12, 14, 15, 16, 17, 21, 22, 23, 25, 26]
+
+check:
+  [module_code_version, module_code_alias, module_code_guidlist, type_code_opaque_pointer,
+   type_code_function, cst_code_inlineasm, cst_code_ce_gep, func_code_inst_call,
+   func_code_inst_atomicrmw, func_code_debug_record_value, metadata_strings,
+   metadata_global_decl_attachment, vst_code_bbentry, strtab_blob, call_fmf, ob_metadata]
+  ~is [1, 14, 20, 25, 21, 30, 32, 34, 59, 61, 35, 36, 2, 1, 17, 0x80000000]
+
+fun code_name(code :: Int) :: String:
+  match code
+  | func_code_inst_binop: "binop"
+  | func_code_inst_gep: "gep"
+  | func_code_inst_store: "store"
+  | _: "other"
+
+check:
+  [code_name(2), code_name(43), code_name(44), code_name(45)]
+  ~is ["binop", "gep", "store", "other"]
+
+//==============================================================================
+// Enumerations round-trip through their codes.
+
+// The numbers in `0 .. n` that `decode` names, each checked to encode back to
+// itself.
+fun named_codes(decode, encode, n :: Nat) :: List:
+  for List (i in 0 .. n):
+    def v = decode(i)
+    skip_when !(v is_a Symbol)
+    unless encode(v) == i | error("did not round-trip", i, v)
+    i
+
+check named_codes(decode_visibility, encode_visibility, 10) ~is [0, 1, 2]
+check named_codes(decode_dll_storage, encode_dll_storage, 10) ~is [0, 1, 2]
+check named_codes(decode_thread_local, encode_thread_local, 10) ~is [0, 1, 2, 3, 4]
+check named_codes(decode_unnamed_addr, encode_unnamed_addr, 10) ~is [0, 1, 2]
+check named_codes(decode_comdat_selection, encode_comdat_selection, 10) ~is [1, 2, 3, 4, 5]
+check named_codes(decode_cast_op, encode_cast_op, 100).length() ~is 14
+check named_codes(decode_rmw_op, encode_rmw_op, 100).length() ~is 23
+check named_codes(decode_ordering, encode_ordering, 100) ~is [0, 1, 2, 3, 4, 5, 6]
+check named_codes(decode_fcmp_predicate, encode_fcmp_predicate, 100) ~is (0 .. 16).to_list()
+check named_codes(decode_icmp_predicate, encode_icmp_predicate, 100) ~is (32 .. 42).to_list()
+check named_codes(decode_attr_kind, encode_attr_kind, 200) ~is (1 .. 110).to_list()
+check named_codes(decode_calling_conv, encode_calling_conv, 1024).length() ~is 57
+
+check:
+  [decode_visibility(3), decode_ordering(7), decode_cast_op(14), decode_icmp_predicate(31),
+   decode_fcmp_predicate(16), decode_comdat_selection(0)]
+  ~is [#false, #false, #false, #false, #false, #false]
+
+check:
+  [decode_fcmp_predicate(0), decode_fcmp_predicate(15), decode_icmp_predicate(41),
+   decode_ordering(0), decode_cast_op(13)]
+  ~is [#'false, #'true, #'sle, #'not_atomic, #'ptrtoaddr]
+
+// Open enumerations: unknown codes stand for themselves.
+check:
+  [decode_attr_kind(18), decode_attr_kind(110), encode_attr_kind(110), decode_attr_kind(11),
+   decode_attr_kind(45), decode_attr_kind(94), decode_calling_conv(8), decode_calling_conv(11),
+   encode_calling_conv(11), encode_calling_conv(#'fastcc)]
+  ~is [#'nounwind, 110, 110, #'nocapture, #'argmemonly, #'initializes, #'fastcc, 11, 11, 8]
+
+// Linkage, including the legacy values.
+check:
+  for List (i in [0, 2, 3, 7, 8, 9, 12, 16, 17, 18, 19]): encode_linkage(decode_linkage(i))
+  ~is [0, 2, 3, 7, 8, 9, 12, 16, 17, 18, 19]
+check:
+  for List (i in [1, 4, 5, 6, 10, 11, 13, 14, 15, 20]): decode_linkage(i)
+  ~is [#'weak, #'linkonce, #'external, #'external, #'weak_odr, #'linkonce_odr, #'private,
+       #'private, #'external, #false]
+
+// Binary operations share codes between integer and floating-point.
+check:
+  [encode_binary_op(#'add), encode_binary_op(#'fadd), encode_binary_op(#'fdiv),
+   encode_binary_op(#'frem), encode_binary_op(#'xor)]
+  ~is [0, 0, 4, 6, 12]
+check:
+  for List (i in 0 .. 14): decode_binary_op(i, #false)
+  ~is [#'add, #'sub, #'mul, #'udiv, #'sdiv, #'urem, #'srem, #'shl, #'lshr, #'ashr, #'and, #'or,
+       #'xor, #false]
+check:
+  for List (i in 0 .. 8): decode_binary_op(i, #true)
+  ~is [#'fadd, #'fsub, #'fmul, #false, #'fdiv, #false, #'frem, #false]
+check [is_fp_binary_op(#'fmul), is_fp_binary_op(#'mul)] ~is [#true, #false]
+
+//==============================================================================
+// Flags
+
+check:
+  [encode_fast_math(Set{#'nnan, #'reassoc}), decode_fast_math(0x82), decode_fast_math(0),
+   decode_fast_math(0x100)]
+  ~is [0x82, Set{#'nnan, #'reassoc}, Set{}, #false]
+// The legacy ``unsafe algebra'' bit means all of them.
+check:
+  [decode_fast_math(1), decode_fast_math(3), encode_fast_math(all_fast_math)]
+  ~is [all_fast_math, all_fast_math, 0xFE]
+
+// Values from `decode_binary_flags` or `decode_cast_flags` as a list.
+fun flags_of(decode, op, n) :: List:
+  def (flags, fast_math) = decode(op, n)
+  [flags, fast_math]
+
+check:
+  [encode_binary_flags(#'add, Set{#'nuw, #'nsw}, Set{}),
+   encode_binary_flags(#'lshr, Set{#'exact}, Set{}),
+   encode_binary_flags(#'or, Set{#'disjoint}, Set{}),
+   encode_binary_flags(#'fmul, Set{}, Set{#'nnan}),
+   encode_binary_flags(#'and, Set{}, Set{})]
+  ~is [3, 1, 1, 2, 0]
+check:
+  [flags_of(decode_binary_flags, #'shl, 2), flags_of(decode_binary_flags, #'sdiv, 1),
+   flags_of(decode_binary_flags, #'or, 1), flags_of(decode_binary_flags, #'fadd, 0x40),
+   flags_of(decode_binary_flags, #'xor, 0)]
+  ~is [[Set{#'nsw}, Set{}], [Set{#'exact}, Set{}], [Set{#'disjoint}, Set{}],
+       [Set{}, Set{#'afn}], [Set{}, Set{}]]
+check:
+  [flags_of(decode_binary_flags, #'sdiv, 2), flags_of(decode_binary_flags, #'and, 1),
+   flags_of(decode_binary_flags, #'add, 4)]
+  ~is [[#false, #false], [#false, #false], [#false, #false]]
+check:
+  [binary_flags_allowed(#'mul), binary_flags_allowed(#'ashr), binary_flags_allowed(#'urem),
+   binary_allows_fast_math(#'frem), binary_allows_fast_math(#'or)]
+  ~is [Set{#'nuw, #'nsw}, Set{#'exact}, Set{}, #true, #false]
+
+// On `uitofp`, the fast-math flags are shifted left past `nneg`.
+check:
+  [encode_cast_flags(#'trunc, Set{#'nuw, #'nsw}, Set{}),
+   encode_cast_flags(#'zext, Set{#'nneg}, Set{}),
+   encode_cast_flags(#'uitofp, Set{#'nneg}, Set{#'ninf}),
+   encode_cast_flags(#'fpext, Set{}, Set{#'ninf}),
+   encode_cast_flags(#'bitcast, Set{}, Set{})]
+  ~is [3, 1, 9, 4, 0]
+check:
+  [flags_of(decode_cast_flags, #'uitofp, 9), flags_of(decode_cast_flags, #'sitofp, 4),
+   flags_of(decode_cast_flags, #'trunc, 1), flags_of(decode_cast_flags, #'zext, 2),
+   flags_of(decode_cast_flags, #'ptrtoint, 1)]
+  ~is [[Set{#'nneg}, Set{#'ninf}], [Set{}, Set{#'ninf}], [Set{#'nuw}, Set{}],
+       [#false, #false], [#false, #false]]
+check:
+  [cast_flags_allowed(#'trunc), cast_flags_allowed(#'uitofp), cast_flags_allowed(#'sext),
+   cast_allows_fast_math(#'fptrunc), cast_allows_fast_math(#'fptosi)]
+  ~is [Set{#'nuw, #'nsw}, Set{#'nneg}, Set{}, #true, #false]
+
+// `inbounds` implies `nusw` in bitcode, but not in the model.
+check:
+  [encode_gep_flags(Set{#'inbounds}), encode_gep_flags(Set{#'nusw, #'nuw}),
+   decode_gep_flags(3), decode_gep_flags(2), decode_gep_flags(7), decode_gep_flags(8)]
+  ~is [3, 6, Set{#'inbounds}, Set{#'nusw}, Set{#'inbounds, #'nuw}, #false]
+
+//==============================================================================
+// Alignments
+
+check:
+  [encode_alignment(#false), encode_alignment(1), encode_alignment(16),
+   encode_alignment(1 bits.(<<) 32)]
+  ~is [0, 1, 5, 33]
+check [decode_alignment(0), decode_alignment(1), decode_alignment(5)] ~is [#false, 1, 16]
