@@ -127,7 +127,8 @@ to a node by its @deftech{metadata index}, which is its
 index in that list; that includes the elements of other
 nodes, @rhombus(llvm.NamedMetadata, ~class), the metadata
 attachments of instructions, global variables, and
-functions, and @rhombus(llvm.MetadataValue, ~class). An
+functions, @rhombus(llvm.MetadataValue, ~class), and the
+debug locations and debug records of instructions. An
 attachment is recorded in a map from the attachment's kind
 (such as @rhombus("tbaa"), without the @tt{!} of textual IR)
 to the metadata index of the attached node.
@@ -139,10 +140,16 @@ of each function's block (in the order of the functions)
 into @rhombus(llvm.Module.metadata), and encoding writes
 every node into the module's block, in order; decoding an
 encoded module therefore produces the same list of nodes.
+A function's block also holds its @tech{function-local
+metadata}, which is not a node, but is represented where it
+is used (see @secref("llvm-debug")); encoding writes it into
+that function's block, as LLVM does.
 
-Only generic metadata is supported (i.e., tuples, strings,
-and constants), not debug information or other specialized
-nodes.
+Only generic metadata nodes are supported (i.e., tuples,
+strings, and constants), not debug information or other
+specialized nodes; the debug locations and debug records of
+instructions are supported, however, and refer to such
+nodes by their metadata indices.
 
 @//=============================================================================
 @subsection(~tag: "llvm-normalization"){Normalization}
@@ -235,7 +242,13 @@ nothing uses), and moreover:
   @item{Synchronization scopes (as in
   @rhombus(llvm.Load.syncscope)) and metadata kinds are
   strings, which bitcode stores in tables; their numbering
-  within a file is not preserved.})
+  within a file is not preserved.},
+
+  @item{LLVM keeps only 16 bits of the column of a debug
+  location, and makes a larger column 0 (i.e., unknown) as
+  it reads one; decoding does the same, and
+  @rhombus(llvm.DebugLoc, ~class) accepts only 16-bit
+  columns.})
 
 Decoding skips, and encoding does not write, two things that
 LLVM can write: the order of the uses of each value (from
@@ -264,12 +277,8 @@ begins with ``unsupported'', unless noted otherwise:
 
   @item{Debug information (as produced by @tt{clang -g});
   that is, specialized metadata nodes (such as
-  @tt{DILocation} and @tt{DISubprogram}), the debug
-  locations of instructions, and debug records.},
-
-  @item{Function-local metadata (i.e., a local as metadata,
-  as in @tt{metadata i32 %x}), and metadata as a variadic
-  argument of a call.},
+  @tt{DILocation} and @tt{DISubprogram}), which the debug
+  locations of instructions and debug records refer to.},
 
   @item{The Windows exception-handling instructions
   (@tt{catchswitch}, @tt{catchpad}, @tt{cleanuppad},
@@ -1123,17 +1132,22 @@ begins with ``unsupported'', unless noted otherwise:
 }
 
 @doc(
-  class llvm.MetadataValue(md :: String || Nat || llvm.Constant):
+  class llvm.MetadataValue(md :: llvm.MDOperand):
     implements llvm.Value
 ){
   Metadata as an operand (@tt{metadata ...} in textual IR),
-  which is a string, the @tech{metadata index} of a node, or
-  a @tech{constant}, as for an
-  @rhombus(llvm.MDElement, ~annot). Metadata can only be an
-  argument of a call (or invoke) for a parameter of type
-  @rhombus(#'metadata), as is common for intrinsics, or an
-  input of an @rhombus(llvm.OperandBundle, ~class); encoding
-  fails with an error otherwise.
+  which is a string, the @tech{metadata index} of a node, a
+  @tech{constant}, as for an
+  @rhombus(llvm.MDElement, ~annot), or
+  @tech{function-local metadata} (see
+  @rhombus(llvm.MDOperand, ~annot)). Metadata can only be an
+  argument of a call (or invoke), as is common for
+  intrinsics, or an input of an
+  @rhombus(llvm.OperandBundle, ~class); encoding fails with
+  an error otherwise. An argument is usually for a parameter
+  of type @rhombus(#'metadata), but it can also be a
+  variadic argument, with the caveat described for
+  @rhombus(llvm.Call, ~class).
 }
 
 @//=============================================================================
@@ -1395,12 +1409,15 @@ begins with ``unsupported'', unless noted otherwise:
   class llvm.Instruction(
     ~name: name :: maybe(llvm.LocalName) = #false,
     ~metadata: metadata :: Map.of(String, Nat) = {},
+    ~debug_loc: debug_loc :: maybe(llvm.DebugLoc) = #false,
+    ~debug_records: debug_records :: List.of(llvm.DebugRecord) = [],
   ):
     nonfinal
 ){
   An instruction. This class is abstract, with each kind of
   instruction represented by a subclass, whose constructor
-  also accepts @rhombus(~name) and @rhombus(~metadata)
+  also accepts @rhombus(~name), @rhombus(~metadata),
+  @rhombus(~debug_loc), and @rhombus(~debug_records)
   arguments.
 
   The @rhombus(name) is the name of the instruction's
@@ -1416,6 +1433,21 @@ begins with ``unsupported'', unless noted otherwise:
   @secref("llvm-names")). The @rhombus(metadata) maps
   attachment kinds to @tech(~key: "metadata index"){metadata
   indices}, as for an @rhombus(llvm.GlobalVariable, ~class).
+  The @rhombus(debug_loc) is the instruction's debug
+  location (@tt{!dbg} in textual IR, which is not an
+  attachment in bitcode), if any, and the
+  @rhombus(debug_records) are the debug records that precede
+  the instruction (in order), as described in
+  @secref("llvm-debug").
+
+  LLVM's writer never writes a @rhombus("dbg") attachment,
+  but its reader accepts one, as the instruction's debug
+  location (by the node, rather than by its fields); so the
+  @rhombus(metadata) of an instruction can include
+  @rhombus("dbg") (whose node is then the instruction's
+  location), but only if its @rhombus(debug_loc) is
+  @rhombus(#false), and encoding fails with an error
+  otherwise.
 
   An instruction's result type is not stored, but follows
   from the instruction (and the types of its operands), as
@@ -1824,6 +1856,26 @@ begins with ``unsupported'', unless noted otherwise:
   tail-call marker (if any). The @rhombus(fast_math) flags
   are allowed only for a floating-point result type, as
   described for @rhombus(llvm.Select, ~class).
+
+  A variadic argument can be an
+  @rhombus(llvm.MetadataValue, ~class), which LLVM writes as
+  if it were a value (by the metadata's ID, relative to the
+  call's value ID) followed by its type; its reader takes
+  such a ``forward reference'' of type @tt{metadata} to be
+  metadata, but reads an ID below the call's value ID as a
+  value instead, which LLVM's own writer does not avoid.
+  Decoding handles such an argument in the same way as
+  LLVM, and so does encoding, except that it fails with an
+  error for an argument whose metadata ID would be below the
+  call's value ID. More specifically, encoding numbers
+  metadata strings, then constants used as metadata, then
+  nodes, and then the function's @tech{function-local
+  metadata}; and values as global values, then the module's
+  constants, then the function's parameters, its own
+  constants, and the results of its instructions.
+  @margin_note{This appears to be a bug in LLVM's writer;
+  until it is fixed, metadata as a variadic argument is best
+  avoided.}
 }
 
 @doc(
@@ -2086,4 +2138,143 @@ begins with ``unsupported'', unless noted otherwise:
   | fminimumnum
 ){
   The operation of an @rhombus(llvm.AtomicRmw, ~class).
+}
+
+@//=============================================================================
+@section(~tag: "llvm-debug"){Function-Local Metadata and Debug Information}
+
+Besides the metadata nodes of
+@rhombus(llvm.Module.metadata), a function can use metadata
+that is particular to it, and its instructions can have
+debug locations and debug records (the form of debug
+information about variables that LLVM uses instead of calls
+to intrinsics such as @tt{llvm.dbg.value}). Debug locations
+and records refer to the nodes of debug information (such
+as a @tt{DILocalVariable}) by their
+@tech(~key: "metadata index"){metadata indices}, like other
+metadata; this library does not check that the node at such
+an index is of the right kind, but LLVM's verifier does.
+
+@doc(
+  annot.macro 'llvm.MDOperand'
+  class llvm.DIArgList(args :: List.of(llvm.Constant || llvm.LocalRef) = [])
+){
+  Metadata as an operand, as in an
+  @rhombus(llvm.MetadataValue, ~class) or a @tech{debug
+  record}; and a list of values as metadata
+  (@tt{!DIArgList(...)}), which serves as the location of a
+  debug record whose variable is computed from several
+  values. Such an operand is a string, the @tech{metadata
+  index} of a node, a @tech{constant} (as metadata), or
+  @deftech{function-local metadata}, which is an
+  @rhombus(llvm.LocalRef, ~class) (a local as metadata, as
+  in @tt{metadata i32 %x}) or an
+  @rhombus(llvm.DIArgList, ~class); the
+  @rhombus(llvm.MDOperand, ~annot) annotation is satisfied
+  by any of those.
+
+  Function-local metadata is not a node, so it can be
+  neither an element of an @rhombus(llvm.MDNode, ~class) nor
+  referred to by a metadata index; instead, it is
+  represented where it is used, and equal function-local
+  metadata is the same metadata (as LLVM merges it). A local
+  as metadata can refer to the result of a later
+  instruction, as LLVM allows. Encoding writes a function's
+  function-local metadata into that function's own metadata
+  block, and fails with an error if it refers to a local
+  that the function does not define.
+}
+
+@doc(
+  class llvm.DebugLoc(
+    line :: Int.in(0, 0xFFFFFFFF),
+    column :: Int.in(0, 0xFFFF),
+    scope :: Nat,
+    ~inlined_at: inlined_at :: maybe(Nat) = #false,
+    ~implicit_code: implicit_code :: Boolean = #false,
+    ~atom_group: atom_group :: Int.in(0, 0x1FFFFFFFFFFFFFFF) = 0,
+    ~atom_rank: atom_rank :: Int.in(0, 7) = 0,
+  )
+){
+  The debug location of an instruction (as in @tt{!dbg
+  !DILocation(...)}), whose fields correspond to those of a
+  @tt{DILocation} (@tt{line}, @tt{column}, @tt{scope},
+  @tt{inlinedAt}, @tt{isImplicitCode}, @tt{atomGroup}, and
+  @tt{atomRank}, respectively), and are limited to the sizes
+  in which LLVM keeps them. The @rhombus(scope) and
+  @rhombus(inlined_at) are
+  @tech(~key: "metadata index"){metadata indices} (of a
+  @tt{DILocalScope} and a @tt{DILocation}, respectively, in
+  valid IR).
+
+  Bitcode writes the location of an instruction as the
+  fields of a record that follows the instruction, rather
+  than as a node, and LLVM's reader makes a uniqued
+  @tt{DILocation} of them; the location is therefore not a
+  @tech{metadata index}, and whether it was a distinct
+  @tt{DILocation} is not preserved (even by LLVM). LLVM's
+  writer writes a location that is equal to the last one
+  that it wrote in the same function more compactly, and so
+  does encoding.
+}
+
+@doc(
+  interface llvm.DebugRecord
+  class llvm.DbgValue(
+    value :: llvm.MDOperand,
+    variable :: Nat,
+    expression :: Nat,
+    location :: Nat,
+  ):
+    implements llvm.DebugRecord
+  class llvm.DbgDeclare(
+    value :: llvm.MDOperand,
+    variable :: Nat,
+    expression :: Nat,
+    location :: Nat,
+  ):
+    implements llvm.DebugRecord
+  class llvm.DbgDeclareValue(
+    value :: llvm.MDOperand,
+    variable :: Nat,
+    expression :: Nat,
+    location :: Nat,
+  ):
+    implements llvm.DebugRecord
+  class llvm.DbgAssign(
+    value :: llvm.MDOperand,
+    variable :: Nat,
+    expression :: Nat,
+    assign_id :: Nat,
+    address :: llvm.MDOperand,
+    address_expression :: Nat,
+    location :: Nat,
+  ):
+    implements llvm.DebugRecord
+  class llvm.DbgLabel(label :: Nat, location :: Nat):
+    implements llvm.DebugRecord
+){
+  A @deftech{debug record}, which describes a source
+  variable or label at the point of the instruction that it
+  precedes, and is part of that instruction (see
+  @rhombus(llvm.Instruction.debug_records)). The classes
+  correspond to @tt{#dbg_value}, @tt{#dbg_declare},
+  @tt{#dbg_declare_value}, @tt{#dbg_assign}, and
+  @tt{#dbg_label} in textual IR, respectively, with their
+  operands in the same order. The @rhombus(value) and
+  @rhombus(address) are metadata operands (typically a
+  local, a @tech{constant}, or an
+  @rhombus(llvm.DIArgList, ~class)), and the other fields
+  are @tech(~key: "metadata index"){metadata indices}: of a
+  @tt{DILocalVariable}, @tt{DIExpression}s, a
+  @tt{DIAssignID}, a @tt{DILabel}, and a @tt{DILocation} in
+  valid IR.
+
+  LLVM's writer writes the @rhombus(value) of an
+  @rhombus(llvm.DbgValue, ~class) that is a constant or a
+  local (other than the result of a later instruction) more
+  compactly, by its value ID, and so does encoding. Since
+  bitcode writes a debug record after the instruction that
+  it precedes, the result of that instruction is not a
+  later one in this sense.
 }
