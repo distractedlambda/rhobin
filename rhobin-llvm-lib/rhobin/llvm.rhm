@@ -131,6 +131,16 @@ export:
   ThreadLocal
   UnnamedAddr
   CallingConv
+  // Function-local metadata and debug information
+  MDOperand
+  DIArgList
+  DebugLoc
+  DebugRecord
+  DbgValue
+  DbgDeclare
+  DbgDeclareValue
+  DbgAssign
+  DbgLabel
 
 annot.delayed_declare AModule
 

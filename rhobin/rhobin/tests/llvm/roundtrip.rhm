@@ -6,6 +6,11 @@
 // rest of the model, encode deterministically to bitcode that `opt`
 // verifies (when it's on PATH) and that decodes back to the same module.
 //
+// Function-local metadata and debug information also round trip, but the
+// nodes of debug information are plain tuples here, which LLVM's verifier
+// rejects; those modules aren't verified, but the records of their bitcode
+// are checked against what LLVM's writer would write.
+//
 // The modules are in the form that decoding gives: values, blocks, and
 // non-void instructions are named, `dso_local` is set where LLVM implies it,
 // structs are listed in the order of their first uses, and module asm ends
@@ -14,6 +19,7 @@
 import:
   rhombus/meta open
   rhobin/llvm
+  rhobin/llvm/private/bitstream as bs
   "common.rhm" open
 
 def opt = find_tool("opt")
@@ -26,9 +32,10 @@ fun verifies(bstr :: Bytes) :: Boolean:
   | exe :: Path: run_tool(exe, ["-passes=verify", "-disable-output", "-"], ~input: bstr) && #true
   | ~else: #true
 
-fun check_round_trip(m :: llvm.Module):
+fun check_round_trip(m :: llvm.Module, ~verify: verify = #true):
   def out = encode(m)
-  check verifies(out) ~is #true
+  when verify
+  | check verifies(out) ~is #true
   check llvm.Module.from_bytes(out) ~is m
   check encode(m) ~is out
 
@@ -585,3 +592,132 @@ check_round_trip(
               ~name: "lp2"),
             llvm.Resume(local("lp2"))])],
         ~personality: global("__gxx_personality_v0"))]))
+
+//==============================================================================
+// Function-local metadata and debug information
+
+// Locals (parameters, and earlier and later instructions) as metadata,
+// DIArgLists (including equal ones, which LLVM merges, and empty ones),
+// function-local metadata in operand bundles, and metadata as a variadic
+// argument (whose metadata ID must be at least the call's value ID, as for
+// the last node here).
+check_round_trip(
+  llvm.Module(
+    ~triple: triple,
+    ~functions: [
+      llvm.Function("llvm.foo", fn(#'void, [#'metadata])),
+      llvm.Function("llvm.bar", fn(#'void, [#'metadata, #'metadata])),
+      llvm.Function("llvm.va", fn(#'void, [], ~vararg: #true)),
+      llvm.Function("g", fn(#'void, [])),
+      define(
+        "f", fn(i32, [i32, ptr]),
+        ["x", "p"],
+        [bb(
+           "entry",
+           [llvm.Call(
+              fn(#'void, [#'metadata]), global("llvm.foo"),
+              [llvm.MetadataValue(local("later"))]),
+            llvm.Binary(#'add, local("x"), int(i32, 1), ~name: "later"),
+            llvm.Call(
+              fn(#'void, [#'metadata, #'metadata]), global("llvm.bar"),
+              [llvm.MetadataValue(llvm.DIArgList([local("x"), int(i32, 1), local("later")])),
+               llvm.MetadataValue(llvm.DIArgList([local("x"), int(i32, 1), local("later")]))]),
+            llvm.Call(
+              fn(#'void, [#'metadata]), global("llvm.foo"),
+              [llvm.MetadataValue(llvm.DIArgList())]),
+            llvm.Call(
+              fn(#'void, []), global("g"), [],
+              ~bundles: [
+                llvm.OperandBundle(
+                  "tag",
+                  [llvm.MetadataValue(local("p")),
+                   llvm.MetadataValue(llvm.DIArgList([llvm.NullConstant(ptr)]))])]),
+            llvm.Call(
+              fn(#'void, [], ~vararg: #true), global("llvm.va"),
+              [local("later"), llvm.MetadataValue(9)]),
+            llvm.Ret(local("later"))])])],
+    ~metadata: for List (i in 0 .. 10): llvm.MDNode([to_string(i)]),
+    ~named_metadata: [llvm.NamedMetadata("named", for List (i in 0 .. 10): i)]))
+
+// Debug locations (repeated ones, also across blocks and instructions
+// without a location, and every field of one) and debug records of every
+// kind, with every kind of value; the nodes are 0: a scope, 1: a variable,
+// 2: an expression, 3: a location, 4: an assignment ID, and 5: a label.
+block:
+  def loc = llvm.DebugLoc(1, 2, 0)
+  def other_loc:
+    llvm.DebugLoc(
+      0xFFFFFFFF, 0xFFFF, 0, ~inlined_at: 3, ~implicit_code: #true,
+      ~atom_group: (1 bits.(<<) 61) - 1, ~atom_rank: 7)
+  fun value(v) :: llvm.DbgValue:
+    llvm.DbgValue(v, 1, 2, 3)
+  def m:
+    llvm.Module(
+      ~triple: triple,
+      ~functions: [
+        llvm.Function("llvm.foo", fn(#'void, [#'metadata])),
+        define(
+          "f", fn(#'void, [i32, ptr]),
+          ["x", "p"],
+          [bb(
+             "entry",
+             [llvm.Binary(
+                #'add, local("x"), int(i32, 1),
+                ~name: "a",
+                ~debug_loc: loc,
+                ~debug_records: [
+                  // Simple: a parameter, a constant, and an earlier result
+                  // (that of the instruction that the record precedes,
+                  // which bitcode writes after it).
+                  value(local("x")), value(int(i32, 5)), value(local("a")),
+                  // Not simple: a later result, and other metadata.
+                  value(local("b")), value(llvm.DIArgList([local("x"), local("b")])),
+                  value("a string"), value(0)]),
+              llvm.Binary(#'mul, local("a"), local("a"), ~name: "b", ~debug_loc: loc),
+              llvm.Call(
+                fn(#'void, [#'metadata]), global("llvm.foo"),
+                [llvm.MetadataValue(local("b"))]),
+              llvm.Store(
+                local("b"), local("p"),
+                ~debug_loc: loc,
+                ~debug_records: [
+                  llvm.DbgDeclare(local("p"), 1, 2, 3),
+                  llvm.DbgDeclareValue(llvm.UndefConstant(ptr), 1, 2, 3),
+                  llvm.DbgAssign(local("b"), 1, 2, 4, local("p"), 2, 3)]),
+              llvm.Br("next", ~debug_loc: other_loc)]),
+           bb(
+             "next",
+             [llvm.Ret(~debug_loc: other_loc, ~debug_records: [llvm.DbgLabel(5, 3)])])])],
+      ~metadata: [
+        llvm.MDNode([], ~distinct: #true), llvm.MDNode(["variable"]),
+        llvm.MDNode(["expression"]), llvm.MDNode(["location"]),
+        llvm.MDNode([], ~distinct: #true), llvm.MDNode(["label"])])
+  check_round_trip(m, ~verify: #false)
+  // The function block's records, as LLVM's writer would write them.
+  def fn_block :: bs.Block:
+    for any (b in bs.read_bitcode(encode(m))):
+      b is_a bs.Block && (b :~ bs.Block).id == 8
+        && (for any (sb in (b :~ bs.Block).items):
+              sb is_a bs.Block && (sb :~ bs.Block).id == 12 && sb)
+  check:
+    for List (r in fn_block.items):
+      skip_when !(r is_a bs.Record)
+      def code = (r :~ bs.Record).code
+      match code
+      | 33: "loc again"
+      | 35: "loc"
+      | 61: "value"
+      | 62: "declare"
+      | 63: "assign"
+      | 64: "value simple"
+      | 65: "label"
+      | 66: "declare value"
+      | _: code
+    ~is [1,
+         2, "loc", "value simple", "value simple", "value simple", "value", "value", "value",
+         "value",
+         2, "loc again",
+         34,
+         44, "loc again", "declare", "declare value", "assign",
+         11, "loc",
+         10, "loc again", "label"]

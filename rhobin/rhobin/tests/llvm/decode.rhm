@@ -18,7 +18,7 @@ fun decode(name :: String) :: llvm.Module:
 
 def good_fixtures:
   ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
-   "exceptions.bc"]
+   "exceptions.bc", "local-metadata.bc"]
 
 def modules :: Map:
   for Map (name in good_fixtures):
@@ -905,6 +905,79 @@ block:
   check second ~is md.length() - 1
 
 //==============================================================================
+// Function-local metadata and debug information
+
+block:
+  def m :: llvm.Module = modules["local-metadata.bc"]
+  def calls = for List (i in insts(function(m, "f"))):
+    skip_when !(i is_a llvm.Call)
+    i :~ llvm.Call
+  fun args(k) :: List:
+    (calls[k] :~ llvm.Call).args
+  fun md(v) :: llvm.MetadataValue:
+    llvm.MetadataValue(v)
+  check args(0) ~is [md(local("x"))]
+  check args(1) ~is [md(local("p"))]
+  // A later instruction, before its definition.
+  check args(2) ~is [md(local("later"))]
+  def x_one = md(llvm.DIArgList([local("x"), int(i32, 1)]))
+  check args(3) ~is [x_one, x_one]
+  check args(4) ~is [md(llvm.DIArgList([local("later"), llvm.NullConstant(ptr)]))]
+  check args(5) ~is [md(llvm.DIArgList())]
+  check:
+    (calls[6] :~ llvm.Call).bundles
+    ~is [llvm.OperandBundle("tag", [md(local("x")), md(llvm.DIArgList([local("p")]))])]
+  check args(7) ~is [md(local("later"))]
+  check args(8) ~is [md(int(i32, 7))]
+  // Metadata as a variadic argument.
+  check args(9) ~is [local("later"), md(9)]
+  check m.metadata[9] ~is llvm.MDNode(["nine"])
+
+// Debug locations, whose scopes are plain nodes in the function's metadata
+// block (so `llvm-dis`, which drops them, can't be compared with).
+block:
+  def m = decode("debug-loc.bc")
+  def md = m.metadata
+  check md.length() ~is 3
+  fun index(node) :: Nat:
+    (for any (n in md, i in 0 ..): n == node && i) || error("no node", node)
+  def scope = index(llvm.MDNode([]))
+  def distinct = index(llvm.MDNode([], ~distinct: #true))
+  def first = llvm.DebugLoc(1, 2, scope)
+  def implicit:
+    llvm.DebugLoc(3, 0, distinct, ~implicit_code: #true, ~atom_group: 5, ~atom_rank: 2)
+  check:
+    for List (i :: llvm.Instruction in insts(function(m, "f"))): i.debug_loc
+    ~is [first, first, #false, first, implicit, implicit, implicit,
+         llvm.DebugLoc(
+           0xFFFFFFFF, 0xFFFF, scope,
+           ~inlined_at: index(llvm.MDNode(["not a DILocation"])))]
+
+// Debug records, which `debug.bc` (compiled with `clang -g`) has; but it
+// also has debug info nodes, which the decoder doesn't support yet. Once it
+// does, this checks the records and locations.
+block:
+  def m:
+    try:
+      decode("debug.bc")
+      ~catch e :: Exn:
+        check:
+          rstring.#{string-contains?}(Exn.message(e), "unsupported debug info metadata")
+          ~is #true
+        #false
+  match m
+  | m :: llvm.Module:
+      def body = insts(function(m, "square"))
+      check (for all (i :: llvm.Instruction in body): i.debug_loc && #true) ~is #true
+      check:
+        match (body[0] :~ llvm.Instruction).debug_records
+        | [r :: llvm.DbgValue]: r.value
+        | rs: rs
+        ~is local("x")
+      check llvm.Module.from_bytes(m.to_bytes()) ~is m
+  | ~else: #void
+
+//==============================================================================
 // Compiled C and C++
 
 block:
@@ -960,11 +1033,9 @@ block:
 fun unsupported(name :: String, what :: String):
   check decode(name) ~throws values("llvm.Module.from_bytes: unsupported", what)
 
-unsupported("debug.bc", "debug info")
 unsupported("unsupported-ifunc.bc", "ifunc")
 unsupported("unsupported-callbr.bc", "callbr")
 unsupported("unsupported-blockaddress.bc", "blockaddress")
-unsupported("unsupported-local-metadata.bc", "function-local metadata")
 unsupported("unsupported-catchswitch.bc", "Windows exception-handling")
 unsupported("unsupported-prefix.bc", "prefix data")
 unsupported("unsupported-partition.bc", "partition")
@@ -984,15 +1055,19 @@ unsupported("unsupported-byte.bc", "byte type")
 //==============================================================================
 // Errors: malformed input
 
-// Rewrites the records of a fixture's tree, by a function from a record and
-// the IDs of its enclosing blocks to a replacement record.
+// Rewrites the records of a fixture's tree (or of some bitcode), by a
+// function from a record and the IDs of its enclosing blocks to a
+// replacement record.
 fun rewrite(name :: String, f) :: Bytes:
+  rewrite_bytes(fixture_bytes(name), f)
+
+fun rewrite_bytes(bstr :: Bytes, f) :: Bytes:
   fun walk(items :: List, ids :: List) :: List:
     for List (item in items):
       match item
       | b :: bs.Block: bs.Block(b.id, walk(b.items, ids.add(b.id)))
       | r :: bs.Record: f(r, ids)
-  bs.write_bitcode(walk(bs.read_bitcode(fixture_bytes(name)), []))
+  bs.write_bitcode(walk(bs.read_bitcode(bstr), []))
 
 fun from_bytes(bstr :: Bytes):
   llvm.Module.from_bytes(bstr)
@@ -1084,6 +1159,106 @@ block:
     from_bytes(bs.write_bitcode(tops ++ mods))
     ~throws "llvm.Module.from_bytes: unsupported bitcode file with several modules"
 
+// Function-local metadata and debug information.
+block:
+  def fn_ids = [8, 12]
+  def md_ids = [8, 12, 15]
+  // The type of a local as metadata must be the local's; giving every
+  // value as metadata the type of the second (`ptr null`) changes those of
+  // `i32 %x` and the like.
+  block:
+    def mutable types :: List = []
+    rewrite("local-metadata.bc", fun (r :: bs.Record, ids):
+                                   when ids == md_ids && r.code == 2
+                                   | types := types.add(r.fields[0])
+                                   r)
+    check:
+      from_bytes(
+        rewrite("local-metadata.bc", fun (r :: bs.Record, ids):
+                                       if ids == md_ids && r.code == 2
+                                       | bs.Record(2, [types[1], r.fields[1]])
+                                       | r))
+      ~throws "metadata value's type differs from its local's"
+  check:
+    from_bytes(
+      rewrite("local-metadata.bc", fun (r :: bs.Record, ids):
+                                     if ids == md_ids && r.code == 46 | bs.Record(46, [1000]) | r))
+    ~throws "invalid metadata ID in a DIArgList"
+  // A DEBUG_LOC record needs a scope, and has 4, 5, or 7 fields, the last of
+  // which (the atom rank) has 3 bits.
+  fun debug_loc_rewrite(f):
+    from_bytes(
+      rewrite("debug-loc.bc", fun (r :: bs.Record, ids):
+                                if ids == fn_ids && r.code == 35 | f(r.fields) | r))
+  check:
+    debug_loc_rewrite(fun (f :: Array): bs.Record(35, [f[0], f[1], 0, f[3], f[4], f[5], f[6]]))
+    ~throws "debug location without a scope"
+  check:
+    debug_loc_rewrite(fun (f :: Array): bs.Record(35, [f[0], f[1], f[2], f[3], f[4], f[5]]))
+    ~throws "debug location record has the wrong number of fields"
+  check:
+    debug_loc_rewrite(fun (f :: Array): bs.Record(35, [f[0], f[1], f[2], f[3], f[4], f[5], 8]))
+    ~throws "debug location's atom group or rank is too large"
+  // As in LLVM, a column beyond 16 bits is 0 (unknown), and the optional
+  // fields default to 0.
+  check:
+    def m = debug_loc_rewrite(fun (f :: Array): bs.Record(35, [f[0], 0x10000, f[2], f[3]]))
+    (insts((m :~ llvm.Module).functions[0])[0] :~ llvm.Instruction).debug_loc
+    ~is llvm.DebugLoc(1, 0, 1)
+  // A debug location must follow an instruction.
+  check:
+    def tops = bs.read_bitcode(fixture_bytes("debug-loc.bc"))
+    fun walk(items :: List, ids :: List) :: List:
+      for List (item in items):
+        match item
+        | b :: bs.Block:
+            def sub = walk(b.items, ids.add(b.id))
+            if ids.add(b.id) == fn_ids
+            | // Before the first instruction, after the constants.
+              def k:
+                for any (it in sub, k in 0 ..):
+                  it is_a bs.Record && (it :~ bs.Record).code != 1 && k
+              bs.Block(b.id, sub.take(k) ++ [bs.Record(33)] ++ sub.drop(k))
+            | bs.Block(b.id, sub)
+        | r: r
+    from_bytes(bs.write_bitcode(walk(tops, [])))
+    ~throws "debug location or record before the function's first instruction"
+  // A simple debug value can't refer to a later value, and other debug
+  // records refer to nodes by their metadata IDs.
+  def dbg_module:
+    llvm.Module(
+      ~functions: [
+        llvm.Function(
+          "f", llvm.FunctionType(#'void, [i32]),
+          ~param_names: ["x"],
+          ~blocks: [
+            llvm.Block(
+              "entry",
+              [llvm.Ret(
+                 ~debug_records: [
+                   llvm.DbgValue(local("x"), 0, 0, 0),
+                   llvm.DbgLabel(0, 0)])])])],
+      ~metadata: [llvm.MDNode([])])
+  def bstr = dbg_module.to_bytes()
+  check from_bytes(bstr) ~is dbg_module
+  check:
+    from_bytes(
+      rewrite_bytes(bstr, fun (r :: bs.Record, ids):
+                            if ids == fn_ids && r.code == 64
+                            | bs.Record(64, [r.fields[0], r.fields[1], r.fields[2], 0])
+                            | r))
+    ~throws "forward reference in a simple debug value record"
+  check:
+    from_bytes(
+      rewrite_bytes(bstr, fun (r :: bs.Record, ids):
+                            if ids == fn_ids && r.code == 65 | bs.Record(65, [0]) | r))
+    ~throws "debug label record has the wrong number of fields"
+  check:
+    from_bytes(
+      rewrite_bytes(bstr, fun (r :: bs.Record, ids):
+                            if ids == fn_ids && r.code == 65 | bs.Record(65, [0, 5]) | r))
+    ~throws "invalid metadata ID in a debug record's label"
+
 check from_bytes(#"") ~throws "llvm.Module.from_bytes"
 check from_bytes(#"BC\xC0\xDE") ~throws "llvm.Module.from_bytes: no module block"
 check from_bytes(#"not bitcode at all") ~throws "llvm.Module.from_bytes"
@@ -1110,7 +1285,8 @@ block:
       match it
       | _ :: bs.Record: n + 1
       | b :: bs.Block: n + count_records(b.items)
-  for (name in ["instructions.bc", "constants.bc", "globals.bc", "metadata.bc"]):
+  for (name in ["instructions.bc", "constants.bc", "globals.bc", "metadata.bc",
+                "local-metadata.bc", "debug-loc.bc"]):
     def total = count_records(bs.read_bitcode(fixture_bytes(name)))
     for (_ in 0 .. 150):
       def target = random(total)

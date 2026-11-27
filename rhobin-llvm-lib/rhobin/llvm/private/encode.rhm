@@ -22,8 +22,10 @@
 //
 // Metadata IDs. Every node is in the module's metadata block, in the order
 // of `Module.metadata`, after the strings and then the constants (as
-// ValueAsMetadata) that metadata uses; so there are no function-level
-// metadata blocks, and decoding gives back the same list of nodes.
+// ValueAsMetadata) that metadata uses; so decoding gives back the same list
+// of nodes. A function's metadata block has only its function-local
+// metadata: first its locals as metadata (LocalAsMetadata) and then its
+// DIArgLists, each in the order of first use, as LLVM writes them.
 //
 // Hash tables. Racket CS hashes only some of the characters of a long
 // string, so names that differ only in the middle (as C++ names often do)
@@ -1041,6 +1043,15 @@ class FnInfo(fn :~ model.Function, params :~ Array, insts :~ Array):
   field lref_eq :~ MutableMap: MutableMap.by(===){}
   field blocks :~ MutableMap: MutableMap{}
   field consts :~ Consts: Consts()
+  // Function-local metadata: the locals as metadata (each as its index in
+  // `locals`), and the DIArgLists, by object and by contents (as a list of
+  // codes for their arguments, a local as -1 minus its index, and a constant
+  // as its `md_code`).
+  field md_locals :~ Vec: Vec()
+  field md_local_ids :~ MutableMap: MutableMap{}
+  field md_lists :~ Vec: Vec()
+  field md_list_eq :~ MutableMap: MutableMap.by(===){}
+  field md_list_ids :~ MutableMap: MutableMap{}
 
 fun declare_local(info :~ FnInfo, name :~ LocalName, d :~ Int, what :~ String) :~ Void:
   check_name(name, what)
@@ -1210,10 +1221,14 @@ fun analyze_instruction(en :~ En, info :~ FnInfo, inst :~ Instruction, t :~ Type
     use_value(en, info, v, #false)
   fun uses(vs :~ List) :~ Void:
     for (v in vs): use(v)
-  fun call(fnty :~ FunctionType, callee, args, attrs, bundles :~ List) :~ Void:
+  fun call(fnty :~ FunctionType, callee, args :~ List, attrs, bundles :~ List) :~ Void:
     type_id(en, fnty)
     use_value(en, info, callee, #true)
     uses(args)
+    // Metadata as a variadic argument is written with its type.
+    def varargs = args.drop(math.min(fnty.params.length(), args.length()))
+    when for any (a in varargs): a is_a MetadataValue
+    | type_id(en, #'metadata)
     attr_list_id(en, attrs)
     for (b :~ OperandBundle in bundles):
       tag_id(en, b.tag)
@@ -1309,12 +1324,81 @@ fun analyze_instruction(en :~ En, info :~ FnInfo, inst :~ Instruction, t :~ Type
   when inst is_a ExtractValue && (inst :~ ExtractValue).indices == []
   | fail("extractvalue has no indices")
   attachment_fields(en, Fields(), inst.metadata)
+  match inst.debug_loc
+  | dl :: DebugLoc:
+      // LLVM's reader would replace the location by a `dbg` attachment.
+      when inst.metadata.has_key("dbg")
+      | fail(
+          "instruction has both a debug location and a `dbg` attachment",
+          val("function", info.fn.name))
+      use_debug_loc(en, dl)
+  | ~else: #void
+  for (r in inst.debug_records):
+    use_debug_record(en, info, r)
 
 fun use_value(en :~ En, info :~ FnInfo, v :~ Value, callee :~ Boolean) :~ Void:
   match v
   | l :: LocalRef: local_def(info, l)
-  | mv :: MetadataValue: use_md(en, mv.md)
+  | mv :: MetadataValue: use_fn_md(en, info, mv.md)
   | c :: Constant: add_constant(en, info.consts, c, callee)
+
+// Registers metadata used as an operand within a function, which can be
+// function-local.
+fun use_fn_md(en :~ En, info :~ FnInfo, md :~ MDOperand) :~ Void:
+  match md
+  | l :: LocalRef: md_local(info, l)
+  | a :: DIArgList:
+      unless info.md_list_eq.has_key(a)
+      | def codes:
+          for List (x in a.args):
+            match x
+            | l :: LocalRef: -1 - md_local(info, l)
+            | c :: Constant: md_code(en, c)
+        def i:
+          info.md_list_ids.get(codes, #false)
+            || (block:
+                  def i = info.md_lists.add(a)
+                  info.md_list_ids[codes] := i
+                  i)
+        info.md_list_eq[a] := i
+  | ~else: use_md(en, md)
+
+// The index of a local as metadata among the function's, which is
+// registered if it's new.
+fun md_local(info :~ FnInfo, l :~ LocalRef) :~ Int:
+  def d = local_def(info, l)
+  info.md_local_ids.get(d, #false)
+    || (block:
+          def i = info.md_locals.add(d)
+          info.md_local_ids[d] := i
+          i)
+
+// Registers a debug location's nodes.
+fun use_debug_loc(en :~ En, dl :~ DebugLoc) :~ Void:
+  check_node(en, dl.scope)
+  match dl.inlined_at
+  | n :: Nat: check_node(en, n)
+  | ~else: #void
+
+// Registers a debug record's metadata.
+fun use_debug_record(en :~ En, info :~ FnInfo, r :~ DebugRecord) :~ Void:
+  fun nodes(ns :~ List) :~ Void:
+    for (n in ns): check_node(en, n)
+  match r
+  | d :: DbgValue:
+      use_fn_md(en, info, d.value)
+      nodes([d.variable, d.expression, d.location])
+  | d :: DbgDeclare:
+      use_fn_md(en, info, d.value)
+      nodes([d.variable, d.expression, d.location])
+  | d :: DbgDeclareValue:
+      use_fn_md(en, info, d.value)
+      nodes([d.variable, d.expression, d.location])
+  | d :: DbgAssign:
+      use_fn_md(en, info, d.value)
+      use_fn_md(en, info, d.address)
+      nodes([d.variable, d.expression, d.assign_id, d.address_expression, d.location])
+  | d :: DbgLabel: nodes([d.label, d.location])
 
 //==============================================================================
 // Functions: writing
@@ -1332,6 +1416,8 @@ class IW(
 ):
   field inst_id :~ Int: 0
   field f :~ Fields: Fields()
+  // The ID of the function's first function-local metadata.
+  field md_base :~ Int: en.md_strings.count + en.md_values.count + en.nnodes
 
   method type_of(v :~ Value) :~ Type:
     operand_type(en, info, v)
@@ -1367,10 +1453,18 @@ class IW(
         val("function", info.fn.name))
     f.add((inst_id - id_of(v)) bits.and mask32)
 
+  // The ID of metadata used within the function, which can be
+  // function-local.
+  method fn_md_id(md :~ MDOperand) :~ Int:
+    match md
+    | l :: LocalRef: md_base + info.md_local_ids[local_def(info, l)]
+    | a :: DIArgList: md_base + info.md_locals.count + info.md_list_eq[a]
+    | ~else: md_id(en, md)
+
   // Metadata as an operand, relative to `InstID`.
   method md(v :~ Value, what :~ String) :~ Void:
     match v
-    | mv :: MetadataValue: f.add((inst_id - md_id(en, mv.md)) bits.and mask32)
+    | mv :: MetadataValue: f.add((inst_id - fn_md_id(mv.md)) bits.and mask32)
     | ~else:
         fail(
           what +& " of metadata type is not metadata",
@@ -1392,7 +1486,7 @@ fun write_bundles(iw :~ IW, bundles :~ List) :~ Void:
       match input
       | mv :: MetadataValue:
           iw.add(ob_metadata)
-          iw.add((iw.inst_id - md_id(iw.en, mv.md)) bits.and mask32)
+          iw.add((iw.inst_id - iw.fn_md_id(mv.md)) bits.and mask32)
       | ~else: iw.value_and_type(input)
     iw.emit(func_code_operand_bundle)
 
@@ -1408,9 +1502,21 @@ fun write_args(iw :~ IW, fnty :~ FunctionType, args :~ List) :~ Void:
     | iw.md(a, "argument")
     | iw.value(a, p, "an argument")
   for (a in args.drop(np)):
-    when a is_a MetadataValue
-    | fail("metadata as a variadic argument is unsupported", val("function", iw.info.fn.name))
-    iw.value_and_type(a)
+    match a
+    | mv :: MetadataValue:
+        // LLVM writes metadata as a value and its type, and its reader takes
+        // a forward reference of type `metadata` as metadata; but a metadata
+        // ID below `InstID` is not a forward reference, and reads as a value.
+        def id = iw.fn_md_id(mv.md)
+        unless id >= iw.inst_id
+        | fail(
+            "metadata as a variadic argument has a metadata ID below the call's value ID"
+              +& " (which LLVM would read as a value)",
+            val("metadata", mv), val("metadata ID", id), val("value ID", iw.inst_id),
+            val("function", iw.info.fn.name))
+        iw.add((iw.inst_id - id) bits.and mask32)
+        iw.add(type_id(iw.en, #'metadata))
+    | ~else: iw.value_and_type(a)
 
 fun alignment_field(align :~ maybe(Alignment)) :~ Int:
   encode_alignment(align)
@@ -1694,6 +1800,80 @@ fun write_instruction(iw :~ IW, inst :~ Instruction) :~ Void:
       iw.value_and_type(i.value)
       iw.emit(func_code_inst_freeze)
 
+// The function-local metadata block, if the function has any.
+fun write_function_metadata(iw :~ IW) :~ Void:
+  def en = iw.en
+  def info = iw.info
+  def nlocals = info.md_locals.count
+  def nlists = info.md_lists.count
+  when nlocals > 0 || nlists > 0
+  | def w = iw.w
+    w.enter_block(metadata_block_id, ~abbrev_width: 2)
+    def np = info.params.length()
+    for (i in 0 .. nlocals):
+      def d :~ Int = info.md_locals.get(i)
+      if d < np
+      | w.record(metadata_value, [type_id(en, info.params[d]), iw.nmod + d])
+      | w.record(metadata_value, [type_id(en, info.rtypes[d - np]), iw.vids[d - np]])
+    def f = Fields()
+    for (j in 0 .. nlists):
+      def a :~ DIArgList = info.md_lists.get(j)
+      for (x in a.args):
+        f.add(iw.fn_md_id(x))
+      w.record(metadata_arg_list, f.take())
+    w.exit_block()
+
+// The debug records attached to an instruction, which follow it (and its
+// debug location), with `InstID` that of the next instruction. As in LLVM,
+// a `DbgValue` whose value is a constant or a local that isn't a forward
+// reference is written as VALUE_SIMPLE, by its value ID.
+fun write_debug_records(iw :~ IW, records :~ List) :~ Void:
+  def en = iw.en
+  fun node(n :~ Nat) :~ Void:
+    iw.add(md_id(en, n))
+  fun operand(md :~ MDOperand) :~ Void:
+    iw.add(iw.fn_md_id(md))
+  fun common(variable :~ Nat, expression :~ Nat, location :~ Nat) :~ Void:
+    node(location)
+    node(variable)
+    node(expression)
+  for (r in records):
+    match r
+    | d :: DbgValue:
+        common(d.variable, d.expression, d.location)
+        def simple_id:
+          match d.value
+          | v :: (Constant || LocalRef):
+              def id = iw.id_of(v)
+              id < iw.inst_id && id
+          | ~else: #false
+        match simple_id
+        | id :: Int:
+            iw.add(iw.inst_id - id)
+            iw.emit(func_code_debug_record_value_simple)
+        | ~else:
+            operand(d.value)
+            iw.emit(func_code_debug_record_value)
+    | d :: DbgDeclare:
+        common(d.variable, d.expression, d.location)
+        operand(d.value)
+        iw.emit(func_code_debug_record_declare)
+    | d :: DbgDeclareValue:
+        common(d.variable, d.expression, d.location)
+        operand(d.value)
+        iw.emit(func_code_debug_record_declare_value)
+    | d :: DbgAssign:
+        common(d.variable, d.expression, d.location)
+        operand(d.value)
+        node(d.assign_id)
+        node(d.address_expression)
+        operand(d.address)
+        iw.emit(func_code_debug_record_assign)
+    | d :: DbgLabel:
+        node(d.location)
+        node(d.label)
+        iw.emit(func_code_debug_record_label)
+
 fun write_function(w :~ bs.BitWriter, en :~ En, info :~ FnInfo) :~ Void:
   def fn = info.fn
   def nmod = en.nglobals + en.consts.list.count
@@ -1715,13 +1895,34 @@ fun write_function(w :~ bs.BitWriter, en :~ En, info :~ FnInfo) :~ Void:
   when nconsts > 0
   | write_constants(w, en, info.consts, info.consts, fbase)
   def iw = IW(en, info, w, vids, nmod, fbase)
+  write_function_metadata(iw)
   block:
     def mutable inst_id :~ Int = fbase + nconsts
-    for (k in 0 .. n):
+    def mutable last_loc = #false
+    for (inst :~ Instruction in insts, k in 0 ..):
       iw.inst_id := inst_id
-      write_instruction(iw, insts[k])
+      write_instruction(iw, inst)
       unless info.rtypes[k] == #'void
       | inst_id := inst_id + 1
+      // As in LLVM, a location that repeats the last one written is written
+      // as DEBUG_LOC_AGAIN.
+      match inst.debug_loc
+      | dl :: DebugLoc:
+          if dl == last_loc
+          | w.record(func_code_debug_loc_again)
+          | iw.add(dl.line)
+            iw.add(dl.column)
+            iw.add(md_id(en, dl.scope) + 1)
+            iw.add(match dl.inlined_at | ia :: Nat: md_id(en, ia) + 1 | ~else: 0)
+            iw.add(bool(dl.implicit_code))
+            iw.add(dl.atom_group)
+            iw.add(dl.atom_rank)
+            iw.emit(func_code_debug_loc)
+            last_loc := dl
+      | ~else: #void
+      unless inst.debug_records == []
+      | iw.inst_id := inst_id
+        write_debug_records(iw, inst.debug_records)
   // The symbol table.
   def f = Fields()
   def named_params = for any (p in fn.param_names): p is_a String

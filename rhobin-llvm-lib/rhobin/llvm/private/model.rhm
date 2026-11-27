@@ -104,6 +104,16 @@ export:
   Function
   Alias
   Block
+  // Function-local metadata and debug information.
+  MDOperand
+  DIArgList
+  DebugLoc
+  DebugRecord
+  DbgValue
+  DbgDeclare
+  DbgDeclareValue
+  DbgAssign
+  DbgLabel
   // Internal helpers, for `types.rhm` and the decoder and encoder.
   float_width
   int_width
@@ -275,10 +285,12 @@ interface Constant:
 class LocalRef(name :: LocalName):
   implements Value
 
+annot.delayed_declare MDOperand
+
 // Metadata as an operand (of a call, e.g. an intrinsic): an MDString, the
-// index of a node in the module's `metadata`, or a constant (as
-// ValueAsMetadata).
-class MetadataValue(md :: String || Nat || Constant):
+// index of a node in the module's `metadata`, a constant (as
+// ValueAsMetadata), or function-local metadata (see `MDOperand`).
+class MetadataValue(md :: MDOperand):
   implements Value
 
 //==============================================================================
@@ -503,6 +515,64 @@ class MDNode(elements :: List.of(MDElement) = [], ~distinct: distinct :: Boolean
 class NamedMetadata(name :: String, nodes :: List.of(Nat) = [])
 
 //==============================================================================
+// Function-local metadata and debug information. Like other metadata, the
+// nodes that these refer to (such as a DILocation or DILocalVariable) are
+// referred to by their indices in the module's `metadata`.
+
+// A list of values as metadata (`!DIArgList(...)`), for the location of a
+// debug record.
+class DIArgList(args :: List.of(Constant || LocalRef) = [])
+
+// Metadata as an operand of a call or a debug record: an MDString, a node's
+// index, a constant (as ValueAsMetadata), or function-local metadata, which
+// is a local (as LocalAsMetadata) or a `DIArgList`.
+annot.delayed_complete MDOperand: String || Nat || Constant || LocalRef || DIArgList
+
+// The largest atom group of a DILocation, which LLVM keeps in 61 bits.
+def max_atom_group = (1 bits.(<<) 61) - 1
+
+// The debug location of an instruction (`!dbg !DILocation(...)`), which
+// bitcode writes with the instruction rather than as a node; `scope` and
+// `inlined_at` are node indices.
+class DebugLoc(
+  line :: Int.in(0, 0xFFFFFFFF),
+  column :: Int.in(0, 0xFFFF),
+  scope :: Nat,
+  ~inlined_at: inlined_at :: maybe(Nat) = #false,
+  ~implicit_code: implicit_code :: Boolean = #false,
+  ~atom_group: atom_group :: Int.in(0, max_atom_group) = 0,
+  ~atom_rank: atom_rank :: Int.in(0, 7) = 0,
+)
+
+// A debug record (`#dbg_value(...)` and the like), which is attached to the
+// instruction that it precedes. The fields other than values (`value` and
+// `address`) are node indices.
+interface DebugRecord
+
+class DbgValue(value :: MDOperand, variable :: Nat, expression :: Nat, location :: Nat):
+  implements DebugRecord
+
+class DbgDeclare(value :: MDOperand, variable :: Nat, expression :: Nat, location :: Nat):
+  implements DebugRecord
+
+class DbgDeclareValue(value :: MDOperand, variable :: Nat, expression :: Nat, location :: Nat):
+  implements DebugRecord
+
+class DbgAssign(
+  value :: MDOperand,
+  variable :: Nat,
+  expression :: Nat,
+  assign_id :: Nat,
+  address :: MDOperand,
+  address_expression :: Nat,
+  location :: Nat,
+):
+  implements DebugRecord
+
+class DbgLabel(label :: Nat, location :: Nat):
+  implements DebugRecord
+
+//==============================================================================
 // Attributes. An enum attribute is its kind alone.
 
 // An integer attribute, by its value as encoded in bitcode (e.g., `memory`
@@ -579,6 +649,8 @@ enum TailKind
 class Instruction(
   ~name: name :: maybe(LocalName) = #false,
   ~metadata: metadata :: Map.of(String, Nat) = {},
+  ~debug_loc: debug_loc :: maybe(DebugLoc) = #false,
+  ~debug_records: debug_records :: List.of(DebugRecord) = [],
 ):
   nonfinal
 
@@ -635,9 +707,13 @@ class Binary(
     ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{},
     ~name: name :: maybe(LocalName) = #false,
     ~metadata: metadata :: Map.of(String, Nat) = {},
+    ~debug_loc: debug_loc :: maybe(DebugLoc) = #false,
+    ~debug_records: debug_records :: List.of(DebugRecord) = [],
   ):
     check_binary_flags("llvm.Binary", op, flags, fast_math)
-    super(~name: name, ~metadata: metadata)(op, lhs, rhs, ~flags: flags, ~fast_math: fast_math)
+    super(
+      ~name: name, ~metadata: metadata, ~debug_loc: debug_loc, ~debug_records: debug_records)(
+      op, lhs, rhs, ~flags: flags, ~fast_math: fast_math)
 
 class FNeg(value :: Value, ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{}):
   extends Instruction
@@ -658,6 +734,8 @@ class Cast(
     ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{},
     ~name: name :: maybe(LocalName) = #false,
     ~metadata: metadata :: Map.of(String, Nat) = {},
+    ~debug_loc: debug_loc :: maybe(DebugLoc) = #false,
+    ~debug_records: debug_records :: List.of(DebugRecord) = [],
   ):
     def allowed = cast_flags_allowed(op)
     for (f in flags):
@@ -669,7 +747,9 @@ class Cast(
     | invalid(
         "llvm.Cast", "fast-math flags not allowed on the operation",
         error.val(~label: "op", op))
-    super(~name: name, ~metadata: metadata)(op, value, type, ~flags: flags, ~fast_math: fast_math)
+    super(
+      ~name: name, ~metadata: metadata, ~debug_loc: debug_loc, ~debug_records: debug_records)(
+      op, value, type, ~flags: flags, ~fast_math: fast_math)
 
 class ICmp(
   pred :: ICmpPredicate,

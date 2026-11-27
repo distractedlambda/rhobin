@@ -20,7 +20,10 @@
 // Metadata. Nodes are numbered in the order of their records, first those of
 // the module's metadata block and then those of each function's own block
 // (whose IDs continue from the module's, and which LLVM fills with the
-// metadata that only that function uses).
+// metadata that only that function uses). A function's block also holds
+// its function-local metadata (locals as metadata and DIArgLists), so it is
+// decoded once the function's values have names, since a local as metadata
+// can be the result of a later instruction.
 
 import:
   lib("racket/base.rkt") as rkt
@@ -216,6 +219,9 @@ class St(strtab :~ maybe(Bytes), struct_numbers :~ maybe(Map)):
   field module_mds :~ Int: 0
   field md_kinds :~ MutableMap: MutableMap{}
   field md_kind_ids :~ MutableMap: MutableMap{}
+  // The value IDs and types of the current function's locals as metadata,
+  // to check once the function's instructions are decoded.
+  field local_md_types :~ Vec: Vec()
   // Operand bundle tags and sync scope names.
   field bundle_tags :~ Array: Array()
   field sync_scopes :~ maybe(Array): #false
@@ -1158,18 +1164,34 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
         | metadata_string_old: elems.add(record_string(r, "metadata string"))
         | metadata_value:
             check_exact(r, 2, "metadata value")
-            match type_at(st, r.fields[0], "a metadata value")
+            def t = type_at(st, r.fields[0], "a metadata value")
+            match t
             | #'void || #'metadata: fail("invalid type of a metadata value")
             | ~else: #void
             def id = r.fields[1]
             unless id is_a Int && (id :~ Int) < st.vals.count
-            | if in_function
-              | unsupported("function-local metadata (a local value as metadata)")
-              | fail("invalid value ID in metadata", val("value ID", id))
+            | fail("invalid value ID in metadata", val("value ID", id))
             match st.vals.get(id)
             | c :: Constant: elems.add(c)
-            | _ :: LocalRef: unsupported("function-local metadata (a local value as metadata)")
+            | l :: LocalRef:
+                // A function's values all have names by now, but not yet
+                // all types, which are checked once they do.
+                elems.add(l)
+                st.local_md_types.add(Pair(id, t))
             | v: fail("invalid value in metadata", val("value", v))
+        | metadata_arg_list:
+            def f = r.fields
+            elems.add(
+              DIArgList(
+                build_list(
+                  f.length(),
+                  fun (j):
+                    def id = f[j]
+                    unless id is_a Int && (id :~ Int) < elems.count
+                    | fail("invalid metadata ID in a DIArgList", val("metadata ID", id))
+                    match elems.get(id)
+                    | e :: (Constant || LocalRef): e
+                    | e: fail("DIArgList element is not a value", val("metadata", e)))))
         | metadata_node || metadata_distinct_node:
             elems.add(nodes.add(#false))
             later.add(r)
@@ -1190,8 +1212,8 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
             || metadata_expression || metadata_objc_property || metadata_imported_entity
             || metadata_module || metadata_macro || metadata_macro_file
             || metadata_global_var_expr || metadata_label || metadata_string_type
-            || metadata_common_block || metadata_generic_subrange || metadata_arg_list
-            || metadata_assign_id || metadata_subrange_type || metadata_fixed_point_type:
+            || metadata_common_block || metadata_generic_subrange || metadata_assign_id
+            || metadata_subrange_type || metadata_fixed_point_type:
             unsupported("debug info metadata", val("record code", r.code))
         | code: fail("unknown metadata record", val("code", code))
     | ~else: #void
@@ -1200,7 +1222,9 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
   fun elem(id) :~ MDElement:
     unless id is_a Int && (id :~ Int) < count
     | fail("invalid metadata ID", val("metadata ID", id))
-    elems.get(id)
+    match elems.get(id)
+    | e :: MDElement: e
+    | e: fail("function-local metadata in a node", val("metadata", e))
   fun node(id) :~ Nat:
     match elem(id)
     | n :: Nat: n
@@ -1277,7 +1301,7 @@ fun md_operand(st :~ St, id :~ Int) :~ MetadataValue:
   unless id < st.md_elems.count
   | fail("invalid metadata ID in an operand", val("metadata ID", id))
   match st.md_elems.get(id)
-  | e :: (String || Nat || Constant): MetadataValue(e)
+  | e :: MDOperand: MetadataValue(e)
   | e: fail("invalid metadata operand", val("metadata", e))
 
 //==============================================================================
@@ -1387,6 +1411,7 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
   // The blocks, records, and sub-blocks.
   def mutable nblocks :~ Int = 0
   def recs = Vec()
+  def md_blocks = Vec()
   def mutable attachment_block = #false
   for (item in b.items):
     match item
@@ -1406,7 +1431,9 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
         | metadata_block_id:
             unless recs.count == 0
             | fail("metadata block after a function's instructions")
-            decode_metadata(st, sb, #true)
+            // Decoded once every value has a name, since locals as
+            // metadata can refer to later instructions.
+            md_blocks.add(sb)
         | metadata_attachment_id: attachment_block := sb
         | ~else: #void
   when nblocks == 0
@@ -1439,6 +1466,12 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
     for (i in bb .. nblocks):
       skip_when i == bb && started
       block_names[i] := block_name(block_names_raw, i, next_number)
+  // The function's metadata, and the debug locations and records of the
+  // instructions.
+  st.local_md_types.truncate(0)
+  for (i in 0 .. md_blocks.count):
+    decode_metadata(st, md_blocks.get(i), #true)
+  def (debug_locs, debug_records) = debug_info(st, plan, recs, nrecs, vals.count)
   // Metadata attachments, by instruction index.
   def inst_md = MutableMap{}
   match attachment_block
@@ -1485,7 +1518,8 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
       def is_call = r.code == func_code_inst_call || r.code == func_code_inst_invoke
       unless is_call || bundles == []
       | fail("operand bundle not followed by a call or invoke")
-      def inst = decode_instruction(cx, r, name, md, bundles)
+      def inst:
+        decode_instruction(cx, r, name, md, debug_locs[index], debug_records[index], bundles)
       bundles := []
       def rt = cx.result
       result_types[index] := rt
@@ -1501,6 +1535,12 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
   | fail("operand bundle not followed by a call or invoke")
   when insts != []
   | fail("function's last block has no terminator")
+  for (i in 0 .. st.local_md_types.count):
+    def p :~ Pair = st.local_md_types.get(i)
+    unless vtys.get(p.first) == p.rest
+    | fail(
+        "metadata value's type differs from its local's",
+        val("type", p.rest), val("local's type", vtys.get(p.first)))
   fr.blocks := blocks ++ build_list(nblocks - bb, fun (i): model.Block(block_names[bb + i]))
   fr.has_body := #true
   fr.result_types := result_types
@@ -1550,7 +1590,7 @@ fun plan_function(st :~ St, recs :~ Vec, nrecs :~ Int) :~ Plan:
           || func_code_debug_record_declare || func_code_debug_record_assign
           || func_code_debug_record_value_simple || func_code_debug_record_label
           || func_code_debug_record_declare_value:
-          unsupported("debug info (debug locations or records)")
+          values(#false, #false, #false)
       | func_code_inst_callbr: unsupported("callbr instruction")
       | func_code_inst_catchswitch || func_code_inst_catchpad || func_code_inst_cleanuppad
           || func_code_inst_catchret || func_code_inst_cleanupret:
@@ -1566,6 +1606,138 @@ fun plan_function(st :~ St, recs :~ Vec, nrecs :~ Int) :~ Plan:
       terminator[k] := term
       produces[k] := value
   Plan(inst_index, terminator, produces, ninsts)
+
+// The debug locations and debug records of a function's instructions, by
+// instruction index. A DEBUG_LOC record gives the location of the last
+// instruction before it (as LLVM's `getLastInstruction` finds it), and a
+// DEBUG_LOC_AGAIN record repeats the location of the last DEBUG_LOC record;
+// a debug record is attached to the last instruction before it, and so
+// precedes that instruction in the model.
+fun debug_info(
+  st :~ St,
+  plan :~ Plan,
+  recs :~ Vec,
+  nrecs :~ Int,
+  end :~ Int,
+) :~ values(Array, Array):
+  def locs = Array.make(plan.ninsts, #false)
+  def drecs = Array.make(plan.ninsts, [])
+  def mutable last :~ Int = -1
+  def mutable last_loc = #false
+  // The value ID of the next instruction's result, relative to which a
+  // simple debug value refers to its value.
+  def mutable next_id :~ Int = first_inst_id(st, plan, recs, nrecs, end)
+  for (k in 0 .. nrecs):
+    def r :~ bs.Record = recs.get(k)
+    def index :~ Int = plan.inst_index[k]
+    if index >= 0
+    | last := index
+      when plan.produces[k]
+      | next_id := next_id + 1
+    | def code = r.code
+      when code == func_code_debug_loc || code == func_code_debug_loc_again
+        || is_debug_record_code(code)
+      | when last < 0
+        | fail("debug location or record before the function's first instruction")
+        cond
+        | code == func_code_debug_loc:
+            def loc = debug_loc(st, r)
+            locs[last] := loc
+            last_loc := loc
+        | code == func_code_debug_loc_again:
+            locs[last] := last_loc
+        | ~else:
+            drecs[last] := (drecs[last] :~ List).add(debug_record(st, r, next_id))
+  values(locs, drecs)
+
+fun is_debug_record_code(code :~ Int) :~ Boolean:
+  code == func_code_debug_record_value || code == func_code_debug_record_declare
+    || code == func_code_debug_record_assign || code == func_code_debug_record_value_simple
+    || code == func_code_debug_record_label || code == func_code_debug_record_declare_value
+
+// The metadata of a function by its (absolute) ID, as an operand.
+fun fn_md(st :~ St, id, what :~ String) :~ MDOperand:
+  unless id is_a Int && (id :~ Int) < st.md_elems.count
+  | fail("invalid metadata ID in " +& what, val("metadata ID", id))
+  st.md_elems.get(id)
+
+// The index of a node by its metadata ID.
+fun fn_md_node(st :~ St, id, what :~ String) :~ Nat:
+  match fn_md(st, id, what)
+  | n :: Nat: n
+  | e: fail(what +& " is not a node", val("metadata", e))
+
+// DEBUG_LOC: [line, column, scope+1, inlined_at+1, implicit_code,
+// atom_group, atom_rank], of which the last three are optional (the last two
+// together).
+fun debug_loc(st :~ St, r :~ bs.Record) :~ DebugLoc:
+  def f = r.fields
+  def n = f.length()
+  unless n == 4 || n == 5 || n == 7
+  | fail("debug location record has the wrong number of fields", val("fields", n))
+  def line :~ Int = f[0]
+  def column :~ Int = f[1]
+  unless line <= mask32 && column <= mask32
+  | fail("debug location's line or column is too large", val("line", line), val("column", column))
+  def scope :~ Int = f[2]
+  when scope == 0
+  | fail("debug location without a scope")
+  def ia :~ Int = f[3]
+  def group :~ Int = if n == 7 | f[5] | 0
+  def rank :~ Int = if n == 7 | f[6] | 0
+  unless group < (1 bits.(<<) 61) && rank < 8
+  | fail("debug location's atom group or rank is too large", val("group", group), val("rank", rank))
+  DebugLoc(
+    line,
+    // LLVM keeps 16 bits of a column, and makes a larger one 0 (unknown).
+    if column < 0x10000 | column | 0,
+    fn_md_node(st, scope - 1, "a debug location's scope"),
+    ~inlined_at: ia != 0 && fn_md_node(st, ia - 1, "a debug location's inlined-at location"),
+    ~implicit_code: n > 4 && boolean_field(f[4], "isImplicitCode"),
+    ~atom_group: group,
+    ~atom_rank: rank)
+
+// A debug record, whose metadata IDs are absolute, and which follows the
+// instruction whose result (if any) has the value ID `next_id - 1`:
+//   LABEL: [location, label]
+//   VALUE, DECLARE, DECLARE_VALUE: [location, variable, expression, value]
+//   VALUE_SIMPLE: [location, variable, expression, relative value ID]
+//   ASSIGN: [location, variable, expression, value, assign_id,
+//            address_expression, address]
+fun debug_record(st :~ St, r :~ bs.Record, next_id :~ Int) :~ DebugRecord:
+  def f = r.fields
+  fun node(i :~ Int, what :~ String) :~ Nat:
+    fn_md_node(st, f[i], "a debug record's " +& what)
+  fun operand(i :~ Int, what :~ String) :~ MDOperand:
+    fn_md(st, f[i], "a debug record's " +& what)
+  match r.code
+  | func_code_debug_record_label:
+      check_exact(r, 2, "debug label")
+      DbgLabel(node(1, "label"), node(0, "location"))
+  | func_code_debug_record_assign:
+      check_exact(r, 7, "debug assign")
+      DbgAssign(
+        operand(3, "value"), node(1, "variable"), node(2, "expression"), node(4, "assign ID"),
+        operand(6, "address"), node(5, "address expression"), node(0, "location"))
+  | code:
+      check_exact(r, 4, "debug value or declare")
+      def value:
+        if code == func_code_debug_record_value_simple
+        | def id = (next_id - (f[3] :~ Int)) bits.and mask32
+          unless id < next_id
+          | fail("forward reference in a simple debug value record", val("value ID", id))
+          match st.vals.get(id)
+          | v :: (Constant || LocalRef): v
+          | v: fail("invalid value in a debug record", val("value", v))
+        | operand(3, "value")
+      def variable = node(1, "variable")
+      def expression = node(2, "expression")
+      def location = node(0, "location")
+      match code
+      | func_code_debug_record_declare: DbgDeclare(value, variable, expression, location)
+      | func_code_debug_record_declare_value:
+          DbgDeclareValue(value, variable, expression, location)
+      | ~else: DbgValue(value, variable, expression, location)
 
 // The explicit function type of a CALL or INVOKE record.
 fun call_type(st :~ St, r :~ bs.Record, invoke :~ Boolean) :~ FunctionType:
@@ -1628,13 +1800,22 @@ class Cx(st :~ St, block_names :~ Array, nvals :~ Int):
     id
 
   // A value and its type (`last`); a forward reference has the type next.
+  // As in LLVM's reader, a "forward reference" of type `metadata` is the
+  // metadata with that ID, which is how LLVM writes metadata as a variadic
+  // argument (but which works only if the metadata ID is at least `cur`).
   method vt() :~ Value:
-    def id = absolute(next())
+    def id = (cur - next()) bits.and mask32
     if id < cur
-    | last := st.vtys.get(id)
+    | unless id < nvals
+      | fail("invalid value ID in an instruction", val("value ID", id))
+      last := st.vtys.get(id)
       st.vals.get(id)
     | last := type(next())
-      st.vals.get(id)
+      if last == #'metadata
+      | md_operand(st, id)
+      | unless id < nvals
+        | fail("invalid value ID in an instruction", val("value ID", id))
+        st.vals.get(id)
 
   // A value whose type `t` is known from the context.
   method v(t :~ Type) :~ Value:
@@ -1688,7 +1869,15 @@ fun indexed_type(st :~ St, t :~ Type, f :~ Array, start :~ Int, what :~ String) 
     aggregate_element_type(t, index, st.struct_tab)
       || fail(what +& " index is not valid for the type", val("index", index), val("type", t))
 
-fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ List) :~ Instruction:
+fun decode_instruction(
+  cx :~ Cx,
+  r :~ bs.Record,
+  name,
+  md :~ Map,
+  dl :~ maybe(DebugLoc),
+  drs :~ List,
+  bundles :~ List,
+) :~ Instruction:
   def st = cx.st
   match r.code
   | func_code_inst_binop:
@@ -1703,7 +1892,9 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       | fail("invalid flags on a binary instruction", val("op", op))
       cx.done()
       cx.result := t
-      Binary(op, a, b, ~flags: flags, ~fast_math: fmf, ~name: name, ~metadata: md)
+      Binary(
+        op, a, b, ~flags: flags, ~fast_math: fmf,
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_unop:
       def a = cx.vt()
       unless cx.next() == unop_fneg
@@ -1711,7 +1902,7 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       def fmf = if cx.left() > 0 | check_fast_math(cx.next()) | Set{}
       cx.done()
       cx.result := cx.last
-      FNeg(a, ~fast_math: fmf, ~name: name, ~metadata: md)
+      FNeg(a, ~fast_math: fmf, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_cast:
       def a = cx.vt()
       def t = cx.type(cx.next())
@@ -1722,7 +1913,9 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       | fail("invalid flags on a cast", val("op", op))
       cx.done()
       cx.result := t
-      Cast(op, a, t, ~flags: flags, ~fast_math: fmf, ~name: name, ~metadata: md)
+      Cast(
+        op, a, t, ~flags: flags, ~fast_math: fmf,
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_gep:
       def fl = cx.next()
       def flags = decode_gep_flags(fl) || fail("invalid GEP flags", val("flags", fl))
@@ -1737,13 +1930,17 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
           index_types := index_types.add(cx.last)
           iv
       cx.result := gep_result_type(base_type, index_types, ~who: who)
-      Gep(src, base, idx, ~flags: flags, ~name: name, ~metadata: md)
+      Gep(
+        src, base, idx, ~flags: flags,
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_extractval:
       def a = cx.vt()
       def f = cx.fields
       def t = indexed_type(st, cx.last, f, cx.pos, "extractvalue")
       cx.result := t
-      ExtractValue(a, array_to_list(f.copy(cx.pos, f.length())), ~name: name, ~metadata: md)
+      ExtractValue(
+        a, array_to_list(f.copy(cx.pos, f.length())),
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_insertval:
       def a = cx.vt()
       def at = cx.last
@@ -1751,7 +1948,9 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       def f = cx.fields
       indexed_type(st, at, f, cx.pos, "insertvalue")
       cx.result := at
-      InsertValue(a, b, array_to_list(f.copy(cx.pos, f.length())), ~name: name, ~metadata: md)
+      InsertValue(
+        a, b, array_to_list(f.copy(cx.pos, f.length())),
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_vselect:
       def a = cx.vt()
       def t = cx.last
@@ -1760,7 +1959,9 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       def fmf = if cx.left() > 0 | check_fast_math(cx.next()) | Set{}
       cx.done()
       cx.result := t
-      Select(c, a, b, ~fast_math: fmf, ~name: name, ~metadata: md)
+      Select(
+        c, a, b, ~fast_math: fmf,
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_select:
       def a = cx.vt()
       def t = cx.last
@@ -1768,14 +1969,14 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       def c = cx.v(i1)
       cx.done()
       cx.result := t
-      Select(c, a, b, ~name: name, ~metadata: md)
+      Select(c, a, b, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_extractelt:
       def a = cx.vt()
       def vt = vector_of(cx.last, "extractelement")
       def i = cx.vt()
       cx.done()
       cx.result := vt.element
-      ExtractElement(a, i, ~name: name, ~metadata: md)
+      ExtractElement(a, i, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_insertelt:
       def a = cx.vt()
       def vt = vector_of(cx.last, "insertelement")
@@ -1783,7 +1984,7 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       def i = cx.vt()
       cx.done()
       cx.result := vt
-      InsertElement(a, e, i, ~name: name, ~metadata: md)
+      InsertElement(a, e, i, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_shufflevec:
       def a = cx.vt()
       def vt = vector_of(cx.last, "shufflevector")
@@ -1793,7 +1994,7 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       cx.done()
       def mask = shuffle_mask(m, mt)
       cx.result := VectorType(mask.length(), vt.element, ~scalable: vt.scalable)
-      ShuffleVector(a, b, mask, ~name: name, ~metadata: md)
+      ShuffleVector(a, b, mask, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_cmp2 || func_code_inst_cmp:
       def a = cx.vt()
       def t = cx.last
@@ -1804,7 +2005,9 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       | def p = decode_fcmp_predicate(pred) || fail("invalid fcmp predicate", val("predicate", pred))
         def fmf = if cx.left() > 0 | check_fast_math(cx.next()) | Set{}
         cx.done()
-        FCmp(p, a, b, ~fast_math: fmf, ~name: name, ~metadata: md)
+        FCmp(
+          p, a, b, ~fast_math: fmf,
+          ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
       | def p = decode_icmp_predicate(pred) || fail("invalid icmp predicate", val("predicate", pred))
         def samesign:
           if cx.left() > 0
@@ -1814,18 +2017,20 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
             | fl: fail("invalid icmp flags", val("flags", fl))
           | #false
         cx.done()
-        ICmp(p, a, b, ~samesign: samesign, ~name: name, ~metadata: md)
+        ICmp(
+          p, a, b, ~samesign: samesign,
+          ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_ret:
       def a = if cx.left() > 0 | cx.vt() | #false
       cx.done()
-      Ret(a, ~metadata: md)
+      Ret(a, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_br:
       match cx.left()
-      | 1: Br(cx.block(cx.next()), ~metadata: md)
+      | 1: Br(cx.block(cx.next()), ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
       | 3:
           def t = cx.block(cx.next())
           def e = cx.block(cx.next())
-          CondBr(cx.v(i1), t, e, ~metadata: md)
+          CondBr(cx.v(i1), t, e, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
       | _: fail("branch record has the wrong number of fields")
   | func_code_inst_switch:
       def f = cx.fields
@@ -1845,14 +2050,14 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
               | k :: IntConstant: k
               | k: fail("switch case value is not an integer constant", val("value", k))
             SwitchCase(cv, cx.block(cx.next())))
-      Switch(c, default, cases, ~metadata: md)
+      Switch(c, default, cases, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_indirectbr:
       unless cx.left() >= 2
       | fail("indirectbr record is too short")
       def t = cx.type(cx.next())
       def a = cx.v(t)
       def dests = build_list(cx.left(), fun (_): cx.block(cx.next()))
-      IndirectBr(a, dests, ~metadata: md)
+      IndirectBr(a, dests, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_invoke:
       def attrs = attribute_list(st, cx.next())
       def ccinfo = cx.next()
@@ -1867,14 +2072,14 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       Invoke(
         fnty, callee, args, normal, unwind,
         ~cc: decode_calling_conv(ccinfo bits.and 0x3FF), ~attributes: attrs, ~bundles: bundles,
-        ~name: name, ~metadata: md)
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_resume:
       def a = cx.vt()
       cx.done()
-      Resume(a, ~metadata: md)
+      Resume(a, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_unreachable:
       cx.done()
-      Unreachable(~metadata: md)
+      Unreachable(~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_phi:
       def f = cx.fields
       unless f.length() >= 1
@@ -1890,7 +2095,9 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
             PhiIncoming(v, cx.block(cx.next())))
       def fmf = if cx.left() > 0 | check_fast_math(cx.next()) | Set{}
       cx.result := t
-      Phi(t, incoming, ~fast_math: fmf, ~name: name, ~metadata: md)
+      Phi(
+        t, incoming, ~fast_math: fmf,
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_landingpad:
       def t = cx.type(cx.next())
       def cleanup = boolean_field(cx.next(), "landingpad cleanup")
@@ -1907,7 +2114,9 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
             | k: fail("unknown landingpad clause kind", val("kind", k)))
       cx.done()
       cx.result := t
-      LandingPad(t, clauses, ~cleanup: cleanup, ~name: name, ~metadata: md)
+      LandingPad(
+        t, clauses, ~cleanup: cleanup,
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_alloca:
       def f = cx.fields
       unless f.length() == 4 || f.length() == 5
@@ -1930,7 +2139,7 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       Alloca(
         t, ~count: count, ~align: align, ~addrspace: as,
         ~inalloca: (packed bits.and 0x20) != 0, ~swifterror: (packed bits.and 0x80) != 0,
-        ~name: name, ~metadata: md)
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_load:
       def p = cx.vt()
       unless cx.left() == 3
@@ -1941,7 +2150,9 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       def align = alignment(cx.next(), "load")
       def volatile = boolean_field(cx.next(), "volatile")
       cx.result := t
-      Load(t, p, ~align: align, ~volatile: volatile, ~name: name, ~metadata: md)
+      Load(
+        t, p, ~align: align, ~volatile: volatile,
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_loadatomic:
       def p = cx.vt()
       unless cx.left() == 5
@@ -1955,7 +2166,7 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       cx.result := t
       Load(
         t, p, ~align: align, ~volatile: volatile, ~ordering: o, ~syncscope: ss,
-        ~name: name, ~metadata: md)
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_store:
       def p = cx.vt()
       def a = cx.vt()
@@ -1963,7 +2174,9 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       | fail("store record has the wrong number of fields")
       def align = alignment(cx.next(), "store")
       def volatile = boolean_field(cx.next(), "volatile")
-      Store(a, p, ~align: align, ~volatile: volatile, ~metadata: md)
+      Store(
+        a, p, ~align: align, ~volatile: volatile,
+        ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_storeatomic:
       def p = cx.vt()
       def a = cx.vt()
@@ -1975,7 +2188,8 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
         ordering_of(cx.next()), [#'not_atomic, #'acquire, #'acq_rel], "an atomic store")
       def ss = sync_scope(st, cx.next())
       Store(
-        a, p, ~align: align, ~volatile: volatile, ~ordering: o, ~syncscope: ss, ~metadata: md)
+        a, p, ~align: align, ~volatile: volatile, ~ordering: o, ~syncscope: ss,
+        ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_cmpxchg:
       def p = cx.vt()
       def c = cx.vt()
@@ -1995,7 +2209,7 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       cx.result := StructType([t, i1])
       CmpXchg(
         p, c, n, success, failure, ~weak: weak, ~volatile: volatile, ~syncscope: ss,
-        ~align: align, ~name: name, ~metadata: md)
+        ~align: align, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_atomicrmw:
       def p = cx.vt()
       def a = cx.vt()
@@ -2013,13 +2227,16 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       cx.result := t
       AtomicRmw(
         op, p, a, o, ~volatile: volatile, ~syncscope: ss, ~align: align,
-        ~elementwise: (opc bits.and rmw_elementwise_flag) != 0, ~name: name, ~metadata: md)
+        ~elementwise: (opc bits.and rmw_elementwise_flag) != 0,
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_fence:
       unless cx.left() == 2
       | fail("fence record has the wrong number of fields")
       def o = check_ordering(
         ordering_of(cx.next()), [#'not_atomic, #'unordered, #'monotonic], "a fence")
-      Fence(o, ~syncscope: sync_scope(st, cx.next()), ~metadata: md)
+      Fence(
+        o, ~syncscope: sync_scope(st, cx.next()),
+        ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_call:
       def attrs = attribute_list(st, cx.next())
       def ccinfo = cx.next()
@@ -2046,7 +2263,7 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
         fnty, callee, args,
         ~cc: decode_calling_conv((ccinfo bits.(>>) call_cconv) bits.and 0x3FF),
         ~attributes: attrs, ~tail: tail, ~fast_math: fmf, ~bundles: bundles,
-        ~name: name, ~metadata: md)
+        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_vaarg:
       unless cx.left() == 3
       | fail("va_arg record has the wrong number of fields")
@@ -2054,12 +2271,12 @@ fun decode_instruction(cx :~ Cx, r :~ bs.Record, name, md :~ Map, bundles :~ Lis
       def l = cx.v(lt)
       def t = cx.type(cx.next())
       cx.result := t
-      VaArg(t, l, ~name: name, ~metadata: md)
+      VaArg(t, l, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_freeze:
       def a = cx.vt()
       cx.done()
       cx.result := cx.last
-      Freeze(a, ~name: name, ~metadata: md)
+      Freeze(a, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | code: fail("unknown instruction record", val("code", code))
 
 // The bits that a CALL record's flags may have.
@@ -2186,8 +2403,8 @@ fun assemble(st :~ St) :~ Decoded:
 // global variables and their initializers, of aliases and their aliasees,
 // and then of functions (their types, attributes, and personalities) and
 // their instructions (results, constant operands, GEP source types, alloca
-// types, call attributes, and metadata attachments), and finally the
-// constants in named metadata.
+// types, call attributes, metadata attachments, and the values of debug
+// records), and finally the constants in named metadata.
 
 class Finder(st :~ St, metadata :~ Array):
   field types :~ MutableMap: MutableMap{}
@@ -2237,6 +2454,7 @@ class Finder(st :~ St, metadata :~ Array):
         match mv.md
         | n :: Nat: node(n)
         | c :: Constant: value(c)
+        | a :: DIArgList: for (x in a.args): value(x)
         | ~else: #void
     | _ :: (GlobalRef || InlineAsm || LocalRef): #void
     | c :: Constant:
@@ -2381,6 +2599,24 @@ class Finder(st :~ St, metadata :~ Array):
     | i :: Invoke: attributes(i.attributes)
     | ~else: #void
     attachments(inst.metadata)
+    for (r in inst.debug_records):
+      match r
+      | d :: DbgValue: location(d.value)
+      | d :: DbgDeclare: location(d.value)
+      | d :: DbgDeclareValue: location(d.value)
+      | d :: DbgAssign:
+          location(d.value)
+          match d.address
+          | c :: Constant: value(c)
+          | ~else: #void
+      | ~else: #void
+
+  // The constants of a debug record's location, as LLVM's `location_ops`.
+  method location(md :~ MDOperand) :~ Void:
+    match md
+    | c :: Constant: value(c)
+    | a :: DIArgList: for (x in a.args): value(x)
+    | ~else: #void
 
 fun struct_order(
   st :~ St,

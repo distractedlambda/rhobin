@@ -163,6 +163,43 @@ check llvm.MetadataValue(llvm.IntConstant(i32, 1)).md ~is llvm.IntConstant(i32, 
 check llvm.NamedMetadata("llvm.ident", [0, 1]).nodes ~is [0, 1]
 
 //==============================================================================
+// Function-local metadata and debug information
+
+check llvm.MetadataValue(local("x")).md ~is local("x")
+check:
+  llvm.MetadataValue(llvm.DIArgList([local("x"), llvm.IntConstant(i32, 1)]))
+    == llvm.MetadataValue(llvm.DIArgList([local("x"), llvm.IntConstant(i32, 1)]))
+  ~is #true
+check llvm.DIArgList().args ~is []
+check llvm.DIArgList(["str"]) ~throws "does not satisfy annotation"
+check llvm.DIArgList([0]) ~throws "does not satisfy annotation"
+check llvm.MetadataValue(llvm.MetadataValue("str")) ~throws "does not satisfy annotation"
+// A DIArgList is not an element of a node.
+check llvm.MDNode([llvm.DIArgList()]) ~throws "does not satisfy annotation"
+
+check:
+  def dl = llvm.DebugLoc(1, 2, 3)
+  [dl.line, dl.column, dl.scope, dl.inlined_at, dl.implicit_code, dl.atom_group, dl.atom_rank]
+  ~is [1, 2, 3, #false, #false, 0, 0]
+check:
+  llvm.DebugLoc(0xFFFFFFFF, 0xFFFF, 0, ~atom_group: (1 bits.(<<) 61) - 1, ~atom_rank: 7).atom_rank
+  ~is 7
+check llvm.DebugLoc(1 bits.(<<) 32, 0, 0) ~throws "does not satisfy annotation"
+check llvm.DebugLoc(1, 0x10000, 0) ~throws "does not satisfy annotation"
+check llvm.DebugLoc(1, 0, -1) ~throws "does not satisfy annotation"
+check llvm.DebugLoc(1, 0, 0, ~atom_group: 1 bits.(<<) 61) ~throws "does not satisfy annotation"
+check llvm.DebugLoc(1, 0, 0, ~atom_rank: 8) ~throws "does not satisfy annotation"
+
+check llvm.DbgValue(local("x"), 1, 2, 3).value ~is local("x")
+check llvm.DbgDeclare(llvm.DIArgList(), 1, 2, 3).value ~is llvm.DIArgList()
+check llvm.DbgDeclareValue("str", 1, 2, 3).location ~is 3
+check llvm.DbgAssign(local("x"), 1, 2, 3, local("p"), 4, 5).address ~is local("p")
+check llvm.DbgLabel(1, 2).label ~is 1
+check llvm.DbgValue(local("x"), local("v"), 2, 3) ~throws "does not satisfy annotation"
+check llvm.DbgValue(llvm.MetadataValue(0), 1, 2, 3) ~throws "does not satisfy annotation"
+check llvm.DbgLabel("label", 2) ~throws "does not satisfy annotation"
+
+//==============================================================================
 // Attributes
 
 // Trailing empty parameter sets are dropped.
@@ -228,6 +265,19 @@ check:
   llvm.Binary(#'add, local("a"), local("b"), ~flags: Set{#'nneg})
   ~throws "does not satisfy annotation"
 check llvm.Binary(#'add, local("a"), local("b"), ~name: -1) ~throws "does not satisfy annotation"
+// Every instruction has a debug location and debug records, including
+// those with their own constructors.
+check:
+  def dl = llvm.DebugLoc(1, 2, 0)
+  def drs = [llvm.DbgLabel(1, 2)]
+  def insts = [
+    llvm.Binary(#'add, local("a"), local("b"), ~debug_loc: dl, ~debug_records: drs),
+    llvm.Cast(#'zext, local("a"), i32, ~debug_loc: dl, ~debug_records: drs),
+    llvm.Ret(~debug_loc: dl, ~debug_records: drs)]
+  for List (i :: llvm.Instruction in insts): [i.debug_loc, i.debug_records]
+  ~is for List (_ in 0 .. 3): [llvm.DebugLoc(1, 2, 0), [llvm.DbgLabel(1, 2)]]
+check llvm.Ret().debug_records ~is []
+check llvm.Ret(~debug_records: [llvm.DebugLoc(1, 2, 0)]) ~throws "does not satisfy annotation"
 
 check llvm.Cast(#'trunc, local("a"), i8, ~flags: Set{#'nuw, #'nsw}).flags ~is Set{#'nuw, #'nsw}
 check:

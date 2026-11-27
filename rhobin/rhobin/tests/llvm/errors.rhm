@@ -344,7 +344,7 @@ block:
     ~throws "of metadata type is not metadata"
   check:
     encode(y_module([llvm.Call(va_fn, h, [llvm.MetadataValue("md")])], ~ret: [llvm.Ret(x)]))
-    ~throws "metadata as a variadic argument is unsupported"
+    ~throws "metadata as a variadic argument has a metadata ID below the call's value ID"
   check:
     encode(y_module([llvm.Call(void_fn, h, [x])], ~ret: [llvm.Ret(x)]))
     ~throws "wrong number of arguments for the function type"
@@ -356,3 +356,53 @@ block:
       fn_module(
         [llvm.Block("entry", [llvm.Invoke(void_fn, x, [], "entry", "entry")])]))
     ~throws "callee is not a pointer"
+
+//==============================================================================
+// Function-local metadata and debug information
+
+block:
+  def md_fn = llvm.FunctionType(#'void, [#'metadata])
+  def dl = llvm.DebugLoc(1, 2, 0)
+  fun md_module(insts :: List, ~metadata: metadata :: List = [llvm.MDNode([])]):
+    llvm.Module(
+      ~functions: [
+        llvm.Function("f", i32_fn, ~param_names: ["x"], ~blocks: [llvm.Block("entry", insts)]),
+        llvm.Function("h", md_fn)],
+      ~metadata: metadata)
+  fun call(md) :: llvm.Call:
+    llvm.Call(md_fn, h, [llvm.MetadataValue(md)])
+  check:
+    encode(md_module([call(local("y")), llvm.Ret(x)]))
+    ~throws "reference to an undefined local value"
+  check:
+    encode(md_module([call(llvm.DIArgList([x, local("y")])), llvm.Ret(x)]))
+    ~throws "reference to an undefined local value"
+  // Function-local metadata is only an operand of a call or bundle.
+  check:
+    encode(md_module([llvm.Ret(llvm.MetadataValue(x))]))
+    ~throws "metadata used as an operand other than an argument"
+  check:
+    encode(md_module([llvm.Ret(x, ~debug_loc: llvm.DebugLoc(1, 2, 1))]))
+    ~throws "reference to an undefined metadata node"
+  check:
+    encode(md_module([llvm.Ret(x, ~debug_loc: llvm.DebugLoc(1, 2, 0, ~inlined_at: 1))]))
+    ~throws "reference to an undefined metadata node"
+  // LLVM's reader would take the `dbg` attachment as the location.
+  check:
+    encode(md_module([llvm.Ret(x, ~debug_loc: dl, ~metadata: {"dbg": 0})]))
+    ~throws "instruction has both a debug location and a `dbg` attachment"
+  def bad_records = [
+    llvm.DbgValue(x, 1, 0, 0), llvm.DbgDeclare(x, 0, 1, 0), llvm.DbgDeclareValue(x, 0, 0, 1),
+    llvm.DbgAssign(x, 0, 0, 1, x, 0, 0), llvm.DbgAssign(x, 0, 0, 0, x, 1, 0),
+    llvm.DbgLabel(1, 0), llvm.DbgLabel(0, 1), llvm.DbgValue(1, 0, 0, 0)]
+  for (r in bad_records):
+    check:
+      encode(md_module([llvm.Ret(x, ~debug_records: [r])]))
+      ~throws "reference to an undefined metadata node"
+  check:
+    encode(md_module([llvm.Ret(x, ~debug_records: [llvm.DbgValue(local("y"), 0, 0, 0)])]))
+    ~throws "reference to an undefined local value"
+  check:
+    def r = llvm.DbgAssign(x, 0, 0, 0, local("y"), 0, 0)
+    encode(md_module([llvm.Ret(x, ~debug_records: [r])]))
+    ~throws "reference to an undefined local value"
