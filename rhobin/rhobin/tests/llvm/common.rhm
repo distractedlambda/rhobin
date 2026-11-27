@@ -1,0 +1,40 @@
+#lang rhombus/static
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/system.rkt") as system
+  rhombus/meta open
+  rhombus/runtime_path
+
+export:
+  fixture_bytes
+  find_tool
+  run_tool
+
+runtime_path.def fixtures: "fixtures"
+
+fun fixture_bytes(name :: String) :: Bytes:
+  def in = Port.Input.open_file(Path.add(fixtures, name))
+  def out = Port.Output.open_bytes()
+  in.copy_to(out)
+  in.close()
+  out.get_bytes()
+
+// The path of an executable on PATH, such as an LLVM tool, or `#false` if
+// there is none, so that tests that use it can be skipped.
+fun find_tool(name :: String) :: maybe(Path):
+  rkt.#{find-executable-path}(name)
+
+// Runs an executable with arguments (strings or paths) and `input` as its
+// standard input, and returns its standard output if it exits successfully,
+// or `#false` otherwise. Its standard error is discarded.
+fun run_tool(exe :: Path, args :: List, ~input: input :: Bytes = #"") :: maybe(Bytes):
+  def out = Port.Output.open_bytes()
+  def ok:
+    parameterize {
+      Port.Input.current: Port.Input.open_bytes(input),
+      Port.Output.current: out,
+      Port.Output.current_error: Port.Output.open_bytes(),
+    }:
+      system.#{system*}(exe, & args)
+  ok && out.get_bytes()

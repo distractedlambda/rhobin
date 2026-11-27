@@ -1,0 +1,961 @@
+#lang rhombus/static
+
+// LLVM's generic bitstream container format, as used by bitcode files: a
+// reader that parses a whole file into a tree of blocks and records, and a
+// streaming writer.
+//
+// Bits fill each byte from its least-significant bit. A stream is a sequence
+// of entries, each introduced by an abbreviation ID of the enclosing block's
+// abbrev width (2 at the top level): 0 ends a block, 1 enters a sub-block, 2
+// defines an abbreviation, 3 is an unabbreviated record, and 4 and up are
+// records encoded by the block's abbreviations (those that BLOCKINFO defines
+// for the block's ID, and then those defined in the block, in order).
+//
+// The tree omits encoding details: abbreviation definitions, which
+// abbreviation (if any) encoded each record, abbrev widths, and BLOCKINFO
+// blocks (which only define abbreviations and names for other blocks). A
+// record is its code, its fields (with array and char6 fields expanded into
+// their values), and its blob, if its abbreviation had one.
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/vector.rkt") as vector
+  rhombus/fixnum as fx
+  rhobin/common/binary open
+  rhobin/common/list open
+
+export:
+  Block
+  Record
+  AbbrevOp
+  BitReader
+  BitWriter
+  read_bitcode
+  write_bitcode
+  bitcode_magic
+  encode_signed
+  decode_signed
+  to_signed
+  to_unsigned
+  wide_words
+  wide_value
+
+// The magic number of LLVM IR bitcode: 'B', 'C', then 0x0, 0xC, 0xE, 0xD in
+// 4-bit fields.
+def bitcode_magic :: Bytes = #"BC\xC0\xDE"
+
+// The magic number of the wrapper header that Darwin tools may put before
+// bitcode, as a little-endian 32-bit word.
+def wrapper_magic = 0x0B17C0DE
+
+// VBR values are limited to this many bits, so that garbled input can't build
+// enormous integers; LLVM itself reads at most 64 bits.
+def max_vbr_bits = 4096
+
+//==============================================================================
+// The tree
+
+// A record: its code, its fields (each a natural number), and its blob, if it
+// has one. The fields are stored as an immutable array, and the blob as
+// immutable bytes, so that records compare with `==` by content.
+class Record(code :~ Nat, fields :~ Array, blob :~ maybe(Bytes)):
+  constructor (
+    code :: Nat,
+    fields :: List || Array = [],
+    ~blob: blob :: maybe(Bytes) = #false,
+  ):
+    super(code, immutable_array(fields), blob && rkt.#{bytes->immutable-bytes}(blob))
+
+// A block: its ID and its items, each a `Block` or `Record`, in order.
+class Block(id :~ Nat, items :~ List):
+  constructor (id :: Nat, items :: List = []):
+    super(id, items)
+
+fun field_count(fields :~ List || Array) :~ Int:
+  match fields
+  | a :: Array: a.length()
+  | l :: List: l.length()
+
+fun immutable_array(fields :~ List || Array) :~ Array:
+  match fields
+  | a :: ImmutableArray: a
+  | a :: Array: rkt.#{vector->immutable-vector}(a)
+  | l :: List: rkt.#{vector->immutable-vector}(list_to_array(l))
+
+//==============================================================================
+// Abbreviations
+
+// An operand of an abbreviation, in the format's terms: a literal value, a
+// fixed-width or VBR field (whose width is `value`), an array (whose elements
+// are encoded by the operand that follows it), a char6 field, or a blob.
+class AbbrevOp(kind :~ Symbol, value :~ Nat):
+  constructor (
+    kind :: Any.of(#'literal, #'fixed, #'vbr, #'array, #'char6, #'blob),
+    value :: Nat = 0,
+  ):
+    when (kind == #'fixed || kind == #'vbr) && !(1 <= value && value <= 32)
+    | error(
+        ~who: "AbbrevOp",
+        "field width must be from 1 to 32",
+        error.val(~label: "kind", kind),
+        error.val(~label: "width", value))
+    super(kind, value)
+
+  // Whether the operand encodes a single field, other than as a literal.
+  property is_scalar_encoding:
+    kind == #'fixed || kind == #'vbr || kind == #'char6
+
+// An abbreviation, prepared for reading and writing records: the operands for
+// the code and the scalar fields (`scalars`, the code's first), the element
+// operand of a trailing array, if any, and whether a blob comes last.
+class Abbrev(ops :~ List, scalars :~ Array, elt :~ maybe(AbbrevOp), blob :~ Boolean)
+
+// Checks an abbreviation's operands against the format's rules: the first
+// encodes the code, and isn't an array or a blob; an array is second to last,
+// followed by a non-literal scalar encoding of its elements; and a blob is
+// last. (LLVM checks some of these only when a record uses the abbreviation,
+// and allows a blob elsewhere, but no LLVM writer produces one.)
+fun make_abbrev(ops :~ List.of(AbbrevOp), fail :~ Function) :~ Abbrev:
+  def n = ops.length()
+  when n == 0
+  | fail("abbreviation has no operands")
+  for (op :~ AbbrevOp in ops, i in 0 ..):
+    match op.kind
+    | #'array:
+        when i == 0
+        | fail("abbreviation starts with an array")
+        unless i == n - 2
+        | fail("array is not the second-to-last abbreviation operand")
+        unless (ops[n - 1] :~ AbbrevOp).is_scalar_encoding
+        | fail("array element operand is not a fixed, VBR, or char6 encoding")
+    | #'blob:
+        when i == 0
+        | fail("abbreviation starts with a blob")
+        unless i == n - 1
+        | fail("blob is not the last abbreviation operand")
+    | ~else: #void
+  def last :~ AbbrevOp = ops[n - 1]
+  cond
+  | n >= 2 && (ops[n - 2] :~ AbbrevOp).kind == #'array:
+      Abbrev(ops, list_to_array(ops.take(n - 2)), last, #false)
+  | last.kind == #'blob:
+      Abbrev(ops, list_to_array(ops.take(n - 1)), #false, #true)
+  | ~else:
+      Abbrev(ops, list_to_array(ops), #false, #false)
+
+// The characters of the char6 encoding, by value.
+def char6_chars :: Bytes = #"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._"
+
+fun char6_decode(v :~ Fixnum) :~ Fixnum:
+  char6_chars[v]
+
+// The char6 value of a character code, or #false if it has none.
+fun char6_encode(c :~ Int) :~ maybe(Fixnum):
+  cond
+  | 97 <= c && c <= 122: c - 97
+  | 65 <= c && c <= 90: c - 65 + 26
+  | 48 <= c && c <= 57: c - 48 + 52
+  | c == 46: 62
+  | c == 95: 63
+  | ~else: #false
+
+// A growable array, for collecting a block's items and abbreviations.
+class Grow(mutable arr :~ Array, mutable count :~ Fixnum):
+  constructor (init :~ Array = Array()):
+    super(vector.#{vector-extend}(init, math.max(8, 2 * init.length()), #false), init.length())
+
+  method add(v) :~ Void:
+    when count fx.(==) arr.length()
+    | arr := vector.#{vector-extend}(arr, count fx.(*) 2, #false)
+    arr[count] := v
+    count := count fx.(+) 1
+
+  method to_array() :~ Array:
+    vector.#{vector-copy}(arr, 0, count)
+
+  method to_list() :~ List:
+    array_to_list(to_array())
+
+//==============================================================================
+// Reading
+
+// Reads bits from `bstr` from byte `start` up to byte `end`. Bits are taken
+// from `bstr` a byte at a time into an accumulator that never holds more than
+// 39 bits, so that everything stays a fixnum.
+class BitReader(
+  bstr :~ Bytes,
+  private mutable pos :~ Fixnum,
+  end :~ Fixnum,
+  private mutable cur :~ Fixnum,
+  private mutable nbits :~ Fixnum,
+  who :~ String,
+):
+  constructor (
+    bstr :: Bytes,
+    start :: Nat = 0,
+    end :: Nat = bstr.length(),
+    ~who: who :: String = "BitReader",
+  ):
+    unless start <= end && end <= bstr.length()
+    | error(
+        ~who: who,
+        "invalid range of bytes",
+        error.val(~label: "start", start),
+        error.val(~label: "end", end),
+        error.val(~label: "length", bstr.length()))
+    super(bstr, start, end, 0, 0, who)
+
+  // The number of bits read since the start of `bstr`.
+  property bit_position :~ Int:
+    (pos fx.(*) 8) fx.(-) nbits
+
+  // The number of bits left before `end`.
+  property bits_left :~ Int:
+    ((end fx.(-) pos) fx.(*) 8) fx.(+) nbits
+
+  property is_at_end :~ Boolean:
+    pos fx.(==) end && nbits fx.(==) 0
+
+  method fail(msg :~ String, detail, ...):
+    error(~who: who, msg, detail, ..., error.val(~label: "bit offset", bit_position))
+
+  // Reads a `width`-bit field, where `width` is from 0 to 32.
+  method fixed(width :~ Fixnum) :~ Fixnum:
+    recur fill():
+      when nbits fx.(<) width
+      | unless pos fx.(<) end
+        | fail("unexpected end of bitstream")
+        cur := cur fx.bits.or (bstr[pos] fx.bits.(<<) nbits)
+        pos := pos fx.(+) 1
+        nbits := nbits fx.(+) 8
+        fill()
+    def v = cur fx.bits.and ((1 fx.bits.(<<) width) fx.(-) 1)
+    cur := cur fx.bits.(>>) width
+    nbits := nbits fx.(-) width
+    v
+
+  // Reads a VBR value in `width`-bit chunks, where `width` is from 1 to 32.
+  method vbr(width :~ Fixnum) :~ Nat:
+    def piece = fixed(width)
+    def data_bits = width fx.(-) 1
+    def hi = 1 fx.bits.(<<) data_bits
+    if piece fx.(<) hi
+    | piece
+    | def mask = hi fx.(-) 1
+      // While the value stays a fixnum (most-positive-fixnum is at least
+      // 2^60 - 1), and then generically.
+      recur loop(acc :~ Fixnum = piece fx.bits.and mask, shift :~ Fixnum = data_bits):
+        if shift fx.(+) data_bits fx.(<=) 60
+        | def piece = fixed(width)
+          def acc2 = acc fx.bits.or ((piece fx.bits.and mask) fx.bits.(<<) shift)
+          if piece fx.(<) hi
+          | acc2
+          | loop(acc2, shift fx.(+) data_bits)
+        | recur slow(acc :~ Int = acc, shift :~ Fixnum = shift):
+            when shift fx.(>) max_vbr_bits
+            | fail("VBR value is too large", error.val(~label: "maximum bits", max_vbr_bits))
+            def piece = fixed(width)
+            def acc2 = acc bits.or ((piece fx.bits.and mask) bits.(<<) shift)
+            if piece fx.(<) hi
+            | acc2
+            | slow(acc2, shift fx.(+) data_bits)
+
+  // Skips to the next multiple of 32 bits from the start of `bstr`.
+  method align32() :~ Void:
+    def target = ((bit_position fx.(+) 31) fx.bits.(>>) 5) fx.bits.(<<) 2
+    unless target fx.(<=) end
+    | fail("unexpected end of bitstream")
+    pos := target
+    cur := 0
+    nbits := 0
+
+  // Skips to byte `p`, which must be a multiple of 4 at or after the current
+  // position, when the position is a multiple of 32 bits.
+  method skip_to(p :~ Fixnum) :~ Void:
+    unless p fx.(<=) end
+    | fail("unexpected end of bitstream")
+    pos := p
+    cur := 0
+    nbits := 0
+
+  // Reads a blob: a vbr6 length, 32-bit alignment, the bytes, and 32-bit
+  // alignment.
+  method blob() :~ Bytes:
+    def len = vbr(6)
+    align32()
+    unless len <= end fx.(-) pos
+    | fail("blob extends past the end of the bitstream", error.val(~label: "length", len))
+    def start = pos
+    def padded = start fx.(+) ((len fx.(+) 3) fx.bits.and (fx.bits.not 3))
+    unless padded fx.(<=) end
+    | fail("blob extends past the end of the bitstream", error.val(~label: "length", len))
+    pos := padded
+    immutable_subbytes(bstr, start, start fx.(+) len)
+
+// Parses a bitcode file, which may start with a Darwin wrapper header, into
+// its top-level blocks. BLOCKINFO blocks are processed in order and omitted
+// from the tree; as in LLVM, each replaces the abbreviations of any earlier
+// one. Errors are reported with `who`.
+fun read_bitcode(bstr :: Bytes, ~who: who :: String = "read_bitcode") :~ List.of(Block):
+  fun fail(msg :~ String, detail, ...):
+    error(~who: who, msg, detail, ...)
+  def total = bstr.length()
+  def (start, end):
+    if total >= 4 && u32_ref(bstr, 0, #false) == wrapper_magic
+    | unless total >= 20
+      | fail("bitcode wrapper header is truncated")
+      def offset = u32_ref(bstr, 8, #false)
+      def size = u32_ref(bstr, 12, #false)
+      unless offset + size <= total
+      | fail(
+          "bitcode wrapper's contents extend past the end of the file",
+          error.val(~label: "offset", offset),
+          error.val(~label: "size", size),
+          error.val(~label: "file size", total))
+      values(offset, offset + size)
+    | values(0, total)
+  unless end - start >= 4 && rkt.#{bytes=?}(rkt.subbytes(bstr, start, start + 4), bitcode_magic)
+  | fail("not an LLVM bitcode file")
+  unless (end - start) mod 4 == 0
+  | fail("bitcode length is not a multiple of 4", error.val(~label: "length", end - start))
+  def r = BitReader(bstr, start + 4, end, ~who: who)
+
+  // The abbreviations that BLOCKINFO defines, by block ID, each an array.
+  def mutable blockinfo :~ Map = {}
+
+  // Checks that a count of things, each taking at least `bits_each` bits, is
+  // plausible, so that garbled input doesn't allocate huge arrays.
+  fun check_count(n :~ Int, bits_each :~ Fixnum, what :~ String) :~ Void:
+    unless n * bits_each <= r.bits_left
+    | r.fail(what +& " extends past the end of the bitstream", error.val(~label: "count", n))
+
+  fun read_abbrev() :~ Abbrev:
+    def n = r.vbr(5)
+    // Each operand takes at least 4 bits.
+    check_count(n, 4, "abbreviation definition")
+    def ops :~ List:
+      for List (i in 0 .. n):
+        if r.fixed(1) == 1
+        | AbbrevOp(#'literal, r.vbr(8))
+        | def enc = r.fixed(3)
+          match enc
+          | 1 || 2:
+              def width = r.vbr(5)
+              cond
+              | width == 0:
+                  // As in LLVM, a zero-width field is a literal zero.
+                  AbbrevOp(#'literal, 0)
+              | width > 32:
+                  r.fail(
+                    "abbreviation field width is greater than 32",
+                    error.val(~label: "width", width))
+              | ~else:
+                  AbbrevOp(if enc == 1 | #'fixed | #'vbr, width)
+          | 3: AbbrevOp(#'array)
+          | 4: AbbrevOp(#'char6)
+          | 5: AbbrevOp(#'blob)
+          | ~else:
+              r.fail(
+                "invalid abbreviation operand encoding",
+                error.val(~label: "encoding", enc))
+    make_abbrev(ops, fun (msg): r.fail(msg))
+
+  fun read_scalar(op :~ AbbrevOp) :~ Nat:
+    match op.kind
+    | #'literal: op.value
+    | #'fixed: r.fixed(op.value)
+    | #'vbr: r.vbr(op.value)
+    | ~else: char6_decode(r.fixed(6))
+
+  fun read_unabbreviated() :~ Record:
+    def code = r.vbr(6)
+    def n = r.vbr(6)
+    check_count(n, 6, "record")
+    def fields = Array.make(n, 0)
+    for (i in 0 .. n):
+      fields[i] := r.vbr(6)
+    Record(code, rkt.#{vector->immutable-vector}(fields))
+
+  // Holds an abbreviated record's scalar fields until its array's length is
+  // known.
+  def mutable scratch :~ Array = Array.make(16, 0)
+
+  fun read_abbreviated(ab :~ Abbrev) :~ Record:
+    def scalars = ab.scalars
+    def code = read_scalar(scalars[0])
+    def nscalars = scalars.length() - 1
+    match ab.elt
+    | elt :: AbbrevOp:
+        when nscalars > scratch.length()
+        | scratch := Array.make(nscalars, 0)
+        for (i in 0 .. nscalars):
+          scratch[i] := read_scalar(scalars[i + 1])
+        def n = r.vbr(6)
+        check_count(n, 1, "array")
+        def fields = Array.make(nscalars + n, 0)
+        fields.copy_from(0, scratch, 0, nscalars)
+        match elt.kind
+        | #'fixed:
+            def width = elt.value
+            for (i in nscalars .. nscalars + n):
+              fields[i] := r.fixed(width)
+        | #'vbr:
+            def width = elt.value
+            for (i in nscalars .. nscalars + n):
+              fields[i] := r.vbr(width)
+        | ~else:
+            for (i in nscalars .. nscalars + n):
+              fields[i] := char6_decode(r.fixed(6))
+        Record(code, rkt.#{vector->immutable-vector}(fields))
+    | ~else:
+        def fields = Array.make(nscalars, 0)
+        for (i in 0 .. nscalars):
+          fields[i] := read_scalar(scalars[i + 1])
+        Record(
+          code,
+          rkt.#{vector->immutable-vector}(fields),
+          ~blob: ab.blob && r.blob())
+
+  // Reads an ENTER_SUBBLOCK's header, after its abbreviation ID, and returns
+  // the block ID, the abbrev width, and the position of the block's end.
+  fun read_block_header() :~ values(Int, Int, Int):
+    def id = r.vbr(8)
+    def width = r.vbr(4)
+    r.align32()
+    def nwords = r.fixed(32)
+    def block_end = r.bit_position div 8 + nwords * 4
+    unless block_end <= r.end
+    | r.fail(
+        "block extends past the end of the bitstream",
+        error.val(~label: "block ID", id),
+        error.val(~label: "words", nwords))
+    unless id < 0x100000000
+    | r.fail("block ID is too large", error.val(~label: "block ID", id))
+    unless 1 <= width && width <= 32
+    | r.fail(
+        "block's abbrev width is not from 1 to 32",
+        error.val(~label: "block ID", id),
+        error.val(~label: "width", width))
+    values(id, width, block_end)
+
+  fun read_end_block(id :~ Int, block_end :~ Int) :~ Void:
+    r.align32()
+    unless r.bit_position == block_end * 8
+    | r.fail(
+        "block's length does not match its contents",
+        error.val(~label: "block ID", id),
+        error.val(~label: "expected end", block_end * 8))
+
+  fun abbrev_at(abbrevs :~ Grow, abbrev_id :~ Int, id :~ Int) :~ Abbrev:
+    def i = abbrev_id - 4
+    unless i < abbrevs.count
+    | r.fail(
+        "undefined abbreviation",
+        error.val(~label: "abbreviation ID", abbrev_id),
+        error.val(~label: "block ID", id))
+    abbrevs.arr[i]
+
+  // Reads a sub-block, after its abbreviation ID: a `Block`, or `#false` for
+  // a BLOCKINFO block.
+  fun read_block() :~ maybe(Block):
+    def (id, width, block_end) = read_block_header()
+    if id == 0
+    | read_blockinfo(width, block_end)
+      #false
+    | read_block_body(id, width, block_end)
+
+  fun read_block_body(id :~ Int, width :~ Int, block_end :~ Int) :~ Block:
+    def abbrevs = Grow(blockinfo.get(id, Array()))
+    def items = Grow()
+    recur loop():
+      match r.fixed(width)
+      | 0:
+          read_end_block(id, block_end)
+          Block(id, items.to_list())
+      | 1:
+          match read_block()
+          | b :: Block: items.add(b)
+          | ~else: #void
+          loop()
+      | 2:
+          abbrevs.add(read_abbrev())
+          loop()
+      | 3:
+          items.add(read_unabbreviated())
+          loop()
+      | abbrev_id:
+          items.add(read_abbreviated(abbrev_at(abbrevs, abbrev_id, id)))
+          loop()
+
+  // BLOCKINFO's records are SETBID (1), which selects the block ID that
+  // following abbreviation definitions apply to, and BLOCKNAME (2) and
+  // SETRECORDNAME (3), which are ignored, as are other records and nested
+  // blocks.
+  fun read_blockinfo(width :~ Int, block_end :~ Int) :~ Void:
+    def abbrevs = Grow(blockinfo.get(0, Array()))
+    // Abbreviations by block ID, each a `Grow`.
+    def info = MutableMap{}
+    def mutable current :~ maybe(Int) = #false
+    fun record(rec :~ Record) :~ Void:
+      match rec.code
+      | 1:
+          unless rec.fields.length() >= 1
+          | r.fail("BLOCKINFO's SETBID record has no block ID")
+          current := rec.fields[0]
+      | 2 || 3:
+          unless current
+          | r.fail("BLOCKINFO has a name record before SETBID")
+      | ~else: #void
+    recur loop():
+      match r.fixed(width)
+      | 0:
+          read_end_block(0, block_end)
+          blockinfo := for Map ((id, g :: Grow) in info): values(id, g.to_array())
+      | 1:
+          def (_, _, sub_end) = read_block_header()
+          r.skip_to(sub_end)
+          loop()
+      | 2:
+          match current
+          | id :: Int:
+              def ab = read_abbrev()
+              match info.get(id, #false)
+              | g :: Grow: g.add(ab)
+              | ~else: info[id] := (block: def g = Grow(); g.add(ab); g)
+          | ~else:
+              r.fail("BLOCKINFO defines an abbreviation before SETBID")
+          loop()
+      | 3:
+          record(read_unabbreviated())
+          loop()
+      | abbrev_id:
+          record(read_abbreviated(abbrev_at(abbrevs, abbrev_id, 0)))
+          loop()
+
+  // At the top level, there are only blocks, perhaps followed by zero
+  // padding.
+  fun rest_is_zero() :~ Boolean:
+    def p = r.bit_position div 8
+    for all (i in p .. end):
+      bstr[i] == 0
+  recur loop(blocks :~ List = []):
+    if r.is_at_end || rest_is_zero()
+    | blocks
+    | match r.fixed(2)
+      | 1:
+          match read_block()
+          | b :: Block: loop(blocks.add(b))
+          | ~else: loop(blocks)
+      | abbrev_id:
+          r.fail(
+            "expected a block at the top level",
+            error.val(~label: "abbreviation ID", abbrev_id))
+
+//==============================================================================
+// Writing
+
+// The state of the block being written: the enclosing block's state, the abbrev
+// width, the position of the length word to backpatch, the abbreviations
+// (whose IDs start from 4), and the abbreviations defined for blob records
+// that weren't given one, by code and number of fields.
+class Scope(
+  outer :~ maybe(Scope),
+  id :~ Int,
+  width :~ Fixnum,
+  length_pos :~ Fixnum,
+  mutable abbrevs :~ List,
+  blob_abbrevs :~ MutableMap,
+)
+
+// Writes a bitstream into a growable byte buffer, through an accumulator that
+// is flushed a byte at a time, so that everything stays a fixnum. Unless
+// `magic` is `#false`, the stream starts with it. Errors are reported with
+// `who`.
+class BitWriter(
+  private mutable buf :~ MutableBytes,
+  private mutable pos :~ Fixnum,
+  private mutable cur :~ Fixnum,
+  private mutable nbits :~ Fixnum,
+  private mutable scope :~ Scope,
+  // The abbreviations that BLOCKINFO defines, by block ID.
+  private mutable blockinfo_abbrevs :~ Map,
+  who :~ String,
+):
+  constructor (
+    ~magic: magic :: maybe(Bytes) = bitcode_magic,
+    ~who: who :: String = "BitWriter",
+  ):
+    def w = super(Bytes.make(256, 0), 0, 0, 0, Scope(#false, -1, 2, -1, [], MutableMap{}), {}, who)
+    match magic
+    | m :: Bytes:
+        for (b in m):
+          w.fixed(b, 8)
+    | ~else: #void
+    w
+
+  method fail(msg :~ String, detail, ...):
+    error(~who: who, msg, detail, ...)
+
+  // The number of bits written.
+  property bit_position :~ Int:
+    (pos fx.(*) 8) fx.(+) nbits
+
+  private method put_byte(b :~ Fixnum) :~ Void:
+    when pos fx.(==) buf.length()
+    | def bigger = Bytes.make(pos fx.(*) 2, 0)
+      bigger.copy_from(0, buf)
+      buf := bigger
+    buf[pos] := b
+    pos := pos fx.(+) 1
+
+  // Emits the low `width` bits of `v`, where `v` is a fixnum below 2^32 and
+  // `width` is at most 32.
+  private method emit(v :~ Fixnum, width :~ Fixnum) :~ Void:
+    cur := cur fx.bits.or (v fx.bits.(<<) nbits)
+    nbits := nbits fx.(+) width
+    recur flush():
+      when nbits fx.(>=) 8
+      | put_byte(cur fx.bits.and 0xFF)
+        cur := cur fx.bits.(>>) 8
+        nbits := nbits fx.(-) 8
+        flush()
+
+  // Writes `v` as a `width`-bit field, where `width` is from 0 to 32.
+  method fixed(v :~ Int, width :~ Int) :~ Void:
+    unless rkt.#{fixnum?}(width) && 0 <= width && width <= 32
+    | fail("field width is not from 0 to 32", error.val(~label: "width", width))
+    unless rkt.#{fixnum?}(v) && 0 <= v && v < (1 fx.bits.(<<) width)
+    | fail(
+        "value does not fit in a " +& width +& "-bit field",
+        error.val(~label: "value", v))
+    emit(v, width)
+
+  // Writes `v` as a VBR value in `width`-bit chunks, where `width` is from 1
+  // to 32. A natural number of any size can be written, though readers may
+  // reject values of more than 64 bits.
+  method vbr(v :~ Int, width :~ Int) :~ Void:
+    unless rkt.#{fixnum?}(width) && 1 <= width && width <= 32
+    | fail("VBR width is not from 1 to 32", error.val(~label: "width", width))
+    unless v is_a Nat
+    | fail("value is not a natural number", error.val(~label: "value", v))
+    def data_bits = width fx.(-) 1
+    def hi = 1 fx.bits.(<<) data_bits
+    def mask = hi fx.(-) 1
+    when data_bits fx.(==) 0 && v != 0
+    | fail("value does not fit in a VBR1 field", error.val(~label: "value", v))
+    unless rkt.#{fixnum?}(v) || rkt.#{integer-length}(v) <= max_vbr_bits
+    | fail("VBR value is too large", error.val(~label: "maximum bits", max_vbr_bits))
+    recur slow(v :~ Int = v):
+      if rkt.#{fixnum?}(v)
+      | recur loop(v :~ Fixnum = v):
+          if v fx.(<) hi
+          | emit(v, width)
+          | emit((v fx.bits.and mask) fx.bits.or hi, width)
+            loop(v fx.bits.(>>) data_bits)
+      | emit((v bits.and mask) bits.or hi, width)
+        slow(v bits.(>>) data_bits)
+
+  // Pads with zero bits to a multiple of 32 bits.
+  method align32() :~ Void:
+    when nbits fx.(>) 0
+    | emit(0, 8 fx.(-) nbits)
+    recur loop():
+      unless pos fx.bits.and 3 fx.(==) 0
+      | put_byte(0)
+        loop()
+
+  // Enters a block. Its abbrev width, from 2 to 32, limits the number of
+  // abbreviations it can use: IDs from 4 up to 2^`abbrev_width` - 1.
+  method enter_block(id :: Nat, ~abbrev_width: width :: Int.in(2, 32) = 3) :~ Void:
+    when id == 0
+    | fail("block ID 0 is reserved for BLOCKINFO")
+    unless id < 0x100000000
+    | fail("block ID is too large", error.val(~label: "block ID", id))
+    emit(1, scope.width)
+    vbr(id, 8)
+    vbr(width, 4)
+    align32()
+    def length_pos = pos
+    emit(0, 32)
+    scope := Scope(scope, id, width, length_pos, blockinfo_abbrevs.get(id, []), MutableMap{})
+
+  // Exits the current block, backpatching its length.
+  method exit_block() :~ Void:
+    match scope.outer
+    | outer :: Scope:
+        emit(0, scope.width)
+        align32()
+        def length_pos = scope.length_pos
+        u32_set(buf, length_pos, (pos fx.(-) length_pos fx.(-) 4) fx.bits.(>>) 2, #false)
+        scope := outer
+    | ~else:
+        fail("no block to exit")
+
+  private method check_in_block(what :~ String) :~ Void:
+    unless scope.outer
+    | fail(what +& " outside of a block")
+
+  private method emit_abbrev_definition(ab :~ Abbrev) :~ Void:
+    emit(2, scope.width)
+    vbr(ab.ops.length(), 5)
+    for (op :~ AbbrevOp in ab.ops):
+      match op.kind
+      | #'literal:
+          emit(1, 1)
+          vbr(op.value, 8)
+      | kind:
+          emit(0, 1)
+          match kind
+          | #'fixed:
+              emit(1, 3)
+              vbr(op.value, 5)
+          | #'vbr:
+              emit(2, 3)
+              vbr(op.value, 5)
+          | #'array: emit(3, 3)
+          | #'char6: emit(4, 3)
+          | #'blob: emit(5, 3)
+
+  // Defines an abbreviation in the current block, and returns its ID.
+  method define_abbrev(ops :: List.of(AbbrevOp)) :~ Nat:
+    check_in_block("abbreviation definition")
+    def ab = make_abbrev(ops, fun (msg): fail(msg))
+    def id = 4 + scope.abbrevs.length()
+    unless id < (1 bits.(<<) scope.width)
+    | fail(
+        "abbreviation ID does not fit in the block's abbrev width",
+        error.val(~label: "abbreviation ID", id),
+        error.val(~label: "abbrev width", scope.width))
+    emit_abbrev_definition(ab)
+    scope.abbrevs := scope.abbrevs.add(ab)
+    id
+
+  // Writes a BLOCKINFO block that defines abbreviations for blocks by ID, in
+  // order of ID; blocks entered afterward start with them. As in LLVM's
+  // reader, the abbreviations replace those of any earlier BLOCKINFO block.
+  method blockinfo(abbrevs :: Map.of(Nat, List.of(List.of(AbbrevOp)))) :~ Void:
+    def ids = abbrevs.keys().sort()
+    def prepared :~ Map.of(Nat, List) = for Map (id in ids):
+      values(id, for List (ops in abbrevs[id]): make_abbrev(ops, fun (msg): fail(msg)))
+    emit(1, scope.width)
+    vbr(0, 8)
+    vbr(2, 4)
+    align32()
+    def length_pos = pos
+    emit(0, 32)
+    scope := Scope(scope, 0, 2, length_pos, [], MutableMap{})
+    for (id in ids):
+      // SETBID, unabbreviated.
+      emit(3, 2)
+      vbr(1, 6)
+      vbr(1, 6)
+      vbr(id, 6)
+      for (ab in prepared[id]):
+        emit_abbrev_definition(ab)
+    exit_block()
+    blockinfo_abbrevs := prepared
+
+  // Writes a record. With `abbrev`, it's encoded by that abbreviation, whose
+  // array (if any) takes the fields after its scalar operands; otherwise, it's
+  // written unabbreviated, or, if it has a blob, with an abbreviation defined
+  // (once per code and number of fields in each block) for the purpose.
+  method record(
+    code :: Nat,
+    fields :: List || Array = [],
+    ~blob: blob :: maybe(Bytes) = #false,
+    ~abbrev: abbrev :: maybe(Nat) = #false,
+  ) :~ Void:
+    check_in_block("record")
+    match abbrev
+    | id :: Nat:
+        abbreviated_record(id, code, fields, blob)
+    | ~else:
+        match blob
+        | b :: Bytes:
+            def n = field_count(fields)
+            def key = [code, n]
+            def id:
+              scope.blob_abbrevs.get(key, #false)
+                || (block:
+                      def ops = [AbbrevOp(#'literal, code)]
+                                  ++ (for List (i in 0 .. n): AbbrevOp(#'vbr, 6))
+                                  ++ [AbbrevOp(#'blob)]
+                      def id = define_abbrev(ops)
+                      scope.blob_abbrevs[key] := id
+                      id)
+            abbreviated_record(id, code, fields, b)
+        | ~else:
+            emit(3, scope.width)
+            vbr(code, 6)
+            match fields
+            | a :: Array:
+                vbr(a.length(), 6)
+                for (i in 0 .. a.length()):
+                  vbr(a[i], 6)
+            | l :: List:
+                vbr(l.length(), 6)
+                for (f in l):
+                  vbr(f, 6)
+
+  private method emit_scalar(op :~ AbbrevOp, v :~ Int) :~ Void:
+    match op.kind
+    | #'literal:
+        unless v == op.value
+        | fail(
+            "field does not match the abbreviation's literal",
+            error.val(~label: "field", v),
+            error.val(~label: "literal", op.value))
+    | #'fixed: fixed(v, op.value)
+    | #'vbr: vbr(v, op.value)
+    | ~else:
+        emit(
+          char6_encode(v) || fail("field is not a char6 character", error.val(~label: "field", v)),
+          6)
+
+  private method abbreviated_record(
+    id :~ Int,
+    code :~ Int,
+    fields :~ List || Array,
+    blob :~ maybe(Bytes),
+  ) :~ Void:
+    def abbrevs = scope.abbrevs
+    unless 4 <= id && id - 4 < abbrevs.length()
+    | fail("undefined abbreviation", error.val(~label: "abbreviation ID", id))
+    unless id < (1 bits.(<<) scope.width)
+    | fail(
+        "abbreviation ID does not fit in the block's abbrev width",
+        error.val(~label: "abbreviation ID", id),
+        error.val(~label: "abbrev width", scope.width))
+    def ab :~ Abbrev = abbrevs[id - 4]
+    def arr :~ Array:
+      match fields
+      | a :: Array: a
+      | l :: List: list_to_array(l)
+    def scalars = ab.scalars
+    def nscalars = scalars.length() - 1
+    def n = arr.length()
+    unless (if ab.elt | n >= nscalars | n == nscalars)
+    | fail(
+        "record's fields do not match its abbreviation",
+        error.val(~label: "fields", n),
+        error.val(~label: "scalar operands", nscalars))
+    unless (blob && #true) == ab.blob
+    | fail(if blob
+           | "record has a blob, but its abbreviation does not"
+           | "record has no blob, but its abbreviation does")
+    emit(id, scope.width)
+    emit_scalar(scalars[0], code)
+    for (i in 0 .. nscalars):
+      emit_scalar(scalars[i + 1], arr[i])
+    match ab.elt
+    | elt :: AbbrevOp:
+        vbr(n - nscalars, 6)
+        for (i in nscalars .. n):
+          emit_scalar(elt, arr[i])
+    | ~else: #void
+    match blob
+    | b :: Bytes:
+        vbr(b.length(), 6)
+        align32()
+        for (byte in b):
+          put_byte(byte)
+        align32()
+    | ~else: #void
+
+  // Writes a block or record from a tree, as `read_bitcode` produces. Records
+  // are written unabbreviated, except those with blobs, and each block's
+  // abbrev width is the smallest that fits its abbreviations.
+  method item(it :: Block || Record) :~ Void:
+    match it
+    | b :: Block:
+        def items = b.items
+        def blob_keys = MutableSet{}
+        for (it in items):
+          match it
+          | rec :: Record:
+              when rec.blob
+              | blob_keys.add([rec.code, rec.fields.length()])
+          | _ :: Block: #void
+          | ~else:
+              fail("block item is not a Block or Record", error.val(~label: "item", it))
+        def max_id = 3 + (blockinfo_abbrevs.get(b.id, []) :~ List).length() + blob_keys.length()
+        def width = math.max(2, rkt.#{integer-length}(max_id))
+        enter_block(b.id, ~abbrev_width: width)
+        for (it in items):
+          item(it)
+        exit_block()
+    | rec :: Record:
+        record(rec.code, rec.fields, ~blob: rec.blob)
+
+  // The bytes written, padded to a multiple of 32 bits. All blocks must have
+  // been exited.
+  method bytes() :~ Bytes:
+    when scope.outer
+    | fail("block has not been exited", error.val(~label: "block ID", scope.id))
+    align32()
+    rkt.subbytes(buf, 0, pos)
+
+// Writes a bitcode file of top-level blocks.
+fun write_bitcode(blocks :: List, ~who: who :: String = "write_bitcode") :~ Bytes:
+  def w = BitWriter(~who: who)
+  for (b in blocks):
+    unless b is_a Block
+    | w.fail("top-level item is not a Block", error.val(~label: "item", b))
+    w.item(b)
+  w.bytes()
+
+//==============================================================================
+// Integers in records
+
+def int64_min = -(1 bits.(<<) 63)
+
+// A signed value as LLVM emits it in a VBR field ("sign-rotated"): the
+// magnitude shifted left, with the sign in bit 0. As in LLVM, which works in
+// 64 bits, -2^63 is 1.
+fun encode_signed(v :: Int) :: Nat:
+  cond
+  | v >= 0: v bits.(<<) 1
+  | v == int64_min: 1
+  | ~else: ((- v) bits.(<<) 1) bits.or 1
+
+// The inverse of `encode_signed`, which decodes 1 as -2^63.
+fun decode_signed(n :: Nat) :: Int:
+  cond
+  | n bits.and 1 == 0: n bits.(>>) 1
+  | n == 1: int64_min
+  | ~else: - (n bits.(>>) 1)
+
+// `v` modulo 2^`width`.
+fun to_unsigned(v :: Int, width :: PosInt) :: Nat:
+  v bits.and ((1 bits.(<<) width) - 1)
+
+// `v` modulo 2^`width`, as a two's-complement value of `width` bits.
+fun to_signed(v :: Int, width :: PosInt) :: Int:
+  def u = to_unsigned(v, width)
+  if u >= (1 bits.(<<) (width - 1))
+  | u - (1 bits.(<<) width)
+  | u
+
+def mask_64 = (1 bits.(<<) 64) - 1
+
+// The fields that represent an integer of more than 64 bits (`v` modulo
+// 2^`width`) as LLVM writes them: its active 64-bit words (at least one), from
+// least significant, each sign-rotated as a 64-bit signed value.
+fun wide_words(v :: Int, width :: PosInt) :: List.of(Nat):
+  def u = to_unsigned(v, width)
+  def nwords = math.max(1, (rkt.#{integer-length}(u) + 63) div 64)
+  for List (i in 0 .. nwords):
+    encode_signed(to_signed((u bits.(>>) (64 * i)) bits.and mask_64, 64))
+
+// The inverse of `wide_words`: the integer modulo 2^`width` that the words
+// represent, where missing words are zero, and words beyond `width` are
+// ignored.
+fun wide_value(words :: List || Array, width :: PosInt) :: Nat:
+  def arr = immutable_array(words)
+  def v:
+    for values(acc :~ Int = 0) (i in 0 .. arr.length()):
+      def w = arr[i]
+      unless w is_a Nat
+      | error(~who: "wide_value", "word is not a natural number", error.val(~label: "word", w))
+      acc bits.or (to_unsigned(decode_signed(w), 64) bits.(<<) (64 * i))
+  to_unsigned(v, width)

@@ -9,6 +9,7 @@
     "profile-lib"
     "rhobin-common-lib"
     "rhobin-elf-lib"
+    "rhobin-llvm-lib"
     "rhobin-macho-lib"
     "rhombus-lib"))
 

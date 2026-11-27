@@ -1,0 +1,5 @@
+#lang rhombus/static
+
+// LLVM IR as Rhombus data, with bitcode reading and writing. So far, the
+// library consists of the bitstream layer in `llvm/private/bitstream.rhm`,
+// and this module exports nothing.

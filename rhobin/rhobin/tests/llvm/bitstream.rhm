@@ -1,0 +1,455 @@
+#lang rhombus/static
+
+// The generic bitstream layer: reading a fixture (cross-checked against
+// `llvm-bcanalyzer -dump`), round trips from the writer to the reader, the
+// integer helpers, and errors.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhobin/llvm/private/bitstream open
+  "common.rhm" open
+
+def hello = fixture_bytes("hello.bc")
+def tree = read_bitcode(hello)
+
+// The blocks among `items` with ID `id`.
+fun blocks(items :: List, id :: Nat) :: List.of(Block):
+  for List (it in items):
+    keep_when:
+      match it
+      | b :: Block: b.id == id
+      | ~else: #false
+    it
+
+// The only block among `items` with ID `id`.
+fun the_block(items :: List, id :: Nat) :: Block:
+  def [b] = blocks(items, id)
+  b
+
+// The records in a block with code `code`.
+fun records(b :: Block, code :: Nat) :: List.of(Record):
+  for List (it in b.items):
+    keep_when:
+      match it
+      | r :: Record: r.code == code
+      | ~else: #false
+    it
+
+fun fields(r :: Record) :: List:
+  for List (f in r.fields): f
+
+// A record's fields from `start`, as the characters of a string.
+fun chars(r :: Record, start :: Nat = 0) :: String:
+  def n = r.fields.length() - start
+  def b = Bytes.make(n)
+  for (i in 0 .. n):
+    b[i] := r.fields[start + i]
+  b.utf8_string()
+
+fun string_codes(str :: String) :: List:
+  for List (c in str): c.to_int()
+
+fun patched(bstr :: Bytes, pos :: Nat, byte :: Byte) :: Bytes:
+  def copy = bstr.copy()
+  copy[pos] := byte
+  copy
+
+fun u32_le(n :: Nat) :: Bytes:
+  rkt.#{integer->integer-bytes}(n, 4, #false, #false)
+
+def big = (1 bits.(<<) 100) + 12345
+
+//==============================================================================
+// The fixture
+
+// IDENTIFICATION first, MODULE second, and STRTAB last; between them, LLVM
+// may write a SYMTAB block.
+check [tree[0].id, tree[1].id, tree[tree.length() - 1].id] ~is [13, 8, 23]
+
+// IDENTIFICATION: the producer string (with char6 and 8-bit array
+// abbreviations) and EPOCH [0].
+check chars(records(tree[0], 1)[0]).substring(0, 4) ~is "LLVM"
+check fields(records(tree[0], 2)[0]) ~is [0]
+
+def module = tree[1]
+
+// VERSION [2] comes first.
+check module.items[0] ~is Record(1, [2])
+
+// The type table's NUMENTRY counts the rest of its records.
+check:
+  def types = the_block(module.items, 17)
+  fields(records(types, 1)[0]) == [types.items.length() - 1]
+  ~is #true
+
+// Three GLOBALVAR records, two FUNCTION records, and one function block.
+check:
+  [records(module, 7).length(), records(module, 8).length(), blocks(module.items, 12).length()]
+  ~is [3, 2, 1]
+
+// The module's constants: the C string and the 128-bit WIDE_INTEGER.
+check:
+  def constants = the_block(module.items, 11)
+  [chars(records(constants, 9)[0]),
+   wide_value(records(constants, 5)[0].fields, 128)]
+  ~is ["Hello, world!", (1 bits.(<<) 127) - 1]
+
+// The function's value symbol table: ENTRY [valueid, chars...] for the
+// arguments and named instructions, and BBENTRY for the block.
+check:
+  def vst = the_block(the_block(module.items, 12).items, 14)
+  [for Set (r in records(vst, 1)): chars(r, 1),
+   for List (r in records(vst, 2)): chars(r, 1)]
+  ~is [{"argc", "argv", "call", "old", "new"}, ["entry"]]
+
+// The module METADATA block's STRINGS [count, offset] record, whose blob
+// holds the strings' lengths as vbr6 values in a nested bitstream, and then
+// the characters.
+check:
+  def strings = records(the_block(module.items, 15), 35)[0]
+  def [count, offset] = fields(strings)
+  def blob :~ Bytes = strings.blob
+  def r = BitReader(blob, 0, offset)
+  def lengths = for List (i in 0 .. count): r.vbr(6)
+  [lengths, blob.subbytes(offset, blob.length()).snapshot()]
+  ~is [[19], #"rhobin test fixture"]
+
+// The string table holds the names of globals and functions.
+check:
+  def strtab :~ Bytes = records(tree[tree.length() - 1], 1)[0].blob
+  def text = strtab.utf8_string()
+  for List (name in ["greeting", "counter", "wide", "puts", "main"]):
+    text.contains(name)
+  ~is [#true, #true, #true, #true, #true]
+
+// A Darwin wrapper header, and trailing zero padding, are accepted.
+check:
+  def wrapped = (u32_le(0x0B17C0DE) ++ u32_le(0) ++ u32_le(20) ++ u32_le(hello.length())
+                   ++ u32_le(0x0100000C) ++ hello ++ #"\0\0\0\0\0\0\0\0")
+  [read_bitcode(wrapped) == tree, read_bitcode(hello ++ #"\0\0\0\0") == tree]
+  ~is [#true, #true]
+
+//==============================================================================
+// Rewriting the fixture
+
+def rewritten = write_bitcode(tree)
+
+check read_bitcode(rewritten) ~is tree
+// Writing is deterministic.
+check write_bitcode(read_bitcode(rewritten)).snapshot() ~is rewritten.snapshot()
+
+// LLVM's own reader sees the same records in the original and the rewritten
+// file, once abbreviation IDs, block sizes and abbrev widths, the BLOCKINFO
+// block, and the strings shown for abbreviated arrays are removed from the
+// dumps. Skipped if `llvm-bcanalyzer` isn't on PATH.
+fun normalized_dump(exe :: Path, bstr :: Bytes) :: Bytes:
+  def dump = run_tool(exe, ["-dump", "-"], ~input: bstr) || error("llvm-bcanalyzer failed")
+  def PairList[Pair(summary, _)] = rkt.#{regexp-match-positions}(#"\nSummary of", dump)
+  def lines = rkt.#{regexp-replace*}(rkt.#{byte-regexp}(#"[^\n]*BLOCKINFO_BLOCK[^\n]*\n"),
+                                     dump.subbytes(0, summary),
+                                     #"")
+  def result :~ Bytes:
+    rkt.#{regexp-replace*}(
+      rkt.#{byte-pregexp}(#" (?:abbrevid|NumWords|BlockCodeSize)=[0-9]+| record string = [^\n]*"),
+      lines,
+      #"")
+  result.snapshot()
+
+match find_tool("llvm-bcanalyzer")
+| exe :: Path:
+    check:
+      def original = normalized_dump(exe, hello)
+      [original.length() > 1000, normalized_dump(exe, rewritten) == original]
+      ~is [#true, #true]
+| ~else: #void
+
+//==============================================================================
+// Round trips from the writer
+
+def synthetic = [
+  Block(
+    8,
+    [Record(1, [0, 1, 31, 32, 63, 64, 1 bits.(<<) 32, (1 bits.(<<) 64) - 1, 1 bits.(<<) 64, big]),
+     Record(2),
+     Block(9),
+     Block(10, [Block(11, [Block(12, [Record(3, [7])])])]),
+     Record(23, [], ~blob: #""),
+     Record(23, [], ~blob: #"a"),
+     Record(23, [], ~blob: #"abcde"),
+     Record(35, [2, 1], ~blob: #"\x01\x02xyz"),
+     Record(4, string_codes("plain")),
+     Block(13, [Record(1, [], ~blob: #"in another block")])]),
+  Block(23, [Record(1, [], ~blob: #"strtab")]),
+  Block(0xFFFFFFFF),
+]
+
+check read_bitcode(write_bitcode(synthetic)) ~is synthetic
+check read_bitcode(write_bitcode([])) ~is []
+
+// Abbreviations of every kind, from BLOCKINFO and from the block, with
+// literals, fixed and VBR fields (including a VBR value of more than 64 bits
+// in an array), char6 fields and arrays, and blobs.
+check:
+  def w = BitWriter()
+  w.blockinfo(
+    {20: [[AbbrevOp(#'literal, 1), AbbrevOp(#'array), AbbrevOp(#'char6)]],
+     21: [[AbbrevOp(#'fixed, 3), AbbrevOp(#'vbr, 4)]]})
+  w.enter_block(20)
+  def a = w.define_abbrev(
+    [AbbrevOp(#'vbr, 6), AbbrevOp(#'fixed, 8), AbbrevOp(#'literal, 7), AbbrevOp(#'char6),
+     AbbrevOp(#'array), AbbrevOp(#'fixed, 8)])
+  def b = w.define_abbrev([AbbrevOp(#'literal, 9), AbbrevOp(#'vbr, 6), AbbrevOp(#'blob)])
+  def c = w.define_abbrev([AbbrevOp(#'fixed, 32), AbbrevOp(#'array), AbbrevOp(#'vbr, 3)])
+  w.record(1, string_codes("hello_World.42"), ~abbrev: 4)
+  w.record(1, [], ~abbrev: 4)
+  w.record(200, [255, 7, 95, 0, 1, 254], ~abbrev: a)
+  w.record(9, [12], ~blob: #"blob!", ~abbrev: b)
+  w.record(0xFFFFFFFF, [0, big], ~abbrev: c)
+  w.record(5, [1, 2, 3])
+  w.enter_block(21)
+  w.record(6, [big], ~abbrev: 4)
+  w.exit_block()
+  w.exit_block()
+  [[a, b, c], read_bitcode(w.bytes())]
+  ~is [[5, 6, 7],
+       [Block(
+          20,
+          [Record(1, string_codes("hello_World.42")),
+           Record(1),
+           Record(200, [255, 7, 95, 0, 1, 254]),
+           Record(9, [12], ~blob: #"blob!"),
+           Record(0xFFFFFFFF, [0, big]),
+           Record(5, [1, 2, 3]),
+           Block(21, [Record(6, [big])])])]]
+
+// A later BLOCKINFO block replaces an earlier one's abbreviations.
+check:
+  def w = BitWriter()
+  w.blockinfo({20: [[AbbrevOp(#'literal, 1), AbbrevOp(#'fixed, 8)]]})
+  w.blockinfo({21: [[AbbrevOp(#'literal, 2), AbbrevOp(#'fixed, 8)]]})
+  w.enter_block(20)
+  w.fixed(4, 3)
+  w.exit_block()
+  read_bitcode(w.bytes())
+  ~throws "undefined abbreviation"
+
+// Fields and alignment, without blocks.
+check:
+  def w = BitWriter(~magic: #false)
+  w.fixed(5, 3)
+  w.vbr(1000, 6)
+  w.fixed(0xFFFFFFFF, 32)
+  w.vbr(big, 7)
+  w.align32()
+  w.fixed(1, 1)
+  def bstr = w.bytes()
+  def r = BitReader(bstr)
+  [bstr.length(), r.fixed(3), r.vbr(6), r.fixed(32), r.vbr(7),
+   block:
+     r.align32()
+     r.fixed(1),
+   r.fixed(31), r.is_at_end]
+  ~is [28, 5, 1000, 0xFFFFFFFF, big, 1, 0, #true]
+
+//==============================================================================
+// Integers in records
+
+check:
+  [encode_signed(0), encode_signed(1), encode_signed(-1), encode_signed(-5),
+   encode_signed(-(1 bits.(<<) 63))]
+  ~is [0, 2, 3, 11, 1]
+check:
+  [decode_signed(0), decode_signed(2), decode_signed(3), decode_signed(11), decode_signed(1)]
+  ~is [0, 1, -1, -5, -(1 bits.(<<) 63)]
+check:
+  [to_signed(255, 8), to_signed(127, 8), to_unsigned(-1, 8), to_signed(-1, 64), to_unsigned(256, 8)]
+  ~is [-1, 127, 255, -1, 0]
+
+check wide_words((1 bits.(<<) 127) - 1, 128) ~is [3, (1 bits.(<<) 64) - 2]
+check wide_words(-1, 128) ~is [3, 3]
+check wide_words(0, 128) ~is [0]
+check wide_words(1 bits.(<<) 64, 128) ~is [0, 2]
+check wide_words(-(1 bits.(<<) 127), 128) ~is [0, 1]
+check wide_value([0, 1], 128) ~is 1 bits.(<<) 127
+// Missing words are zero.
+check wide_value([3], 128) ~is (1 bits.(<<) 64) - 1
+check:
+  for List (width in [65, 100, 128, 200, 256]):
+    for all (v in [0, 1, -1, big, -big, (1 bits.(<<) 64) - 1, 1 bits.(<<) (width - 1)]):
+      wide_value(wide_words(v, width), width) == to_unsigned(v, width)
+  ~is [#true, #true, #true, #true, #true]
+
+//==============================================================================
+// Malformed input
+
+check read_bitcode(#"") ~throws "not an LLVM bitcode file"
+check read_bitcode(#"BC\xC0\xDF") ~throws "not an LLVM bitcode file"
+check:
+  read_bitcode(#"", ~who: "llvm.Module.from_bytes")
+  ~throws "llvm.Module.from_bytes: not an LLVM bitcode file"
+check:
+  read_bitcode(hello.subbytes(0, hello.length() - 2))
+  ~throws "bitcode length is not a multiple of 4"
+check:
+  read_bitcode(hello.subbytes(0, hello.length() - 4))
+  ~throws "block extends past the end of the bitstream"
+check read_bitcode(hello.subbytes(0, 8)) ~throws "unexpected end of bitstream"
+check:
+  read_bitcode(patched(hello, 4, hello[4] bits.and 0xFC))
+  ~throws "expected a block at the top level"
+// IDENTIFICATION's length word, one word short.
+check:
+  read_bitcode(patched(hello, 8, hello[8] - 1))
+  ~throws "block's length does not match its contents"
+
+check:
+  def wrapped = (u32_le(0x0B17C0DE) ++ u32_le(0) ++ u32_le(20) ++ u32_le(hello.length() + 4)
+                   ++ u32_le(0) ++ hello)
+  read_bitcode(wrapped)
+  ~throws "bitcode wrapper's contents extend past the end of the file"
+check read_bitcode(u32_le(0x0B17C0DE) ++ u32_le(0)) ~throws "bitcode wrapper header is truncated"
+
+// An endless VBR value.
+check read_bitcode(#"BC\xC0\xDE\xFD" ++ Bytes.make(1023, 0xFF)) ~throws "VBR value is too large"
+
+// Writes raw bits into a block with ID 8 and abbrev width 3, and reads the
+// result.
+fun read_raw(write :: Function.of_arity(1)):
+  def w = BitWriter()
+  w.enter_block(8)
+  write(w)
+  w.exit_block()
+  read_bitcode(w.bytes())
+
+check read_raw(fun (w :~ BitWriter): w.fixed(4, 3)) ~throws "undefined abbreviation"
+// An unabbreviated record that claims a million fields.
+check:
+  read_raw(fun (w :~ BitWriter): w.fixed(3, 3); w.vbr(1, 6); w.vbr(1000000, 6))
+  ~throws "record extends past the end of the bitstream"
+// DEFINE_ABBREV with an operand of encoding 7.
+check:
+  read_raw(fun (w :~ BitWriter): w.fixed(2, 3); w.vbr(1, 5); w.fixed(0, 1); w.fixed(7, 3))
+  ~throws "invalid abbreviation operand encoding"
+// DEFINE_ABBREV of [fixed(8), array, fixed(8), fixed(8)].
+check:
+  read_raw(
+    fun (w :~ BitWriter):
+      w.fixed(2, 3)
+      w.vbr(4, 5)
+      w.fixed(0, 1)
+      w.fixed(1, 3)
+      w.vbr(8, 5)
+      w.fixed(0, 1)
+      w.fixed(3, 3)
+      for (i in 0 .. 2):
+        w.fixed(0, 1)
+        w.fixed(1, 3)
+        w.vbr(8, 5))
+  ~throws "array is not the second-to-last abbreviation operand"
+// DEFINE_ABBREV of [fixed(33)].
+check:
+  read_raw(
+    fun (w :~ BitWriter):
+      w.fixed(2, 3); w.vbr(1, 5); w.fixed(0, 1); w.fixed(1, 3); w.vbr(33, 5))
+  ~throws "abbreviation field width is greater than 32"
+// A sub-block whose abbrev width is 0.
+check:
+  read_raw(
+    fun (w :~ BitWriter):
+      w.fixed(1, 3); w.vbr(9, 8); w.vbr(0, 4); w.align32(); w.fixed(0, 32))
+  ~throws "block's abbrev width is not from 1 to 32"
+// BLOCKINFO with DEFINE_ABBREV before SETBID.
+check:
+  read_raw(
+    fun (w :~ BitWriter):
+      w.fixed(1, 3)
+      w.vbr(0, 8)
+      w.vbr(2, 4)
+      w.align32()
+      w.fixed(1, 32)
+      w.fixed(2, 2)
+      w.vbr(1, 5)
+      w.fixed(1, 1)
+      w.vbr(1, 8)
+      w.align32())
+  ~throws "BLOCKINFO defines an abbreviation before SETBID"
+
+//==============================================================================
+// Writer errors
+
+check BitWriter().record(1) ~throws "record outside of a block"
+check BitWriter().exit_block() ~throws "no block to exit"
+check:
+  def w = BitWriter()
+  w.enter_block(8)
+  w.bytes()
+  ~throws "block has not been exited"
+check BitWriter().enter_block(0) ~throws "block ID 0 is reserved for BLOCKINFO"
+check BitWriter().fixed(8, 3) ~throws "value does not fit in a 3-bit field"
+check BitWriter().vbr(-1, 6) ~throws "value is not a natural number"
+check BitWriter().vbr(2, 1) ~throws "value does not fit in a VBR1 field"
+check AbbrevOp(#'fixed, 33) ~throws "field width must be from 1 to 32"
+check write_bitcode([Record(1)]) ~throws "top-level item is not a Block"
+check write_bitcode([Block(8, [5])]) ~throws "block item is not a Block or Record"
+check write_bitcode([Block(8, [Record(1, [-1])])]) ~throws "value is not a natural number"
+
+fun in_block(write :: Function.of_arity(1), ~abbrev_width: width :: Nat = 3):
+  def w = BitWriter()
+  w.enter_block(8, ~abbrev_width: width)
+  write(w)
+
+check:
+  in_block(fun (w :~ BitWriter): w.define_abbrev([AbbrevOp(#'array), AbbrevOp(#'fixed, 8)]))
+  ~throws "abbreviation starts with an array"
+check:
+  in_block(fun (w :~ BitWriter): w.define_abbrev([AbbrevOp(#'blob)]))
+  ~throws "abbreviation starts with a blob"
+check:
+  in_block(fun (w :~ BitWriter): w.define_abbrev([]))
+  ~throws "abbreviation has no operands"
+check:
+  in_block(
+    fun (w :~ BitWriter):
+      w.define_abbrev(
+        [AbbrevOp(#'fixed, 8), AbbrevOp(#'array), AbbrevOp(#'fixed, 8), AbbrevOp(#'fixed, 8)]))
+  ~throws "array is not the second-to-last abbreviation operand"
+check:
+  in_block(
+    fun (w :~ BitWriter):
+      w.define_abbrev([AbbrevOp(#'fixed, 8), AbbrevOp(#'blob), AbbrevOp(#'fixed, 8)]))
+  ~throws "blob is not the last abbreviation operand"
+check:
+  in_block(
+    fun (w :~ BitWriter):
+      w.define_abbrev([AbbrevOp(#'fixed, 8), AbbrevOp(#'array), AbbrevOp(#'literal, 3)]))
+  ~throws "array element operand is not a fixed, VBR, or char6 encoding"
+check:
+  in_block(fun (w :~ BitWriter): w.define_abbrev([AbbrevOp(#'fixed, 8)]), ~abbrev_width: 2)
+  ~throws "abbreviation ID does not fit in the block's abbrev width"
+check:
+  in_block(fun (w :~ BitWriter): w.record(1, [], ~abbrev: 4))
+  ~throws "undefined abbreviation"
+
+fun with_abbrev(ops :: List, code :: Nat, fields :: List, ~blob: blob :: maybe(Bytes) = #false):
+  in_block(
+    fun (w :~ BitWriter):
+      w.record(code, fields, ~abbrev: w.define_abbrev(ops), ~blob: blob))
+
+check:
+  with_abbrev([AbbrevOp(#'literal, 1), AbbrevOp(#'fixed, 8)], 2, [0])
+  ~throws "field does not match the abbreviation's literal"
+check:
+  with_abbrev([AbbrevOp(#'literal, 1), AbbrevOp(#'char6)], 1, [Char"-".to_int()])
+  ~throws "field is not a char6 character"
+check:
+  with_abbrev([AbbrevOp(#'literal, 1), AbbrevOp(#'fixed, 8)], 1, [0, 0])
+  ~throws "record's fields do not match its abbreviation"
+check:
+  with_abbrev([AbbrevOp(#'literal, 1), AbbrevOp(#'fixed, 8)], 1, [256])
+  ~throws "value does not fit in a 8-bit field"
+check:
+  with_abbrev([AbbrevOp(#'literal, 1), AbbrevOp(#'blob)], 1, [])
+  ~throws "record has no blob, but its abbreviation does"
+check:
+  with_abbrev([AbbrevOp(#'literal, 1)], 1, [], ~blob: #"x")
+  ~throws "record has a blob, but its abbreviation does not"
