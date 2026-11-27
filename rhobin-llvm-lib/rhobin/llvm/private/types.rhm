@@ -149,7 +149,6 @@ fun constant_type(
   | k :: StringConstant: ArrayType(k.bytes.length(), i8)
   | k :: CastConstant: k.type
   | k :: BinaryConstant: constant_type(k.lhs, global_type, ~who: who)
-  | k :: FNegConstant: constant_type(k.value, global_type, ~who: who)
   | k :: GepConstant:
       gep_result_type(
         constant_type(k.base, global_type, ~who: who),

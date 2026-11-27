@@ -137,7 +137,6 @@ check:
 check:
   for List (c in [GlobalRef("g"), GlobalRef("tls"), IntConstant(VectorType(2, i8), 1),
                   StringConstant(#"abc\0"), BinaryConstant(#'sub, IntConstant(i64, 1), zero),
-                  FNegConstant(FloatConstant(#'double, 0)),
                   CastConstant(#'ptrtoint, GlobalRef("g"), i64),
                   GepConstant(i8, GlobalRef("tls"), [zero]),
                   GepConstant(i8, GlobalRef("g"), [AggregateConstant(VectorType(2, i64), [zero, zero])]),
@@ -145,7 +144,7 @@ check:
                   AggregateConstant(NamedType("pair"), []),
                   DataConstant(ArrayType(2, #'half), [0, 0])]):
     constant_type(c, global_type)
-  ~is [ptr, PtrType(5), VectorType(2, i8), ArrayType(4, i8), i64, #'double, i64, PtrType(5),
+  ~is [ptr, PtrType(5), VectorType(2, i8), ArrayType(4, i8), i64, i64, PtrType(5),
        VectorType(2, ptr), ptr, NamedType("pair"), ArrayType(2, #'half)]
 check:
   [type_of(local("agg")), type_of(MetadataValue(3)), type_of(zero)]

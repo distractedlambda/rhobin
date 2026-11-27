@@ -46,6 +46,12 @@ fun fail(msg :~ String, detail, ...):
 fun unsupported(what :~ String, detail, ...):
   error(~who: who, "unsupported " +& what, detail, ...)
 
+// Older versions of LLVM wrote constant expressions that LLVM 23 no longer
+// has, which its reader turns into instructions (or rejects in
+// initializers); the model has no such constants.
+fun unsupported_constant_op(op :~ Symbol):
+  unsupported("constant expression (LLVM 23 has none of this operation)", val("op", op))
+
 fun val(label :~ String, v):
   error.val(~label: label, v)
 
@@ -750,11 +756,12 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
   st.structs := structs
   st.struct_tab := struct_table(structs)
 
-// Whether a type can be an element of a struct or array.
+// Whether a type can be an element of a struct or array, as LLVM's
+// `StructType::isValidElementType` and `ArrayType::isValidElementType` say
+// (they allow scalable vectors).
 fun valid_element(t) :~ Boolean:
   match t
   | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
-  | v :: VectorType: !v.scalable
   | ~else: #true
 
 //==============================================================================
@@ -1027,6 +1034,8 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
   | cst_code_ce_cast:
       check_exact(r, 3, "cast constant")
       def op = decode_cast_op(f[0]) || fail("unknown cast opcode", val("opcode", f[0]))
+      unless is_constant_cast_op(op)
+      | unsupported_constant_op(op)
       type_at(st, f[1], "a cast constant")
       CastConstant(op, get(f[2]), t)
   | cst_code_ce_binop:
@@ -1035,14 +1044,16 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       def op:
         decode_binary_op(f[0], float_width(t) && #true)
           || fail("unknown binary opcode", val("opcode", f[0]))
+      unless is_constant_binary_op(op)
+      | unsupported_constant_op(op)
       def (flags, fmf) = decode_binary_flags(op, if n > 3 | f[3] | 0)
       unless flags && (fmf :~ Set).length() == 0
       | fail("invalid flags on a binary constant", val("flags", f[3]))
       BinaryConstant(op, get(f[1]), get(f[2]), ~flags: flags)
   | cst_code_ce_unop:
-      unless (n == 2 || (n == 3 && f[2] == 0)) && f[0] == unop_fneg
+      unless (n == 2 || n == 3) && f[0] == unop_fneg
       | fail("invalid unary constant", val("opcode", f[0]))
-      FNegConstant(get(f[1]))
+      unsupported_constant_op(#'fneg)
   | cst_code_ce_gep || cst_code_ce_gep_old || cst_code_ce_inbounds_gep:
       // [srcty, flags, (ty, id)*] or, in older files, [srcty, (ty, id)*].
       def has_flags = r.code == cst_code_ce_gep
@@ -2249,7 +2260,6 @@ class Finder(st :~ St, metadata :~ Array):
           | k :: BinaryConstant:
               value(k.lhs)
               value(k.rhs)
-          | k :: FNegConstant: value(k.value)
           | k :: GepConstant:
               type(k.source_type)
               value(k.base)

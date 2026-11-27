@@ -290,6 +290,16 @@ check:
     llvm.Module(~metadata: [llvm.MDNode([1])], ~named_metadata: [llvm.NamedMetadata("n", [0])]))
   ~throws "reference to an undefined metadata node"
 
+check:
+  encode(
+    llvm.Module(
+      ~structs: [llvm.NamedStruct("s", ~body: [llvm.VectorType(2, i8, ~scalable: #true)])],
+      ~globals: [
+        g_var,
+        llvm.GlobalVariable(
+          "x", ptr, ~initializer: llvm.GepConstant(llvm.NamedType("s"), g, [int(i64, 1)]))]))
+  ~throws "GEP constant's source type is scalable"
+
 check encode(fn_module([llvm.Ret(local("nope"))])) ~throws "reference to an undefined local value"
 check encode(fn_module([llvm.Br("nowhere")])) ~throws "reference to an undefined block"
 check encode(fn_module([llvm.Fence(#'seq_cst)])) ~throws "block does not end with a terminator"

@@ -97,6 +97,18 @@ check:
   for List (i in 0 .. 8): decode_binary_op(i, #true)
   ~is [#'fadd, #'fsub, #'fmul, #false, #'fdiv, #false, #'frem, #false]
 check [is_fp_binary_op(#'fmul), is_fp_binary_op(#'mul)] ~is [#true, #false]
+check:
+  for List (op in [#'add, #'sub, #'mul, #'udiv, #'sdiv, #'urem, #'srem, #'shl, #'lshr, #'ashr,
+                   #'and, #'or, #'xor, #'fadd, #'fsub, #'fmul, #'fdiv, #'frem]):
+    skip_when !is_constant_binary_op(op)
+    op
+  ~is [#'add, #'sub, #'xor]
+check:
+  for List (i in 0 .. 14):
+    def op = decode_cast_op(i)
+    skip_when !is_constant_cast_op(op)
+    op
+  ~is [#'trunc, #'ptrtoint, #'inttoptr, #'bitcast, #'addrspacecast, #'ptrtoaddr]
 
 //==============================================================================
 // Flags

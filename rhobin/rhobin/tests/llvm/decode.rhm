@@ -1005,6 +1005,35 @@ check:
                                    if r.code == 1 && ids == [8] | bs.Record(1, [3]) | r))
   ~throws "unsupported bitcode version"
 
+// Constant expressions that older versions of LLVM wrote, but LLVM 23 no
+// longer has: `mul` (for the `add` of `@binop`), `zext` (for the
+// `ptrtoint`s), and `fneg`.
+block:
+  fun constants_rewrite(f):
+    from_bytes(
+      rewrite(
+        "constants.bc",
+        fun (r :: bs.Record, ids):
+          if ids == [8, 11] | f(r) | r))
+  check:
+    constants_rewrite(fun (r :: bs.Record):
+                        if r.code == 10 && r.fields[0] == 0
+                        | bs.Record(10, [2, r.fields[1], r.fields[2]])
+                        | r)
+    ~throws values("llvm.Module.from_bytes: unsupported constant expression", "op: #'mul")
+  check:
+    constants_rewrite(fun (r :: bs.Record):
+                        if r.code == 11 && r.fields[0] == 9
+                        | bs.Record(11, [1, r.fields[1], r.fields[2]])
+                        | r)
+    ~throws values("llvm.Module.from_bytes: unsupported constant expression", "op: #'zext")
+  check:
+    constants_rewrite(fun (r :: bs.Record):
+                        if r.code == 10 && r.fields[0] == 0
+                        | bs.Record(25, [0, r.fields[1]])
+                        | r)
+    ~throws values("llvm.Module.from_bytes: unsupported constant expression", "op: #'fneg")
+
 check from_bytes(#"") ~throws "llvm.Module.from_bytes"
 check from_bytes(#"BC\xC0\xDE") ~throws "llvm.Module.from_bytes: no module block"
 check from_bytes(#"not bitcode at all") ~throws "llvm.Module.from_bytes"

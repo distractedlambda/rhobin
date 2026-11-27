@@ -202,11 +202,12 @@ fun check_open(en :~ En) :~ Void:
 //==============================================================================
 // Types
 
-// Whether a type can be an element of a struct or array.
+// Whether a type can be an element of a struct or array, as LLVM's
+// `StructType::isValidElementType` and `ArrayType::isValidElementType` say
+// (they allow scalable vectors).
 fun valid_element(t :~ Type) :~ Boolean:
   match t
   | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
-  | v :: VectorType: !v.scalable
   | ~else: #true
 
 fun check_element(t :~ Type, what :~ String) :~ Void:
@@ -608,7 +609,6 @@ fun const_type(en :~ En, c :~ Constant) :~ Type:
             match c
             | k :: StringConstant: ArrayType(k.bytes.length(), i8)
             | k :: BinaryConstant: const_type(en, k.lhs)
-            | k :: FNegConstant: const_type(en, k.value)
             | k :: GepConstant:
                 gep_result_type(
                   const_type(en, k.base),
@@ -680,10 +680,9 @@ fun add_constant(en :~ En, tab :~ Consts, c :~ Constant, callee :~ Boolean) :~ V
             | fail(
                 "binary constant's operation does not fit its type",
                 val("op", k.op), val("type", lt))
-        | k :: FNegConstant:
-            unless is_fp(operand(k.value))
-            | fail("fneg constant's operand is not floating-point", val("constant", k))
         | k :: GepConstant:
+            when is_scalable(k.source_type, fun (nt): struct_body(nt, en.struct_tab))
+            | fail("GEP constant's source type is scalable", val("type", k.source_type))
             type_id(en, k.source_type)
             type_id(en, operand(k.base))
             for (idx in k.indices):
@@ -776,8 +775,6 @@ fun write_constants(
         unless fl == 0
         | f.add(fl)
         w.record(cst_code_ce_binop, f.take())
-    | k :: FNegConstant:
-        w.record(cst_code_ce_unop, [unop_fneg, id(k.value)])
     | k :: GepConstant:
         f.add(type_id(en, k.source_type))
         f.add(encode_gep_flags(k.flags))

@@ -2,7 +2,7 @@
 ; floating-point numbers of every type, null, zeroinitializer, none, undef,
 ; poison, aggregates, data arrays and vectors, strings (with and without a
 ; terminating NUL), global references, and the constant expressions cast,
-; binop, fneg, and gep, including forward references between constants.
+; binop, and gep, including forward references between constants.
 source_filename = "constants.ll"
 target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
 target triple = "aarch64-unknown-linux-gnu"

@@ -49,7 +49,6 @@ export:
   StringConstant
   CastConstant
   BinaryConstant
-  FNegConstant
   GepConstant
   InlineAsm
   MDElement
@@ -110,6 +109,7 @@ export:
   int_width
   scalar_type
   max_int_bits
+  is_scalable
 
 //==============================================================================
 // Helpers. A variable named `bits` would hide `bits.(<<)`, which is why the
@@ -242,6 +242,23 @@ fun int_width(t :~ Type) :~ maybe(PosInt):
   match scalar_type(t)
   | it :: IntType: it.bits
   | ~else: #false
+
+// Whether a type is scalable, as LLVM's `Type::isScalableTy` says: a scalable
+// vector, or a struct (or array) containing one. The `body` function gives
+// the body of an identified struct, or `#false` if it's unknown or opaque.
+fun is_scalable(t :~ Type, body) :~ Boolean:
+  fun walk(t :~ Type, seen :~ List) :~ Boolean:
+    match t
+    | v :: VectorType: v.scalable
+    | a :: ArrayType: walk(a.element, seen)
+    | s :: StructType: for any (e in s.elements): walk(e, seen)
+    | nt :: NamedType:
+        !(nt.name in seen)
+          && (match body(nt)
+              | elts :: List: for any (e in elts): walk(e, [nt.name, & seen])
+              | ~else: #false)
+    | ~else: #false
+  walk(t, [])
 
 //==============================================================================
 // Operand values.
@@ -384,9 +401,20 @@ class DataConstant(type :: ArrayType || VectorType, elements :: List.of(Nat)):
 class StringConstant(bytes :: ImmutableBytes):
   implements Constant
 
+// A cast, which must be one that LLVM 23 still has as a constant expression:
+// `trunc`, `ptrtoint`, `ptrtoaddr`, `inttoptr`, `bitcast`, or
+// `addrspacecast`.
 class CastConstant(op :: CastOp, value :: Constant, type :: Type):
   implements Constant
+  constructor (op :: CastOp, value :: Constant, type :: Type):
+    unless is_constant_cast_op(op)
+    | invalid(
+        "llvm.CastConstant", "operation has no constant expressions",
+        error.val(~label: "op", op))
+    super(op, value, type)
 
+// A binary operation, which must be one that LLVM 23 still has as a constant
+// expression: `add`, `sub`, or `xor`.
 class BinaryConstant(
   op :: BinaryOp,
   lhs :: Constant,
@@ -400,14 +428,18 @@ class BinaryConstant(
     rhs :: Constant,
     ~flags: flags :: Set.of(BinaryFlag) = Set{},
   ):
+    unless is_constant_binary_op(op)
+    | invalid(
+        "llvm.BinaryConstant", "operation has no constant expressions",
+        error.val(~label: "op", op))
     check_binary_flags("llvm.BinaryConstant", op, flags, Set{})
     super(op, lhs, rhs, ~flags: flags)
 
-class FNegConstant(value :: Constant):
-  implements Constant
-
 // The `base` is the first operand (a pointer or vector of pointers), and the
-// `indices` the rest.
+// `indices` the rest. LLVM 23 has no constant expressions of GEPs whose
+// source type is scalable; the constructor rejects the ones it can see
+// (scalable vectors, and literal structs containing them), and the encoder
+// those of identified structs.
 class GepConstant(
   source_type :: Type,
   base :: Constant,
@@ -415,6 +447,17 @@ class GepConstant(
   ~flags: flags :: Set.of(GepFlag) = Set{},
 ):
   implements Constant
+  constructor (
+    source_type :: Type,
+    base :: Constant,
+    indices :: List.of(Constant) = [],
+    ~flags: flags :: Set.of(GepFlag) = Set{},
+  ):
+    when is_scalable(source_type, fun (_): #false)
+    | invalid(
+        "llvm.GepConstant", "source type is scalable",
+        error.val(~label: "type", source_type))
+    super(source_type, base, indices, ~flags: flags)
 
 // Inline assembly, which can only be the callee of a call or invoke.
 class InlineAsm(

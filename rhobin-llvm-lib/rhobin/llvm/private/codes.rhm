@@ -54,6 +54,8 @@ export:
   encode_binary_op
   decode_binary_op
   is_fp_binary_op
+  is_constant_binary_op
+  is_constant_cast_op
   encode_rmw_op
   decode_rmw_op
   encode_ordering
@@ -587,6 +589,21 @@ fun decode_binary_op(n :~ Int, fp :~ Boolean) :~ maybe(BinaryOp):
 fun is_fp_binary_op(op :~ BinaryOp) :~ Boolean:
   match op
   | #'fadd || #'fsub || #'fmul || #'fdiv || #'frem: #true
+  | ~else: #false
+
+// Whether LLVM 23 still has constant expressions of an operation (see
+// `ConstantExpr::isSupportedBinOp` and `isSupportedCastOp`). Its reader
+// turns the others (e.g., `mul` or `zext`, which older versions wrote) into
+// instructions in a function, and rejects them in an initializer; it has no
+// `fneg` constant expressions at all.
+fun is_constant_binary_op(op :~ BinaryOp) :~ Boolean:
+  match op
+  | #'add || #'sub || #'xor: #true
+  | ~else: #false
+
+fun is_constant_cast_op(op :~ CastOp) :~ Boolean:
+  match op
+  | #'trunc || #'ptrtoint || #'ptrtoaddr || #'inttoptr || #'bitcast || #'addrspacecast: #true
   | ~else: #false
 
 coded_enum RmwOp (encode_rmw_op, decode_rmw_op):

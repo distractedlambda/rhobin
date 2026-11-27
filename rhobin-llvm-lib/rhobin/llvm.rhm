@@ -54,7 +54,6 @@ export:
   StringConstant
   CastConstant
   BinaryConstant
-  FNegConstant
   GepConstant
   InlineAsm
   // Metadata

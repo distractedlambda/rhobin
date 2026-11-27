@@ -103,6 +103,42 @@ check:
 check:
   llvm.BinaryConstant(#'xor, llvm.IntConstant(i32, 1), llvm.IntConstant(i32, 2), ~flags: Set{#'nuw})
   ~throws "flag not allowed on the operation"
+// LLVM 23 has constant expressions of only some operations.
+check:
+  for List (op in [#'add, #'sub, #'mul, #'udiv, #'sdiv, #'urem, #'srem, #'shl, #'lshr, #'ashr,
+                   #'and, #'or, #'xor, #'fadd, #'fsub, #'fmul, #'fdiv, #'frem]):
+    skip_when:
+      try:
+        llvm.BinaryConstant(op, llvm.IntConstant(i32, 1), llvm.IntConstant(i32, 2))
+        #false
+        ~catch _ :: Exn: #true
+    op
+  ~is [#'add, #'sub, #'xor]
+check:
+  llvm.BinaryConstant(#'mul, llvm.IntConstant(i32, 1), llvm.IntConstant(i32, 2))
+  ~throws values("llvm.BinaryConstant", "operation has no constant expressions")
+check:
+  for List (op in [#'trunc, #'zext, #'sext, #'fptoui, #'fptosi, #'uitofp, #'sitofp, #'fptrunc,
+                   #'fpext, #'ptrtoint, #'inttoptr, #'bitcast, #'addrspacecast, #'ptrtoaddr]):
+    skip_when:
+      try:
+        llvm.CastConstant(op, llvm.GlobalRef("g"), llvm.i64)
+        #false
+        ~catch _ :: Exn: #true
+    op
+  ~is [#'trunc, #'ptrtoint, #'inttoptr, #'bitcast, #'addrspacecast, #'ptrtoaddr]
+check:
+  llvm.CastConstant(#'zext, llvm.IntConstant(i32, 1), llvm.i64)
+  ~throws values("llvm.CastConstant", "operation has no constant expressions")
+check:
+  llvm.GepConstant(llvm.VectorType(4, i32, ~scalable: #true), llvm.GlobalRef(0), [])
+  ~throws values("llvm.GepConstant", "source type is scalable")
+check:
+  llvm.GepConstant(
+    llvm.StructType([i32, llvm.VectorType(4, i32, ~scalable: #true)]), llvm.GlobalRef(0), [])
+  ~throws "source type is scalable"
+// The body of an identified struct isn't known to the constructor.
+check llvm.GepConstant(llvm.NamedType("s"), llvm.GlobalRef(0), []).base ~is llvm.GlobalRef(0)
 check:
   llvm.GepConstant(i8, llvm.GlobalRef(0), [llvm.IntConstant(llvm.i64, 4)], ~flags: Set{#'inbounds}).base
   ~is llvm.GlobalRef(0)
