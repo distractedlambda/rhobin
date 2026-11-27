@@ -17,3 +17,7 @@ target=--target=aarch64-unknown-linux-gnu
 clang $target -O2 -emit-llvm -c program.c -o program.bc
 clang++ $target -O1 -fexceptions -emit-llvm -c exceptions.cpp -o exceptions.bc
 clang $target -O1 -g -fdebug-compilation-dir=. -emit-llvm -c debug.c -o debug.bc
+# With compiler-rt, which provides the CPU features that function
+# multiversioning needs (it's otherwise disabled on AArch64).
+clang $target --rtlib=compiler-rt -O1 -emit-llvm -c ifunc.c -o ifunc.bc
+clang $target -O1 -fsanitize=address -emit-llvm -c sanitizer.c -o sanitizer.bc

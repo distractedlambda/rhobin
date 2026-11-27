@@ -90,7 +90,7 @@ check llvm.DataConstant(llvm.ArrayType(3, llvm.i16), [1, 2, 0xFFFF]).elements ~i
 check llvm.DataConstant(llvm.VectorType(2, #'float), [0, 0x3F800000]).elements ~is [0, 0x3F800000]
 check llvm.DataConstant(llvm.ArrayType(1, i8), [256]) ~throws "element does not fit"
 check llvm.DataConstant(llvm.ArrayType(2, i8), [1]) ~throws "wrong number of elements"
-check llvm.DataConstant(llvm.ArrayType(1, ptr), [0]) ~throws "not an integer or floating-point type"
+check llvm.DataConstant(llvm.ArrayType(1, ptr), [0]) ~throws "not an integer, floating-point, or byte type"
 
 check llvm.StringConstant(#"hi\0") == llvm.StringConstant(#"hi\0") ~is #true
 check llvm.StringConstant(Bytes.make(2, 0)) ~throws "does not satisfy annotation"

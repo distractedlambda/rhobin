@@ -18,7 +18,8 @@ fun decode(name :: String) :: llvm.Module:
 
 def good_fixtures:
   ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
-   "exceptions.bc", "local-metadata.bc"]
+   "exceptions.bc", "local-metadata.bc", "extras.bc", "types.bc", "ifunc.bc",
+   "sanitizer.bc"]
 
 def modules :: Map:
   for Map (name in good_fixtures):
@@ -70,14 +71,15 @@ fun int(t, v) :: llvm.IntConstant:
 
 //==============================================================================
 // Comparison with llvm-dis. From its output, the structure that should
-// match: the names of global variables, aliases, and functions (and which
-// are definitions); for each definition, its blocks' names and, for each
+// match: the names of global variables, aliases, ifuncs, and functions (and
+// which are definitions); for each definition, its blocks' names and, for each
 // instruction, its result's name and opcode; the identified structs, named
 // metadata, and the number of metadata nodes.
 
 class Shape(
   globals :: List,
   aliases :: List,
+  ifuncs :: List,
   functions :: List,
   bodies :: Map,
   named_structs :: List,
@@ -123,6 +125,7 @@ fun dis_shape(text :: String) :: Shape:
   def lines :: List = text.split("\n")
   def mutable globals :: List = []
   def mutable aliases :: List = []
+  def mutable ifuncs :: List = []
   def mutable functions :: List = []
   def mutable bodies :: Map = {}
   def mutable named_structs :: List = []
@@ -174,10 +177,11 @@ fun dis_shape(text :: String) :: Shape:
         // The first keyword that says what the global value is.
         def kind:
           for any (w in after(line, " = ").split(" ")):
-            (w == "alias" || w == "global" || w == "constant") && w
-        if kind == "alias"
-        | aliases := aliases.add(name)
-        | globals := globals.add(name)
+            (w == "alias" || w == "ifunc" || w == "global" || w == "constant") && w
+        match kind
+        | "alias": aliases := aliases.add(name)
+        | "ifunc": ifuncs := ifuncs.add(name)
+        | ~else: globals := globals.add(name)
     | starts(line, "%") && rstring.#{string-contains?}(line, " = type "):
         match leading_name(line.substring(1, line.length()))
         | n :: Nat: unnamed_structs := unnamed_structs.add(n)
@@ -187,7 +191,8 @@ fun dis_shape(text :: String) :: Shape:
         | n :: Nat: nodes := nodes + 1
         | n: named_md := named_md.add(n)
     | ~else: #void
-  Shape(globals, aliases, functions, bodies, named_structs, unnamed_structs, named_md, nodes)
+  Shape(
+    globals, aliases, ifuncs, functions, bodies, named_structs, unnamed_structs, named_md, nodes)
 
 fun opcode(i :: llvm.Instruction) :: String:
   match i
@@ -226,6 +231,7 @@ fun model_shape(m :: llvm.Module) :: Shape:
   Shape(
     for List (g :: llvm.GlobalVariable in m.globals): g.name,
     for List (a :: llvm.Alias in m.aliases): a.name,
+    for List (i :: llvm.IFunc in m.ifuncs): i.name,
     for List (f :: llvm.Function in m.functions): Pair(f.name, !f.is_declaration),
     for Map (f :: llvm.Function in m.functions):
       skip_when f.is_declaration
@@ -263,6 +269,9 @@ fun check_against_llvm_dis(name :: String):
         actual.aliases
         ~is expected.aliases
       check:
+        actual.ifuncs
+        ~is expected.ifuncs
+      check:
         actual.functions
         ~is expected.functions
       check:
@@ -294,7 +303,7 @@ block:
   check m.source_filename ~is "hello.c"
   check m.triple ~is "aarch64-unknown-linux-gnu"
   check m.datalayout ~is "e-m:e-i64:64-i128:128-n32:64-S128"
-  check m.asm ~is ""
+  check m.asm ~is []
   check m.named_metadata ~is [llvm.NamedMetadata("llvm.ident", [0])]
   check m.metadata[0] ~is llvm.MDNode(["rhobin test fixture"])
   check:
@@ -670,7 +679,7 @@ block:
 
 block:
   def m :: llvm.Module = modules["globals.bc"]
-  check m.asm ~is "  .text\n  .globl asm_symbol\n"
+  check m.asm ~is [llvm.AsmFragment("  .text\n  .globl asm_symbol\n")]
   check:
     m.comdats
     ~is [llvm.Comdat("any", #'any), llvm.Comdat("exact", #'exactmatch),
@@ -814,6 +823,148 @@ block:
   check:
     (call_attrs[2] :~ llvm.Call).attributes
     ~is llvm.AttributeList(~params: [{llvm.TypeAttr(#'elementtype, i32)}])
+
+//==============================================================================
+// Ifuncs, partitions, other extras of global values, and module asm
+// properties
+
+block:
+  def m :: llvm.Module = modules["extras.bc"]
+  // Fragments with different properties stay apart, and lines with the same
+  // ones are joined.
+  check:
+    m.asm
+    ~is [llvm.AsmFragment("  .text\n"),
+         llvm.AsmFragment(
+           "  crc32b w0, w0, w1\n  crc32h w0, w0, w1\n",
+           ~target_cpu: "cortex-a57", ~target_features: "+crc"),
+         llvm.AsmFragment("  ptrue p0.b\n", ~target_features: "+sve"),
+         llvm.AsmFragment("  nop\n")]
+  check:
+    m.ifuncs
+    ~is [llvm.IFunc("f.ifunc", llvm.FunctionType(#'void), llvm.GlobalRef("resolver")),
+         llvm.IFunc(
+           "local.ifunc", llvm.FunctionType(i32, [i32]), llvm.GlobalRef("resolver"),
+           ~linkage: #'internal, ~dso_local: #true, ~metadata: {"custom": 0}),
+         llvm.IFunc(
+           "part.ifunc", llvm.FunctionType(#'void), llvm.GlobalRef("resolver"),
+           ~linkage: #'weak_odr, ~visibility: #'hidden, ~dso_local: #true,
+           ~partition: "part3"),
+         // Numbered after the unnamed global variable.
+         llvm.IFunc(
+           1, llvm.FunctionType(#'void), llvm.GlobalRef("resolver"),
+           ~visibility: #'protected, ~dso_local: #true)]
+  check global(m, "g").partition ~is "part1"
+  check global(m, "large").partition ~is "part2"
+  check global(m, "kernel").partition ~is ""
+  check (m.aliases[0] :~ llvm.Alias).partition ~is "part1"
+  check function(m, "both").partition ~is "part1"
+  check function(m, "decl").partition ~is "part4"
+  check global(m, "sanitized").sanitizer ~is {#'no_sanitize_address, #'no_sanitize_hwaddress}
+  check global(m, "tagged").sanitizer ~is {#'sanitize_memtag, #'sanitize_address_dyninit}
+  check global(m, "g").sanitizer ~is Set{}
+  check:
+    for List (n in ["g", 0, "small", "kernel", "all", "large"]): global(m, n).code_model
+    ~is [#false, #'tiny, #'small, #'kernel, #'medium, #'large]
+  check:
+    global(m, "attrs").attributes
+    ~is {llvm.StringAttr("bss-section", "my_bss"), llvm.StringAttr("data-section", "my_data")}
+  check:
+    global(m, "all")
+    ~is llvm.GlobalVariable(
+      "all", i64,
+      ~initializer: int(i64, 5), ~section: "data.all", ~partition: "p", ~alignment: 8,
+      ~code_model: #'medium, ~sanitizer: {#'no_sanitize_address},
+      ~attributes: {llvm.StringAttr("rodata-section", "ro")})
+  check global(m, "g").attributes ~is Set{}
+  check function(m, "prefixed").prefix ~is int(i32, 123)
+  check function(m, "prefixed").prologue ~is #false
+  check:
+    function(m, "prologued").prologue
+    ~is llvm.AggregateConstant(llvm.NamedType("pair"), [int(i32, 7), llvm.GlobalRef("g")])
+  def both = function(m, "both")
+  check [both.prefix, both.prologue] ~is [llvm.StringConstant(#"ab".snapshot()), int(i8, 144)]
+  check [both.alignment, both.preferred_alignment] ~is [16, 32]
+  check function(m, "resolver").preferred_alignment ~is #false
+  check function(m, "resolver").personality ~is llvm.GlobalRef("g")
+  check function(m, "decl").prefix ~is int(i64, 1)
+
+// From C: an ifunc, the ifunc of a multiversioned function, and the
+// attributes of section pragmas.
+block:
+  def m :: llvm.Module = modules["ifunc.bc"]
+  check:
+    for List (i :: llvm.IFunc in m.ifuncs): [i.name, i.resolver, i.linkage]
+    ~is [["add", llvm.GlobalRef("resolve_add"), #'external],
+         ["scale", llvm.GlobalRef("scale.resolver"), #'weak_odr]]
+  check:
+    global(m, "counter").attributes
+    ~is {llvm.StringAttr("bss-section", "my_bss"), llvm.StringAttr("data-section", "my_data"),
+         llvm.StringAttr("rodata-section", "my_rodata")}
+  check function(m, "scale.resolver").comdat ~is "scale.resolver"
+
+// From C under AddressSanitizer: a global that is exempt from it.
+block:
+  def m :: llvm.Module = modules["sanitizer.bc"]
+  check global(m, "exempt").sanitizer ~is {#'no_sanitize_address}
+  check global(m, "checked").sanitizer ~is Set{}
+
+//==============================================================================
+// Bytes, x86_amx, and target extension types
+
+block:
+  def m :: llvm.Module = modules["types.bc"]
+  def b8 = llvm.ByteType(8)
+  def b32 = llvm.ByteType(32)
+  def b128 = llvm.ByteType(128)
+  fun init(name) :: llvm.Constant:
+    global(m, name).initializer
+  // Bytes are unsigned, like integers.
+  check init("b8") ~is llvm.ByteConstant(b8, 255)
+  check init("b1") ~is llvm.ByteConstant(llvm.ByteType(1), 1)
+  check init("b128") ~is llvm.ByteConstant(b128, -2)
+  check (init("b128") :~ llvm.ByteConstant).value ~is (1 bits.(<<) 128) - 2
+  // A zero decodes as a byte constant, as an integer zero does.
+  check init("bzero") ~is llvm.ByteConstant(b32, 0)
+  // Strings of b8 decode as data.
+  check init("cstring") ~is llvm.DataConstant(llvm.ArrayType(4, b8), [97, 98, 99, 0])
+  check init("string") ~is llvm.DataConstant(llvm.ArrayType(3, b8), [97, 0, 98])
+  check:
+    init("data")
+    ~is llvm.DataConstant(llvm.ArrayType(2, llvm.ByteType(16)), [1, 0xFFFF])
+  check init("splat") ~is llvm.ByteConstant(llvm.VectorType(4, b32), 7)
+  check:
+    init("bvec")
+    ~is llvm.DataConstant(llvm.VectorType(2, llvm.ByteType(64)), [1, (1 bits.(<<) 64) - 1])
+  check:
+    init("wide_vec")
+    ~is llvm.AggregateConstant(
+      llvm.VectorType(2, b128), [llvm.ByteConstant(b128, 1), llvm.ByteConstant(b128, -1)])
+  check:
+    global(m, "image").type
+    ~is llvm.TargetExtType("spirv.Image", [#'void], [1, 2])
+  check init("event") ~is llvm.NullConstant(llvm.TargetExtType("spirv.Event"))
+  check:
+    init("tvec")
+    ~is llvm.NullConstant(llvm.VectorType(2, llvm.TargetExtType("llvm.test.vectorelement")))
+  check:
+    m.structs
+    ~is [llvm.NamedStruct("withamx", ~body: [#'x86_amx, i32])]
+  check:
+    function(m, "llvm.x86.tileloadd64.internal").type.ret
+    ~is #'x86_amx
+  check:
+    function(m, "target").type.params[0]
+    ~is llvm.TargetExtType("custom", [i32, llvm.NamedType("withamx")], [0, 0xFFFFFFFF])
+  check:
+    inst(function(m, "target"), "s")
+    ~is llvm.Select(
+      local("c"), llvm.UndefConstant(llvm.TargetExtType("custom")),
+      llvm.PoisonConstant(llvm.TargetExtType("custom")),
+      ~name: "s")
+  check:
+    inst(function(m, "bytes"), "c")
+    ~is llvm.Cast(#'bitcast, local("v"), llvm.VectorType(4, b8), ~name: "c")
 
 //==============================================================================
 // Metadata
@@ -1033,24 +1184,13 @@ block:
 fun unsupported(name :: String, what :: String):
   check decode(name) ~throws values("llvm.Module.from_bytes: unsupported", what)
 
-unsupported("unsupported-ifunc.bc", "ifunc")
 unsupported("unsupported-callbr.bc", "callbr")
 unsupported("unsupported-blockaddress.bc", "blockaddress")
 unsupported("unsupported-catchswitch.bc", "Windows exception-handling")
-unsupported("unsupported-prefix.bc", "prefix data")
-unsupported("unsupported-partition.bc", "partition")
-unsupported("unsupported-target-type.bc", "target extension type")
-unsupported("unsupported-global-attributes.bc", "attributes on a global variable")
-unsupported("unsupported-sanitizer.bc", "sanitizer metadata")
-unsupported("unsupported-code-model.bc", "code model")
 unsupported("unsupported-dso-local-equivalent.bc", "dso_local_equivalent")
 unsupported("unsupported-inrange.bc", "inrange")
 unsupported("unsupported-ptrauth.bc", "ptrauth")
-unsupported("unsupported-prologue.bc", "prologue data")
-unsupported("unsupported-prefalign.bc", "preferred alignment")
 unsupported("unsupported-no-cfi.bc", "no_cfi")
-unsupported("unsupported-x86-amx.bc", "x86_amx")
-unsupported("unsupported-byte.bc", "byte type")
 
 //==============================================================================
 // Errors: malformed input

@@ -143,6 +143,7 @@ fun constant_type(
   | g :: GlobalRef: global_type(g.name)
   | k :: IntConstant: k.type
   | k :: FloatConstant: k.type
+  | k :: ByteConstant: k.type
   | k :: NullConstant: k.type
   | k :: UndefConstant: k.type
   | k :: PoisonConstant: k.type

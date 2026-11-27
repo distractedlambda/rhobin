@@ -13,8 +13,8 @@
 //
 // The modules are in the form that decoding gives: values, blocks, and
 // non-void instructions are named, `dso_local` is set where LLVM implies it,
-// structs are listed in the order of their first uses, and module asm ends
-// with a newline.
+// structs are listed in the order of their first uses, and each fragment of
+// module asm ends with a newline.
 
 import:
   rhombus/meta open
@@ -45,7 +45,8 @@ fun check_round_trip(m :: llvm.Module, ~verify: verify = #true):
 block:
   Closeable.let tmp = filesystem.make_temporary(~as: #'directory)
   for (name in ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc",
-                "program.bc", "exceptions.bc"]):
+                "program.bc", "exceptions.bc", "extras.bc", "types.bc", "ifunc.bc",
+                "sanitizer.bc"]):
     def bstr = fixture_bytes(name)
     def path = Path.add(tmp.path, name)
     // `read` from a file gives what `from_bytes` gives.
@@ -113,7 +114,7 @@ check_round_trip(
     ~source_filename: "globals.c",
     ~triple: triple,
     ~datalayout: datalayout,
-    ~asm: "nop\n.globl sym\n",
+    ~asm: [llvm.AsmFragment("nop\n.globl sym\n")],
     ~structs: [
       llvm.NamedStruct("pair", ~body: [i32, ptr]),
       llvm.NamedStruct("packed", ~body: [i8, i32], ~packed: #true),

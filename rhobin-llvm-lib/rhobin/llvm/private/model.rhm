@@ -21,12 +21,14 @@ export:
   PrimitiveType
   FloatType
   IntType
+  ByteType
   PtrType
   FunctionType
   StructType
   NamedType
   ArrayType
   VectorType
+  TargetExtType
   NamedStruct
   i1
   i8
@@ -41,6 +43,7 @@ export:
   GlobalRef
   IntConstant
   FloatConstant
+  ByteConstant
   NullConstant
   UndefConstant
   PoisonConstant
@@ -114,9 +117,14 @@ export:
   DbgDeclareValue
   DbgAssign
   DbgLabel
+  IFunc
+  AsmFragment
   // Internal helpers, for `types.rhm` and the decoder and encoder.
   float_width
   int_width
+  byte_width
+  target_property
+  target_params_ok
   scalar_type
   max_int_bits
   is_scalable
@@ -172,6 +180,7 @@ enum PrimitiveType
 | label
 | metadata
 | token
+| x86_amx
 
 // The floating-point members of `PrimitiveType`.
 enum FloatType
@@ -187,6 +196,10 @@ enum FloatType
 def max_int_bits = 1 bits.(<<) 23
 
 class IntType(bits :: Int.in(1, max_int_bits))
+
+// A byte type, whose widths are limited like those of integer types (by
+// LLVM's `ByteType::MAX_BYTE_BITS`, which is `max_int_bits`).
+class ByteType(bits :: Int.in(1, max_int_bits))
 
 class PtrType(addrspace :: Int.in(0, 0xFFFFFF) = 0)
 
@@ -204,15 +217,73 @@ class NamedType(name :: GlobalName)
 
 class ArrayType(length :: Nat, element :: Type)
 
+// A target extension type, whose name and parameters a target gives meaning
+// to. Like LLVM's `TargetExtType::checkParams`, the constructor checks the
+// number of parameters of the few names that LLVM 23 knows that of.
+class TargetExtType(
+  name :: String,
+  types :: List.of(Type) = [],
+  ints :: List.of(Int.in(0, 0xFFFFFFFF)) = [],
+):
+  constructor (
+    name :: String,
+    types :: List.of(Type) = [],
+    ints :: List.of(Int.in(0, 0xFFFFFFFF)) = [],
+  ):
+    unless target_params_ok(name, types.length(), ints.length())
+    | invalid(
+        "llvm.TargetExtType", "wrong number of parameters for the target extension type",
+        error.val(~label: "name", name), error.val(~label: "type parameters", types.length()),
+        error.val(~label: "integer parameters", ints.length()))
+    super(name, types, ints)
+
+// Whether a target extension type of a name can have `nt` type parameters and
+// `ni` integer parameters.
+fun target_params_ok(name :~ String, nt :~ Int, ni :~ Int) :~ Boolean:
+  match name
+  | "aarch64.svcount": nt == 0 && ni == 0
+  | "riscv.vector.tuple": nt == 1 && ni == 1
+  | "amdgcn.named.barrier": nt == 0 && ni == 1
+  | "amdgpu.stridemark": nt == 0 && ni <= 1
+  | ~else: #true
+
+// Whether a target extension type has a property that LLVM 23 gives the
+// types of its name (in `getTargetTypeInfo`): `#'zeroinit` (`HasZeroInit`,
+// i.e., it has a `zeroinitializer`), `#'vector_element`
+// (`CanBeVectorElement`), or `#'scalable` (its layout type is a scalable
+// vector).
+fun target_property(t :~ TargetExtType, prop :~ Symbol) :~ Boolean:
+  def name = t.name
+  match prop
+  | #'zeroinit:
+      match name
+      | "aarch64.svcount" || "riscv.vector.tuple" || "wasm.funcref" || "wasm.externref": #true
+      | "spirv.Image" || "spirv.SignedImage" || "spirv.Type" || "spirv.IntegralConstant"
+          || "spirv.Literal" || "spirv.Padding":
+          #false
+      | ~else: name.starts_with("spirv.")
+  | #'vector_element: name == "llvm.test.vectorelement"
+  | #'scalable: name == "aarch64.svcount" || name == "riscv.vector.tuple"
+
 class VectorType(
   length :: PosInt,
-  element :: IntType || PtrType || FloatType,
+  element :: IntType || PtrType || FloatType || ByteType || TargetExtType,
   ~scalable: scalable :: Boolean = #false,
-)
+):
+  constructor (
+    length :: PosInt,
+    element :: IntType || PtrType || FloatType || ByteType || TargetExtType,
+    ~scalable: scalable :: Boolean = #false,
+  ):
+    when element is_a TargetExtType && !target_property(element, #'vector_element)
+    | invalid(
+        "llvm.VectorType", "target extension type cannot be a vector element",
+        error.val(~label: "element", element))
+    super(length, element, ~scalable: scalable)
 
 annot.delayed_complete Type:
   IntType || PtrType || FunctionType || StructType || NamedType || ArrayType || VectorType
-    || PrimitiveType
+    || ByteType || TargetExtType || PrimitiveType
 
 def i1 = IntType(1)
 def i8 = IntType(8)
@@ -253,13 +324,21 @@ fun int_width(t :~ Type) :~ maybe(PosInt):
   | it :: IntType: it.bits
   | ~else: #false
 
+// The width of a byte (or byte vector) type, or `#false` for other types.
+fun byte_width(t :~ Type) :~ maybe(PosInt):
+  match scalar_type(t)
+  | bt :: ByteType: bt.bits
+  | ~else: #false
+
 // Whether a type is scalable, as LLVM's `Type::isScalableTy` says: a scalable
-// vector, or a struct (or array) containing one. The `body` function gives
+// vector or scalable target extension type, or a struct (or array)
+// containing one. The `body` function gives
 // the body of an identified struct, or `#false` if it's unknown or opaque.
 fun is_scalable(t :~ Type, body) :~ Boolean:
   fun walk(t :~ Type, seen :~ List) :~ Boolean:
     match t
     | v :: VectorType: v.scalable
+    | tt :: TargetExtType: target_property(tt, #'scalable)
     | a :: ArrayType: walk(a.element, seen)
     | s :: StructType: for any (e in s.elements): walk(e, seen)
     | nt :: NamedType:
@@ -333,18 +412,39 @@ class FloatConstant(type :: FloatType || VectorType, bits :: Nat):
         error.val(~label: "bits", value), error.val(~label: "type", type))
     super(type, value)
 
-// The zero value of a pointer, aggregate, vector, or token type
-// (`null`, `zeroinitializer`, or `none`). Integer and floating-point zeros are
-// `IntConstant`s and `FloatConstant`s.
+// A byte (or a splat of one), which, like `IntConstant`'s value, the
+// constructor keeps modulo 2^width. (A byte that holds a pointer or poison
+// has no constant.)
+class ByteConstant(type :: ByteType || VectorType, value :: Nat):
+  implements Constant
+  constructor (type :: ByteType || VectorType, value :: Int):
+    def width:
+      byte_width(type)
+        || invalid(
+             "llvm.ByteConstant", "type is not a byte or byte vector type",
+             error.val(~label: "type", type))
+    super(type, wrap_unsigned(value, width))
+
+// The zero value of a pointer, aggregate, vector, token, or target extension
+// type (`null`, `zeroinitializer`, or `none`), but not of a target extension
+// type without the `#'zeroinit` property. Integer, floating-point, and byte
+// zeros are `IntConstant`s, `FloatConstant`s, and `ByteConstant`s.
 class NullConstant(type :: Type):
   implements Constant
   constructor (type :: Type):
     match type
     | (_ :: PtrType || StructType || NamedType || ArrayType || VectorType) || #'token:
         super(type)
+    | tt :: TargetExtType:
+        unless target_property(tt, #'zeroinit)
+        | invalid(
+            "llvm.NullConstant", "target extension type has no zeroinitializer",
+            error.val(~label: "type", type))
+        super(type)
     | ~else:
         invalid(
-          "llvm.NullConstant", "type has no null constant (use an IntConstant or FloatConstant)",
+          "llvm.NullConstant",
+          "type has no null constant (use an IntConstant, FloatConstant, or ByteConstant)",
           error.val(~label: "type", type))
 
 class UndefConstant(type :: Type):
@@ -380,8 +480,8 @@ class AggregateConstant(
         error.val(~label: "elements", elements.length()), error.val(~label: "type", type))
     super(type, elements)
 
-// An array or fixed-length vector of integers or floating-point numbers (as
-// bits), as LLVM's `ConstantDataSequential`.
+// An array or fixed-length vector of integers, floating-point numbers (as
+// bits), or bytes, as LLVM's `ConstantDataSequential`.
 class DataConstant(type :: ArrayType || VectorType, elements :: List.of(Nat)):
   implements Constant
   constructor (type :: ArrayType || VectorType, elements :: List.of(Nat)):
@@ -395,9 +495,10 @@ class DataConstant(type :: ArrayType || VectorType, elements :: List.of(Nat)):
               error.val(~label: "type", type))
           values(v.length, v.element)
     def width:
-      (element is_a (IntType || FloatType) && (int_width(element) || float_width(element)))
+      (element is_a (IntType || FloatType || ByteType)
+         && (int_width(element) || float_width(element) || byte_width(element)))
         || invalid(
-             "llvm.DataConstant", "element type is not an integer or floating-point type",
+             "llvm.DataConstant", "element type is not an integer, floating-point, or byte type",
              error.val(~label: "type", type))
     unless elements.length() == length
     | invalid(
@@ -921,12 +1022,17 @@ class GlobalVariable(
   ~comdat: comdat :: maybe(String) = #false,
   ~dso_local: dso_local :: Boolean = #false,
   ~metadata: metadata :: Map.of(String, Nat) = {},
+  ~partition: partition :: String = "",
+  ~sanitizer: sanitizer :: Set.of(SanitizerFlag) = Set{},
+  ~code_model: code_model :: maybe(CodeModel) = #false,
+  ~attributes: attributes :: Set.of(Attribute) = Set{},
 )
 
 class Block(name :: LocalName, instructions :: List.of(Instruction) = [])
 
 // A function without blocks is a declaration, which has no parameter names;
-// a definition has one name per parameter.
+// a definition has one name per parameter. A `partition` of `""` means none,
+// as for the other global values.
 class Function(
   name :: GlobalName,
   type :: FunctionType,
@@ -946,6 +1052,10 @@ class Function(
   ~dso_local: dso_local :: Boolean = #false,
   ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
   ~metadata: metadata :: Map.of(String, Nat) = {},
+  ~prefix: prefix :: maybe(Constant) = #false,
+  ~prologue: prologue :: maybe(Constant) = #false,
+  ~preferred_alignment: preferred_alignment :: maybe(Alignment) = #false,
+  ~partition: partition :: String = "",
 ):
   constructor (
     name :: GlobalName,
@@ -966,6 +1076,10 @@ class Function(
     ~dso_local: dso_local :: Boolean = #false,
     ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
     ~metadata: metadata :: Map.of(String, Nat) = {},
+    ~prefix: prefix :: maybe(Constant) = #false,
+    ~prologue: prologue :: maybe(Constant) = #false,
+    ~preferred_alignment: preferred_alignment :: maybe(Alignment) = #false,
+    ~partition: partition :: String = "",
   ):
     def expected = if blocks.length() == 0 | 0 | type.params.length()
     unless param_names.length() == expected
@@ -983,7 +1097,8 @@ class Function(
       ~dll_storage: dll_storage, ~cc: cc, ~attributes: attributes, ~alignment: alignment,
       ~section: section, ~gc: gc, ~unnamed_addr: unnamed_addr, ~comdat: comdat,
       ~personality: personality, ~dso_local: dso_local, ~addrspace: addrspace,
-      ~metadata: metadata)
+      ~metadata: metadata, ~prefix: prefix, ~prologue: prologue,
+      ~preferred_alignment: preferred_alignment, ~partition: partition)
 
   property is_declaration :: Boolean:
     blocks.length() == 0
@@ -1000,4 +1115,30 @@ class Alias(
   ~thread_local: thread_local :: ThreadLocal = #'none,
   ~unnamed_addr: unnamed_addr :: UnnamedAddr = #'none,
   ~dso_local: dso_local :: Boolean = #false,
+  ~partition: partition :: String = "",
+)
+
+//==============================================================================
+// Ifuncs and module asm.
+
+// The `type` is the type of the value whose address the resolver returns
+// (usually a function type).
+class IFunc(
+  name :: GlobalName,
+  type :: Type,
+  resolver :: Constant,
+  ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
+  ~linkage: linkage :: Linkage = #'external,
+  ~visibility: visibility :: Visibility = #'default,
+  ~dso_local: dso_local :: Boolean = #false,
+  ~partition: partition :: String = "",
+  ~metadata: metadata :: Map.of(String, Nat) = {},
+)
+
+// A piece of module asm, with the target CPU and features (`""` for none)
+// for which to assemble it.
+class AsmFragment(
+  asm :: String,
+  ~target_cpu: target_cpu :: String = "",
+  ~target_features: target_features :: String = "",
 )

@@ -81,6 +81,12 @@ export:
   decode_gep_flags
   encode_alignment
   decode_alignment
+  SanitizerFlag
+  CodeModel
+  encode_sanitizer
+  decode_sanitizer
+  encode_code_model
+  decode_code_model
 
 // Defines and exports each `name` as an expression and a binding (a literal
 // pattern) for the number `val`.
@@ -939,3 +945,20 @@ fun encode_alignment(align :~ maybe(PosInt)) :~ Int:
 
 fun decode_alignment(n :~ Nat) :~ maybe(PosInt):
   if n == 0 | #false | 1 bits.(<<) (n - 1)
+
+//==============================================================================
+// Global variables' sanitizer metadata (LLVM's `SanitizerMetadata`, named as
+// in textual IR) and code models, in which 0 means none.
+
+coded_flags SanitizerFlag (encode_sanitizer, decode_sanitizer, ~closed):
+  no_sanitize_address = 0x1
+  no_sanitize_hwaddress = 0x2
+  sanitize_memtag = 0x4
+  sanitize_address_dyninit = 0x8
+
+coded_enum CodeModel (encode_code_model, decode_code_model):
+  tiny = 1
+  small = 2
+  kernel = 3
+  medium = 4
+  large = 5

@@ -9,7 +9,7 @@
 // a `LocalRef`) together with its type.
 //
 // Names. Unnamed values get the numbers that `llvm-dis` gives them: unnamed
-// global variables, aliases, and functions (in that order) share one
+// global variables, aliases, ifuncs, and functions (in that order) share one
 // counter, and within a function, unnamed parameters, blocks, and non-void
 // instructions share another. Unnamed identified structs are numbered in
 // the order that `llvm-dis` finds them (LLVM's `TypeFinder`), which is also
@@ -31,7 +31,7 @@ import:
   "codes.rhm" open
   "model.rhm":
     open
-    except: Function Block Alias
+    except: Function Block Alias IFunc
   "model.rhm" as model
   "types.rhm" open
   "vec.rhm" open
@@ -118,8 +118,8 @@ fun layout_addrspace(datalayout :~ String, letter :~ Char) :~ Int:
 //==============================================================================
 // Decoding state
 
-// A global variable, function, or alias from its record, before the module's
-// values are complete.
+// A global variable, function, alias, or ifunc from its record, before the
+// module's values are complete.
 class GVarRec(
   name :~ maybe(String),
   type :~ Type,
@@ -136,6 +136,10 @@ class GVarRec(
   section :~ maybe(String),
   comdat :~ maybe(String),
   dso_local :~ Boolean,
+  partition :~ String,
+  sanitizer :~ Set,
+  code_model :~ maybe(CodeModel),
+  attributes :~ Set,
 ):
   field gname :~ GlobalName: 0
   field metadata :~ Map: {}
@@ -157,6 +161,10 @@ class FnRec(
   personality_id :~ maybe(Int),
   dso_local :~ Boolean,
   addrspace :~ Int,
+  prologue_id :~ maybe(Int),
+  prefix_id :~ maybe(Int),
+  preferred_alignment :~ maybe(Alignment),
+  partition :~ String,
 ):
   field gname :~ GlobalName: 0
   field metadata :~ Map: {}
@@ -178,8 +186,22 @@ class AliasRec(
   thread_local :~ ThreadLocal,
   unnamed_addr :~ UnnamedAddr,
   dso_local :~ Boolean,
+  partition :~ String,
 ):
   field gname :~ GlobalName: 0
+
+class IFuncRec(
+  name :~ maybe(String),
+  type :~ Type,
+  addrspace :~ Int,
+  resolver_id :~ Int,
+  linkage :~ Linkage,
+  visibility :~ Visibility,
+  dso_local :~ Boolean,
+  partition :~ String,
+):
+  field gname :~ GlobalName: 0
+  field metadata :~ Map: {}
 
 class St(strtab :~ maybe(Bytes), struct_numbers :~ maybe(Map)):
   // Module records
@@ -188,7 +210,10 @@ class St(strtab :~ maybe(Bytes), struct_numbers :~ maybe(Map)):
   field triple :~ String: ""
   field datalayout :~ String: ""
   field alloca_as :~ maybe(Int): #false
-  field asm :~ String: ""
+  // The module asm, as `AsmFragment`s, and the properties (a map from
+  // names to values) of the next fragment.
+  field asm :~ Vec: Vec()
+  field asm_props :~ Map: {}
   field sections :~ Vec: Vec()
   field gcs :~ Vec: Vec()
   field comdats :~ Vec: Vec()
@@ -207,6 +232,7 @@ class St(strtab :~ maybe(Bytes), struct_numbers :~ maybe(Map)):
   field gvars :~ Vec: Vec()
   field fns :~ Vec: Vec()
   field aliases :~ Vec: Vec()
+  field ifuncs :~ Vec: Vec()
   // The record of each global value, by value ID.
   field global_recs :~ Vec: Vec()
   field bodies_done :~ Int: 0
@@ -267,6 +293,7 @@ fun decode(bstr :: Bytes, make_module):
     ~globals: fields[#'globals],
     ~functions: fields[#'functions],
     ~aliases: fields[#'aliases],
+    ~ifuncs: fields[#'ifuncs],
     ~metadata: fields[#'metadata],
     ~named_metadata: fields[#'named_metadata])
 
@@ -348,6 +375,8 @@ fun decode_module(st :~ St, mb :~ bs.Block) :~ Decoded:
         | ~else: #void
   unless st.version
   | fail("no version record in the module")
+  unless st.asm_props.length() == 0
+  | fail("module asm property not followed by module asm")
   finish_globals(st)
   unless st.bodies_done == count_bodies(st)
   | fail(
@@ -373,9 +402,8 @@ fun module_record(st :~ St, r :~ bs.Record) :~ Void:
   | module_code_triple: st.triple := record_string(r, "triple")
   | module_code_datalayout: st.datalayout := record_string(r, "datalayout")
   | module_code_source_filename: st.source_filename := record_string(r, "source filename")
-  | module_code_asm:
-      def s = record_string(r, "module asm")
-      st.asm := st.asm ++ (if s == "" || s[s.length() - 1] == Char"\n" | s | s ++ "\n")
+  | module_code_asm: asm_record(st, r)
+  | module_code_asm_property: asm_property_record(st, r)
   | module_code_sectionname: st.sections.add(record_string(r, "section name"))
   | module_code_gcname: st.gcs.add(record_string(r, "GC name"))
   | module_code_comdat:
@@ -386,27 +414,63 @@ fun module_record(st :~ St, r :~ bs.Record) :~ Void:
   | module_code_globalvar: global_var_record(st, r)
   | module_code_function: function_record(st, r)
   | module_code_alias: alias_record(st, r)
-  | module_code_ifunc: unsupported("ifunc")
+  | module_code_ifunc: ifunc_record(st, r)
   | module_code_alias_old: unsupported("old-style alias record")
-  | module_code_asm_property: unsupported("module asm property")
+  // LLVM's reader ignores these records, which its writer hasn't written
+  // since before bitcode version 2; the model has no place for them.
   | module_code_deplib: unsupported("dependent library record")
   // The VST offset, hash, and GUID list only serve linkers and summaries.
   | module_code_vstoffset || module_code_hash || module_code_guidlist: #void
   | ~else: fail("unknown module record", val("code", code))
 
+// Like LLVM's reader, which merges a fragment into the previous one if their
+// properties are the same, and drops it if it's empty.
+fun asm_record(st :~ St, r :~ bs.Record) :~ Void:
+  def s = record_string(r, "module asm")
+  def props = st.asm_props
+  st.asm_props := {}
+  unless s == ""
+  | def asm = (if s[s.length() - 1] == Char"\n" | s | s ++ "\n")
+    def cpu = props.get("target_cpu", "")
+    def features = props.get("target_features", "")
+    def n = st.asm.count
+    match n > 0 && st.asm.get(n - 1)
+    | last :: AsmFragment when last.target_cpu == cpu && last.target_features == features:
+        st.asm.set(
+          n - 1, AsmFragment(last.asm ++ asm, ~target_cpu: cpu, ~target_features: features))
+    | ~else:
+        st.asm.add(AsmFragment(asm, ~target_cpu: cpu, ~target_features: features))
+
+// ASM_PROPERTY: [name, 0, value], which applies to the next ASM record.
+fun asm_property_record(st :~ St, r :~ bs.Record) :~ Void:
+  def f = r.fields
+  def sep:
+    (for any (i in 0 .. f.length()): f[i] == 0 && i)
+      || fail("module asm property has no separator")
+  def name = chars_string(f, 0, sep, "module asm property")
+  unless name == "target_cpu" || name == "target_features"
+  | fail("unknown module asm property", val("name", name))
+  when st.asm_props.has_key(name)
+  | fail("duplicate module asm property", val("name", name))
+  def value = chars_string(f, sep + 1, f.length(), "module asm property")
+  st.asm_props := st.asm_props ++ { name: value }
+
+// A string from the string table, by its offset and size.
+fun strtab_string(st :~ St, off :~ Int, size :~ Int, what :~ String) :~ String:
+  def tab :~ Bytes = st.strtab || fail(what +& " needs a string table")
+  unless off + size <= tab.length()
+  | fail(
+      what +& " extends past the end of the string table",
+      val("offset", off), val("size", size), val("string table size", tab.length()))
+  utf8_string(tab, off, off + size)
+
 // A global value's name from the string table (the first two fields), or
 // `#false` for an unnamed one.
 fun strtab_name(st :~ St, r :~ bs.Record) :~ maybe(String):
-  def off :~ Int = r.fields[0]
   def size :~ Int = r.fields[1]
   if size == 0
   | #false
-  | def tab :~ Bytes = st.strtab || fail("global value names need a string table")
-    unless off + size <= tab.length()
-    | fail(
-        "name extends past the end of the string table",
-        val("offset", off), val("size", size), val("string table size", tab.length()))
-    utf8_string(tab, off, off + size)
+  | strtab_string(st, r.fields[0], size, "name")
 
 fun record_linkage(n :~ Int) :~ Linkage:
   match n
@@ -445,9 +509,11 @@ fun tls_of(n :~ Int) :~ ThreadLocal:
 fun unnamed_addr_of(n :~ Int) :~ UnnamedAddr:
   decode_unnamed_addr(n) || fail("unknown unnamed_addr kind", val("kind", n))
 
-fun check_partition(st :~ St, f :~ Array, i :~ Int):
-  when f.length() > i + 1 && (f[i + 1] :~ Int) != 0
-  | unsupported("partition")
+// A partition from the string table (fields `i` and `i + 1`), or `""`.
+fun partition_of(st :~ St, f :~ Array, i :~ Int) :~ String:
+  if f.length() > i + 1 && (f[i + 1] :~ Int) != 0
+  | strtab_string(st, f[i], f[i + 1], "partition")
+  | ""
 
 fun add_global(st :~ St, rec) :~ Void:
   when st.globals_done
@@ -468,24 +534,30 @@ fun global_var_record(st :~ St, r :~ bs.Record) :~ Void:
   def linkage = record_linkage(f[5])
   def local = is_local_linkage(linkage)
   def visibility = if local | #'default | visibility_of(opt(8))
-  when opt(14) != 0
-  | unsupported("attributes on a global variable")
-  check_partition(st, f, 16)
-  when opt(18) != 0
-  | unsupported("sanitizer metadata on a global variable")
-  when opt(19) != 0
-  | unsupported("code model on a global variable")
+  // LLVM keeps only the function attributes of the list.
+  def attrs = attribute_list(st, opt(14))
+  unless attrs.ret.length() == 0 && attrs.params.length() == 0
+  | fail("global variable's attributes include return or parameter attributes")
+  def sanitizer:
+    decode_sanitizer(opt(18)) || fail("unknown sanitizer metadata", val("sanitizer", opt(18)))
+  def code_model:
+    opt(19) != 0
+      && (decode_code_model(opt(19)) || fail("unknown code model", val("code model", opt(19))))
+  def type = type_at(st, f[2], "a global variable")
+  unless valid_element(type, #true)
+  | fail("invalid type of a global variable", val("type", type))
   def init :~ Int = f[4]
   def init_id = init != 0 && init - 1
   def dll = if local | #'default | dll_of(opt(12))
   def dso_local = boolean_field(opt(15), "dso_local") || implicit_dso_local(linkage, visibility)
   def rec:
     GVarRec(
-      strtab_name(st, r), type_at(st, f[2], "a global variable"), init_id,
+      strtab_name(st, r), type, init_id,
       (flags bits.and 1) == 1, linkage, visibility, dll, tls_of(opt(9)),
       unnamed_addr_of(opt(10)), boolean_field(opt(11), "externally_initialized"),
       addrspace(flags bits.(>>) 2, "global variable"), alignment(f[6], "global variable"),
-      section_ref(st, f[7]), comdat_ref(st, opt(13)), dso_local)
+      section_ref(st, f[7]), comdat_ref(st, opt(13)), dso_local, partition_of(st, f, 16),
+      sanitizer, code_model, attrs.function)
   add_global(st, rec)
   st.gvars.add(rec)
 
@@ -508,13 +580,6 @@ fun function_record(st :~ St, r :~ bs.Record) :~ Void:
   def linkage = record_linkage(f[5])
   def local = is_local_linkage(linkage)
   def visibility = if local | #'default | visibility_of(f[9])
-  when opt(12) != 0
-  | unsupported("prologue data on a function")
-  when opt(15) != 0
-  | unsupported("prefix data on a function")
-  check_partition(st, f, 19)
-  when opt(21) != 0
-  | unsupported("preferred alignment on a function")
   def gc_index = opt(10)
   def gc:
     cond
@@ -534,7 +599,8 @@ fun function_record(st :~ St, r :~ bs.Record) :~ Void:
       strtab_name(st, r), type, decode_calling_conv(cc), boolean_field(f[4], "isproto"),
       linkage, attribute_list(st, f[6]), alignment(f[7], "function"), section_ref(st, f[8]),
       visibility, gc, unnamed_addr_of(opt(11)), dll, comdat_ref(st, opt(14)), personality_id,
-      dso_local, as)
+      dso_local, as, opt(12) != 0 && opt(12) - 1, opt(15) != 0 && opt(15) - 1,
+      alignment(opt(21), "function preferred"), partition_of(st, f, 19))
   add_global(st, rec)
   st.fns.add(rec)
 
@@ -549,23 +615,40 @@ fun alias_record(st :~ St, r :~ bs.Record) :~ Void:
   def linkage = record_linkage(f[5])
   def local = is_local_linkage(linkage)
   def visibility = if local | #'default | visibility_of(opt(6))
-  check_partition(st, f, 11)
   def dll = if local | #'default | dll_of(opt(7))
   def dso_local = boolean_field(opt(10), "dso_local") || implicit_dso_local(linkage, visibility)
   def rec:
     AliasRec(
       strtab_name(st, r), type_at(st, f[2], "an alias"), addrspace(f[3], "alias"), f[4],
-      linkage, visibility, dll, tls_of(opt(8)), unnamed_addr_of(opt(9)), dso_local)
+      linkage, visibility, dll, tls_of(opt(8)), unnamed_addr_of(opt(9)), dso_local,
+      partition_of(st, f, 11))
   add_global(st, rec)
   st.aliases.add(rec)
+
+// IFUNC: [strtab_offset, strtab_size, valty, addrspace, resolver, linkage,
+// visibility, dso_local, partition_offset, partition_size]
+fun ifunc_record(st :~ St, r :~ bs.Record) :~ Void:
+  check_length(r, 6, "ifunc")
+  def f = r.fields
+  def n = f.length()
+  fun opt(i :~ Int) :~ Int: if i < n | f[i] | 0
+  def linkage = record_linkage(f[5])
+  def visibility = if is_local_linkage(linkage) | #'default | visibility_of(opt(6))
+  def dso_local = boolean_field(opt(7), "dso_local") || implicit_dso_local(linkage, visibility)
+  def rec:
+    IFuncRec(
+      strtab_name(st, r), type_at(st, f[2], "an ifunc"), addrspace(f[3], "ifunc"), f[4],
+      linkage, visibility, dso_local, partition_of(st, f, 8))
+  add_global(st, rec)
+  st.ifuncs.add(rec)
 
 // Names the unnamed global values and enters every global value in the value
 // table, once all of their records have been read.
 fun finish_globals(st :~ St) :~ Void:
   unless st.globals_done
   | st.globals_done := #true
-    // Unnamed global variables, aliases, and functions are numbered in that
-    // order, as by `llvm-dis`.
+    // Unnamed global variables, aliases, ifuncs, and functions are numbered
+    // in that order, as by `llvm-dis`.
     def mutable next :~ Int = 0
     def names = MutableMap{}
     fun name_of(name :~ maybe(String)) :~ GlobalName:
@@ -584,6 +667,9 @@ fun finish_globals(st :~ St) :~ Void:
     for (i in 0 .. st.aliases.count):
       def a :~ AliasRec = st.aliases.get(i)
       a.gname := name_of(a.name)
+    for (i in 0 .. st.ifuncs.count):
+      def ir :~ IFuncRec = st.ifuncs.get(i)
+      ir.gname := name_of(ir.name)
     for (i in 0 .. st.fns.count):
       def fr :~ FnRec = st.fns.get(i)
       fr.gname := name_of(fr.name)
@@ -598,6 +684,9 @@ fun finish_globals(st :~ St) :~ Void:
       | a :: AliasRec:
           st.vals.add(GlobalRef(a.gname))
           st.vtys.add(PtrType(a.addrspace))
+      | ir :: IFuncRec:
+          st.vals.add(GlobalRef(ir.gname))
+          st.vtys.add(PtrType(ir.addrspace))
     st.module_values := st.vals.count
 
 //==============================================================================
@@ -618,7 +707,8 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
   | fail("type block does not start with its number of entries")
   check_length(recs[0], 1, "type NUMENTRY")
   // First, the identified structs' names, so that types can refer to them
-  // before their records.
+  // before their records, and the target extension types' names (which come
+  // from struct name records, too).
   def ndefs = for values(n = 0) (r :~ bs.Record in recs):
     match r.code
     | type_code_numentry || type_code_struct_name: n
@@ -628,6 +718,7 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
   | fail("number of types differs from the type block's count", val("count", count), val("types", ndefs))
   def types = Array.make(ndefs, #false)
   def ident_names = Array.make(ndefs, #false)
+  def target_names = Array.make(ndefs, "")
   block:
     def mutable pending :~ maybe(String) = #false
     def mutable k :~ Int = 0
@@ -653,7 +744,8 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
               types[k] := NamedType(name)
               pending := #false
           | code == type_code_target_type:
-              unsupported("target extension type")
+              target_names[k] := pending || ""
+              pending := #false
           | pending:
               fail("struct name record not followed by an identified struct")
           | ~else: #void
@@ -677,7 +769,7 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
     fun elements(start :~ Int, what :~ String) :~ List:
       def ts = refs(start)
       for (t in ts):
-        unless valid_element(t)
+        unless valid_element(t, #false)
         | fail("invalid element type of " +& what, val("type", t))
       ts
     def t:
@@ -735,7 +827,7 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
       | type_code_array:
           check_exact(r, 2, "array type")
           def elt = ref(f[1])
-          unless valid_element(elt)
+          unless valid_element(elt, #true)
           | fail("invalid array element type", val("type", elt))
           ArrayType(f[0], elt)
       | type_code_vector:
@@ -744,14 +836,34 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
           | fail("vector type record has the wrong number of fields")
           def elt = ref(f[1])
           unless (f[0] :~ Int) >= 1 && (f[0] :~ Int) <= mask32
-            && (elt is_a (IntType || PtrType || FloatType))
+            && (elt is_a (IntType || PtrType || FloatType || ByteType)
+                  || (elt is_a TargetExtType && target_property(elt, #'vector_element)))
           | fail("invalid vector type", val("length", f[0]), val("element type", elt))
           VectorType(
             f[0], elt,
             ~scalable: f.length() > 2 && boolean_field(f[2], "scalable"))
-      | type_code_x86_amx: unsupported("type x86_amx")
-      | type_code_target_type: unsupported("target extension type")
-      | type_code_byte: unsupported("byte type")
+      | type_code_x86_amx: #'x86_amx
+      | type_code_byte:
+          check_length(r, 1, "byte type")
+          def w = f[0]
+          unless w is_a Int && (w :~ Int) >= 1 && (w :~ Int) <= max_int_bits
+          | fail("invalid byte type width", val("width", w))
+          ByteType(w)
+      | type_code_target_type:
+          // [ntypes, types..., ints...]
+          check_length(r, 1, "target extension type")
+          def nt :~ Int = f[0]
+          unless nt < f.length()
+          | fail("target extension type record has too many type parameters")
+          def ints:
+            for List (i in nt + 1 .. f.length()):
+              unless (f[i] :~ Int) <= mask32
+              | fail("target extension type's integer parameter is too large", val("value", f[i]))
+              f[i]
+          def name = target_names[k]
+          unless target_params_ok(name, nt, ints.length())
+          | fail("wrong number of parameters for a target extension type", val("name", name))
+          TargetExtType(name, build_list(nt, fun (i): ref(f[1 + i])), ints)
       | type_code_pointer || type_code_function_old:
           unsupported("typed pointers (old-style type record)")
       | type_code_numentry: fail("several NUMENTRY records in the type block")
@@ -762,12 +874,14 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
   st.structs := structs
   st.struct_tab := struct_table(structs)
 
-// Whether a type can be an element of a struct or array, as LLVM's
-// `StructType::isValidElementType` and `ArrayType::isValidElementType` say
-// (they allow scalable vectors).
-fun valid_element(t) :~ Boolean:
+// Whether a type can be an element of a struct or (if `array`) of an array,
+// as LLVM's `StructType::isValidElementType` and
+// `ArrayType::isValidElementType` say (they allow scalable vectors, and only
+// the latter rejects `x86_amx`).
+fun valid_element(t, array :~ Boolean) :~ Boolean:
   match t
   | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
+  | #'x86_amx: !array
   | ~else: #true
 
 //==============================================================================
@@ -959,8 +1073,10 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       match t
       | it :: IntType: IntConstant(it, 0)
       | ft :: FloatType: FloatConstant(ft, 0)
+      | bt :: ByteType: ByteConstant(bt, 0)
       | (_ :: (PtrType || StructType || NamedType || ArrayType || VectorType)) || #'token:
           NullConstant(t)
+      | tt :: TargetExtType when target_property(tt, #'zeroinit): NullConstant(t)
       | ~else: fail("invalid type for a null constant", val("type", t))
   | cst_code_undef: UndefConstant(t)
   | cst_code_poison: PoisonConstant(t)
@@ -973,6 +1089,15 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       check_length(r, 1, "wide integer constant")
       def w = int_width(t) || fail("integer constant of a non-integer type", val("type", t))
       IntConstant(t, bs.wide_value(f, w))
+  | cst_code_byte:
+      check_exact(r, 1, "byte constant")
+      unless byte_width(t)
+      | fail("byte constant of a non-byte type", val("type", t))
+      ByteConstant(t, bs.decode_signed(f[0]))
+  | cst_code_wide_byte:
+      check_length(r, 1, "wide byte constant")
+      def w = byte_width(t) || fail("byte constant of a non-byte type", val("type", t))
+      ByteConstant(t, bs.wide_value(f, w))
   | cst_code_float:
       check_length(r, 1, "floating-point constant")
       def w = float_width(t)
@@ -1010,15 +1135,20 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
   | cst_code_string || cst_code_cstring:
       def cstring = r.code == cst_code_cstring
       def len = if cstring | n + 1 | n
+      for (i in 0 .. n):
+        def c = f[i]
+        unless c is_a Int && (c :~ Int) < 256
+        | fail("string constant element does not fit in a byte", val("element", c))
       match t
       | a :: ArrayType when a.element == i8 && a.length == len:
           def bstr = Bytes.make(len, 0)
           for (i in 0 .. n):
-            def c = f[i]
-            unless c is_a Int && (c :~ Int) < 256
-            | fail("string constant element does not fit in a byte", val("element", c))
-            bstr[i] := c
+            bstr[i] := f[i]
           StringConstant(rkt.#{bytes->immutable-bytes}(bstr))
+      // LLVM writes arrays of `b8` as strings, too, but the model has no
+      // strings of bytes.
+      | a :: ArrayType when a.element == ByteType(8) && a.length == len:
+          DataConstant(t, build_list(len, fun (i :~ Int): if i < n | f[i] | 0))
       | ~else: fail("string constant of the wrong type", val("type", t), val("length", len))
   | cst_code_data:
       def (len, elt):
@@ -1029,6 +1159,7 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       def w:
         match elt
         | IntType(w) when w == 8 || w == 16 || w == 32 || w == 64: w
+        | ByteType(w) when w == 8 || w == 16 || w == 32 || w == 64: w
         | #'half || #'bfloat: 16
         | #'float: 32
         | #'double: 64
@@ -1114,7 +1245,6 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
   | cst_code_ce_insertelt: unsupported("insertelement constant expression")
   | cst_code_ce_shufflevec || cst_code_ce_shufvec_ex:
       unsupported("shufflevector constant expression")
-  | cst_code_byte || cst_code_wide_byte: unsupported("byte constant")
   | cst_code_inlineasm_old || cst_code_inlineasm_old2 || cst_code_inlineasm_old3:
       unsupported("old-style inline asm (typed pointers)")
   | code: fail("unknown constant record", val("code", code))
@@ -1265,6 +1395,7 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
         match st.global_recs.get(id)
         | g :: GVarRec: g.metadata := md
         | fr :: FnRec: fr.metadata := md
+        | ir :: IFuncRec: ir.metadata := md
         | ~else: fail("metadata attachment on an alias", val("value ID", id))
   when name
   | fail("metadata name not followed by named metadata")
@@ -1848,6 +1979,13 @@ fun check_ordering(o :~ Ordering, invalid :~ List, what :~ String) :~ Ordering:
   | fail("invalid ordering for " +& what, val("ordering", o))
   o
 
+// A type that loads and stores can have, as LLVM's
+// `PointerType::isLoadableOrStorableType` says.
+fun check_loadable(t :~ Type, what :~ String) :~ Type:
+  unless valid_element(t, #true)
+  | fail("invalid type for a " +& what, val("type", t))
+  t
+
 fun cmp_result(t :~ Type) :~ Type:
   match t
   | v :: VectorType: VectorType(v.length, i1, ~scalable: v.scalable)
@@ -2146,7 +2284,7 @@ fun decode_instruction(
       | if cx.left() == 2
         | unsupported("load without an explicit type (typed pointers)")
         | fail("load record has the wrong number of fields")
-      def t = cx.type(cx.next())
+      def t = check_loadable(cx.type(cx.next()), "load")
       def align = alignment(cx.next(), "load")
       def volatile = boolean_field(cx.next(), "volatile")
       cx.result := t
@@ -2157,7 +2295,7 @@ fun decode_instruction(
       def p = cx.vt()
       unless cx.left() == 5
       | fail("atomic load record has the wrong number of fields")
-      def t = cx.type(cx.next())
+      def t = check_loadable(cx.type(cx.next()), "load")
       def align = alignment(cx.next(), "load") || fail("atomic load without an alignment")
       def volatile = boolean_field(cx.next(), "volatile")
       def o = check_ordering(
@@ -2170,6 +2308,7 @@ fun decode_instruction(
   | func_code_inst_store:
       def p = cx.vt()
       def a = cx.vt()
+      check_loadable(cx.last, "store")
       unless cx.left() == 2
       | fail("store record has the wrong number of fields")
       def align = alignment(cx.next(), "store")
@@ -2180,6 +2319,7 @@ fun decode_instruction(
   | func_code_inst_storeatomic:
       def p = cx.vt()
       def a = cx.vt()
+      check_loadable(cx.last, "store")
       unless cx.left() == 4
       | fail("atomic store record has the wrong number of fields")
       def align = alignment(cx.next(), "store") || fail("atomic store without an alignment")
@@ -2350,7 +2490,9 @@ fun assemble(st :~ St) :~ Decoded:
         ~dll_storage: g.dll_storage, ~thread_local: g.thread_local,
         ~unnamed_addr: g.unnamed_addr, ~externally_initialized: g.externally_initialized,
         ~addrspace: g.addrspace, ~alignment: g.alignment, ~section: g.section,
-        ~comdat: g.comdat, ~dso_local: g.dso_local, ~metadata: g.metadata)
+        ~comdat: g.comdat, ~dso_local: g.dso_local, ~metadata: g.metadata,
+        ~partition: g.partition, ~sanitizer: g.sanitizer, ~code_model: g.code_model,
+        ~attributes: g.attributes)
   def functions:
     for List (i in 0 .. st.fns.count):
       def fr :~ FnRec = st.fns.get(i)
@@ -2361,7 +2503,10 @@ fun assemble(st :~ St) :~ Decoded:
         ~attributes: fr.attributes, ~alignment: fr.alignment, ~section: fr.section,
         ~gc: fr.gc, ~unnamed_addr: fr.unnamed_addr, ~comdat: fr.comdat,
         ~personality: fr.personality_id && global_constant(st, fr.personality_id, "a personality"),
-        ~dso_local: fr.dso_local, ~addrspace: fr.addrspace, ~metadata: fr.metadata)
+        ~dso_local: fr.dso_local, ~addrspace: fr.addrspace, ~metadata: fr.metadata,
+        ~prefix: fr.prefix_id && global_constant(st, fr.prefix_id, "prefix data"),
+        ~prologue: fr.prologue_id && global_constant(st, fr.prologue_id, "prologue data"),
+        ~preferred_alignment: fr.preferred_alignment, ~partition: fr.partition)
   def aliases:
     for List (i in 0 .. st.aliases.count):
       def a :~ AliasRec = st.aliases.get(i)
@@ -2369,10 +2514,17 @@ fun assemble(st :~ St) :~ Decoded:
         a.gname, a.type, global_constant(st, a.aliasee_id, "an aliasee"),
         ~addrspace: a.addrspace, ~linkage: a.linkage, ~visibility: a.visibility,
         ~dll_storage: a.dll_storage, ~thread_local: a.thread_local,
-        ~unnamed_addr: a.unnamed_addr, ~dso_local: a.dso_local)
+        ~unnamed_addr: a.unnamed_addr, ~dso_local: a.dso_local, ~partition: a.partition)
+  def ifuncs:
+    for List (i in 0 .. st.ifuncs.count):
+      def ir :~ IFuncRec = st.ifuncs.get(i)
+      model.IFunc(
+        ir.gname, ir.type, global_constant(st, ir.resolver_id, "an ifunc resolver"),
+        ~addrspace: ir.addrspace, ~linkage: ir.linkage, ~visibility: ir.visibility,
+        ~dso_local: ir.dso_local, ~partition: ir.partition, ~metadata: ir.metadata)
   def metadata = st.md_nodes.to_list()
   def named = st.named_md.to_list()
-  def order = struct_order(st, globals, functions, aliases, metadata, named)
+  def order = struct_order(st, globals, functions, aliases, ifuncs, metadata, named)
   // The structs in the order found, and then those that nothing uses.
   def found = for Set (n in order): n
   def structs:
@@ -2386,12 +2538,13 @@ fun assemble(st :~ St) :~ Decoded:
       #'source_filename: st.source_filename,
       #'triple: st.triple,
       #'datalayout: st.datalayout,
-      #'asm: st.asm,
+      #'asm: st.asm.to_list(),
       #'structs: structs,
       #'comdats: st.comdats.to_list(),
       #'globals: globals,
       #'functions: functions,
       #'aliases: aliases,
+      #'ifuncs: ifuncs,
       #'metadata: metadata,
       #'named_metadata: named,
     },
@@ -2400,8 +2553,9 @@ fun assemble(st :~ St) :~ Decoded:
 //==============================================================================
 // Finding structs in the order of LLVM's `TypeFinder`, which `llvm-dis` uses
 // to number unnamed structs and to order its type definitions: the types of
-// global variables and their initializers, of aliases and their aliasees,
-// and then of functions (their types, attributes, and personalities) and
+// global variables and their initializers, of aliases and their aliasees, of
+// ifuncs, and then of functions (their types, attributes, personalities,
+// prefix data, and prologue data) and
 // their instructions (results, constant operands, GEP source types, alloca
 // types, call attributes, metadata attachments, and the values of debug
 // records), and finally the constants in named metadata.
@@ -2446,6 +2600,7 @@ class Finder(st :~ St, metadata :~ Array):
     | nt :: NamedType: struct_body(nt, st.struct_tab) || []
     | a :: ArrayType: [a.element]
     | v :: VectorType: [v.element]
+    | tt :: TargetExtType: tt.types
     | ~else: []
 
   method value(v :~ Value) :~ Void:
@@ -2463,6 +2618,7 @@ class Finder(st :~ St, metadata :~ Array):
           match c
           | k :: IntConstant: type(k.type)
           | k :: FloatConstant: type(k.type)
+          | k :: ByteConstant: type(k.type)
           | k :: NullConstant: type(k.type)
           | k :: UndefConstant: type(k.type)
           | k :: PoisonConstant: type(k.type)
@@ -2623,6 +2779,7 @@ fun struct_order(
   globals :~ List,
   functions :~ List,
   aliases :~ List,
+  ifuncs :~ List,
   metadata :~ List,
   named :~ List,
 ) :~ List:
@@ -2636,12 +2793,15 @@ fun struct_order(
     for (a :~ model.Alias in aliases):
       f.type(a.type)
       f.value(a.aliasee)
+    for (ifn :~ model.IFunc in ifuncs):
+      f.type(ifn.type)
     for (fn :~ model.Function in functions, i in 0 ..):
       def fr :~ FnRec = st.fns.get(i)
       f.type(fn.type)
       f.attributes(fn.attributes)
-      when fn.personality
-      | f.value(fn.personality)
+      for (c in [fn.personality, fn.prefix, fn.prologue]):
+        when c
+        | f.value(c)
       def rts = fr.result_types
       def mutable k :~ Int = 0
       for (b :~ model.Block in fn.blocks):

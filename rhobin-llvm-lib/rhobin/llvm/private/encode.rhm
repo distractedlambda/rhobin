@@ -12,11 +12,12 @@
 // second pass writes the blocks and records, all unabbreviated except those
 // with blobs (so the other blocks have the smallest abbrev width, 2).
 //
-// Value IDs. Global variables, functions, and aliases come first (in that
-// order, as are their records), then the module's constants; within a
+// Value IDs. Global variables, functions, aliases, and ifuncs come first (in
+// that order, as are their records), then the module's constants; within a
 // function, its parameters, its own constants, and the results of its
 // instructions follow. The module's constants are those of initializers,
-// aliasees, personalities, and metadata; a function's are the other
+// aliasees, resolvers, personalities, prefix and prologue data, and
+// metadata; a function's are the other
 // constants that its instructions use (including inline asm and the masks of
 // shufflevectors).
 //
@@ -41,7 +42,7 @@ import:
   "codes.rhm" open
   "model.rhm":
     open
-    except: Function Block Alias
+    except: Function Block Alias IFunc
   "model.rhm" as model
   "types.rhm" open
   "vec.rhm" open
@@ -135,14 +136,14 @@ class Consts():
 // contents.
 fun is_simple(c :~ Constant) :~ Boolean:
   match c
-  | _ :: (IntConstant || FloatConstant): #true
+  | _ :: (IntConstant || FloatConstant || ByteConstant): #true
   | k :: NullConstant: plain_type(k.type)
   | k :: UndefConstant: plain_type(k.type)
   | k :: PoisonConstant: plain_type(k.type)
   | ~else: #false
 
 fun plain_type(t :~ Type) :~ Boolean:
-  t is_a (IntType || PtrType || VectorType || PrimitiveType)
+  t is_a (IntType || PtrType || VectorType || ByteType || PrimitiveType)
 
 //==============================================================================
 // Encoding state
@@ -204,17 +205,26 @@ fun check_open(en :~ En) :~ Void:
 //==============================================================================
 // Types
 
-// Whether a type can be an element of a struct or array, as LLVM's
-// `StructType::isValidElementType` and `ArrayType::isValidElementType` say
-// (they allow scalable vectors).
-fun valid_element(t :~ Type) :~ Boolean:
+// Whether a type can be an element of a struct or (if `array`) of an array,
+// as LLVM's `StructType::isValidElementType` and
+// `ArrayType::isValidElementType` say (they allow scalable vectors, and only
+// the latter rejects `x86_amx`). The types that an array can have as
+// elements are also those of global variables and of loads and stores.
+fun valid_element(t :~ Type, array :~ Boolean) :~ Boolean:
   match t
   | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
+  | #'x86_amx: !array
   | ~else: #true
 
-fun check_element(t :~ Type, what :~ String) :~ Void:
-  unless valid_element(t)
+fun check_element(t :~ Type, what :~ String, ~array: array :~ Boolean = #true) :~ Void:
+  unless valid_element(t, array)
   | fail("invalid element type of " +& what, val("type", t))
+
+// Whether a load or store can have a type, as LLVM's
+// `PointerType::isLoadableOrStorableType` says.
+fun check_loadable(t :~ Type, what :~ String) :~ Void:
+  unless valid_element(t, #true)
+  | fail("invalid type for a " +& what, val("type", t))
 
 // Whether a value (or constant) can have a type.
 fun check_value_type(t :~ Type, what :~ String) :~ Void:
@@ -249,7 +259,7 @@ fun new_type_id(en :~ En, t :~ Type) :~ Int:
           match s.body
           | body :: List:
               for (e in body):
-                check_element(e, "a struct")
+                check_element(e, "a struct", ~array: #false)
                 type_id(en, e)
           | ~else:
               when s.packed
@@ -278,7 +288,7 @@ fun new_type_id(en :~ En, t :~ Type) :~ Int:
                 type_id(en, p)
           | s :: StructType:
               for (e in s.elements):
-                check_element(e, "a struct")
+                check_element(e, "a struct", ~array: #false)
                 type_id(en, e)
           | a :: ArrayType:
               check_element(a.element, "an array")
@@ -287,6 +297,8 @@ fun new_type_id(en :~ En, t :~ Type) :~ Int:
               unless v.length <= mask32
               | fail("vector type is too long", val("length", v.length))
               type_id(en, v.element)
+          | tt :: TargetExtType:
+              for (p in tt.types): type_id(en, p)
           | ~else: #void
           check_open(en)
           def id = en.types.add(t)
@@ -314,7 +326,15 @@ fun write_types(w :~ bs.BitWriter, en :~ En) :~ Void:
     | #'label: w.record(type_code_label)
     | #'metadata: w.record(type_code_metadata)
     | #'token: w.record(type_code_token)
+    | #'x86_amx: w.record(type_code_x86_amx)
     | it :: IntType: w.record(type_code_integer, [it.bits])
+    | bt :: ByteType: w.record(type_code_byte, [bt.bits])
+    | tt :: TargetExtType:
+        w.record(type_code_struct_name, string_fields(tt.name))
+        f.add(tt.types.length())
+        ids(tt.types)
+        for (i in tt.ints): f.add(i)
+        w.record(type_code_target_type, f.take())
     | p :: PtrType: w.record(type_code_opaque_pointer, [p.addrspace])
     | ft :: FunctionType:
         f.add(if ft.vararg | 1 | 0)
@@ -595,6 +615,7 @@ fun const_type(en :~ En, c :~ Constant) :~ Type:
   match c
   | k :: IntConstant: k.type
   | k :: FloatConstant: k.type
+  | k :: ByteConstant: k.type
   | k :: NullConstant: k.type
   | k :: UndefConstant: k.type
   | k :: PoisonConstant: k.type
@@ -638,6 +659,7 @@ fun aggregate_types(en :~ En, k :~ AggregateConstant) :~ List:
 fun data_element_type(t :~ Type) :~ Boolean:
   match t
   | IntType(w): w == 8 || w == 16 || w == 32 || w == 64
+  | ByteType(w): w == 8 || w == 16 || w == 32 || w == 64
   | #'half || #'bfloat || #'float || #'double: #true
   | ~else: #false
 
@@ -735,6 +757,11 @@ fun write_constants(
         if width <= 64
         | w.record(cst_code_integer, [bs.encode_signed(bs.to_signed(k.value, width))])
         | w.record(cst_code_wide_integer, bs.wide_words(k.value, width))
+    | k :: ByteConstant:
+        def width = byte_width(k.type)
+        if width <= 64
+        | w.record(cst_code_byte, [bs.encode_signed(bs.to_signed(k.value, width))])
+        | w.record(cst_code_wide_byte, bs.wide_words(k.value, width))
     | k :: FloatConstant:
         def b = k.bits
         match scalar_type(k.type)
@@ -953,6 +980,8 @@ fun write_metadata(
   named :~ List,
   globals :~ List,
   functions :~ List,
+  aliases :~ List,
+  ifuncs :~ List,
 ) :~ Void:
   def nstrings = en.md_strings.count
   def nvalues = en.md_values.count
@@ -960,6 +989,7 @@ fun write_metadata(
     (for any (g :~ GlobalVariable in globals): g.metadata.length() > 0)
       || (for any (fn :~ model.Function in functions):
             fn.is_declaration && fn.metadata.length() > 0)
+      || (for any (ifn :~ model.IFunc in ifuncs): ifn.metadata.length() > 0)
   when nstrings > 0 || nvalues > 0 || metadata != [] || named != [] || any_attachments
   | w.enter_block(metadata_block_id)
     def f = Fields()
@@ -994,6 +1024,9 @@ fun write_metadata(
     for (fn :~ model.Function in functions, vid in globals.length() ..):
       when fn.is_declaration
       | attach(vid, fn.metadata)
+    def ifunc_base = globals.length() + functions.length() + aliases.length()
+    for (ifn :~ model.IFunc in ifuncs, vid in ifunc_base ..):
+      attach(vid, ifn.metadata)
     w.exit_block()
 
 //==============================================================================
@@ -1262,11 +1295,13 @@ fun analyze_instruction(en :~ En, info :~ FnInfo, inst :~ Instruction, t :~ Type
       type_id(en, i.type)
       use(i.count)
   | i :: Load:
+      check_loadable(i.type, "load")
       type_id(en, i.type)
       use(i.ptr)
       check_memory_access(en, i.ordering, i.syncscope, i.align, [#'release, #'acq_rel], "load")
   | i :: Store:
       uses([i.value, i.ptr])
+      check_loadable(operand_type(en, info, i.value), "store")
       check_memory_access(en, i.ordering, i.syncscope, i.align, [#'acquire, #'acq_rel], "store")
   | i :: Fence:
       check_ordering(i.ordering, [#'not_atomic, #'unordered, #'monotonic], "a fence")
@@ -1974,12 +2009,13 @@ fun encode(
   ~source_filename: source_filename :~ String,
   ~triple: triple :~ String,
   ~datalayout: datalayout :~ String,
-  ~asm: asm :~ String,
+  ~asm: asm :~ List,
   ~structs: structs :~ List,
   ~comdats: comdats :~ List,
   ~globals: globals :~ List,
   ~functions: functions :~ List,
   ~aliases: aliases :~ List,
+  ~ifuncs: ifuncs :~ List,
   ~metadata: metadata :~ List,
   ~named_metadata: named_metadata :~ List,
 ) :~ Bytes:
@@ -1996,7 +2032,8 @@ fun encode(
     when en.comdat_ids.has_key(k)
     | fail("duplicate comdat name", val("name", c.name))
     en.comdat_ids[k] := i
-  def nglobals = globals.length() + functions.length() + aliases.length()
+  def ifunc_base = globals.length() + functions.length() + aliases.length()
+  def nglobals = ifunc_base + ifuncs.length()
   en.nglobals := nglobals
   en.gtypes := Array.make(nglobals, ptr)
   for (g :~ GlobalVariable in globals, id in 0 ..):
@@ -2008,6 +2045,9 @@ fun encode(
   for (a :~ model.Alias in aliases, id in globals.length() + functions.length() ..):
     declare_global(en, a.name, id, "alias")
     en.gtypes[id] := PtrType(a.addrspace)
+  for (ifn :~ model.IFunc in ifuncs, id in ifunc_base ..):
+    declare_global(en, ifn.name, id, "ifunc")
+    en.gtypes[id] := PtrType(ifn.addrspace)
   // Sync scopes 0 and 1.
   scope_id(en, "singlethread")
   scope_id(en, "")
@@ -2023,6 +2063,8 @@ fun encode(
     type_id(en, fn.type)
   for (a :~ model.Alias in aliases):
     type_id(en, a.type)
+  for (ifn :~ model.IFunc in ifuncs):
+    type_id(en, ifn.type)
   // Global values' constants and attributes.
   for (g :~ GlobalVariable in globals):
     check_local_linkage(g.linkage, g.visibility, g.dll_storage, g.name)
@@ -2036,15 +2078,17 @@ fun encode(
     | ~else: #void
     section_id(en, g.section)
     comdat_id(en, g.comdat)
+    attr_list_id(en, AttributeList(~function: g.attributes))
   for (fn :~ model.Function in functions):
     check_local_linkage(fn.linkage, fn.visibility, fn.dll_storage, fn.name)
     attr_list_id(en, fn.attributes)
     section_id(en, fn.section)
     gc_id(en, fn.gc)
     comdat_id(en, fn.comdat)
-    match fn.personality
-    | c :: Constant: add_constant(en, en.consts, c, #false)
-    | ~else: #void
+    for (c in [fn.personality, fn.prefix, fn.prologue]):
+      match c
+      | c :: Constant: add_constant(en, en.consts, c, #false)
+      | ~else: #void
   for (a :~ model.Alias in aliases):
     check_local_linkage(a.linkage, a.visibility, a.dll_storage, a.name)
     add_constant(en, en.consts, a.aliasee, #false)
@@ -2052,6 +2096,13 @@ fun encode(
     | fail(
         "aliasee's type is not a pointer in the alias's address space",
         val("name", a.name), val("aliasee type", const_type(en, a.aliasee)))
+  for (ifn :~ model.IFunc in ifuncs):
+    check_local_linkage(ifn.linkage, ifn.visibility, #'default, ifn.name)
+    add_constant(en, en.consts, ifn.resolver, #false)
+    unless const_type(en, ifn.resolver) == PtrType(ifn.addrspace)
+    | fail(
+        "resolver's type is not a pointer in the ifunc's address space",
+        val("name", ifn.name), val("resolver type", const_type(en, ifn.resolver)))
   // Metadata.
   use_nodes(en, metadata)
   block:
@@ -2072,6 +2123,8 @@ fun encode(
   for (fn :~ model.Function in functions):
     when fn.is_declaration
     | attachment_fields(en, Fields(), fn.metadata)
+  for (ifn :~ model.IFunc in ifuncs):
+    attachment_fields(en, Fields(), ifn.metadata)
   // Writing.
   en.frozen := #true
   def w = bs.BitWriter(~who: who)
@@ -2081,6 +2134,13 @@ fun encode(
   w.exit_block()
   def strtab = Port.Output.open_bytes()
   def mutable strtab_size :~ Int = 0
+  // A partition, where `""` means none.
+  fun partition_name(f :~ Fields, p :~ String) :~ Void:
+    strtab_name(f, if p == "" | 0 | p)
+  fun constant_field(c :~ maybe(Constant)) :~ Int:
+    match c
+    | c :: Constant: const_id(en, #false, 0, c) + 1
+    | ~else: 0
   fun strtab_name(f :~ Fields, name) :~ Void:
     match name
     | s :: String:
@@ -2100,8 +2160,17 @@ fun encode(
   | w.record(module_code_triple, string_fields(triple))
   unless datalayout == ""
   | w.record(module_code_datalayout, string_fields(datalayout))
-  unless asm == ""
-  | w.record(module_code_asm, string_fields(asm))
+  for (frag :~ AsmFragment in asm):
+    // In the order of LLVM's writer, which omits empty properties.
+    for (p :~ Pair in [Pair("target_features", frag.target_features),
+                       Pair("target_cpu", frag.target_cpu)]):
+      unless p.rest == ""
+      | def f = Fields()
+        f.add_string(p.first)
+        f.add(0)
+        f.add_string(p.rest)
+        w.record(module_code_asm_property, f.take())
+    w.record(module_code_asm, string_fields(frag.asm))
   for (i in 0 .. en.sections.count):
     w.record(module_code_sectionname, string_fields(en.sections.get(i)))
   for (i in 0 .. en.gcs.count):
@@ -2125,8 +2194,11 @@ fun encode(
     f.add(bool(g.externally_initialized))
     f.add(encode_dll_storage(g.dll_storage))
     f.add(comdat_id(en, g.comdat))
-    f.add(0)
+    f.add(attr_list_id(en, AttributeList(~function: g.attributes)))
     f.add(bool(g.dso_local))
+    partition_name(f, g.partition)
+    f.add(encode_sanitizer(g.sanitizer))
+    f.add(match g.code_model | cm :: CodeModel: encode_code_model(cm) | ~else: 0)
     w.record(module_code_globalvar, f.take())
   for (fn :~ model.Function in functions):
     strtab_name(f, fn.name)
@@ -2140,13 +2212,15 @@ fun encode(
     f.add(encode_visibility(fn.visibility))
     f.add(gc_id(en, fn.gc))
     f.add(encode_unnamed_addr(fn.unnamed_addr))
-    f.add(0)
+    f.add(constant_field(fn.prologue))
     f.add(encode_dll_storage(fn.dll_storage))
     f.add(comdat_id(en, fn.comdat))
-    f.add(0)
-    f.add(match fn.personality | c :: Constant: const_id(en, #false, 0, c) + 1 | ~else: 0)
+    f.add(constant_field(fn.prefix))
+    f.add(constant_field(fn.personality))
     f.add(bool(fn.dso_local))
     f.add(fn.addrspace)
+    partition_name(f, fn.partition)
+    f.add(alignment_field(fn.preferred_alignment))
     w.record(module_code_function, f.take())
   for (a :~ model.Alias in aliases):
     strtab_name(f, a.name)
@@ -2159,12 +2233,23 @@ fun encode(
     f.add(encode_thread_local(a.thread_local))
     f.add(encode_unnamed_addr(a.unnamed_addr))
     f.add(bool(a.dso_local))
+    partition_name(f, a.partition)
     w.record(module_code_alias, f.take())
+  for (ifn :~ model.IFunc in ifuncs):
+    strtab_name(f, ifn.name)
+    f.add(type_id(en, ifn.type))
+    f.add(ifn.addrspace)
+    f.add(const_id(en, #false, 0, ifn.resolver))
+    f.add(encode_linkage(ifn.linkage))
+    f.add(encode_visibility(ifn.visibility))
+    f.add(bool(ifn.dso_local))
+    partition_name(f, ifn.partition)
+    w.record(module_code_ifunc, f.take())
   w.record(module_code_source_filename, string_fields(source_filename))
   when en.consts.list.count > 0
   | write_constants(w, en, en.consts, #false, 0)
   write_metadata_kinds(w, en)
-  write_metadata(w, en, metadata, named_metadata, globals, functions)
+  write_metadata(w, en, metadata, named_metadata, globals, functions, aliases, ifuncs)
   write_names_block(w, operand_bundle_tags_block_id, operand_bundle_tag, en.tags)
   write_names_block(w, sync_scope_names_block_id, sync_scope_name, en.scopes)
   for (info in infos):

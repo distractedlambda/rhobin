@@ -141,6 +141,15 @@ export:
   DbgDeclareValue
   DbgAssign
   DbgLabel
+  // Global-value extras, ifuncs, and module asm
+  SanitizerFlag
+  CodeModel
+  IFunc
+  AsmFragment
+  // Other types and constants
+  ByteType
+  TargetExtType
+  ByteConstant
 
 annot.delayed_declare AModule
 
@@ -148,12 +157,13 @@ class Module(
   ~source_filename: source_filename :: String = "",
   ~triple: triple :: String = "",
   ~datalayout: datalayout :: String = "",
-  ~asm: asm :: String = "",
+  ~asm: asm :: List.of(AsmFragment) = [],
   ~structs: structs :: List.of(NamedStruct) = [],
   ~comdats: comdats :: List.of(Comdat) = [],
   ~globals: globals :: List.of(GlobalVariable) = [],
   ~functions: functions :: List.of(Function) = [],
   ~aliases: aliases :: List.of(Alias) = [],
+  ~ifuncs: ifuncs :: List.of(IFunc) = [],
   ~metadata: metadata :: List.of(MDNode) = [],
   ~named_metadata: named_metadata :: List.of(NamedMetadata) = [],
 ):
@@ -177,6 +187,7 @@ class Module(
     encode(
       ~source_filename: source_filename, ~triple: triple, ~datalayout: datalayout, ~asm: asm,
       ~structs: structs, ~comdats: comdats, ~globals: globals, ~functions: functions,
-      ~aliases: aliases, ~metadata: metadata, ~named_metadata: named_metadata)
+      ~aliases: aliases, ~ifuncs: ifuncs, ~metadata: metadata,
+      ~named_metadata: named_metadata)
 
 annot.delayed_complete AModule: Module
