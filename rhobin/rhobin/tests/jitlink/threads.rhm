@@ -1,6 +1,7 @@
 #lang rhombus/static
 
-// Using a linker from several threads at once.
+// Using a linker from several threads at once, both coroutine threads and
+// parallel threads.
 
 import:
   ffi open
@@ -16,42 +17,79 @@ fun atomic_inc(b :: Box):
     unless b.compare_and_set(v, v + 1)
     | loop()
 
-// Definitions and resolutions interleave without losing any.
-block:
-  def linker = new_linker()
-  def p = linker.resolve("strlen")
-  fun name(t, i): "t" +& t +& "_" +& i
+// Runs `body(t)` for each `t` below `thread_count`, each in its own thread
+// (all in one pool when `parallel`), and waits for them all.
+fun run_threads(parallel :: Boolean, body :: Function.of_arity(1)) :: Void:
+  def pool :: maybe(Thread.Pool) = parallel && Thread.Pool(thread_count)
   def threads :: List.of(Thread):
     for List (t in 0 .. thread_count):
-      thread:
-        for (i in 0 .. 200):
+      Thread(fun (): body(t), ~pool: pool)
+  pool && pool!!.close()
+  for (th in threads):
+    th.wait()
+
+for (parallel in [#false, #true]):
+  // Definitions and resolutions interleave without losing any.
+  block:
+    def linker = new_linker()
+    def p = linker.resolve("strlen")
+    fun name(t, i): "t" +& t +& "_" +& i
+    run_threads(
+      parallel,
+      fun (t):
+        for (i in 0 .. 1000):
           linker.define(name(t, i), p)
           unless linker.resolve(name(t, i)) == p
-          | error("lost a definition")
-  for (th in threads):
-    th.wait()
-  check:
-    for all (t in 0 .. thread_count):
-      for all (i in 0 .. 200):
-        linker.resolve(name(t, i)) == p
-    ~is #true
+          | error("lost a definition"))
+    check:
+      for all (t in 0 .. thread_count):
+        for all (i in 0 .. 1000):
+          linker.resolve(name(t, i)) == p
+      ~is #true
 
-// Of several threads adding the same object, exactly one succeeds, and the
-// object works afterward.
-for (format in formats):
-  def linker = new_linker()
-  def bytes = fixture_bytes(host_fixture("basic", format))
-  def successes = Box(0)
-  def failures = Box(0)
-  def threads :: List.of(Thread):
-    for List (t in 0 .. thread_count):
-      thread:
-        try:
-          linker.add_object(bytes)
-          atomic_inc(successes)
-          ~catch _ :: Exn.Fail:
-            atomic_inc(failures)
-  for (th in threads):
-    th.wait()
-  check [successes.value, failures.value] ~is [1, thread_count - 1]
-  check int_fun(linker, "selftest")() ~is 0
+  // Of several threads defining the same names, exactly one succeeds with
+  // each.
+  block:
+    def linker = new_linker()
+    def p = linker.resolve("strlen")
+    def successes = Box(0)
+    run_threads(
+      parallel,
+      fun (t):
+        for (i in 0 .. 1000):
+          try:
+            linker.define("n" +& i, p)
+            atomic_inc(successes)
+            ~catch _ :: Exn.Fail:
+              #void)
+    check successes.value ~is 1000
+
+  // Libraries added at once are all kept.
+  block:
+    def linker = jitlink.Linker()
+    def libc = Lib.load(#false)
+    run_threads(
+      parallel,
+      fun (t):
+        for (i in 0 .. 1000):
+          linker.add_library(libc))
+    check linker.resolve("strlen") ~is libc.find("strlen")
+
+  // Of several threads adding the same object, exactly one succeeds, and the
+  // object works afterward.
+  for (format in formats):
+    def linker = new_linker()
+    def bytes = fixture_bytes(host_fixture("basic", format))
+    def successes = Box(0)
+    def failures = Box(0)
+    run_threads(
+      parallel,
+      fun (t):
+        for (i in 0 .. 20):
+          try:
+            linker.add_object(bytes)
+            atomic_inc(successes)
+            ~catch _ :: Exn.Fail:
+              atomic_inc(failures))
+    check [successes.value, failures.value] ~is [1, 20 * thread_count - 1]
+    check int_fun(linker, "selftest")() ~is 0

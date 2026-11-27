@@ -86,11 +86,16 @@ object.
   anything loaded by it.
 
   All methods of a linker can be called concurrently from
-  multiple Rhombus threads. Each change to the namespace is
-  atomic, so that resolution sees either all or none of an
-  object's definitions, and an object that fails to load
-  contributes none of them (and its memory is unmapped
-  immediately).
+  multiple Rhombus threads, whether coroutine threads or
+  parallel threads. Each change to the namespace is atomic,
+  so that resolution sees either all or none of an object's
+  definitions, and an object that fails to load contributes
+  none of them (and its memory is unmapped immediately);
+  moreover, a thread that resolves a symbol sees the loaded
+  code and data that the symbol leads to, without any
+  synchronization of its own with the thread that loaded
+  them. Changes exclude each other using a lock, which a
+  resolution never takes.
 }
 
 @doc(
