@@ -1,0 +1,49 @@
+#lang rhombus/static
+
+import:
+  ffi open
+  rhobin/jitlink
+  "common.rhm" open
+
+def basic = fixture_bytes(host_fixture("basic", "elf"))
+
+// An object whose references can't all be resolved adds nothing.
+block:
+  def linker = jitlink.Linker()
+  check linker.add_object(basic) ~throws values("undefined symbol", "callback")
+  check linker.resolve("bump", ~fail: fun (): #false) ~is #false
+  linker.add_library(Lib.load(#false))
+  check linker.add_object(basic) ~throws "undefined symbol"
+  linker.define("callback", cast ~from ((int_t) -> int_t) ~to (ptr_t) (fun (x): x + 1))
+  linker.add_object(basic)
+  check int_fun(linker, "selftest")() ~is 0
+
+// Definitions can't conflict, except that weak ones give way.
+for (format in formats):
+  def linker = new_linker()
+  def bytes = fixture_bytes(host_fixture("basic", format))
+  linker.add_object(bytes)
+  check linker.add_object(bytes) ~throws "symbols are already defined"
+  check linker.define("bump", linker.resolve("strlen")) ~throws "symbol is already defined"
+  check int_fun(linker, "selftest")() ~is 0
+
+block:
+  def linker = new_linker()
+  def p = linker.resolve("strlen")
+  linker.define("weak_value", p)
+  linker.add_object(basic)
+  check linker.resolve("weak_value") ~is p
+  check linker.resolve("common_value") is_a ptr_t ~is #true
+
+check new_linker().resolve("nonesuch") ~throws "symbol is not defined"
+block:
+  def p = cast ~from (() -> int_t) ~to (ptr_t) (fun (): 0)
+  check new_linker().resolve("nonesuch", ~fail: fun (): p) ~is p
+
+// Objects that can't be loaded.
+check new_linker().add_object(#"not an object") ~throws "not an ELF or Mach-O object file"
+for (format in formats):
+  def name = "basic-" +& format +& "-" +& arch_name(format, other_arch) +& ".o"
+  check new_linker().add_object(fixture_bytes(name)) ~throws "object is for a different architecture"
+check new_linker().add_object(fixture_bytes("tls-elf-x86_64.o")) ~throws "thread-local storage is not supported"
+check new_linker().add_object(fixture_bytes("tls-macho-arm64.o")) ~throws "thread-local storage is not supported"

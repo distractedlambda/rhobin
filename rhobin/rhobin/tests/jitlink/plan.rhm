@@ -1,0 +1,100 @@
+#lang rhombus/static
+
+// Linking every fixture, for any architecture, at made-up addresses, without
+// running the result. This checks that the fixtures for other architectures
+// link, and some properties of the result that don't depend on running it.
+
+import:
+  rhobin/elf
+  rhobin/macho
+  rhobin/common/binary open
+  rhobin/jitlink/private/elf open
+  rhobin/jitlink/private/macho open
+  rhobin/jitlink/private/graph open
+  rhobin/jitlink/private/link open
+  "common.rhm" open
+
+def who = "test"
+
+fun graph_of(name :: String) :: Graph:
+  def bytes = fixture_bytes(name)
+  if bytes.subbytes(0, 4).snapshot() == #"\x7FELF"
+  | elf_graph(elf.Object.from_bytes(bytes), ~who: who)
+  | macho_graph(macho.Object.from_bytes(bytes), ~who: who)
+
+// A made-up address for each name that isn't defined in a fixture.
+fun lookup(name :: String) :: Int:
+  0x7F12_0000_0000 + 16 * (name.length() + 1)
+
+fun link(
+  name :: String,
+  ~base: base :: Int = 0x7F34_5678_0000,
+  ~lookup: lookup :: Function.of_arity(1) = lookup,
+) :: values(Plan, Bytes, Map):
+  def p = plan(
+    graph_of(name), ~defined: fun (_): #false, ~lookup: lookup, ~page_size: 4096,
+    ~who: who)
+  def (image, exports) = build(p, base, ~who: who)
+  values(
+    p,
+    image,
+    for Map (e in exports):
+      values(e.name, e.address))
+
+def sources = ["basic", "other", "large"]
+def archs = [#'aarch64, #'x86_64]
+
+for (source in sources):
+  for (format in formats):
+    skip_when source == "large" && format == "macho"
+    for (arch in archs):
+      def name = source +& "-" +& format +& "-" +& arch_name(format, arch) +& ".o"
+      def base = 0x7F34_5678_0000
+      def (p, image, exports) = link(name, ~base: base)
+      // Segments are page-aligned, in order, and within the region.
+      for (s in p.segments):
+        check s.offset mod 4096 ~is 0
+        check s.offset + s.size <= p.size ~is #true
+      check image.length() <= p.size ~is #true
+      // Every stub jumps to its target's address.
+      for ((target, offset) in p.stubs):
+        def sym :: LinkSymbol = p.graph.symbols[target]
+        check u64_ref(image, offset + 8, #false) ~is lookup(sym.name)
+      // Every GOT entry for an undefined symbol holds its address.
+      for (([target, addend], offset) in p.got):
+        def sym :: LinkSymbol = p.graph.symbols[target]
+        when sym.definition == #'undefined
+        | check u64_ref(image, offset, #false) ~is (lookup(sym.name) + addend) mod (2 ** 64)
+      // Exports are within the region (or absolute).
+      for ((name, address) in exports):
+        check base <= address && address < base + p.size ~is #true
+      when source == "basic"
+      | check exports.has_key("selftest") && exports.has_key("table") ~is #true
+        check exports.has_key("counter") ~is #false
+
+// Code compiled for the small code model without PIC links only when it ends
+// up in the low 2 GiB.
+check link("nopic-elf-x86_64.o") ~throws "relocation value is out of range"
+block:
+  def (p, image, exports) = link("nopic-elf-x86_64.o", ~base: 0x10_0000, ~lookup: fun (_): 0x1000)
+  check exports.has_key("selftest") ~is #true
+
+// x86-64 calls to undefined functions go through stubs.
+for (format in formats):
+  def name = "basic-" +& format +& "-x86_64.o"
+  def base = 0x7F34_5678_0000
+  def (p, image, exports) = link(name, ~base: base)
+  def strlen_index:
+    for any (s :~ LinkSymbol in p.graph.symbols, i in 0 ..):
+      s.name == "strlen" && i
+  def stub = p.stubs[strlen_index]
+  check image.subbytes(stub, stub + 6).snapshot() ~is #"\xFF\x25\x02\x00\x00\x00"
+  // Some call or jump in the code is to the stub.
+  check:
+    for any (f in p.graph.fixups):
+      f.target == strlen_index
+        && f.kind == #'branch32
+        && block:
+             def pos = p.block_offsets[f.block] + f.offset
+             pos + 4 + s32_ref(image, pos, #false) == stub
+    ~is #true

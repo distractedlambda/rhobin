@@ -1,0 +1,57 @@
+#lang rhombus/static
+
+// Using a linker from several threads at once.
+
+import:
+  ffi open
+  rhobin/jitlink
+  rhombus/thread open
+  "common.rhm" open
+
+def thread_count = 8
+
+fun atomic_inc(b :: Box):
+  recur loop ():
+    def v = b.value
+    unless b.compare_and_set(v, v + 1)
+    | loop()
+
+// Definitions and resolutions interleave without losing any.
+block:
+  def linker = new_linker()
+  def p = linker.resolve("strlen")
+  fun name(t, i): "t" +& t +& "_" +& i
+  def threads :: List.of(Thread):
+    for List (t in 0 .. thread_count):
+      thread:
+        for (i in 0 .. 200):
+          linker.define(name(t, i), p)
+          unless linker.resolve(name(t, i)) == p
+          | error("lost a definition")
+  for (th in threads):
+    th.wait()
+  check:
+    for all (t in 0 .. thread_count):
+      for all (i in 0 .. 200):
+        linker.resolve(name(t, i)) == p
+    ~is #true
+
+// Of several threads adding the same object, exactly one succeeds, and the
+// object works afterward.
+for (format in formats):
+  def linker = new_linker()
+  def bytes = fixture_bytes(host_fixture("basic", format))
+  def successes = Box(0)
+  def failures = Box(0)
+  def threads :: List.of(Thread):
+    for List (t in 0 .. thread_count):
+      thread:
+        try:
+          linker.add_object(bytes)
+          atomic_inc(successes)
+          ~catch _ :: Exn.Fail:
+            atomic_inc(failures)
+  for (th in threads):
+    th.wait()
+  check [successes.value, failures.value] ~is [1, thread_count - 1]
+  check int_fun(linker, "selftest")() ~is 0

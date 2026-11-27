@@ -1,0 +1,55 @@
+#lang rhombus/static
+
+import:
+  ffi open
+  rhobin/jitlink
+  rhombus/meta open
+  rhombus/runtime_path
+
+export:
+  fixture_bytes
+  host_arch
+  host_fixture
+  other_arch
+  formats
+  arch_name
+  new_linker
+  int_fun
+  int_int_fun
+
+runtime_path.def fixtures: "fixtures"
+
+fun fixture_bytes(name :: String) :: Bytes:
+  Port.Input.using ~file Path.add(fixtures, name):
+    def out = Port.Output.open_bytes()
+    Port.Input.current().copy_to(out)
+    out.get_bytes()
+
+// Fixtures are named <source>-<format>-<arch>.o, with the architecture as
+// the format names it.
+def host_arch = system.arch()
+def other_arch = if host_arch == #'aarch64 | #'x86_64 | #'aarch64
+def formats = ["elf", "macho"]
+
+fun arch_name(format :: String, arch :: Symbol) :: String:
+  match [format, arch]
+  | ["macho", #'aarch64]: "arm64"
+  | [_, #'aarch64]: "aarch64"
+  | [_, #'x86_64]: "x86_64"
+
+fun host_fixture(source :: String, format :: String) :: String:
+  source +& "-" +& format +& "-" +& arch_name(format, host_arch) +& ".o"
+
+// A linker with the C library, and with `callback` defined to add 1, as the
+// fixtures expect.
+fun new_linker() :: jitlink.Linker:
+  def linker = jitlink.Linker()
+  linker.add_library(Lib.load(#false))
+  linker.define("callback", cast ~from ((int_t) -> int_t) ~to (ptr_t) (fun (x): x + 1))
+  linker
+
+fun int_fun(linker :: jitlink.Linker, name :: String) :: Function.of_arity(0):
+  cast (() -> int_t) linker.resolve(name)
+
+fun int_int_fun(linker :: jitlink.Linker, name :: String) :: Function.of_arity(1):
+  cast ((int_t) -> int_t) linker.resolve(name)

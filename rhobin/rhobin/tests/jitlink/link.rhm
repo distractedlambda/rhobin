@@ -1,0 +1,87 @@
+#lang rhombus/static
+
+// Linking the fixtures for the host's architecture (in both formats, since
+// the simple code in them runs the same under either ABI), and running them.
+
+import:
+  ffi open
+  rhobin/elf
+  rhobin/jitlink
+  rhobin/macho
+  "common.rhm" open
+
+fun address(p) :: Int:
+  ptr_to_uintptr(p)
+
+for (format in formats):
+  def linker = new_linker()
+  linker.add_object(fixture_bytes(host_fixture("basic", format)))
+  check int_fun(linker, "selftest")() ~is 0
+
+  // Writable data, read-only data, and functions.
+  def bump = int_int_fun(linker, "bump")
+  def c = bump(0)
+  check bump(2) ~is c + 2
+  def table = linker.resolve("table")
+  check mem (cast (int_t*) table)[3] ~is 40
+  mem (cast (int_t*) table)[3] := 41
+  check (cast ((int_t, int_t) -> int_t) linker.resolve("apply"))(1, 7) ~is 21
+  check address((cast (() -> ptr_t) linker.resolve("table_address"))()) ~is address(table)
+  check address(mem (cast (ptr_t*) linker.resolve("table_end"))[0]) ~is address(table) + 16
+  check (cast (() -> size_t) linker.resolve("greeting_length"))() ~is 5
+  check int_int_fun(linker, "call_back")(1) ~is 4
+  check int_fun(linker, "has_missing")() ~is 0
+  check int_int_fun(linker, "classify")(6) ~is 77
+
+  // Symbols that were never defined, or are local.
+  check linker.resolve("missing", ~fail: fun (): #false) ~is #false
+  check linker.resolve("counter", ~fail: fun (): #false) ~is #false
+  check linker.resolve("twice", ~fail: fun (): #false) ~is #false
+
+  // Ad-hoc definitions resolve to the pointer they were defined with, and
+  // library symbols are found by name.
+  def p = cast ~from (() -> int_t) ~to (ptr_t) (fun (): 0)
+  linker.define("ad_hoc", p)
+  check linker.resolve("ad_hoc") ~is p
+  check address(linker.resolve("strlen")) ~is address(Lib.load(#false).find("strlen"))
+
+  // A second object, which refers to data and code in the first, and whose
+  // weak definition gives way to the first object's.
+  linker.add_object(fixture_bytes(host_fixture("other", format)))
+  check int_fun(linker, "other_sum")() ~is 51
+  check int_int_fun(linker, "other_bump")(0) ~is bump(0)
+  check address((cast (() -> ptr_t) linker.resolve("other_table"))()) ~is address(table)
+  check int_fun(linker, "other_weak")() ~is 7
+  check int_fun(linker, "read_weak")() ~is 7
+
+// A decoded object works as well as its bytes.
+block:
+  def linker = new_linker()
+  linker.add_object(elf.Object.from_bytes(fixture_bytes(host_fixture("basic", "elf"))))
+  check int_fun(linker, "selftest")() ~is 0
+  def linker2 = new_linker()
+  linker2.add_object(macho.Object.from_bytes(fixture_bytes(host_fixture("basic", "macho"))))
+  check int_fun(linker2, "selftest")() ~is 0
+
+// The large code model, with absolute addresses in code.
+block:
+  def linker = new_linker()
+  linker.add_object(fixture_bytes(host_fixture("large", "elf")))
+  check int_fun(linker, "selftest")() ~is 0
+
+// Assembly with references between sections that C seldom produces.
+when host_arch == #'aarch64
+| def linker = new_linker()
+  linker.add_object(fixture_bytes(host_fixture("basic", "elf")))
+  linker.add_object(fixture_bytes("branches-elf-aarch64.o"))
+  def table = address(linker.resolve("table"))
+  check int_fun(linker, "asm_load")() ~is 42
+  check int_int_fun(linker, "asm_cond")(5) ~is 1005
+  check int_int_fun(linker, "asm_cond")(0) ~is 7
+  check int_int_fun(linker, "asm_test_bit")(4) ~is 1004
+  check int_int_fun(linker, "asm_test_bit")(3) ~is 1
+  check (cast (() -> uintptr_t) linker.resolve("asm_movw"))() ~is table
+  check (cast (() -> uintptr_t) linker.resolve("asm_got"))() ~is table
+  check (cast (() -> uintptr_t) linker.resolve("asm_pointer"))() ~is table
+  check (cast (() -> uint64_t) linker.resolve("asm_vec"))() ~is 0x1122334455667788
+  check (cast (() -> uintptr_t) linker.resolve("asm_offsets"))() != 0 ~is #true
