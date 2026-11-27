@@ -11,6 +11,7 @@
 import:
   "llvm/private/codes.rhm" open
   "llvm/private/decode.rhm" open
+  "llvm/private/encode.rhm" open
   "llvm/private/model.rhm" open
 
 export:
@@ -163,9 +164,10 @@ class Module(
     out.write_bytes(to_bytes())
     #void
 
-  // To be `encode(~source_filename: source_filename, ...)`, passing every
-  // field, with `encode` from `llvm/private/encode.rhm`.
   method to_bytes() :: Bytes:
-    error(~who: "llvm.Module.to_bytes", "not implemented yet")
+    encode(
+      ~source_filename: source_filename, ~triple: triple, ~datalayout: datalayout, ~asm: asm,
+      ~structs: structs, ~comdats: comdats, ~globals: globals, ~functions: functions,
+      ~aliases: aliases, ~metadata: metadata, ~named_metadata: named_metadata)
 
 annot.delayed_complete AModule: Module

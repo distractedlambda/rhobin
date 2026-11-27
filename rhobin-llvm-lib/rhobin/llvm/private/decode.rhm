@@ -31,6 +31,7 @@ import:
     except: Function Block Alias
   "model.rhm" as model
   "types.rhm" open
+  "vec.rhm" open
   rhobin/common/binary open
   rhobin/common/list open
 
@@ -49,38 +50,6 @@ fun val(label :~ String, v):
   error.val(~label: label, v)
 
 def mask32 = 0xFFFFFFFF
-
-//==============================================================================
-// Growable arrays, for the tables.
-
-class Vec(mutable arr :~ Array, mutable count :~ Int):
-  constructor ():
-    super(Array.make(64, #false), 0)
-
-  method add(v) :~ Int:
-    when count == arr.length()
-    | def a = Array.make(count * 2, #false)
-      a.copy_from(0, arr)
-      arr := a
-    arr[count] := v
-    count := count + 1
-    count - 1
-
-  method get(i :~ Int):
-    arr[i]
-
-  method set(i :~ Int, v) :~ Void:
-    arr[i] := v
-
-  method truncate(n :~ Int) :~ Void:
-    for (i in n .. count):
-      arr[i] := #false
-    count := n
-
-  method to_list() :~ List:
-    def a = Array.make(count)
-    a.copy_from(0, arr, 0, count)
-    array_to_list(a)
 
 //==============================================================================
 // Records

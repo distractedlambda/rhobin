@@ -1,0 +1,329 @@
+#lang rhombus/static
+
+// The encoder: every fixture survives decoding and encoding again
+// unchanged, deterministically, and (when the LLVM tools are on PATH) as
+// bitcode that `opt` verifies and that `llvm-dis` prints as it prints the
+// original; modules built by hand encode, verify, and decode back to
+// themselves; and invalid modules fail with errors.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhobin/llvm
+  "common.rhm" open
+
+def good_fixtures:
+  [
+    "hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
+    "exceptions.bc"]
+
+def opt = find_tool("opt")
+def llvm_dis = find_tool("llvm-dis")
+
+fun encode(m :: llvm.Module) :: Bytes:
+  m.to_bytes().snapshot()
+
+fun round_trip(m :: llvm.Module) :: llvm.Module:
+  llvm.Module.from_bytes(encode(m))
+
+// Whether `opt` verifies the bitcode, or `#true` without `opt`.
+fun verifies(bstr :: Bytes) :: Boolean:
+  match opt
+  | exe :: Path: run_tool(exe, ["-passes=verify", "-disable-output", "-"], ~input: bstr) && #true
+  | ~else: #true
+
+// The text that `llvm-dis` prints for bitcode, without the comments that
+// list each block's predecessors: those come in the order of the blocks'
+// uses, which bitcode records only in use-list blocks (as clang writes them),
+// and the model does not keep use-list orders.
+fun dis_text(exe :: Path, bstr :: Bytes) :: String:
+  def text = run_tool(exe, ["-o", "-", "-"], ~input: bstr) || error("llvm-dis failed")
+  rkt.#{string->immutable-string}(
+    rkt.#{regexp-replace*}(rkt.pregexp(" *; preds = [^\n]*"), Bytes.utf8_string(text), ""))
+
+//==============================================================================
+// Fixtures
+
+for (name in good_fixtures):
+  def bstr = fixture_bytes(name)
+  def m = llvm.Module.from_bytes(bstr)
+  def out = encode(m)
+  check round_trip(m) ~is m
+  // Deterministic, also from the decoded copy.
+  check encode(m) ~is out
+  check encode(llvm.Module.from_bytes(out)) ~is out
+  check verifies(out) ~is #true
+  match llvm_dis
+  | exe :: Path: check dis_text(exe, out) ~is dis_text(exe, bstr)
+  | ~else: #void
+
+// `write` agrees with `to_bytes`.
+block:
+  def m = llvm.Module.from_bytes(fixture_bytes("instructions.bc"))
+  def port = Port.Output.open_bytes()
+  m.write(port)
+  check port.get_bytes().snapshot() ~is encode(m)
+
+//==============================================================================
+// Modules built by hand, in the form that decoding gives (e.g., unnamed
+// values numbered as `llvm-dis` numbers them, and structs in the order that
+// it lists them).
+
+def i1 = llvm.i1
+def i8 = llvm.i8
+def i16 = llvm.i16
+def i32 = llvm.i32
+def i64 = llvm.i64
+def ptr = llvm.ptr
+
+fun local(n) :: llvm.LocalRef:
+  llvm.LocalRef(n)
+
+fun int(t, v) :: llvm.IntConstant:
+  llvm.IntConstant(t, v)
+
+fun check_hand_built(m :: llvm.Module):
+  def out = encode(m)
+  check verifies(out) ~is #true
+  check llvm.Module.from_bytes(out) ~is m
+  check encode(m) ~is out
+
+// A loop with phis, one of which refers to a later instruction.
+check_hand_built(
+  llvm.Module(
+    ~triple: "aarch64-unknown-linux-gnu",
+    ~functions: [
+      llvm.Function(
+        "sum", llvm.FunctionType(i32, [i32]),
+        ~param_names: ["n"],
+        ~dso_local: #true,
+        ~blocks: [
+          llvm.Block("entry", [llvm.Br("loop")]),
+          llvm.Block(
+            "loop",
+            [
+              llvm.Phi(
+                i32,
+                [llvm.PhiIncoming(int(i32, 0), "entry"), llvm.PhiIncoming(local("i.next"), "loop")],
+                ~name: "i"),
+              llvm.Phi(
+                i32,
+                [
+                  llvm.PhiIncoming(int(i32, 0), "entry"),
+                  llvm.PhiIncoming(local("acc.next"), "loop")],
+                ~name: "acc"),
+              llvm.Binary(#'add, local("acc"), local("i"), ~flags: {#'nsw}, ~name: "acc.next"),
+              llvm.Binary(#'add, local("i"), int(i32, 1), ~flags: {#'nuw}, ~name: "i.next"),
+              llvm.ICmp(#'eq, local("i.next"), local("n"), ~name: "done"),
+              llvm.CondBr(local("done"), "exit", "loop")]),
+          llvm.Block("exit", [llvm.Ret(local("acc.next"))])])]))
+
+// Struct-typed globals with aggregate initializers, including an unnamed
+// struct and a literal one, and blocks and values that are unnamed.
+check_hand_built(
+  llvm.Module(
+    ~structs: [
+      llvm.NamedStruct("pair", ~body: [i32, ptr]),
+      llvm.NamedStruct(0, ~body: [i8, llvm.ArrayType(2, i16)], ~packed: #true)],
+    ~globals: [
+      llvm.GlobalVariable(
+        "name", llvm.ArrayType(6, i8),
+        ~initializer: llvm.StringConstant(#"hello\0".snapshot()),
+        ~constant: #true, ~linkage: #'private, ~unnamed_addr: #'global, ~dso_local: #true),
+      llvm.GlobalVariable(
+        "p", llvm.NamedType("pair"),
+        ~initializer: llvm.AggregateConstant(
+          llvm.NamedType("pair"), [int(i32, 7), llvm.GlobalRef("name")]),
+        ~alignment: 8),
+      llvm.GlobalVariable(
+        0, llvm.NamedType(0),
+        ~initializer: llvm.AggregateConstant(
+          llvm.NamedType(0),
+          [int(i8, 1), llvm.DataConstant(llvm.ArrayType(2, i16), [2, 3])]),
+        ~linkage: #'internal, ~dso_local: #true),
+      llvm.GlobalVariable(
+        "r", llvm.StructType([i64, #'double]),
+        ~initializer: llvm.AggregateConstant(
+          llvm.StructType([i64, #'double]),
+          [int(i64, -1), llvm.FloatConstant(#'double, 0x3FF8000000000000)]))],
+    ~functions: [
+      llvm.Function(
+        "second", llvm.FunctionType(i32, [ptr]),
+        ~param_names: [0],
+        ~blocks: [
+          llvm.Block(
+            1,
+            [
+              llvm.Gep(
+                llvm.NamedType("pair"), local(0), [int(i32, 0), int(i32, 1)],
+                ~flags: {#'inbounds}, ~name: 2),
+              llvm.Load(ptr, local(2), ~align: 8, ~name: 3),
+              llvm.Load(i32, local(3), ~align: 4, ~name: 4),
+              llvm.Ret(local(4))])])]))
+
+// Calls with attributes, metadata attachments, a metadata argument, and an
+// operand bundle.
+check_hand_built(
+  llvm.Module(
+    ~functions: [
+      llvm.Function(
+        "callee", llvm.FunctionType(i32, [ptr, i32]),
+        ~attributes: llvm.AttributeList(
+          ~function: {#'nounwind, llvm.StringAttr("frame-pointer", "all")},
+          ~params: [{#'noundef}])),
+      llvm.Function("llvm.type.test", llvm.FunctionType(i1, [ptr, #'metadata])),
+      llvm.Function(
+        "caller", llvm.FunctionType(#'void, [ptr]),
+        ~param_names: ["p"],
+        ~metadata: {"custom": 1},
+        ~blocks: [
+          llvm.Block(
+            "entry",
+            [
+              llvm.Call(
+                llvm.FunctionType(i32, [ptr, i32]), llvm.GlobalRef("callee"),
+                [local("p"), int(i32, 3)],
+                ~attributes: llvm.AttributeList(
+                  ~function: {#'nounwind},
+                  ~ret: {#'noundef},
+                  ~params: [{#'nonnull, llvm.IntAttr(#'dereferenceable, 8)}]),
+                ~tail: #'tail,
+                ~bundles: [llvm.OperandBundle("custom", [local("p"), int(i64, 5)])],
+                ~metadata: {"custom": 0, "other": 1},
+                ~name: "r"),
+              llvm.Call(
+                llvm.FunctionType(i1, [ptr, #'metadata]), llvm.GlobalRef("llvm.type.test"),
+                [local("p"), llvm.MetadataValue("typeid")],
+                ~name: "t"),
+              llvm.Ret()])])],
+    ~metadata: [llvm.MDNode(["tag", int(i32, 1), #false]), llvm.MDNode([0], ~distinct: #true)],
+    ~named_metadata: [llvm.NamedMetadata("named", [0, 1])]))
+
+//==============================================================================
+// Errors
+
+// A module with one function, `f`, of the given type and parameter names,
+// whose body is one block of instructions.
+fun fn_module(
+  insts :: List,
+  ~type: type :: llvm.FunctionType = llvm.FunctionType(#'void),
+  ~param_names: param_names :: List = [],
+  ~globals: globals :: List = [],
+) :: llvm.Module:
+  llvm.Module(
+    ~globals: globals,
+    ~functions: [
+      llvm.Function(
+        "f", type, ~param_names: param_names, ~blocks: [llvm.Block("entry", insts)])])
+
+def i32_fn = llvm.FunctionType(i32, [i32])
+
+// A module with a function `f` of type `i32 (i32)`, whose body is the
+// instruction named `y` and then a return of `y`.
+fun y_module(inst :: llvm.Instruction) :: llvm.Module:
+  fn_module([inst, llvm.Ret(local("y"))], ~type: i32_fn, ~param_names: ["x"])
+
+def g = llvm.GlobalRef("g")
+def g_var = llvm.GlobalVariable("g", i32)
+
+check:
+  encode(llvm.Module(~globals: [llvm.GlobalVariable("x", i32), llvm.GlobalVariable("x", i64)]))
+  ~throws "llvm.Module.to_bytes: duplicate global name"
+
+check:
+  encode(llvm.Module(~globals: [llvm.GlobalVariable("", i32)]))
+  ~throws "empty name"
+
+check:
+  encode(llvm.Module(~globals: [llvm.GlobalVariable("x", ptr, ~initializer: g)]))
+  ~throws "reference to an undefined global value"
+
+check:
+  encode(llvm.Module(~globals: [llvm.GlobalVariable("x", llvm.NamedType("missing"))]))
+  ~throws "reference to an undefined struct"
+
+check:
+  encode(
+    llvm.Module(
+      ~structs: [llvm.NamedStruct("s", ~body: [llvm.ArrayType(2, llvm.NamedType("s"))])]))
+  ~throws "struct type contains itself"
+
+check:
+  encode(llvm.Module(~globals: [llvm.GlobalVariable("x", i32, ~comdat: "missing")]))
+  ~throws "reference to an undefined comdat"
+
+check:
+  encode(llvm.Module(~globals: [llvm.GlobalVariable("x", i32, ~initializer: int(i64, 0))]))
+  ~throws "initializer's type differs"
+
+check:
+  encode(
+    llvm.Module(
+      ~globals: [llvm.GlobalVariable("x", i32, ~linkage: #'internal, ~visibility: #'hidden)]))
+  ~throws "local linkage"
+
+check:
+  encode(
+    llvm.Module(
+      ~globals: [
+        llvm.GlobalVariable(
+          "x", ptr, ~initializer: llvm.InlineAsm(llvm.FunctionType(#'void), "nop"))]))
+  ~throws "inline asm that is not a callee"
+
+check:
+  def t = llvm.ArrayType(2, llvm.IntType(7))
+  encode(
+    llvm.Module(
+      ~globals: [llvm.GlobalVariable("x", t, ~initializer: llvm.DataConstant(t, [1, 2]))]))
+  ~throws "data constant has an unsupported element type"
+
+check:
+  encode(
+    llvm.Module(
+      ~functions: [
+        llvm.Function(
+          "f", llvm.FunctionType(#'void),
+          ~attributes: llvm.AttributeList(~function: {#'align}))]))
+  ~throws "attribute kind is not an enum attribute"
+
+check:
+  encode(
+    llvm.Module(~metadata: [llvm.MDNode([1])], ~named_metadata: [llvm.NamedMetadata("n", [0])]))
+  ~throws "reference to an undefined metadata node"
+
+check encode(fn_module([llvm.Ret(local("nope"))])) ~throws "reference to an undefined local value"
+check encode(fn_module([llvm.Br("nowhere")])) ~throws "reference to an undefined block"
+check encode(fn_module([llvm.Fence(#'seq_cst)])) ~throws "block does not end with a terminator"
+check encode(y_module(llvm.Freeze(local("x"), ~name: "x"))) ~throws "duplicate local name"
+
+check:
+  encode(y_module(llvm.Binary(#'add, local("x"), int(i64, 1), ~name: "y")))
+  ~throws "operand type mismatch"
+
+check:
+  encode(y_module(llvm.Binary(#'fadd, local("x"), local("x"), ~name: "y")))
+  ~throws "binary operation does not fit"
+
+check:
+  encode(y_module(llvm.Call(i32_fn, local("x"), [local("x")], ~name: "y")))
+  ~throws "callee is not a pointer"
+
+check:
+  encode(y_module(llvm.Call(i32_fn, llvm.GlobalRef("f"), [], ~name: "y")))
+  ~throws "wrong number of arguments"
+
+check:
+  encode(
+    y_module(
+      llvm.Call(i32_fn, llvm.GlobalRef("f"), [local("x")], ~fast_math: {#'nnan}, ~name: "y")))
+  ~throws "has fast-math flags, but not a floating-point type"
+
+check:
+  encode(fn_module([llvm.Store(int(i32, 0), g, ~name: "s"), llvm.Ret()], ~globals: [g_var]))
+  ~throws "instruction without a result has a name"
+
+check:
+  encode(
+    fn_module(
+      [llvm.Load(i32, g, ~ordering: #'acquire, ~name: "v"), llvm.Ret(local("v"))],
+      ~type: llvm.FunctionType(i32), ~globals: [g_var]))
+  ~throws "atomic load has no alignment"

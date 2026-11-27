@@ -1,0 +1,40 @@
+#lang rhombus/static
+
+// Growable arrays, for the decoder's and encoder's tables.
+
+import:
+  rhobin/common/list open
+
+export:
+  Vec
+
+class Vec(mutable arr :~ Array, mutable count :~ Int):
+  constructor ():
+    super(Array.make(64, #false), 0)
+
+  // Adds an element, returning its index.
+  method add(v) :~ Int:
+    when count == arr.length()
+    | def a = Array.make(count * 2, #false)
+      a.copy_from(0, arr)
+      arr := a
+    arr[count] := v
+    count := count + 1
+    count - 1
+
+  method get(i :~ Int):
+    arr[i]
+
+  method set(i :~ Int, v) :~ Void:
+    arr[i] := v
+
+  method truncate(n :~ Int) :~ Void:
+    for (i in n .. count):
+      arr[i] := #false
+    count := n
+
+  method to_array() :~ Array:
+    arr.copy(0, count)
+
+  method to_list() :~ List:
+    array_to_list(to_array())
