@@ -93,3 +93,31 @@ for (parallel in [#false, #true]):
               atomic_inc(failures))
     check [successes.value, failures.value] ~is [1, 20 * thread_count - 1]
     check int_fun(linker, "selftest")() ~is 0
+
+  // An object's weak definition gives way to a definition made concurrently,
+  // or else the definition conflicts; either way, the object and the
+  // namespace agree on which is used.
+  for (format in formats):
+    def source = new_linker()
+    source.add_object(fixture_bytes(host_fixture("basic", format)))
+    def table = source.resolve("table") // holds 10, where weak_value holds 7
+    def bytes = fixture_bytes(host_fixture("basic", format))
+    for (i in 0 .. 200):
+      def linker = new_linker()
+      run_threads(
+        parallel,
+        fun (t):
+          match t
+          | 0:
+              try:
+                linker.define("weak_value", table)
+                ~catch _ :: Exn.Fail:
+                  #void
+          | 1:
+              linker.add_object(bytes)
+          | ~else:
+              #void)
+      def used = int_fun(linker, "read_weak")()
+      check mem (cast (int_t*) linker.resolve("weak_value"))[0] ~is used
+    // Keeps the source of `table` reachable until here.
+    check ptr_to_uintptr(source.resolve("table")) ~is ptr_to_uintptr(table)

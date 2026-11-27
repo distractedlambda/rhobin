@@ -23,6 +23,7 @@ export:
   FixupKind
   Fixup
   Graph
+  merge_graphs
   list_to_array
 
 enum Arch
@@ -41,13 +42,15 @@ enum BlockKind
 | zero
 
 // A loaded section. A `#'zero` block has no content, only a size; any other
-// block's size is that of its content.
+// block's size is that of its content. A block of a merged graph has the
+// index of the object it came from, for error messages.
 class Block(
   name :~ String,
   kind :~ BlockKind,
   content :~ maybe(Bytes),
   size :~ Nat,
-  alignment :~ PosInt)
+  alignment :~ PosInt,
+  object :~ maybe(Nat) = #false)
 
 //==============================================================================
 // Symbols
@@ -166,6 +169,41 @@ class Graph(
   blocks :~ Array.now_of(Block),
   symbols :~ Array.now_of(LinkSymbol),
   fixups :~ PairList.of(Fixup))
+
+// Combines the graphs of several objects for the same architecture into one,
+// as if they were a single object: their blocks and symbols are
+// concatenated, and the indices in symbols and fixups adjusted to match.
+// Symbols are not combined, even when they share a name; `plan` resolves
+// names across the whole graph.
+fun merge_graphs(graphs :~ List.of(Graph)) :~ Graph:
+  match graphs
+  | [graph]: graph
+  | ~else:
+      def blocks = MutableList()
+      def symbols = MutableList()
+      // Accumulated in reverse, as by the front ends.
+      def mutable fixups :~ PairList = PairList[]
+      for (g :~ Graph in graphs, object in 0 ..):
+        def block_base = blocks.length()
+        def symbol_base = symbols.length()
+        for (b :~ Block in g.blocks):
+          blocks.add(Block(b.name, b.kind, b.content, b.size, b.alignment, object))
+        for (sym :~ LinkSymbol in g.symbols):
+          symbols.add(
+            match sym.definition
+            | Defined(block, offset):
+                LinkSymbol(sym.name, sym.scope, Defined(block_base + block, offset))
+            | ~else:
+                sym)
+        for (f :~ Fixup in g.fixups):
+          fixups := PairList.cons(
+            Fixup(
+              block_base + f.block, f.offset, f.kind, symbol_base + f.target, f.addend,
+              f.minus && symbol_base + f.minus),
+            fixups)
+      Graph(
+        (graphs[0] :~ Graph).arch, list_to_array(blocks.snapshot()),
+        list_to_array(symbols.snapshot()), fixups.reverse())
 
 fun list_to_array(lst :~ List) :~ Array:
   def arr = Array.make(lst.length(), #false)

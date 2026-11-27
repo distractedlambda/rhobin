@@ -61,10 +61,20 @@ fun round_up(n :: Nat, alignment :: PosInt) :: Nat:
 fun symbol_description(sym :: LinkSymbol) :: String:
   if sym.name == "" | "(unnamed)" | sym.name
 
+// Error details naming a block's section, and the object it came from when
+// the graph merges several.
+fun section_details(b :: Block) :: List:
+  [error.val(~label: "section", b.name),
+   & (if b.object | [error.val(~label: "object", b.object)] | [])]
+
 //==============================================================================
-// Resolves the symbols of `graph` and lays it out. A weak or common definition
-// gives way to one that `defined` finds, and an undefined symbol is resolved
-// by `lookup`; both take a name and return an address or `#false`.
+// Resolves the symbols of `graph` and lays it out. The graph can be several
+// objects merged into one, so a name can have several global and weak
+// definitions; one of them wins (as described below), and every reference to
+// the name, whether a definition or not, resolves as the winner does. A weak
+// or common winner gives way to a definition that `defined` finds, and an
+// undefined name is resolved by `lookup`; both take a name and return an
+// address or `#false`.
 fun plan(
   graph :: Graph,
   ~defined: defined :: Function.of_arity(1),
@@ -74,38 +84,103 @@ fun plan(
 ) :: Plan:
   fun fail(msg, detail, ...):
     error(~who: who, msg, detail, ...)
+  def symbols = graph.symbols
 
-  // Symbol resolution, which allocates a block for each common symbol that
-  // has no existing definition.
+  // The winning definition of each name: a non-weak definition (of which
+  // there can be only one), or else the first of the common symbols, which
+  // are merged into one of the largest size and alignment, or else the first
+  // weak definition. A definition in a section that is not loaded never wins
+  // (it has rank -1, as does no definition at all), since it is an error for
+  // a global one to exist.
+  def winners = MutableMap() // name -> symbol index
+  def commons = MutableMap() // name -> [size, alignment]
+  def duplicates = MutableList()
+  fun rank(sym :: LinkSymbol) :~ Int:
+    match sym.definition
+    | Defined(_, _) || Absolute(_): (if sym.scope == #'weak | 0 | 2)
+    | Common(_, _): 1
+    | ~else: -1
+  for (sym :~ LinkSymbol in symbols, i in 0 ..):
+    skip_when sym.scope == #'local || sym.name == ""
+    def r = rank(sym)
+    skip_when r < 0
+    def name = sym.name
+    match winners.get(name, #false)
+    | #false:
+        winners[name] := i
+    | w:
+        def wr = rank(symbols[w])
+        cond
+        | r == 2 && wr == 2:
+            unless name in duplicates
+            | duplicates.add(name)
+        | r > wr:
+            winners[name] := i
+        | ~else:
+            #void
+    match sym.definition
+    | Common(size, alignment):
+        def [s, a] = commons.get(name, [0, 1])
+        commons[name] := [math.max(s, size), math.max(a, alignment)]
+    | ~else:
+        #void
+  unless duplicates.length() == 0
+  | fail(
+      (if duplicates.length() == 1 | "symbol is" | "symbols are") +& " defined more than once",
+      error.val(~label: "names", duplicates.snapshot()))
+
+  // Locations, which allocates a block for each name whose winner is common
+  // (and that gives way to no existing definition). The names whose winners
+  // give way are recorded in `yielded`, since they aren't exported.
   def common_blocks = MutableList()
+  def common_locations = MutableMap()
+  def yielded = MutableSet()
   def undefined = MutableList()
-  fun locate(sym :: LinkSymbol):
+  fun allocate_common(name :: String, size :: Nat, alignment :: PosInt):
+    def block = graph.blocks.length() + common_blocks.length()
+    common_blocks.add(Block(name, #'zero, #false, size, alignment))
+    InBlock(block, 0)
+  // The location of a symbol's own definition.
+  fun own_location(sym :: LinkSymbol):
     match sym.definition
     | Defined(block, offset):
-        (sym.scope == #'weak && defined(sym.name) && External(defined(sym.name)))
-          || InBlock(block, offset)
+        InBlock(block, offset)
     | Absolute(value):
         External(value)
     | Common(size, alignment):
-        (defined(sym.name) && External(defined(sym.name)))
-          || block:
-               def block = graph.blocks.length() + common_blocks.length()
-               common_blocks.add(Block(sym.name, #'zero, #false, size, alignment))
-               InBlock(block, 0)
+        if sym.scope == #'local
+        | allocate_common(sym.name, size, alignment)
+        | common_locations.get(sym.name, #false)
+            || block:
+                 def [size, alignment] = commons[sym.name]
+                 def loc = allocate_common(sym.name, size, alignment)
+                 common_locations[sym.name] := loc
+                 loc
     | Unloaded(section):
         Unavailable("symbol is defined in a section that is not loaded: " +& section)
-    | #'undefined:
-        cond
-        | sym.scope == #'local:
-            Unavailable("local symbol is undefined")
-        | lookup(sym.name):
-            External(lookup(sym.name))
-        | sym.scope == #'weak:
-            External(0)
-        | ~else:
-            undefined.add(sym.name)
-            Unavailable("symbol is undefined")
-  def symbols = graph.symbols
+  fun locate(sym :: LinkSymbol):
+    def w = sym.scope != #'local && winners.get(sym.name, #false)
+    cond
+    | sym.definition is_a Unloaded:
+        own_location(sym)
+    | w:
+        def winner :: LinkSymbol = symbols[w]
+        def existing = rank(winner) < 2 && defined(sym.name)
+        if existing
+        | yielded.add(sym.name)
+          External(existing)
+        | own_location(winner)
+    | sym.definition != #'undefined:
+        own_location(sym)
+    | sym.scope == #'local:
+        Unavailable("local symbol is undefined")
+    | lookup(sym.name):
+        External(lookup(sym.name))
+    | sym.scope == #'weak:
+        External(0)
+    | ~else:
+        undefined.add(sym.name)
+        Unavailable("symbol is undefined")
   def locations = Array.make(symbols.length(), #false)
   for (sym :~ LinkSymbol in symbols, i in 0 ..):
     locations[i] := locate(sym)
@@ -115,15 +190,15 @@ fun plan(
       error.val(~label: "names", undefined.snapshot()))
   def blocks = Array.append(graph.blocks, list_to_array(common_blocks.snapshot()))
 
-  // Exports.
+  // Exports: the winner of each name, unless it gives way.
   def exports :: List:
-    for List (sym :~ LinkSymbol in graph.symbols, loc in locations, i in 0 ..):
+    for List (sym :~ LinkSymbol in symbols, i in 0 ..):
       skip_when sym.scope == #'local || sym.name == ""
-      skip_when loc is_a External && !(sym.definition is_a Absolute)
-      when loc is_a Unavailable
+      when sym.definition is_a Unloaded
       | fail(
           "global symbol is defined in a section that is not loaded",
           error.val(~label: "symbol", sym.name))
+      skip_when winners.get(sym.name, #false) != i || sym.name in yielded
       [sym.name, i, sym.scope == #'weak || sym.definition is_a Common]
 
   // The stubs and GOT entries that fixups need, in order of first use.
@@ -136,7 +211,7 @@ fun plan(
     fun fixup_fail(msg :: String):
       fail(
         msg,
-        error.val(~label: "section", block.name),
+        & section_details(block),
         error.val(~label: "offset", f.offset),
         error.val(~label: "kind", f.kind))
     unless block.kind != #'zero && f.offset + fixup_width(f.kind) <= block.size
@@ -174,7 +249,7 @@ fun plan(
       | unless b.alignment <= page_size
         | fail(
             "section alignment is larger than the page size",
-            error.val(~label: "section", b.name),
+            & section_details(b),
             error.val(~label: "alignment", b.alignment))
         offsets[i] := place(b.size, b.alignment)
   def segments = MutableList()
@@ -260,15 +335,16 @@ fun build(p :: Plan, base :: Int, ~who: who :: String) :: values(Bytes, List.of(
         ~who: who,
         "relocation " +& msg,
         error.val(~label: "symbol", symbol_description(sym)),
-        error.val(~label: "section", (blocks[f.block] :~ Block).name),
+        & section_details(blocks[f.block]),
         error.val(~label: "offset", f.offset),
         error.val(~label: "kind", f.kind),
         error.val(~label: "value", value),
         & (if external
            | [error.text(
                 ~label: "note",
-                "the symbol is not in the same object; code that refers to data "
-                  +& "in another object should be compiled as position-independent")]
+                "the symbol is not in the same batch of objects; code that refers "
+                  +& "to data in another batch should be compiled as "
+                  +& "position-independent")]
            | []))
     apply_fixup(image, pos, kind, x, base + pos, fail)
   def exports:

@@ -26,13 +26,18 @@ fun graph_of(name :: String) :: Graph:
 fun lookup(name :: String) :: Int:
   0x7F12_0000_0000 + 16 * (name.length() + 1)
 
+// Links one fixture, or several as a batch.
 fun link(
-  name :: String,
+  name :: String || List.of(String),
   ~base: base :: Int = 0x7F34_5678_0000,
   ~lookup: lookup :: Function.of_arity(1) = lookup,
 ) :: values(Plan, Bytes, Map):
+  def graph:
+    match name
+    | name :: String: graph_of(name)
+    | names :: List: merge_graphs(for List (n in names): graph_of(n))
   def p = plan(
-    graph_of(name), ~defined: fun (_): #false, ~lookup: lookup, ~page_size: 4096,
+    graph, ~defined: fun (_): #false, ~lookup: lookup, ~page_size: 4096,
     ~who: who)
   def (image, exports) = build(p, base, ~who: who)
   values(
@@ -127,3 +132,32 @@ for (format in formats):
              def pos = p.block_offsets[f.block] + f.offset
              pos + 4 + s32_ref(image, pos, #false) == stub
     ~is #true
+
+// A batch links as one object: its objects' references to each other are
+// within the region, so they go through no stubs (even without PIC), and
+// each name is exported once.
+for (format in formats):
+  for (arch in archs):
+    for (prefix in if format == "elf" | ["", "nopic_"] | [""]):
+      def names:
+        for List (source in ["mutual_a", "mutual_b"]):
+          prefix +& source +& "-" +& format +& "-" +& arch_name(format, arch) +& ".o"
+      def base = 0x7F34_5678_0000
+      def (p, image, exports) = link(names, ~base: base)
+      for (name in ["is_even", "is_odd", "a_value", "b_value", "chosen", "first_weak",
+                    "shared_common"]):
+        check base <= exports[name] && exports[name] < base + p.size ~is #true
+      check:
+        for List (t in p.stubs.keys()):
+          (p.graph.symbols[t] :~ LinkSymbol).name
+        ~is []
+      // The common symbols are merged into one block, of the larger size
+      // and alignment.
+      check:
+        for List (b :~ Block in p.blocks):
+          keep_when b.name == "shared_common"
+          [b.kind, b.size, b.alignment >= 8]
+        ~is [[#'zero, 16, #true]]
+      // The blocks of a batch know their objects.
+      check (p.blocks[0] :~ Block).object ~is 0
+      check (p.blocks[p.graph.blocks.length() - 1] :~ Block).object ~is 1

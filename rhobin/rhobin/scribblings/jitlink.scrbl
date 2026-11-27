@@ -33,9 +33,10 @@ an export of one of the linker's dynamic libraries),
 relocates it accordingly, and finally adds its global
 symbols to the namespace. Linking is eager; that is, every
 reference must resolve as its object is added, so an object
-can refer only to definitions that precede it, and
-mutually-dependent code must be compiled into a single
-object.
+can refer only to definitions that precede it, or to those
+of the objects added along with it (as a @tech{batch});
+mutually-dependent objects must therefore be added
+together.
 
 @rhombusblock(
   import:
@@ -88,37 +89,50 @@ object.
   All methods of a linker can be called concurrently from
   multiple Rhombus threads, whether coroutine threads or
   parallel threads. Each change to the namespace is atomic,
-  so that resolution sees either all or none of an object's
-  definitions, and an object that fails to load contributes
-  none of them (and its memory is unmapped immediately);
+  so that resolution sees either all or none of a
+  @tech{batch}'s definitions, and a batch that fails to load
+  contributes none of them (and its memory is unmapped
+  immediately);
   moreover, a thread that resolves a symbol sees the loaded
   code and data that the symbol leads to, without any
   synchronization of its own with the thread that loaded
-  them. Changes exclude each other using a lock, which a
-  resolution never takes.
+  them. Changes exclude each other using a lock, which is
+  held throughout each change (including the whole of
+  linking a @tech{batch}, so that batches are linked one at
+  a time, even by parallel threads) but which a resolution
+  never takes.
 }
 
 @doc(
   method (linker :: jitlink.Linker).add_object(
     obj :: Bytes || elf.Object || macho.Object
   ) :: Void
+  method (linker :: jitlink.Linker).add_objects(
+    objs :: List.of(Bytes || elf.Object || macho.Object)
+  ) :: Void
 ){
-  Loads @rhombus(obj), resolves its references, relocates
-  it, and adds its global symbols to the namespace of
-  @rhombus(linker). A byte string is decoded as an ELF or
-  Mach-O object according to its first bytes (as by
-  @rhombus(elf.Object.from_bytes) or
+  Loads @rhombus(obj) (the first form) or every object of
+  @rhombus(objs) (the second form), resolves their
+  references, relocates them, and adds their global symbols
+  to the namespace of @rhombus(linker). The objects added by
+  one call form a @deftech{batch}, which is linked as if its
+  objects were a single object; in particular, its objects
+  can refer to each other, and are loaded together into one
+  region of memory, so that references between them work
+  just as references within an object do. A byte string is
+  decoded as an ELF or Mach-O object according to its first
+  bytes (as by @rhombus(elf.Object.from_bytes) or
   @rhombus(macho.Object.from_bytes)).
 
-  The object must be a 64-bit, little-endian object for the
+  Each object must be a 64-bit, little-endian object for the
   host's architecture, which must be x86-64 or AArch64.
-  Either format is accepted on either Linux or macOS, since
-  nothing about loading an object depends on the operating
-  system; whether its code then works, however, depends on
-  whether it is compatible with the host's ABI and
-  libraries. The sections that are loaded, and the
-  relocations that are supported, are described in
-  @secref("jitlink-objects").
+  Either format is accepted on either Linux or macOS (and a
+  batch can mix them), since nothing about loading an object
+  depends on the operating system; whether its code then
+  works, however, depends on whether it is compatible with
+  the host's ABI and libraries. The sections that are
+  loaded, and the relocations that are supported, are
+  described in @secref("jitlink-objects").
 
   Symbol names are those that C code would use: the leading
   underscore of a Mach-O symbol name is removed (so that,
@@ -130,38 +144,48 @@ object.
   hidden symbols are just as visible as any others. Local
   symbols are not added.
 
-  A reference resolves to a definition in the same object if
+  A reference resolves to a definition in the same batch if
   there is one, then to a definition in the namespace, and
   finally to an export of one of the linker's libraries (in
-  the order that they were added). A weak definition gives
-  way to an existing definition in the namespace (but
-  @italic{not} to a library's export), so that all
-  references to it, including those within the same object,
-  resolve to the existing definition instead; likewise for a
-  common symbol, which is otherwise allocated as zero-filled
-  data. A weak reference that does not resolve refers to the
-  null address.
+  the order that they were added). Of a batch's definitions
+  of a name, a non-weak definition takes precedence over
+  common symbols, which take precedence over weak
+  definitions; there can be only one non-weak definition,
+  while common symbols are merged into one (of the largest
+  of their sizes and alignments), and the first of several
+  weak definitions (in the order of @rhombus(objs)) takes
+  precedence over the rest. Unless it is non-weak, the
+  definition that takes precedence gives way in turn to an
+  existing definition in the namespace (but @italic{not} to
+  a library's export), so that all references to it,
+  including those within the batch, resolve to the existing
+  definition instead; a common symbol is otherwise allocated
+  as zero-filled data. A weak reference that does not
+  resolve refers to the null address.
 
-  A call or jump to a function that is not in the same
-  object goes directly to it when the function is within
-  range of the branch (that is, within 2 GiB on x86-64, or
-  128 MiB on AArch64), and otherwise through a stub, which
-  can reach any address. Data that is not in the same
-  object, however, can be reached only through an entry of
-  the global offset table or an absolute address, since the
-  linker places each object wherever the operating system
-  maps its memory; code that refers to data in other objects
-  (or libraries) should therefore be compiled as
-  position-independent (e.g., with @tt{-fPIC}), or for the
-  large code model.
+  A call or jump to a function that is not in the same batch
+  goes directly to it when the function is within range of
+  the branch (that is, within 2 GiB on x86-64, or 128 MiB on
+  AArch64), and otherwise through a stub, which can reach
+  any address. Data that is not in the same batch, however,
+  can be reached only through an entry of the global offset
+  table or an absolute address, since the linker places each
+  batch wherever the operating system maps its memory; code
+  that refers to data in other batches (or libraries) should
+  therefore be compiled as position-independent (e.g., with
+  @tt{-fPIC}), or for the large code model.
 
-  Adding an object fails with an error, leaving the linker
-  unchanged, when the object is malformed or is for a
+  Adding objects fails with an error, leaving the linker
+  unchanged, when an object is malformed or is for a
   different architecture, when it uses a feature that is not
   supported, when a reference does not resolve (and is not
-  weak), when a non-weak definition conflicts with an
+  weak), when a batch has more than one non-weak definition
+  of a name, when a non-weak definition conflicts with an
   existing definition, or when a relocated value does not
-  fit where it is to be stored.
+  fit where it is to be stored. When a batch fails, none of
+  its objects are added, and the error identifies an object
+  (where it needs to) by its position in @rhombus(objs),
+  counting from 0.
 
   @margin_note{Static initializers and finalizers (such as
   C++ constructors of global objects) are not supported,
