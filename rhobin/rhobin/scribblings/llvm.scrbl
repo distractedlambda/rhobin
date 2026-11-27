@@ -1,0 +1,2082 @@
+#lang rhombus/scribble/manual
+
+@(import:
+    meta_label:
+      rhombus open
+      rhobin/llvm)
+
+@(def llvm_eval = make_rhombus_eval())
+
+@examples(
+  ~eval: llvm_eval
+  ~hidden:
+    import rhobin/llvm
+)
+
+@title(~tag: "llvm"){LLVM IR}
+
+@docmodule(rhobin/llvm)
+
+The @rhombusmodname(rhobin/llvm) library reads and writes
+@hyperlink("https://llvm.org/docs/BitCodeFormat.html"){LLVM
+bitcode} (that is, the @filepath{.bc} files produced by
+@tt{clang -emit-llvm -c} and @tt{llvm-as}), representing
+each module as an immutable @rhombus(llvm.Module, ~class).
+
+The representation is essentially the abstract syntax of
+LLVM's textual IR (as @tt{llvm-dis} prints it and
+@tt{llvm-as} reads it), but without the text: a module holds
+lists of global variables, functions, and the like; a
+function holds a list of blocks, and a block a list of
+instructions, whose operands refer to other values by name.
+The textual format itself is not supported, however; the
+library handles only bitcode, in the format that LLVM 23
+reads and writes. Moreover, only opaque pointers are
+supported (i.e., the single @tt{ptr} type of each address
+space), so bitcode that uses typed pointers (as LLVM wrote
+by default before version 15) cannot be decoded.
+
+Encoding checks a module only as far as the bitcode format
+(and LLVM's reader) requires; that is, it checks that every
+name refers to something, that operands have the types that
+their instructions imply, and the like. A module that
+encodes successfully may therefore still be invalid IR in
+other respects (such as an @rhombus(llvm.Phi, ~class) that
+is not at the start of its block, or a use that is not
+dominated by its definition), which LLVM's verifier (e.g.,
+@tt{opt -passes=verify}) reports.
+
+@local_table_of_contents()
+
+@//=============================================================================
+@section(~tag: "llvm-model"){Representation}
+
+@//=============================================================================
+@subsection(~tag: "llvm-names"){Names}
+
+Within a module, global values (global variables, functions,
+and aliases) are referred to by name, as are identified
+structs, comdats, sections, and garbage collectors; within a
+function, parameters, blocks, and the results of
+instructions (the function's @deftech{locals}) are also
+referred to by name. A name that is a string corresponds to
+a named value in textual IR (such as @tt{@"@"main} or
+@tt{%sum}), and a name that is a natural number corresponds
+to an unnamed one (such as @tt{@"@"0} or @tt{%1}). A number
+serves only to refer to an unnamed value within the model,
+and bitcode does not record it; encoding therefore writes no
+names for such values, and decoding assigns them numbers in
+the same way as @tt{llvm-dis}. More specifically, unnamed
+global variables, aliases, and functions (in that order)
+share one counter; within a function, unnamed parameters,
+blocks, and instructions with results (each block followed
+by its instructions) share another; and unnamed identified
+structs are numbered in the order in which @tt{llvm-dis}
+first encounters them. A module whose numbers were chosen
+some other way is renumbered by decoding.
+
+Global values share one namespace, and the locals of each
+function share another; the names of identified structs,
+comdats, and named metadata each have their own. Within each
+namespace, names must be distinct; moreover, since bitcode
+represents an unnamed value (or struct) by the empty name,
+the name of a global value, identified struct, or local
+cannot be @rhombus(""). Encoding fails with an error
+otherwise.
+
+@//=============================================================================
+@subsection(~tag: "llvm-operands"){Operands and Types}
+
+An operand of an instruction is an
+@rhombus(llvm.Value, ~annot): an
+@rhombus(llvm.LocalRef, ~class), which refers to a parameter
+or to the result of an instruction by name; a
+@tech{constant}, which includes an
+@rhombus(llvm.GlobalRef, ~class) to a global value; or an
+@rhombus(llvm.MetadataValue, ~class), which wraps metadata
+as an argument of a call. Operands do not carry types.
+Instead, the type of a local follows from its definition (a
+parameter's from its function's type, and an instruction's
+result from the instruction and the types of its operands),
+and the type of a constant from the constant itself; in
+particular, a reference to a global value has the type
+@tt{ptr} in that value's address space. Accordingly, the
+instructions whose result types do not follow from their
+operands (such as @rhombus(llvm.Load, ~class),
+@rhombus(llvm.Alloca, ~class), @rhombus(llvm.Phi, ~class),
+and @rhombus(llvm.Cast, ~class)) hold the types that textual
+IR spells out for them, and other instructions do not.
+Encoding infers the types of all results in the same way as
+LLVM.
+
+Types are plain data, which compare with @rhombus(==), with
+the exception of identified structs, which are referred to
+by name (see @rhombus(llvm.NamedType, ~class)) and defined
+in @rhombus(llvm.Module.structs).
+
+@//=============================================================================
+@subsection(~tag: "llvm-metadata-model"){Metadata}
+
+The metadata nodes of a module are all kept in
+@rhombus(llvm.Module.metadata), and everything else refers
+to a node by its @deftech{metadata index}, which is its
+index in that list; that includes the elements of other
+nodes, @rhombus(llvm.NamedMetadata, ~class), the metadata
+attachments of instructions, global variables, and
+functions, and @rhombus(llvm.MetadataValue, ~class). An
+attachment is recorded in a map from the attachment's kind
+(such as @rhombus("tbaa"), without the @tt{!} of textual IR)
+to the metadata index of the attached node.
+
+LLVM's bitcode writer moves the nodes that only one function
+uses into that function's own metadata block. Decoding
+collects the nodes of the module's block followed by those
+of each function's block (in the order of the functions)
+into @rhombus(llvm.Module.metadata), and encoding writes
+every node into the module's block, in order; decoding an
+encoded module therefore produces the same list of nodes.
+
+Only generic metadata is supported (i.e., tuples, strings,
+and constants), not debug information or other specialized
+nodes.
+
+@//=============================================================================
+@subsection(~tag: "llvm-normalization"){Normalization}
+
+Decoding and then re-encoding a module preserves everything
+this library represents, but @italic{not} the file's layout.
+Conversely, decoding an encoded module produces an equal
+@rhombus(llvm.Module, ~class) whenever that module is in
+@deftech{normal form}, as every decoded module is, and
+encoding is deterministic. In normal form, a module's
+unnamed values and structs are numbered as decoding numbers
+them (see @secref("llvm-names")), every instruction with a
+result has a name, its identified structs are listed in
+@rhombus(llvm.Module.structs) in the order in which
+@tt{llvm-dis} first encounters them (followed by those that
+nothing uses), and moreover:
+@itemlist(
+  @item{An integer constant is unsigned; that is, the
+  constructor of @rhombus(llvm.IntConstant, ~class) keeps
+  its value modulo 2@superscript{@italic{w}} (where
+  @italic{w} is the integer's width). The bounds of an
+  @rhombus(llvm.RangeAttr, ~class) or
+  @rhombus(llvm.RangeListAttr, ~class) are kept in the same
+  way, and the constructor of
+  @rhombus(llvm.AttributeList, ~class) drops trailing empty
+  sets of parameter attributes.},
+
+  @item{LLVM writes the zero of an integer or floating-point
+  type (such as @tt{i32 0}) in the same way as a null
+  pointer or a @tt{zeroinitializer}; decoding produces an
+  @rhombus(llvm.IntConstant, ~class) or
+  @rhombus(llvm.FloatConstant, ~class) for such a zero, and
+  an @rhombus(llvm.NullConstant, ~class) only for other
+  types. Bitcode has no empty aggregate, data, or string
+  constants, so encoding writes one as a
+  @tt{zeroinitializer}, which decodes as an
+  @rhombus(llvm.NullConstant, ~class).},
+
+  @item{LLVM writes arrays and fixed-length vectors whose
+  elements are all integer or floating-point numbers of the
+  types @tt{i8}, @tt{i16}, @tt{i32}, @tt{i64}, @tt{half},
+  @tt{bfloat}, @tt{float}, or @tt{double} (including splats,
+  such as @tt{splat (i32 1)}) as data, which decodes as an
+  @rhombus(llvm.DataConstant, ~class), except that it writes
+  arrays of @tt{i8} as strings, which decode as an
+  @rhombus(llvm.StringConstant, ~class).},
+
+  @item{LLVM considers every @tt{inbounds} GEP to also be
+  @tt{nusw}, so encoding adds @rhombus(#'nusw) to the flags
+  of a GEP whose flags include @rhombus(#'inbounds), and
+  decoding drops it.},
+
+  @item{The fast-math flag that older versions of LLVM wrote
+  for ``unsafe algebra'' decodes as all seven of the current
+  flags.},
+
+  @item{LLVM considers a global value with local linkage
+  (i.e., @rhombus(#'internal) or @rhombus(#'private)), or
+  with a visibility other than @rhombus(#'default) and a
+  linkage other than @rhombus(#'extern_weak), to be
+  @tt{dso_local}, whether or not the file says so; decoding
+  sets the @tt{dso_local} field of such a value to
+  @rhombus(#true). LLVM also ignores the visibility and DLL
+  storage class of a value with local linkage, so decoding
+  sets them to @rhombus(#'default), and encoding rejects
+  others.},
+
+  @item{The module's inline assembly
+  (@rhombus(llvm.Module.asm)) ends with a newline, unless it
+  is empty; decoding adds one to each piece of a module's
+  assembly that lacks it, and encoding writes the assembly
+  as it is.},
+
+  @item{When a file omits the address space of a function or
+  of the result of an @rhombus(llvm.Alloca, ~class) (as
+  older versions of LLVM did), decoding takes it from the
+  module's data layout (@tt{P@italic{n}} or
+  @tt{A@italic{n}}, respectively); encoding always writes
+  it.},
+
+  @item{A mask element of an
+  @rhombus(llvm.ShuffleVector, ~class) that is @tt{undef}
+  decodes as @rhombus(#false) (i.e., @tt{poison}).},
+
+  @item{A calling convention or attribute kind that has a
+  name is a symbol, rather than its number; decoding
+  produces @rhombus(#'fastcc), for instance, where
+  @rhombus(8) would encode the same convention.},
+
+  @item{Synchronization scopes (as in
+  @rhombus(llvm.Load.syncscope)) and metadata kinds are
+  strings, which bitcode stores in tables; their numbering
+  within a file is not preserved.})
+
+Decoding skips, and encoding does not write, two things that
+LLVM can write: the order of the uses of each value (from
+which @tt{llvm-dis} derives the order of each block's
+``@tt{preds}'' comment), and module summaries (as for
+ThinLTO); neither is therefore preserved. Similarly, the
+producer string, the file's symbol tables and abbreviations,
+and any unused metadata kinds and operand bundle tags are
+not preserved.
+
+@margin_note{LLVM's reader folds some constant expressions
+as it reads them (such as an @tt{add} of two integer
+constants, or a @tt{bitcast} to the same type), and this
+library does not; @tt{llvm-dis} can therefore show a module
+encoded by this library with simpler constants than its
+@rhombus(llvm.Module, ~class) has.}
+
+@//=============================================================================
+@subsection(~tag: "llvm-unsupported"){Unsupported Features}
+
+The following are not currently supported; decoding a file
+that uses any of them fails with an error whose message
+begins with ``unsupported'', unless noted otherwise:
+@itemlist(
+  @item{The textual format (@filepath{.ll} files).},
+
+  @item{Debug information (as produced by @tt{clang -g});
+  that is, specialized metadata nodes (such as
+  @tt{DILocation} and @tt{DISubprogram}), the debug
+  locations of instructions, and debug records.},
+
+  @item{Function-local metadata (i.e., a local as metadata,
+  as in @tt{metadata i32 %x}), and metadata as a variadic
+  argument of a call.},
+
+  @item{The Windows exception-handling instructions
+  (@tt{catchswitch}, @tt{catchpad}, @tt{cleanuppad},
+  @tt{catchret}, and @tt{cleanupret}), and @tt{callbr}.},
+
+  @item{The constants @tt{blockaddress},
+  @tt{dso_local_equivalent}, @tt{no_cfi}, and
+  @tt{ptrauth}.},
+
+  @item{The constant expressions that LLVM 23 no longer has
+  (although older versions wrote them), which are those
+  other than the ones represented by
+  @rhombus(llvm.CastConstant, ~class),
+  @rhombus(llvm.BinaryConstant, ~class), and
+  @rhombus(llvm.GepConstant, ~class): @tt{select},
+  @tt{icmp}, @tt{fcmp}, @tt{extractelement},
+  @tt{insertelement}, @tt{shufflevector}, and @tt{fneg}, and
+  the binary operations and casts that the constructors of
+  those classes reject.},
+
+  @item{GEP constant expressions with @tt{inrange}, which
+  every reference to a C++ vtable uses in optimized code;
+  notably, then, optimized C++ code with virtual functions
+  cannot currently be decoded.},
+
+  @item{Ifuncs; prologue data, prefix data, and preferred
+  alignment of functions; and partitions, sanitizer
+  metadata, code models, and attributes of global
+  variables.},
+
+  @item{The types @tt{x86_amx} and @tt{byte}, and target
+  extension types.},
+
+  @item{The records @tt{MODULE_CODE_ASM_PROPERTY} and
+  @tt{MODULE_CODE_DEPLIB}.},
+
+  @item{The forms of bitcode that LLVM wrote before opaque
+  pointers: typed pointers, the older forms of records (such
+  as calls and loads without explicit types), bitcode
+  versions other than 2, linkages that imply a comdat or DLL
+  storage class, and old-style aliases; also, @tt{switch}
+  instructions with case ranges, and files with several
+  modules.},
+
+  @item{Names and other strings (other than the contents of
+  @rhombus(llvm.StringConstant, ~class)s) that are not valid
+  UTF-8; their invalid bytes are replaced by
+  @rhombus(Char"�") when decoding, without an error.})
+
+@//=============================================================================
+@section(~tag: "llvm-module"){Modules and Global Values}
+
+@doc(
+  class llvm.Module(
+    ~source_filename: source_filename :: String = "",
+    ~triple: triple :: String = "",
+    ~datalayout: datalayout :: String = "",
+    ~asm: asm :: String = "",
+    ~structs: structs :: List.of(llvm.NamedStruct) = [],
+    ~comdats: comdats :: List.of(llvm.Comdat) = [],
+    ~globals: globals :: List.of(llvm.GlobalVariable) = [],
+    ~functions: functions :: List.of(llvm.Function) = [],
+    ~aliases: aliases :: List.of(llvm.Alias) = [],
+    ~metadata: metadata :: List.of(llvm.MDNode) = [],
+    ~named_metadata: named_metadata :: List.of(llvm.NamedMetadata) = [])
+){
+  Represents an LLVM module.
+
+  The @rhombus(source_filename), @rhombus(triple), and
+  @rhombus(datalayout) are the module's source file name,
+  target triple, and data layout, respectively, where
+  @rhombus("") means that the module has none. The
+  @rhombus(asm) is the module's inline assembly (the
+  @tt{module asm} lines of textual IR, joined, with each
+  ended by a newline). The @rhombus(structs) define the
+  module's identified structs, and the @rhombus(metadata)
+  holds all of its metadata nodes, which are referred to by
+  their @tech(~key: "metadata index"){metadata indices}; the
+  other fields hold what their names suggest.
+
+  Cross-references within a module (by name or by metadata
+  index) are not checked when a module is constructed, but
+  only once it is encoded.
+
+  @examples(
+    ~eval: llvm_eval
+    ~defn:
+      def mod:
+        llvm.Module(
+          ~triple: "aarch64-unknown-linux-gnu",
+          ~globals: [
+            llvm.GlobalVariable(
+              "greeting",
+              llvm.ArrayType(6, llvm.i8),
+              ~initializer: llvm.StringConstant(#"hello\0"),
+              ~constant: #true,
+              ~linkage: #'private,
+              ~unnamed_addr: #'global,
+              ~alignment: 1,
+              // implied by private linkage
+              ~dso_local: #true)],
+          ~functions: [
+            llvm.Function(
+              "add",
+              llvm.FunctionType(llvm.i32, [llvm.i32, llvm.i32]),
+              ~param_names: ["a", "b"],
+              ~blocks: [
+                llvm.Block(
+                  "entry",
+                  [
+                    llvm.Binary(
+                      #'add, llvm.LocalRef("a"), llvm.LocalRef("b"),
+                      ~flags: {#'nsw},
+                      ~name: "sum"),
+                    llvm.Ret(llvm.LocalRef("sum"))])])])
+    ~repl:
+      def bstr = mod.to_bytes()
+      bstr.length()
+      llvm.Module.from_bytes(bstr) == mod
+  )
+}
+
+@doc(
+  fun llvm.Module.read(in :: Port.Input = Port.Input.current())
+    :: llvm.Module
+  fun llvm.Module.from_bytes(bstr :: Bytes) :: llvm.Module
+){
+  Decodes a bitcode file, either reading it from
+  @rhombus(in) (until an end-of-file) or taking it from
+  @rhombus(bstr). The file may start with the wrapper header
+  that Apple platforms use.
+
+  Decoding fails with an error if the input is not
+  well-formed bitcode of a single module, including when a
+  record has the wrong number of fields, holds an unknown
+  code, or refers to a type, value, block, or metadata node
+  by an ID that is out of range, and when two global values
+  have the same name. Decoding also fails with an error if
+  the module uses a feature that this library does not
+  support (see @secref("llvm-unsupported")); it never drops
+  anything silently, other than what
+  @secref("llvm-normalization") lists as not preserved and
+  the invalid UTF-8 noted in @secref("llvm-unsupported").
+
+  @rhombusblock(
+    def mod:
+      Port.Input.using ~file "hello.bc":
+        llvm.Module.read()
+    for (fn in mod.functions):
+      unless fn.is_declaration
+      | println(fn.name, ": ", fn.blocks.length(), " blocks")
+  )
+}
+
+@doc(
+  method (mod :: llvm.Module).write(out :: Port.Output = Port.Output.current())
+    :: Void
+  method (mod :: llvm.Module).to_bytes() :: Bytes
+){
+  Encodes @rhombus(mod) as a bitcode file, either writing it
+  to @rhombus(out) or returning it as a byte string.
+
+  Encoding fails with an error if @rhombus(mod) cannot be
+  written as bitcode that LLVM's reader accepts, as
+  described for each class of the model; this includes the
+  following cases:
+  @itemlist(
+    @item{a name is used twice within its namespace, or is
+    @rhombus("") where that is not allowed (see
+    @secref("llvm-names"));},
+
+    @item{a name refers to an undefined global value,
+    identified struct, comdat, local, or block, or a
+    @tech{metadata index} is out of range;},
+
+    @item{a type is one that LLVM does not allow, such as an
+    array of @rhombus(#'void), a function with a parameter
+    of type @rhombus(#'label), or an identified struct that
+    contains itself;},
+
+    @item{a constant or operand does not have the type that
+    its context implies (e.g., the initializer of a global
+    variable, the elements of an aggregate constant, the
+    second operand of an @rhombus(llvm.Binary, ~class), or
+    the arguments of an @rhombus(llvm.Call, ~class)), or an
+    operand that must be a pointer, integer, or
+    floating-point value (or vector of them) is not;},
+
+    @item{a block has no instructions, does not end with a
+    terminator, or has a terminator other than at its end,
+    or an instruction without a result has a name; or},
+
+    @item{an attribute, ordering, or set of flags is not
+    valid where it appears.})
+}
+
+@doc(
+  annot.macro 'llvm.GlobalName'
+  annot.macro 'llvm.LocalName'
+){
+  The names of global values and identified structs (and
+  @tech{locals} and blocks, respectively), which are
+  satisfied by any string (for a named value) or natural
+  number (for an unnamed one), as described in
+  @secref("llvm-names").
+}
+
+@doc(
+  annot.macro 'llvm.Alignment'
+){
+  Satisfied by a power of two that is at most
+  2@superscript{32}, the largest alignment that LLVM
+  supports.
+}
+
+@doc(
+  class llvm.GlobalVariable(
+    name :: llvm.GlobalName,
+    type :: llvm.Type,
+    ~initializer: initializer :: maybe(llvm.Constant) = #false,
+    ~constant: constant :: Boolean = #false,
+    ~linkage: linkage :: llvm.Linkage = #'external,
+    ~visibility: visibility :: llvm.Visibility = #'default,
+    ~dll_storage: dll_storage :: llvm.DllStorage = #'default,
+    ~thread_local: thread_local :: llvm.ThreadLocal = #'none,
+    ~unnamed_addr: unnamed_addr :: llvm.UnnamedAddr = #'none,
+    ~externally_initialized: externally_initialized :: Boolean = #false,
+    ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
+    ~alignment: alignment :: maybe(llvm.Alignment) = #false,
+    ~section: section :: maybe(String) = #false,
+    ~comdat: comdat :: maybe(String) = #false,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~metadata: metadata :: Map.of(String, Nat) = {})
+){
+  A global variable, which is defined iff it has an
+  @rhombus(initializer).
+
+  The @rhombus(type) is the type of the variable's value,
+  rather than of the variable itself, which is a pointer in
+  the @rhombus(addrspace); the @rhombus(type) must be a
+  valid element type (i.e., anything other than
+  @rhombus(#'void), @rhombus(#'label), @rhombus(#'metadata),
+  @rhombus(#'token), or an
+  @rhombus(llvm.FunctionType, ~class)), and the
+  @rhombus(initializer) must be of that type. A
+  @rhombus(constant) variable is one whose value never
+  changes. The @rhombus(section) refers to a section by
+  name, and the @rhombus(comdat) to one of
+  @rhombus(llvm.Module.comdats) by name. The
+  @rhombus(metadata) maps attachment kinds to
+  @tech(~key: "metadata index"){metadata indices}. The other
+  fields correspond directly to the keywords of textual IR
+  (such as @tt{thread_local(initialexec)} or
+  @tt{externally_initialized}).
+}
+
+@doc(
+  class llvm.Function(
+    name :: llvm.GlobalName,
+    type :: llvm.FunctionType,
+    ~param_names: param_names :: List.of(llvm.LocalName) = [],
+    ~blocks: blocks :: List.of(llvm.Block) = [],
+    ~linkage: linkage :: llvm.Linkage = #'external,
+    ~visibility: visibility :: llvm.Visibility = #'default,
+    ~dll_storage: dll_storage :: llvm.DllStorage = #'default,
+    ~cc: cc :: llvm.CallingConv = #'ccc,
+    ~attributes: attributes :: llvm.AttributeList = llvm.AttributeList(),
+    ~alignment: alignment :: maybe(llvm.Alignment) = #false,
+    ~section: section :: maybe(String) = #false,
+    ~gc: gc :: maybe(String) = #false,
+    ~unnamed_addr: unnamed_addr :: llvm.UnnamedAddr = #'none,
+    ~comdat: comdat :: maybe(String) = #false,
+    ~personality: personality :: maybe(llvm.Constant) = #false,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
+    ~metadata: metadata :: Map.of(String, Nat) = {})
+  property (fn :: llvm.Function).is_declaration :: Boolean
+){
+  A function, which is a definition if it has
+  @rhombus(blocks) (the first of which is its entry block),
+  and a declaration otherwise; the
+  @rhombus(llvm.Function.is_declaration) property reports
+  which.
+
+  The @rhombus(param_names) name the parameters of a
+  definition, and so must have exactly one name for each of
+  the parameters of the @rhombus(type); a declaration has no
+  parameter names, and so they must be empty. The
+  constructor fails with an error otherwise.
+
+  The @rhombus(cc) is the function's calling convention, and
+  the @rhombus(attributes) are the attributes of the
+  function, its result, and its parameters. The @rhombus(gc)
+  names the function's garbage collector, and the
+  @rhombus(personality) is its exception-handling
+  personality (usually an @rhombus(llvm.GlobalRef, ~class)
+  to a function). The @rhombus(section), @rhombus(comdat),
+  and @rhombus(metadata) are as for
+  @rhombus(llvm.GlobalVariable, ~class), and the other
+  fields correspond directly to the keywords of textual IR.
+}
+
+@doc(
+  class llvm.Block(
+    name :: llvm.LocalName,
+    instructions :: List.of(llvm.Instruction) = [])
+){
+  A basic block of a function's body. A block must have at
+  least one instruction, and its last instruction must be a
+  terminator (i.e., an @rhombus(llvm.Ret, ~class),
+  @rhombus(llvm.Br, ~class), @rhombus(llvm.CondBr, ~class),
+  @rhombus(llvm.Switch, ~class),
+  @rhombus(llvm.IndirectBr, ~class),
+  @rhombus(llvm.Invoke, ~class),
+  @rhombus(llvm.Resume, ~class), or
+  @rhombus(llvm.Unreachable, ~class)), which no other
+  instruction of the block can be.
+}
+
+@doc(
+  class llvm.Alias(
+    name :: llvm.GlobalName,
+    type :: llvm.Type,
+    aliasee :: llvm.Constant,
+    ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
+    ~linkage: linkage :: llvm.Linkage = #'external,
+    ~visibility: visibility :: llvm.Visibility = #'default,
+    ~dll_storage: dll_storage :: llvm.DllStorage = #'default,
+    ~thread_local: thread_local :: llvm.ThreadLocal = #'none,
+    ~unnamed_addr: unnamed_addr :: llvm.UnnamedAddr = #'none,
+    ~dso_local: dso_local :: Boolean = #false)
+){
+  An alias, which is another name for the address that the
+  @rhombus(aliasee) computes (usually an
+  @rhombus(llvm.GlobalRef, ~class), possibly offset by an
+  @rhombus(llvm.GepConstant, ~class)). The @rhombus(type) is
+  the type of the value at that address, and the
+  @rhombus(aliasee) must be of type @tt{ptr} in the
+  @rhombus(addrspace).
+}
+
+@doc(
+  class llvm.Comdat(
+    name :: String,
+    selection :: llvm.ComdatSelection = #'any)
+  enum llvm.ComdatSelection
+  | any
+  | exactmatch
+  | largest
+  | nodeduplicate
+  | samesize
+){
+  A comdat, which global variables and functions can belong
+  to (by its @rhombus(name)), and its selection kind, which
+  determines how a linker chooses among comdats of the same
+  name.
+}
+
+@doc(
+  enum llvm.Linkage
+  | external
+  | appending
+  | internal
+  | extern_weak
+  | common
+  | private
+  | available_externally
+  | weak
+  | weak_odr
+  | linkonce
+  | linkonce_odr
+  enum llvm.Visibility
+  | default
+  | hidden
+  | protected
+  enum llvm.DllStorage
+  | default
+  | dllimport
+  | dllexport
+  enum llvm.ThreadLocal
+  | none
+  | general
+  | localdynamic
+  | initialexec
+  | localexec
+  enum llvm.UnnamedAddr
+  | none
+  | global
+  | local
+){
+  A global value's linkage, visibility, DLL storage class,
+  thread-local model (where @rhombus(#'general) corresponds
+  to plain @tt{thread_local} in textual IR, and
+  @rhombus(#'none) to a variable that is not thread-local),
+  and significance of its address (@tt{unnamed_addr} or
+  @tt{local_unnamed_addr}), respectively.
+}
+
+@doc(
+  enum llvm.CallingConv
+  | ~is_a Int.in(0, 1023)
+  | ccc
+  | fastcc
+  | coldcc
+  | ghccc
+  | anyregcc
+  | preserve_mostcc
+  | preserve_allcc
+  | swiftcc
+  | cxx_fast_tlscc
+  | tailcc
+  | cfguard_checkcc
+  | swifttailcc
+  | preserve_nonecc
+  | x86_stdcallcc
+  | x86_fastcallcc
+  | arm_apcscc
+  | arm_aapcscc
+  | arm_aapcs_vfpcc
+  | msp430_intrcc
+  | x86_thiscallcc
+  | ptx_kernel
+  | ptx_device
+  | spir_func
+  | spir_kernel
+  | intel_ocl_bicc
+  | x86_64_sysvcc
+  | win64cc
+  | x86_vectorcallcc
+  | hhvmcc
+  | hhvm_ccc
+  | x86_intrcc
+  | avr_intrcc
+  | avr_signalcc
+  | amdgpu_vs
+  | amdgpu_gs
+  | amdgpu_ps
+  | amdgpu_cs
+  | amdgpu_kernel
+  | x86_regcallcc
+  | amdgpu_hs
+  | amdgpu_ls
+  | amdgpu_es
+  | aarch64_vector_pcs
+  | aarch64_sve_vector_pcs
+  | amdgpu_gfx
+  | aarch64_sme_preservemost_from_x0
+  | aarch64_sme_preservemost_from_x2
+  | amdgpu_cs_chain
+  | amdgpu_cs_chain_preserve
+  | m68k_rtdcc
+  | graalcc
+  | riscv_vector_cc
+  | aarch64_sme_preservemost_from_x1
+  | amdgpu_gfx_whole_wave
+  | cheriot_compartmentcallcc
+  | cheriot_compartmentcalleecc
+  | cheriot_librarycallcc
+){
+  A calling convention, where each enumerated symbol is the
+  convention's name in textual IR; other conventions are
+  represented by their numbers (as in @tt{cc 1023}).
+}
+
+@//=============================================================================
+@section(~tag: "llvm-types"){Types}
+
+@doc(
+  annot.macro 'llvm.Type'
+){
+  Satisfied by a type: an @rhombus(llvm.IntType, ~class),
+  @rhombus(llvm.PtrType, ~class),
+  @rhombus(llvm.FunctionType, ~class),
+  @rhombus(llvm.StructType, ~class),
+  @rhombus(llvm.NamedType, ~class),
+  @rhombus(llvm.ArrayType, ~class),
+  @rhombus(llvm.VectorType, ~class), or
+  @rhombus(llvm.PrimitiveType, ~annot).
+}
+
+@doc(
+  enum llvm.PrimitiveType
+  | void
+  | half
+  | bfloat
+  | float
+  | double
+  | x86_fp80
+  | fp128
+  | ppc_fp128
+  | label
+  | metadata
+  | token
+  enum llvm.FloatType
+  | half
+  | bfloat
+  | float
+  | double
+  | x86_fp80
+  | fp128
+  | ppc_fp128
+){
+  The types that have no parameters, each named as in
+  textual IR, and the floating-point types among them,
+  respectively.
+}
+
+@doc(
+  class llvm.IntType(bits :: Int.in(1, 8388608))
+  def llvm.i1 :: llvm.IntType = llvm.IntType(1)
+  def llvm.i8 :: llvm.IntType = llvm.IntType(8)
+  def llvm.i16 :: llvm.IntType = llvm.IntType(16)
+  def llvm.i32 :: llvm.IntType = llvm.IntType(32)
+  def llvm.i64 :: llvm.IntType = llvm.IntType(64)
+){
+  An integer type of the given width (@tt{i@italic{bits}}),
+  which is at most 2@superscript{23}, as in LLVM; and the
+  most common integer types.
+}
+
+@doc(
+  class llvm.PtrType(addrspace :: Int.in(0, 0xFFFFFF) = 0)
+  def llvm.ptr :: llvm.PtrType = llvm.PtrType()
+){
+  The (opaque) pointer type of an address space (@tt{ptr} or
+  @tt{ptr addrspace(@italic{n})}), and that of address space
+  @rhombus(0).
+}
+
+@doc(
+  class llvm.FunctionType(
+    ret :: llvm.Type,
+    params :: List.of(llvm.Type) = [],
+    ~vararg: vararg :: Boolean = #false)
+){
+  A function type, with the result type @rhombus(ret) and
+  the parameter types @rhombus(params), followed by variadic
+  arguments iff @rhombus(vararg) is @rhombus(#true). The
+  result type cannot be @rhombus(#'label),
+  @rhombus(#'metadata), or a function type, and a parameter
+  type cannot be @rhombus(#'void), @rhombus(#'label), or a
+  function type.
+}
+
+@doc(
+  class llvm.StructType(
+    elements :: List.of(llvm.Type) = [],
+    ~packed: packed :: Boolean = #false)
+){
+  A literal struct type (@tt{{ ... }}, or @tt{<{ ... }>}
+  when @rhombus(packed)), which is the same as any other
+  with the same @rhombus(elements) and @rhombus(packed). An
+  element type can be anything other than @rhombus(#'void),
+  @rhombus(#'label), @rhombus(#'metadata),
+  @rhombus(#'token), or a function type.
+}
+
+@doc(
+  class llvm.NamedType(name :: llvm.GlobalName)
+  class llvm.NamedStruct(
+    name :: llvm.GlobalName,
+    ~body: body :: maybe(List.of(llvm.Type)) = #false,
+    ~packed: packed :: Boolean = #false)
+){
+  A reference to an identified struct type by its name
+  (@tt{%@italic{name}} in textual IR), and the definition of
+  one, as found in @rhombus(llvm.Module.structs). An
+  identified struct is distinct from any other type, even if
+  it has the same elements.
+
+  The @rhombus(body) holds the struct's element types, as
+  for @rhombus(llvm.StructType, ~class), or is
+  @rhombus(#false) for an opaque struct, which cannot be
+  @rhombus(packed). A struct can refer to itself only
+  indirectly (e.g., by a pointer, which is opaque anyway);
+  encoding fails with an error if a struct contains itself.
+}
+
+@doc(
+  class llvm.ArrayType(length :: Nat, element :: llvm.Type)
+  class llvm.VectorType(
+    length :: PosInt,
+    element :: llvm.IntType || llvm.PtrType || llvm.FloatType,
+    ~scalable: scalable :: Boolean = #false)
+){
+  An array type (@tt{[@italic{length} x @italic{element}]}),
+  whose @rhombus(element) type is as for
+  @rhombus(llvm.StructType, ~class), and a vector type
+  (@tt{<@italic{length} x @italic{element}>}, or @tt{<vscale
+  x @italic{length} x @italic{element}>} when
+  @rhombus(scalable)), whose @rhombus(length) must be less
+  than 2@superscript{32}. A scalable vector has a multiple
+  of @rhombus(length) elements, which is fixed only at run
+  time.
+}
+
+@//=============================================================================
+@section(~tag: "llvm-constants"){Values and Constants}
+
+@doc(
+  interface llvm.Value
+  interface llvm.Constant:
+    extends llvm.Value
+){
+  An operand value, as described in
+  @secref("llvm-operands"), and a @deftech{constant}, which
+  is a value that every class in this section other than
+  @rhombus(llvm.LocalRef, ~class) represents.
+}
+
+@doc(
+  class llvm.LocalRef(name :: llvm.LocalName):
+    implements llvm.Value
+){
+  A reference to a parameter or to the result of an
+  instruction by its name; it cannot refer to a block.
+}
+
+@doc(
+  class llvm.GlobalRef(name :: llvm.GlobalName):
+    implements llvm.Constant
+){
+  A reference to a global variable, function, or alias by
+  its name, which is a pointer in the address space of that
+  global value.
+}
+
+@doc(
+  class llvm.IntConstant(
+    type :: llvm.IntType || llvm.VectorType,
+    value :: Nat,
+  ):
+    implements llvm.Constant
+  property (k :: llvm.IntConstant).signed_value :: Int
+){
+  An integer, or a vector whose elements are all that
+  integer (a ``splat'') if the @rhombus(type) is a vector
+  type, which must then be a vector of integers. The
+  constructor accepts any integer as the @rhombus(value),
+  and keeps it modulo 2@superscript{@italic{w}} (where
+  @italic{w} is the width of the integer type), so that the
+  @rhombus(value) is unsigned; the
+  @rhombus(llvm.IntConstant.signed_value) property reports
+  it as a signed number.
+
+  @examples(
+    ~eval: llvm_eval
+    ~repl:
+      def k = llvm.IntConstant(llvm.i8, -1)
+      k.value
+      k.signed_value
+  )
+}
+
+@doc(
+  class llvm.FloatConstant(
+    type :: llvm.FloatType || llvm.VectorType,
+    bits :: Nat,
+  ):
+    implements llvm.Constant
+){
+  A floating-point number, or a splat of one (as for
+  @rhombus(llvm.IntConstant, ~class)), by its
+  @rhombus(bits), which must fit the width of its type. The
+  bits are those of the IEEE format, except for
+  @rhombus(#'x86_fp80), whose 80 bits are those of the x87
+  format, and @rhombus(#'ppc_fp128), whose 128 bits are
+  those of a pair of doubles (as LLVM's @tt{APFloat} holds
+  them).
+}
+
+@doc(
+  class llvm.NullConstant(type :: llvm.Type):
+    implements llvm.Constant
+  class llvm.UndefConstant(type :: llvm.Type):
+    implements llvm.Constant
+  class llvm.PoisonConstant(type :: llvm.Type):
+    implements llvm.Constant
+){
+  The zero value of a type (@tt{null}, @tt{zeroinitializer},
+  or @tt{none}), @tt{undef}, and @tt{poison}, respectively,
+  of the given @rhombus(type).
+
+  The @rhombus(type) of an
+  @rhombus(llvm.NullConstant, ~class) must be a pointer,
+  struct, array, vector, or @rhombus(#'token) type, and the
+  constructor fails with an error otherwise; the zero of an
+  integer or floating-point type is an
+  @rhombus(llvm.IntConstant, ~class) or
+  @rhombus(llvm.FloatConstant, ~class), as described in
+  @secref("llvm-normalization").
+}
+
+@doc(
+  class llvm.AggregateConstant(
+    type :: llvm.StructType || llvm.NamedType || llvm.ArrayType || llvm.VectorType,
+    elements :: List.of(llvm.Constant),
+  ):
+    implements llvm.Constant
+){
+  A struct, array, or vector of the @rhombus(elements), each
+  of which must be of the corresponding element type of the
+  @rhombus(type). The number of @rhombus(elements) must
+  match the @rhombus(type), which cannot be a scalable
+  vector type; the constructor fails with an error otherwise
+  (except that the length of an identified struct is checked
+  only by encoding).
+}
+
+@doc(
+  class llvm.DataConstant(
+    type :: llvm.ArrayType || llvm.VectorType,
+    elements :: List.of(Nat),
+  ):
+    implements llvm.Constant
+){
+  An array or vector of integers or floating-point numbers,
+  given as unsigned integers or bits (as for
+  @rhombus(llvm.IntConstant, ~class) and
+  @rhombus(llvm.FloatConstant, ~class)), respectively; this
+  corresponds to LLVM's @tt{ConstantDataSequential}. The
+  number of @rhombus(elements) must match the
+  @rhombus(type), which cannot be a scalable vector type,
+  and each element must fit the element type; the
+  constructor fails with an error otherwise.
+
+  Moreover, the element type must be @rhombus(llvm.i8),
+  @rhombus(llvm.i16), @rhombus(llvm.i32),
+  @rhombus(llvm.i64), @rhombus(#'half), @rhombus(#'bfloat),
+  @rhombus(#'float), or @rhombus(#'double); encoding fails
+  with an error otherwise.
+}
+
+@doc(
+  class llvm.StringConstant(bytes :: ImmutableBytes):
+    implements llvm.Constant
+){
+  An array of bytes, whose type is @tt{[@italic{n} x i8]}
+  (where @italic{n} is the length of @rhombus(bytes)); this
+  corresponds to @tt{c"..."} in textual IR. A C string's
+  terminating NUL is part of the @rhombus(bytes).
+}
+
+@doc(
+  class llvm.CastConstant(
+    op :: llvm.CastOp,
+    value :: llvm.Constant,
+    type :: llvm.Type,
+  ):
+    implements llvm.Constant
+  class llvm.BinaryConstant(
+    op :: llvm.BinaryOp,
+    lhs :: llvm.Constant,
+    rhs :: llvm.Constant,
+    ~flags: flags :: Set.of(llvm.BinaryFlag) = Set{},
+  ):
+    implements llvm.Constant
+){
+  Constant expressions of casts and binary operations, as
+  for the instructions @rhombus(llvm.Cast, ~class) and
+  @rhombus(llvm.Binary, ~class) (without fast-math flags).
+  The type of an @rhombus(llvm.BinaryConstant, ~class) is
+  that of its operands, which must be the same, and not
+  floating-point.
+
+  The @rhombus(op) must be one that LLVM 23 still has as a
+  constant expression, and the constructor fails with an
+  error otherwise: for a cast, @rhombus(#'trunc),
+  @rhombus(#'ptrtoint), @rhombus(#'ptrtoaddr),
+  @rhombus(#'inttoptr), @rhombus(#'bitcast), or
+  @rhombus(#'addrspacecast); and for a binary operation,
+  @rhombus(#'add), @rhombus(#'sub), or @rhombus(#'xor),
+  where only the first two can have @rhombus(flags)
+  (@rhombus(#'nuw) or @rhombus(#'nsw)).
+}
+
+@doc(
+  class llvm.GepConstant(
+    source_type :: llvm.Type,
+    base :: llvm.Constant,
+    indices :: List.of(llvm.Constant) = [],
+    ~flags: flags :: Set.of(llvm.GepFlag) = Set{},
+  ):
+    implements llvm.Constant
+){
+  A constant expression of a GEP, as for the instruction
+  @rhombus(llvm.Gep, ~class). LLVM 23 has no constant
+  expressions of GEPs whose @rhombus(source_type) is
+  scalable (i.e., a scalable vector type, or a struct or
+  array type that contains one); the constructor fails with
+  an error for such a type, or encoding does if the scalable
+  vector is within an identified struct.
+}
+
+@doc(
+  class llvm.InlineAsm(
+    type :: llvm.FunctionType,
+    asm :: String,
+    constraints :: String = "",
+    ~side_effects: side_effects :: Boolean = #false,
+    ~align_stack: align_stack :: Boolean = #false,
+    ~intel_dialect: intel_dialect :: Boolean = #false,
+    ~can_throw: can_throw :: Boolean = #false,
+  ):
+    implements llvm.Constant
+){
+  Inline assembly, which can only be the callee of an
+  @rhombus(llvm.Call, ~class) or
+  @rhombus(llvm.Invoke, ~class) (encoding fails with an
+  error otherwise), and which has the type @tt{ptr}. The
+  @rhombus(type) is the function type of the call, and the
+  @rhombus(asm) and @rhombus(constraints) are the assembly
+  code and the constraint string; the flags correspond to
+  the keywords @tt{sideeffect}, @tt{alignstack},
+  @tt{inteldialect}, and @tt{unwind} of textual IR,
+  respectively.
+}
+
+@//=============================================================================
+@section(~tag: "llvm-metadata"){Metadata}
+
+@doc(
+  class llvm.MDNode(
+    elements :: List.of(llvm.MDElement) = [],
+    ~distinct: distinct :: Boolean = #false)
+  annot.macro 'llvm.MDElement'
+){
+  A metadata tuple (@tt{!{ ... }}, or @tt{distinct !{ ... }}
+  when @rhombus(distinct)), and an element of one. An
+  element is a string (an @tt{MDString}), a natural number
+  (the @tech{metadata index} of a node), a @tech{constant}
+  (as metadata), or @rhombus(#false) (@tt{null}); the
+  @rhombus(llvm.MDElement, ~annot) annotation is satisfied
+  by any of those.
+
+  LLVM merges uniqued (i.e., non-distinct) nodes with the
+  same elements, but this library does not; a module can
+  therefore hold equal uniqued nodes at different metadata
+  indices, which LLVM's reader merges.
+}
+
+@doc(
+  class llvm.NamedMetadata(name :: String, nodes :: List.of(Nat) = [])
+){
+  Named metadata (@tt{!@italic{name} = !{ ... }}), which
+  lists nodes by their
+  @tech(~key: "metadata index"){metadata indices}.
+}
+
+@doc(
+  class llvm.MetadataValue(md :: String || Nat || llvm.Constant):
+    implements llvm.Value
+){
+  Metadata as an operand (@tt{metadata ...} in textual IR),
+  which is a string, the @tech{metadata index} of a node, or
+  a @tech{constant}, as for an
+  @rhombus(llvm.MDElement, ~annot). Metadata can only be an
+  argument of a call (or invoke) for a parameter of type
+  @rhombus(#'metadata), as is common for intrinsics, or an
+  input of an @rhombus(llvm.OperandBundle, ~class); encoding
+  fails with an error otherwise.
+}
+
+@//=============================================================================
+@section(~tag: "llvm-attributes"){Attributes}
+
+@doc(
+  class llvm.AttributeList(
+    ~function: function :: Set.of(llvm.Attribute) = Set{},
+    ~ret: ret :: Set.of(llvm.Attribute) = Set{},
+    ~params: params :: List.of(Set.of(llvm.Attribute)) = [])
+  property (attrs :: llvm.AttributeList).is_empty :: Boolean
+){
+  The attributes of a function (or a call), of its result,
+  and of each of its parameters (or arguments), in order.
+  The constructor drops trailing empty sets from
+  @rhombus(params), so that equal attribute lists compare
+  equal; a parameter without a set has no attributes. The
+  @rhombus(llvm.AttributeList.is_empty) property reports
+  whether there are no attributes at all.
+
+  Within a set, no two attributes can have the same kind
+  (or, for string attributes, the same key); encoding fails
+  with an error otherwise.
+}
+
+@doc(
+  annot.macro 'llvm.Attribute'
+){
+  Satisfied by an attribute, which is an
+  @rhombus(llvm.AttrKind, ~annot) (for an attribute that is
+  only a kind, such as @tt{nounwind}), an
+  @rhombus(llvm.IntAttr, ~class), an
+  @rhombus(llvm.StringAttr, ~class), an
+  @rhombus(llvm.TypeAttr, ~class), an
+  @rhombus(llvm.RangeAttr, ~class), or an
+  @rhombus(llvm.RangeListAttr, ~class).
+
+  Encoding fails with an error if an attribute's kind does
+  not belong to its form; more specifically, the kind of an
+  @rhombus(llvm.IntAttr, ~class) must be one of
+  @rhombus(#'align), @rhombus(#'alignstack),
+  @rhombus(#'allockind), @rhombus(#'allocsize),
+  @rhombus(#'captures), @rhombus(#'dead_on_return),
+  @rhombus(#'denormal_fpenv), @rhombus(#'dereferenceable),
+  @rhombus(#'dereferenceable_or_null), @rhombus(#'memory),
+  @rhombus(#'nofpclass), @rhombus(#'uwtable), and
+  @rhombus(#'vscale_range); that of an
+  @rhombus(llvm.TypeAttr, ~class) must be one of
+  @rhombus(#'byval), @rhombus(#'byref),
+  @rhombus(#'elementtype), @rhombus(#'inalloca),
+  @rhombus(#'preallocated), and @rhombus(#'sret); that of an
+  @rhombus(llvm.RangeAttr, ~class) must be
+  @rhombus(#'range); that of an
+  @rhombus(llvm.RangeListAttr, ~class) must be
+  @rhombus(#'initializes); and a kind alone must be none of
+  those, except that it can be @rhombus(#'byval),
+  @rhombus(#'sret), @rhombus(#'inalloca),
+  @rhombus(#'uwtable), or @rhombus(#'dead_on_return), which
+  LLVM's reader upgrades. A kind that is a number is not
+  checked.
+}
+
+@doc(
+  class llvm.IntAttr(kind :: llvm.AttrKind, value :: Nat)
+){
+  An attribute with an integer argument, by its
+  @rhombus(value) as encoded in bitcode; e.g., the value of
+  @tt{align 8} is @rhombus(8), but that of
+  @tt{uwtable(async)} is @rhombus(2) (and that of
+  @tt{uwtable(sync)} is @rhombus(1)), and @tt{memory} and
+  @tt{allocsize} pack their arguments into the value as LLVM
+  does (where @tt{memory} also includes a version number in
+  its bits from 56).
+}
+
+@doc(
+  class llvm.StringAttr(key :: String, value :: String = "")
+){
+  A string attribute (@tt{"@italic{key}"="@italic{value}"}),
+  where a @rhombus(value) of @rhombus("") means that it has
+  only a key (@tt{"@italic{key}"}). Neither the
+  @rhombus(key) nor the @rhombus(value) can contain a NUL
+  character; encoding fails with an error otherwise.
+}
+
+@doc(
+  class llvm.TypeAttr(kind :: llvm.AttrKind, type :: maybe(llvm.Type) = #false)
+){
+  An attribute with a type argument, such as
+  @tt{sret(%struct.S)}; a @rhombus(type) of @rhombus(#false)
+  represents a type attribute without a type, which bitcode
+  can also record.
+}
+
+@doc(
+  class llvm.RangeAttr(
+    kind :: llvm.AttrKind,
+    bits :: Int.in(1, 8388608),
+    lower :: Nat,
+    upper :: Nat,
+  )
+  property (attr :: llvm.RangeAttr).signed_lower :: Int
+  property (attr :: llvm.RangeAttr).signed_upper :: Int
+){
+  An attribute with a range of @rhombus(bits)-bit integers
+  as its argument (as in @tt{range(i8 1, 10)}), which runs
+  from @rhombus(lower) (inclusive) to @rhombus(upper)
+  (exclusive), wrapping around. As with an
+  @rhombus(llvm.IntConstant, ~class), the constructor
+  accepts any integers as bounds and keeps them modulo
+  2@superscript{@rhombus(bits)}; the
+  @rhombus(llvm.RangeAttr.signed_lower) and
+  @rhombus(llvm.RangeAttr.signed_upper) properties report
+  them as signed numbers.
+}
+
+@doc(
+  class llvm.RangeListAttr(
+    kind :: llvm.AttrKind,
+    bits :: Int.in(1, 8388608),
+    ranges :: List.of(Pair.of(Nat, Nat)),
+  )
+){
+  An attribute with a list of ranges as its argument (as in
+  @tt{initializes((0, 4), (8, 12))}), each a pair of a lower
+  and an upper bound as for
+  @rhombus(llvm.RangeAttr, ~class), which the constructor
+  keeps in the same way. The @rhombus(ranges) cannot be
+  empty; encoding fails with an error otherwise.
+}
+
+@doc(
+  enum llvm.AttrKind
+  | ~is_a PosInt
+  | align
+  | alwaysinline
+  | byval
+  | inlinehint
+  | inreg
+  | minsize
+  | naked
+  | nest
+  | noalias
+  | nobuiltin
+  | nocapture
+  | noduplicate
+  | noimplicitfloat
+  | noinline
+  | nonlazybind
+  | noredzone
+  | noreturn
+  | nounwind
+  | optsize
+  | readnone
+  | readonly
+  | returned
+  | returns_twice
+  | signext
+  | alignstack
+  | ssp
+  | sspreq
+  | sspstrong
+  | sret
+  | sanitize_address
+  | sanitize_thread
+  | sanitize_memory
+  | uwtable
+  | zeroext
+  | builtin
+  | cold
+  | optnone
+  | inalloca
+  | nonnull
+  | jumptable
+  | dereferenceable
+  | dereferenceable_or_null
+  | convergent
+  | safestack
+  | argmemonly
+  | swiftself
+  | swifterror
+  | norecurse
+  | inaccessiblememonly
+  | inaccessiblemem_or_argmemonly
+  | allocsize
+  | writeonly
+  | speculatable
+  | strictfp
+  | sanitize_hwaddress
+  | nocf_check
+  | optforfuzzing
+  | shadowcallstack
+  | speculative_load_hardening
+  | immarg
+  | willreturn
+  | nofree
+  | nosync
+  | sanitize_memtag
+  | preallocated
+  | nomerge
+  | null_pointer_is_valid
+  | noundef
+  | byref
+  | mustprogress
+  | nocallback
+  | hot
+  | noprofile
+  | vscale_range
+  | swiftasync
+  | nosanitize_coverage
+  | elementtype
+  | disable_sanitizer_instrumentation
+  | nosanitize_bounds
+  | allocalign
+  | allocptr
+  | allockind
+  | presplitcoroutine
+  | fn_ret_thunk_extern
+  | skipprofile
+  | memory
+  | nofpclass
+  | optdebug
+  | writable
+  | coro_only_destroy_when_complete
+  | dead_on_unwind
+  | range
+  | sanitize_numerical_stability
+  | initializes
+  | hybrid_patchable
+  | sanitize_realtime
+  | sanitize_realtime_blocking
+  | coro_elide_safe
+  | noext
+  | nodivergencesource
+  | sanitize_type
+  | captures
+  | dead_on_return
+  | sanitize_alloc_token
+  | nocreateundeforpoison
+  | denormal_fpenv
+  | nooutline
+  | flatten
+  | noipa
+){
+  The kind of an attribute, where each enumerated symbol is
+  the attribute's name in textual IR; other kinds are
+  represented by their numbers in bitcode. The kinds include
+  some that LLVM 23 no longer has, but still reads:
+  @rhombus(#'nocapture) (now @tt{captures(none)}), and
+  @rhombus(#'argmemonly), @rhombus(#'inaccessiblememonly),
+  and @rhombus(#'inaccessiblemem_or_argmemonly) (now forms
+  of @tt{memory}).
+}
+
+@//=============================================================================
+@section(~tag: "llvm-instructions"){Instructions}
+
+@doc(
+  class llvm.Instruction(
+    ~name: name :: maybe(llvm.LocalName) = #false,
+    ~metadata: metadata :: Map.of(String, Nat) = {},
+  ):
+    nonfinal
+){
+  An instruction. This class is abstract, with each kind of
+  instruction represented by a subclass, whose constructor
+  also accepts @rhombus(~name) and @rhombus(~metadata)
+  arguments.
+
+  The @rhombus(name) is the name of the instruction's
+  result, or @rhombus(#false) for an instruction without
+  one. An instruction has no result iff its result type is
+  @rhombus(#'void) (as for an @rhombus(llvm.Store, ~class),
+  or an @rhombus(llvm.Call, ~class) of a function that
+  returns @rhombus(#'void)), and encoding fails with an
+  error if such an instruction has a name. An instruction
+  that has a result but whose @rhombus(name) is
+  @rhombus(#false) is unnamed, but cannot be referred to;
+  decoding gives it a number instead (see
+  @secref("llvm-names")). The @rhombus(metadata) maps
+  attachment kinds to @tech(~key: "metadata index"){metadata
+  indices}, as for an @rhombus(llvm.GlobalVariable, ~class).
+
+  An instruction's result type is not stored, but follows
+  from the instruction (and the types of its operands), as
+  described for each subclass. Where an instruction's
+  operands must have the same type, or a type that the
+  instruction implies, encoding fails with an error if they
+  do not.
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-terminators"){Terminators}
+
+@doc(
+  class llvm.Ret(value :: maybe(llvm.Value) = #false):
+    extends llvm.Instruction
+  class llvm.Unreachable():
+    extends llvm.Instruction
+){
+  A return from a function (@tt{ret}), whose result is the
+  @rhombus(value) (or which has no result, for
+  @rhombus(#false)); and a marker of a point that execution
+  never reaches (@tt{unreachable}), respectively.
+}
+
+@doc(
+  class llvm.Br(dest :: llvm.LocalName):
+    extends llvm.Instruction
+  class llvm.CondBr(
+    cond :: llvm.Value,
+    then :: llvm.LocalName,
+    else :: llvm.LocalName,
+  ):
+    extends llvm.Instruction
+){
+  An unconditional branch to the block named @rhombus(dest),
+  and a conditional branch to the block named @rhombus(then)
+  or @rhombus(else) according to the @rhombus(cond), which
+  must be of type @rhombus(llvm.i1), respectively.
+}
+
+@doc(
+  class llvm.Switch(
+    value :: llvm.Value,
+    default :: llvm.LocalName,
+    cases :: List.of(llvm.SwitchCase) = [],
+  ):
+    extends llvm.Instruction
+  class llvm.SwitchCase(value :: llvm.IntConstant, dest :: llvm.LocalName)
+){
+  A multiway branch, to the @rhombus(dest) of the case whose
+  @rhombus(llvm.SwitchCase.value) is equal to the
+  @rhombus(value), or else to the @rhombus(default) block.
+  The @rhombus(value) must be an integer, and each case's
+  value must be of the same type.
+}
+
+@doc(
+  class llvm.IndirectBr(
+    address :: llvm.Value,
+    dests :: List.of(llvm.LocalName) = [],
+  ):
+    extends llvm.Instruction
+){
+  An indirect branch to the block at the @rhombus(address)
+  (which must be a pointer), which must be one of the
+  @rhombus(dests).
+}
+
+@doc(
+  class llvm.Invoke(
+    type :: llvm.FunctionType,
+    callee :: llvm.Value,
+    args :: List.of(llvm.Value),
+    normal :: llvm.LocalName,
+    unwind :: llvm.LocalName,
+    ~cc: cc :: llvm.CallingConv = #'ccc,
+    ~attributes: attributes :: llvm.AttributeList = llvm.AttributeList(),
+    ~bundles: bundles :: List.of(llvm.OperandBundle) = [],
+  ):
+    extends llvm.Instruction
+  class llvm.Resume(value :: llvm.Value):
+    extends llvm.Instruction
+){
+  A call that can unwind, which is as for an
+  @rhombus(llvm.Call, ~class), but which then branches to
+  the block named @rhombus(normal) if the call returns, or
+  to the block named @rhombus(unwind) (which must start with
+  an @rhombus(llvm.LandingPad, ~class)) if it unwinds; and
+  the resumption of an exception's propagation, which the
+  @rhombus(value) describes (as produced by an
+  @rhombus(llvm.LandingPad, ~class)), respectively.
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-operations"){Operations}
+
+@doc(
+  class llvm.Binary(
+    op :: llvm.BinaryOp,
+    lhs :: llvm.Value,
+    rhs :: llvm.Value,
+    ~flags: flags :: Set.of(llvm.BinaryFlag) = Set{},
+    ~fast_math: fast_math :: Set.of(llvm.FastMathFlag) = Set{},
+  ):
+    extends llvm.Instruction
+  class llvm.FNeg(
+    value :: llvm.Value,
+    ~fast_math: fast_math :: Set.of(llvm.FastMathFlag) = Set{},
+  ):
+    extends llvm.Instruction
+){
+  A binary operation, and a floating-point negation, whose
+  result has the type of its operands. The operands of an
+  @rhombus(llvm.Binary, ~class) must have the same type,
+  which must be floating-point (or a vector of
+  floating-point numbers) iff the @rhombus(op) is a
+  floating-point operation; the operand of an
+  @rhombus(llvm.FNeg, ~class) must be floating-point.
+
+  The constructor of @rhombus(llvm.Binary, ~class) fails
+  with an error if the @rhombus(op) cannot have the given
+  @rhombus(flags) or @rhombus(fast_math) flags: the flags
+  @rhombus(#'nuw) and @rhombus(#'nsw) are allowed only on
+  @rhombus(#'add), @rhombus(#'sub), @rhombus(#'mul), and
+  @rhombus(#'shl); @rhombus(#'exact) only on
+  @rhombus(#'udiv), @rhombus(#'sdiv), @rhombus(#'lshr), and
+  @rhombus(#'ashr); @rhombus(#'disjoint) only on
+  @rhombus(#'or); and fast-math flags only on floating-point
+  operations.
+}
+
+@doc(
+  class llvm.Cast(
+    op :: llvm.CastOp,
+    value :: llvm.Value,
+    type :: llvm.Type,
+    ~flags: flags :: Set.of(llvm.CastFlag) = Set{},
+    ~fast_math: fast_math :: Set.of(llvm.FastMathFlag) = Set{},
+  ):
+    extends llvm.Instruction
+){
+  A conversion of the @rhombus(value) to the @rhombus(type),
+  which is the type of the result.
+
+  The constructor fails with an error if the @rhombus(op)
+  cannot have the given @rhombus(flags) or
+  @rhombus(fast_math) flags: the flags @rhombus(#'nuw) and
+  @rhombus(#'nsw) are allowed only on @rhombus(#'trunc),
+  @rhombus(#'nneg) only on @rhombus(#'zext) and
+  @rhombus(#'uitofp), and fast-math flags only on
+  @rhombus(#'uitofp), @rhombus(#'sitofp),
+  @rhombus(#'fptrunc), and @rhombus(#'fpext). Whether the
+  cast is otherwise valid (for the types it converts
+  between) is not checked.
+}
+
+@doc(
+  class llvm.ICmp(
+    pred :: llvm.ICmpPredicate,
+    lhs :: llvm.Value,
+    rhs :: llvm.Value,
+    ~samesign: samesign :: Boolean = #false,
+  ):
+    extends llvm.Instruction
+  class llvm.FCmp(
+    pred :: llvm.FCmpPredicate,
+    lhs :: llvm.Value,
+    rhs :: llvm.Value,
+    ~fast_math: fast_math :: Set.of(llvm.FastMathFlag) = Set{},
+  ):
+    extends llvm.Instruction
+){
+  A comparison of integers (or pointers) and of
+  floating-point numbers, respectively, by the predicate
+  @rhombus(pred). The operands must have the same type,
+  which must not be floating-point for an
+  @rhombus(llvm.ICmp, ~class), and must be floating-point
+  for an @rhombus(llvm.FCmp, ~class). The result is an
+  @rhombus(llvm.i1), or a vector of them if the operands are
+  vectors.
+}
+
+@doc(
+  class llvm.Select(
+    cond :: llvm.Value,
+    then :: llvm.Value,
+    else :: llvm.Value,
+    ~fast_math: fast_math :: Set.of(llvm.FastMathFlag) = Set{},
+  ):
+    extends llvm.Instruction
+){
+  A choice between the @rhombus(then) and the @rhombus(else)
+  according to the @rhombus(cond), which must be an
+  @rhombus(llvm.i1) (or a vector of them, to choose
+  elementwise). The @rhombus(then) and @rhombus(else) must
+  have the same type, which is the type of the result.
+
+  Fast-math flags are allowed only on a select whose type is
+  floating-point, as LLVM's @tt{FPMathOperator} defines it
+  (i.e., a floating-point type, a vector of one, or a struct
+  or array, possibly nested, of a single floating-point
+  type); encoding fails with an error otherwise. The same
+  applies to the fast-math flags of an
+  @rhombus(llvm.Phi, ~class) or @rhombus(llvm.Call, ~class).
+}
+
+@doc(
+  class llvm.Phi(
+    type :: llvm.Type,
+    incoming :: List.of(llvm.PhiIncoming) = [],
+    ~fast_math: fast_math :: Set.of(llvm.FastMathFlag) = Set{},
+  ):
+    extends llvm.Instruction
+  class llvm.PhiIncoming(value :: llvm.Value, block :: llvm.LocalName)
+){
+  A choice among the @rhombus(incoming) values, of the one
+  whose @rhombus(llvm.PhiIncoming.block) names the
+  predecessor block from which control arrived. Each value
+  must be of the @rhombus(type), which is the type of the
+  result.
+}
+
+@doc(
+  class llvm.Freeze(value :: llvm.Value):
+    extends llvm.Instruction
+){
+  The @rhombus(value), or else an arbitrary but fixed value
+  of its type if the @rhombus(value) is @tt{undef} or
+  @tt{poison} (@tt{freeze}).
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-memory"){Memory}
+
+@doc(
+  class llvm.Alloca(
+    type :: llvm.Type,
+    ~count: count :: llvm.Value = llvm.IntConstant(llvm.i32, 1),
+    ~align: align :: maybe(llvm.Alignment) = #false,
+    ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
+    ~inalloca: inalloca :: Boolean = #false,
+    ~swifterror: swifterror :: Boolean = #false,
+  ):
+    extends llvm.Instruction
+){
+  An allocation of space on the stack for @rhombus(count)
+  values of the @rhombus(type), which produces a pointer in
+  the @rhombus(addrspace). The @rhombus(count) must be an
+  integer.
+}
+
+@doc(
+  class llvm.Load(
+    type :: llvm.Type,
+    ptr :: llvm.Value,
+    ~align: align :: maybe(llvm.Alignment) = #false,
+    ~volatile: volatile :: Boolean = #false,
+    ~ordering: ordering :: llvm.Ordering = #'not_atomic,
+    ~syncscope: syncscope :: String = "",
+  ):
+    extends llvm.Instruction
+  class llvm.Store(
+    value :: llvm.Value,
+    ptr :: llvm.Value,
+    ~align: align :: maybe(llvm.Alignment) = #false,
+    ~volatile: volatile :: Boolean = #false,
+    ~ordering: ordering :: llvm.Ordering = #'not_atomic,
+    ~syncscope: syncscope :: String = "",
+  ):
+    extends llvm.Instruction
+){
+  A load of a value of the @rhombus(type) from the address
+  @rhombus(ptr), and a store of the @rhombus(value) there,
+  respectively; the @rhombus(ptr) must be a pointer. The
+  access is atomic iff the @rhombus(ordering) is not
+  @rhombus(#'not_atomic), and the @rhombus(syncscope) names
+  its synchronization scope, where @rhombus("") is the
+  system scope (the default in textual IR) and
+  @rhombus("singlethread") is the single-thread scope.
+
+  An atomic access must have an @rhombus(align)ment, and its
+  @rhombus(ordering) cannot be @rhombus(#'release) or
+  @rhombus(#'acq_rel) for a load, nor @rhombus(#'acquire) or
+  @rhombus(#'acq_rel) for a store; a non-atomic access must
+  have the @rhombus(syncscope) @rhombus(""). Encoding fails
+  with an error otherwise.
+}
+
+@doc(
+  class llvm.Fence(
+    ordering :: llvm.Ordering,
+    ~syncscope: syncscope :: String = "",
+  ):
+    extends llvm.Instruction
+){
+  A memory fence, whose @rhombus(ordering) must be
+  @rhombus(#'acquire), @rhombus(#'release),
+  @rhombus(#'acq_rel), or @rhombus(#'seq_cst) (encoding
+  fails with an error otherwise), and whose
+  @rhombus(syncscope) is as for @rhombus(llvm.Load, ~class).
+}
+
+@doc(
+  class llvm.CmpXchg(
+    ptr :: llvm.Value,
+    cmp :: llvm.Value,
+    new :: llvm.Value,
+    success :: llvm.Ordering,
+    failure :: llvm.Ordering,
+    ~weak: weak :: Boolean = #false,
+    ~volatile: volatile :: Boolean = #false,
+    ~syncscope: syncscope :: String = "",
+    ~align: align :: maybe(llvm.Alignment) = #false,
+  ):
+    extends llvm.Instruction
+){
+  An atomic compare-and-exchange, which compares the value
+  at the address @rhombus(ptr) to @rhombus(cmp) and replaces
+  it with @rhombus(new) if they are equal, where
+  @rhombus(new) must be of the type of @rhombus(cmp). The
+  result is a literal struct of the loaded value and an
+  @rhombus(llvm.i1) that indicates success (i.e., of type
+  @tt{{ @italic{T}, i1 }}).
+
+  Neither ordering can be @rhombus(#'not_atomic) or
+  @rhombus(#'unordered), and the @rhombus(failure) ordering
+  cannot be @rhombus(#'release) or @rhombus(#'acq_rel),
+  either; encoding fails with an error otherwise.
+}
+
+@doc(
+  class llvm.AtomicRmw(
+    op :: llvm.RmwOp,
+    ptr :: llvm.Value,
+    value :: llvm.Value,
+    ordering :: llvm.Ordering,
+    ~volatile: volatile :: Boolean = #false,
+    ~syncscope: syncscope :: String = "",
+    ~align: align :: maybe(llvm.Alignment) = #false,
+    ~elementwise: elementwise :: Boolean = #false,
+  ):
+    extends llvm.Instruction
+){
+  An atomic read-modify-write, which replaces the value at
+  the address @rhombus(ptr) with the result of the
+  @rhombus(op) on it and the @rhombus(value), and which
+  produces the original value (of the type of
+  @rhombus(value)). The @rhombus(elementwise) flag
+  (@tt{elementwise} in textual IR) makes an operation on a
+  vector atomic only for each element. The
+  @rhombus(ordering) cannot be @rhombus(#'not_atomic) or
+  @rhombus(#'unordered); encoding fails with an error
+  otherwise.
+}
+
+@doc(
+  class llvm.Gep(
+    source_type :: llvm.Type,
+    base :: llvm.Value,
+    indices :: List.of(llvm.Value) = [],
+    ~flags: flags :: Set.of(llvm.GepFlag) = Set{},
+  ):
+    extends llvm.Instruction
+){
+  An address computation (@tt{getelementptr}) from the
+  @rhombus(base) pointer, by the @rhombus(indices) into the
+  @rhombus(source_type). The result is a pointer in the
+  address space of the @rhombus(base), or a vector of such
+  pointers if the @rhombus(base) or any index is a vector.
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-calls"){Calls and Exceptions}
+
+@doc(
+  class llvm.Call(
+    type :: llvm.FunctionType,
+    callee :: llvm.Value,
+    args :: List.of(llvm.Value) = [],
+    ~cc: cc :: llvm.CallingConv = #'ccc,
+    ~attributes: attributes :: llvm.AttributeList = llvm.AttributeList(),
+    ~tail: tail :: llvm.TailKind = #'none,
+    ~fast_math: fast_math :: Set.of(llvm.FastMathFlag) = Set{},
+    ~bundles: bundles :: List.of(llvm.OperandBundle) = [],
+  ):
+    extends llvm.Instruction
+  enum llvm.TailKind
+  | none
+  | tail
+  | musttail
+  | notail
+){
+  A call of the @rhombus(callee), which must be a pointer
+  (or an @rhombus(llvm.InlineAsm, ~class)), as a function of
+  the @rhombus(type), with the @rhombus(args); the result
+  has the @rhombus(type)'s result type. There must be
+  exactly one argument for each parameter of the
+  @rhombus(type), or at least as many arguments as
+  parameters if the @rhombus(type) is variadic; each
+  argument must be of the corresponding parameter's type,
+  and an argument for a parameter of type
+  @rhombus(#'metadata) must be an
+  @rhombus(llvm.MetadataValue, ~class). The @rhombus(cc) is
+  the calling convention, the @rhombus(attributes) are those
+  of the call site, and the @rhombus(tail) is the call's
+  tail-call marker (if any). The @rhombus(fast_math) flags
+  are allowed only for a floating-point result type, as
+  described for @rhombus(llvm.Select, ~class).
+}
+
+@doc(
+  class llvm.OperandBundle(tag :: String, inputs :: List.of(llvm.Value) = [])
+){
+  An operand bundle of a call or invoke (as in @tt{[
+  "deopt"(i32 1) ]}), whose inputs can include
+  @rhombus(llvm.MetadataValue, ~class)s.
+}
+
+@doc(
+  class llvm.VaArg(type :: llvm.Type, list :: llvm.Value):
+    extends llvm.Instruction
+){
+  A retrieval of the next variadic argument, of the
+  @rhombus(type), from the @tt{va_list} at the
+  @rhombus(list).
+}
+
+@doc(
+  class llvm.LandingPad(
+    type :: llvm.Type,
+    clauses :: List.of(llvm.CatchClause || llvm.FilterClause) = [],
+    ~cleanup: cleanup :: Boolean = #false,
+  ):
+    extends llvm.Instruction
+  class llvm.CatchClause(value :: llvm.Value)
+  class llvm.FilterClause(value :: llvm.Value)
+){
+  The landing pad at the start of a block to which an
+  @rhombus(llvm.Invoke, ~class) unwinds, which produces a
+  value of the @rhombus(type) that describes the exception.
+  The @rhombus(clauses) correspond to @tt{catch} and
+  @tt{filter} clauses in textual IR, and @rhombus(cleanup)
+  to the @tt{cleanup} keyword.
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-aggregates"){Aggregates and Vectors}
+
+@doc(
+  class llvm.ExtractValue(agg :: llvm.Value, indices :: List.of(Nat)):
+    extends llvm.Instruction
+  class llvm.InsertValue(
+    agg :: llvm.Value,
+    value :: llvm.Value,
+    indices :: List.of(Nat),
+  ):
+    extends llvm.Instruction
+){
+  An extraction of the element of the struct or array
+  @rhombus(agg) at the path @rhombus(indices), and a copy of
+  @rhombus(agg) in which that element is replaced by the
+  @rhombus(value), respectively. The @rhombus(indices) must
+  be nonempty and valid for the type of @rhombus(agg) (where
+  no element along the path can be a vector), and the
+  @rhombus(value) must have the type of the element;
+  encoding fails with an error otherwise.
+}
+
+@doc(
+  class llvm.ExtractElement(vec :: llvm.Value, index :: llvm.Value):
+    extends llvm.Instruction
+  class llvm.InsertElement(
+    vec :: llvm.Value,
+    value :: llvm.Value,
+    index :: llvm.Value,
+  ):
+    extends llvm.Instruction
+){
+  An extraction of the element of the vector @rhombus(vec)
+  at the @rhombus(index), and a copy of @rhombus(vec) in
+  which that element is replaced by the @rhombus(value)
+  (which must be of the vector's element type),
+  respectively.
+}
+
+@doc(
+  class llvm.ShuffleVector(
+    v1 :: llvm.Value,
+    v2 :: llvm.Value,
+    mask :: List.of(maybe(Nat)),
+  ):
+    extends llvm.Instruction
+){
+  A vector of the elements of the vectors @rhombus(v1) and
+  @rhombus(v2) (which must be of the same type) chosen by
+  the @rhombus(mask), whose elements are indices into their
+  concatenation, or @rhombus(#false) for @tt{poison}. The
+  result has the element type of @rhombus(v1), the length of
+  the @rhombus(mask), and is scalable iff @rhombus(v1) is.
+
+  The @rhombus(mask) must be nonempty, and its elements less
+  than 2@superscript{31}; moreover, if @rhombus(v1) is
+  scalable, its elements must be all @rhombus(0) or all
+  @rhombus(#false), since only those masks can be written
+  for scalable vectors. Encoding fails with an error
+  otherwise. (Decoding fails with an error for a mask that
+  is a splat of more than 2@superscript{20} elements.)
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-instruction-enums"){Enumerations}
+
+@doc(
+  enum llvm.BinaryOp
+  | add
+  | sub
+  | mul
+  | udiv
+  | sdiv
+  | urem
+  | srem
+  | shl
+  | lshr
+  | ashr
+  | and
+  | or
+  | xor
+  | fadd
+  | fsub
+  | fmul
+  | fdiv
+  | frem
+  enum llvm.BinaryFlag
+  | nuw
+  | nsw
+  | exact
+  | disjoint
+){
+  A binary operation of an @rhombus(llvm.Binary, ~class) or
+  @rhombus(llvm.BinaryConstant, ~class), where the last five
+  are the floating-point operations, and its flags.
+}
+
+@doc(
+  enum llvm.CastOp
+  | trunc
+  | zext
+  | sext
+  | fptoui
+  | fptosi
+  | uitofp
+  | sitofp
+  | fptrunc
+  | fpext
+  | ptrtoint
+  | inttoptr
+  | bitcast
+  | addrspacecast
+  | ptrtoaddr
+  enum llvm.CastFlag
+  | nuw
+  | nsw
+  | nneg
+){
+  A cast operation of an @rhombus(llvm.Cast, ~class) or
+  @rhombus(llvm.CastConstant, ~class), and its flags.
+}
+
+@doc(
+  enum llvm.FastMathFlag
+  | reassoc
+  | nnan
+  | ninf
+  | nsz
+  | arcp
+  | contract
+  | afn
+){
+  A fast-math flag; the @tt{fast} keyword of textual IR
+  stands for all of them.
+}
+
+@doc(
+  enum llvm.GepFlag
+  | inbounds
+  | nusw
+  | nuw
+){
+  A flag of an @rhombus(llvm.Gep, ~class) or
+  @rhombus(llvm.GepConstant, ~class). LLVM considers
+  @rhombus(#'inbounds) to imply @rhombus(#'nusw), so a set
+  of flags in @tech{normal form} does not have both.
+}
+
+@doc(
+  enum llvm.ICmpPredicate
+  | eq
+  | ne
+  | ugt
+  | uge
+  | ult
+  | ule
+  | sgt
+  | sge
+  | slt
+  | sle
+  enum llvm.FCmpPredicate
+  | false
+  | oeq
+  | ogt
+  | oge
+  | olt
+  | ole
+  | one
+  | ord
+  | uno
+  | ueq
+  | ugt
+  | uge
+  | ult
+  | ule
+  | une
+  | true
+){
+  The predicate of an @rhombus(llvm.ICmp, ~class) or
+  @rhombus(llvm.FCmp, ~class), respectively.
+}
+
+@doc(
+  enum llvm.Ordering
+  | not_atomic
+  | unordered
+  | monotonic
+  | acquire
+  | release
+  | acq_rel
+  | seq_cst
+){
+  The ordering of an atomic memory operation, or
+  @rhombus(#'not_atomic) for a memory access that is not
+  atomic.
+}
+
+@doc(
+  enum llvm.RmwOp
+  | xchg
+  | add
+  | sub
+  | and
+  | nand
+  | or
+  | xor
+  | max
+  | min
+  | umax
+  | umin
+  | fadd
+  | fsub
+  | fmax
+  | fmin
+  | uinc_wrap
+  | udec_wrap
+  | usub_cond
+  | usub_sat
+  | fmaximum
+  | fminimum
+  | fmaximumnum
+  | fminimumnum
+){
+  The operation of an @rhombus(llvm.AtomicRmw, ~class).
+}
