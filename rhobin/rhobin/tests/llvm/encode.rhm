@@ -198,6 +198,27 @@ check_hand_built(
     ~metadata: [llvm.MDNode(["tag", int(i32, 1), #false]), llvm.MDNode([0], ~distinct: #true)],
     ~named_metadata: [llvm.NamedMetadata("named", [0, 1])]))
 
+// Comdats and named metadata can be named `""`, unlike global values,
+// structs, and locals; LLVM reads and verifies them.
+check_hand_built(
+  llvm.Module(
+    ~comdats: [llvm.Comdat("")],
+    ~globals: [llvm.GlobalVariable("x", i32, ~initializer: int(i32, 0), ~comdat: "")],
+    ~metadata: [llvm.MDNode([])],
+    ~named_metadata: [llvm.NamedMetadata("", [0])]))
+
+// Equal nodes are fine when either is distinct, and strings that differ
+// only after a long common prefix differ.
+block:
+  def long = String.make(10000, Char"a")
+  check_hand_built(
+    llvm.Module(
+      ~metadata: [
+        llvm.MDNode(["x", 1]), llvm.MDNode(["x", 1], ~distinct: #true),
+        llvm.MDNode(["x", 1], ~distinct: #true), llvm.MDNode([long ++ "b"]),
+        llvm.MDNode([long ++ "c"])],
+      ~named_metadata: [llvm.NamedMetadata("n", [0, 1, 2, 3, 4])]))
+
 //==============================================================================
 // Errors
 
@@ -289,6 +310,27 @@ check:
   encode(
     llvm.Module(~metadata: [llvm.MDNode([1])], ~named_metadata: [llvm.NamedMetadata("n", [0])]))
   ~throws "reference to an undefined metadata node"
+
+// LLVM's reader would merge equal uniqued nodes.
+check:
+  encode(
+    llvm.Module(
+      ~metadata: [
+        llvm.MDNode(["x", int(i32, 1), #false]), llvm.MDNode([]),
+        llvm.MDNode(["x", int(i32, 1), #false])]))
+  ~throws values(
+    "llvm.Module.to_bytes: duplicate uniqued metadata node", "index: 0", "other index: 2")
+check:
+  def long = String.make(10000, Char"a") ++ "b"
+  encode(llvm.Module(~metadata: [llvm.MDNode([long]), llvm.MDNode([long])]))
+  ~throws values("duplicate uniqued metadata node", "index: 0", "other index: 1")
+// Nodes that refer to equal nodes are equal once those are merged, but the
+// error is about the first pair.
+check:
+  encode(
+    llvm.Module(
+      ~metadata: [llvm.MDNode([2]), llvm.MDNode([3]), llvm.MDNode([]), llvm.MDNode([])]))
+  ~throws values("duplicate uniqued metadata node", "index: 2", "other index: 3")
 
 check:
   encode(

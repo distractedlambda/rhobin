@@ -827,11 +827,44 @@ fun check_node(en :~ En, n :~ Int) :~ Void:
 
 // Registers metadata used as an element or operand.
 fun use_md(en :~ En, md) :~ Void:
+  md_code(en, md)
+  #void
+
+// Registers metadata used as an element or operand, and gives a code for it
+// that is the same for two of them iff LLVM's reader gives the same metadata
+// for both.
+fun md_code(en :~ En, md) :~ Int:
   match md
-  | s :: String: md_string(en, s)
-  | n :: Nat: check_node(en, n)
-  | c :: Constant: md_value(en, c)
-  | ~else: #void
+  | s :: String: 4 * md_string(en, s) + 1
+  | n :: Nat:
+      check_node(en, n)
+      4 * n + 2
+  | c :: Constant: 4 * md_value(en, c) + 3
+  | ~else: 0
+
+// Registers the elements of nodes, and checks that no two uniqued nodes are
+// equal: LLVM's reader would merge them, so decoding would not give the same
+// list of nodes. Each uniqued node is hashed by its elements' codes (which,
+// unlike hashing the elements themselves, involves all of a long string), and
+// only nodes with the same hash are compared.
+fun use_nodes(en :~ En, metadata :~ List) :~ Void:
+  def by_hash = MutableMap{}
+  fun codes(node :~ MDNode) :~ List:
+    for List (e in node.elements): md_code(en, e)
+  for (node :~ MDNode in metadata, i in 0 ..):
+    if node.distinct
+    | for (e in node.elements): use_md(en, e)
+    | def h:
+        for values(h = node.elements.length()) (e in node.elements):
+          (h * 31 + md_code(en, e)) bits.and hash_mask
+      def same :~ List = by_hash.get(h, [])
+      for (j :~ Int in same):
+        when codes(metadata[j]) == codes(node)
+        | fail("duplicate uniqued metadata node", val("index", j), val("other index", i))
+      by_hash[h] := same.add(i)
+
+// Keeps the hash of a node a fixnum.
+def hash_mask = (1 bits.(<<) 48) - 1
 
 // The metadata ID of an element or operand.
 fun md_id(en :~ En, md) :~ Int:
@@ -1819,8 +1852,7 @@ fun encode(
         "aliasee's type is not a pointer in the alias's address space",
         val("name", a.name), val("aliasee type", const_type(en, a.aliasee)))
   // Metadata.
-  for (node :~ MDNode in metadata):
-    for (e in node.elements): use_md(en, e)
+  use_nodes(en, metadata)
   block:
     def names = MutableMap{}
     for (nm :~ NamedMetadata in named_metadata):

@@ -82,7 +82,11 @@ namespace, names must be distinct; moreover, since bitcode
 represents an unnamed value (or struct) by the empty name,
 the name of a global value, identified struct, or local
 cannot be @rhombus(""). Encoding fails with an error
-otherwise.
+otherwise. In contrast, the name of a comdat or of named
+metadata can be @rhombus(""), since bitcode has no unnamed
+comdats or named metadata; LLVM reads, verifies, and writes
+such names (although only the comdat's, as @tt{$""}, has a
+form in textual IR), and so does this library.
 
 @//=============================================================================
 @subsection(~tag: "llvm-operands"){Operands and Types}
@@ -1102,9 +1106,12 @@ begins with ``unsupported'', unless noted otherwise:
   by any of those.
 
   LLVM merges uniqued (i.e., non-distinct) nodes with the
-  same elements, but this library does not; a module can
-  therefore hold equal uniqued nodes at different metadata
-  indices, which LLVM's reader merges.
+  same elements, so that its reader would make one node of
+  two equal uniqued nodes at different
+  @tech(~key: "metadata index"){metadata indices}; encoding
+  therefore fails with an error if a module has any.
+  Conversely, since LLVM writes each uniqued node once,
+  decoding never gives such a module.
 }
 
 @doc(
