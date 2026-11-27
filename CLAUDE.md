@@ -49,6 +49,10 @@ rhobin-<name>-lib/
   (list `rhobin-*-lib/` packages before `rhobin/`).
 - Rebuild after edits, including docs: `raco setup --pkgs rhobin`
 - Tests: `raco test -j 8 rhobin/rhobin/tests` from the repo root.
+  - The llvm tests also check the encoder against LLVM itself (`opt -passes=verify` and
+    `llvm-dis`) when those tools are on `PATH`, and silently skip those checks otherwise.
+    `rhobin-llvm-lib` follows the bitcode of one LLVM release (currently 23, whose
+    `LLVMBitCodes.h` its `codes.rhm` mirrors), so use tools of that release.
 - Dependency check: `raco setup --check-pkg-deps --unused-pkg-deps --pkgs rhobin` (plus each
   `rhobin-*-lib`). Act only on reports about this repo's packages. Docs and tests are compiled at
   build time, so what only they use goes in `build-deps`, not `deps`.
