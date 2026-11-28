@@ -108,7 +108,7 @@ fun synthetic_object(arch :: Symbol, count :: Nat) :: elf.Object:
         ~name: ".rela.data.rel.ro", ~symbol_table: 1, ~target: table,
         ~relocations: table_relocations)])
 
-fun external_address(name :: String) :: Int:
+fun external_address(name :: Bytes) :: Int:
   0x7F12_0000_0000 + 16 * name.length()
 
 //==============================================================================
