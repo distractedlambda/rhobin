@@ -50,12 +50,22 @@ that can be absent (such as a relocation's symbol) is
 @rhombus(#false) when absent, rather than @rhombus(0).
 
 String tables are not stored directly. Instead, names are
-stored as strings in the sections and symbols that have
-them, and the contents of each string table are synthesized
-during encoding from the names that refer to it. Similarly,
-fields that follow from other information (such as file
-offsets, entry sizes, and the index of a symbol table's
-first non-local symbol) are computed during encoding.
+stored in the sections and symbols that have them, and the
+contents of each string table are synthesized during
+encoding from the names that refer to it. Similarly, fields
+that follow from other information (such as file offsets,
+entry sizes, and the index of a symbol table's first
+non-local symbol) are computed during encoding.
+
+Names are byte strings rather than strings, since ELF gives
+them no particular encoding (in particular, it does not
+require them to be UTF-8); a name is therefore always an
+@rhombus(ImmutableBytes, ~annot), which decoding reproduces
+exactly. For convenience, however, a field written below as
+@rhombus(Bytes || ReadableString, ~annot) also accepts a
+mutable byte string (which is copied) or a string (which is
+encoded as UTF-8), and converts it to an
+@rhombus(ImmutableBytes, ~annot).
 
 Many ELF fields hold values from an open-ended set of
 constants. Each such field has an enumeration annotation
@@ -85,10 +95,7 @@ The following are not currently supported:
   @item{Section-group flags other than @tt{GRP_COMDAT}, and
   nonzero link, info, and entry-size fields of
   @tt{SHT_NOBITS} sections; these are dropped when
-  decoding.},
-
-  @item{Names that are not valid UTF-8; their invalid bytes
-  are replaced by @rhombus(Char"�") when decoding.})
+  decoding.})
 
 @//=============================================================================
 @section(~tag: "elf-object"){Objects}
@@ -218,7 +225,7 @@ The following are not currently supported:
 
 @doc(
   class elf.Section(
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~flags: flags :: Set.of(elf.SectionFlag) = Set{},
     ~address: address :: Nat = 0,
     ~alignment: alignment :: Nat = 1,
@@ -377,7 +384,7 @@ The following are not currently supported:
 
 @doc(
   class elf.Symbol(
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~value: value :: Nat = 0,
     ~size: size :: Nat = 0,
     ~type: type :: elf.SymbolType = #'notype,

@@ -93,6 +93,27 @@ block:
   // The table follows the ELF header.
   check obj.to_bytes().subbytes(64, 84) ~is_now #"\0.rela.text\0.strtab\0"
 
+// Names are byte strings, which needn't be UTF-8; strings and mutable byte
+// strings are converted to immutable byte strings.
+block:
+  def obj:
+    elf.Object(
+      ~machine: #'x86_64,
+      ~section_names: 0,
+      ~sections: [
+        elf.StringTableSection(~name: Bytes.copy(#".strtab")),
+        elf.RawSection(~name: "λ"),
+        elf.SymbolTableSection(
+          ~name: #".symtab\xFF",
+          ~string_table: 0,
+          ~symbols: [elf.Symbol(~name: #"\xCE\x80\xFF", ~section: 1)])])
+  check obj.sections[0].name ~is #".strtab"
+  check obj.sections[1].name ~is #"\xCE\xBB"
+  check round_trips(obj) ~is #true
+  def obj2 = elf.Object.from_bytes(obj.to_bytes())
+  check obj2.sections[2].name ~is #".symtab\xFF"
+  check symbol_table(obj2).symbols[0].name ~is #"\xCE\x80\xFF"
+
 // Values without symbolic names are preserved.
 block:
   def obj:

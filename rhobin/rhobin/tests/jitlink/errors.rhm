@@ -36,6 +36,17 @@ block:
   check linker.resolve("common_value") is_a ptr_t ~is #true
 
 check new_linker().resolve("nonesuch") ~throws "symbol is not defined"
+
+// Names are byte strings, which needn't be UTF-8; a string names the same
+// symbol as its UTF-8 encoding.
+block:
+  def linker = jitlink.Linker()
+  def p = new_linker().resolve("strlen")
+  linker.define(#"\xFF\xFE", p)
+  check linker.resolve(Bytes.copy(#"\xFF\xFE")) ~is p
+  linker.define("λ", p)
+  check linker.resolve(#"\xCE\xBB") ~is p
+  check linker.define(#"\xCE\xBB", p) ~throws "symbol is already defined"
 block:
   def p = cast ~from (() -> int_t) ~to (ptr_t) (fun (): 0)
   check new_linker().resolve("nonesuch", ~fail: fun (): p) ~is p

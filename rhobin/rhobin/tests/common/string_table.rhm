@@ -6,22 +6,22 @@ import:
   rhobin/common/string_table open
 
 // The string at `offset` in `table`, up to the next NUL.
-fun string_at(table :: Bytes, offset :: Nat) :: String:
+fun string_at(table :: Bytes, offset :: Nat) :: Bytes:
   def end:
     for values(end = #false) (i in offset .. table.length()):
       final_when table[i] == 0
       i
-  table.utf8_string(Char"?", offset, end)
+  table.subbytes(offset, end)
 
 // Adds `strs` to a builder, finishes it, and checks that every string is at
 // its offset. Returns the table's contents and the offsets.
-fun build(strs :: List.of(String), ~alignment: alignment :: Nat = 1) :: values(Bytes, List.of(Nat)):
+fun build(strs :: List.of(Bytes), ~alignment: alignment :: Nat = 1) :: values(Bytes, List.of(Nat)):
   def b = StringTableBuilder()
   def ids = for List (s in strs): b.add(s)
   def content = b.finish(~alignment: alignment)
   def offsets :: List.of(Nat) = for List (id in ids): b.offset(id)
   for (s in strs, off in offsets):
-    unless string_at(content, off) == s
+    unless string_at(content, off) is_now s
     | error(~who: "build", "string is not at its offset", error.val(s), error.val(off))
   values(content, offsets)
 
@@ -31,48 +31,49 @@ check:
   ~is [#"\0", []]
 
 check:
-  def (content, offsets) = build(["", ""])
+  def (content, offsets) = build([#"", #""])
   [content.snapshot(), offsets]
   ~is [#"\0", [0, 0]]
 
 // Each distinct string is stored once.
 check:
-  def (content, [a, b, c, d]) = build(["foo", "bar", "foo", "bar"])
+  def (content, [a, b, c, d]) = build([#"foo", #"bar", #"foo", #"bar"])
   [content.length(), a == c, b == d, a != b]
   ~is [9, #true, #true, #true]
 
 // A suffix shares the storage of the longest string that it's a suffix of,
 // whatever the order of adding them.
 check:
-  def (content, [x, y, z]) = build(["bar", "foobar", "ar"])
+  def (content, [x, y, z]) = build([#"bar", #"foobar", #"ar"])
   [content.length(), x - y, z - y]
   ~is [8, 3, 4]
 
-// Names that differ only in the middle, which collide in Racket's string hash.
+// Names that differ only in the middle, which collide in Racket's hash.
 check:
   def names:
     for List (i in 0 .. 2000):
-      "_ZN6rhobin3elf27a_function_with_a_long_name" +& (i div 2) +& "EPKcmRNS_6ObjectE"
+      ("_ZN6rhobin3elf27a_function_with_a_long_name" +& (i div 2) +& "EPKcmRNS_6ObjectE")
+        .utf8_bytes()
   def (content, offsets) = build(names)
   for all (i in 0 .. 2000 div 2): offsets[2 * i] == offsets[2 * i + 1]
   ~is #true
 
-// Non-ASCII strings are stored as UTF-8, and share storage by bytes.
+// Strings share storage by bytes, whether or not they're UTF-8.
 check:
-  def (content, [a, b, c]) = build(["λx", "x", "→λx"])
-  [content.length(), a - c, b - c]
-  ~is [8, 3, 5]
+  def (content, [a, b, c, d]) = build(["λx".utf8_bytes(), #"x", "→λx".utf8_bytes(), #"\xBBx"])
+  [content.length(), a - c, b - c, a - d]
+  ~is [8, 3, 5, -1]
 
 // Padding.
 check:
-  def (content, _) = build(["abc"], ~alignment: 8)
+  def (content, _) = build([#"abc"], ~alignment: 8)
   content
   ~is_now #"\0abc\0\0\0\0"
 
-// Strings with NULs are rejected, ASCII or not.
+// Strings with NULs are rejected.
 check:
   def b = StringTableBuilder()
-  [b.add("a\0b"), b.add("\0"), b.add("λ\0"), b.add("\0λ"), b.add("a\0b")]
+  [b.add(#"a\0b"), b.add(#"\0"), b.add(#"\xFF\0"), b.add(#"\0\xFF"), b.add(#"a\0b")]
   ~is [#false, #false, #false, #false, #false]
 
 check:

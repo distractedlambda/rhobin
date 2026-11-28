@@ -1,0 +1,28 @@
+#lang rhombus/static
+
+import:
+  rhobin/common/bytes_like open
+
+class Named(name :: bytes_like, ~others: others :: List.of(bytes_like) = [])
+
+// Strings are encoded as UTF-8, and mutable byte strings are copied.
+check:
+  def mutable_bytes = Bytes.make(2, 0xFF)
+  def n = Named("λ", ~others: [mutable_bytes, #"\xCE", "a".copy()])
+  mutable_bytes[0] := 0
+  [n.name, n.others, n.name is_a ImmutableBytes, n.others[0] is_a ImmutableBytes]
+  ~is [#"\xCE\xBB", [#"\xFF\xFF", #"\xCE", #"a"], #true, #true]
+
+// An immutable byte string is kept as it is.
+check:
+  def b = #"abc"
+  Named(b).name === b
+  ~is #true
+
+check:
+  to_bytes_like("x")
+  ~is #"x"
+
+check:
+  Named(#'x)
+  ~throws "does not satisfy annotation"

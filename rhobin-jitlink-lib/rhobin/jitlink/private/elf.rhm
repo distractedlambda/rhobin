@@ -57,7 +57,7 @@ def aarch64_kinds :: Map:
 
 // Allocated sections that are not loaded: unwind information, which would be
 // useful only if it were registered with an unwinder.
-def skipped_sections = {".eh_frame"}
+def skipped_sections = {#".eh_frame"}
 
 fun elf_graph(obj :: elf.Object, ~who: who :: String) :: Graph:
   fun fail(msg, detail, ...):
@@ -125,7 +125,7 @@ fun elf_graph(obj :: elf.Object, ~who: who :: String) :: Graph:
       | i :: Nat:
           if i in block_of
           | Defined(block_of[i], sym.value)
-          | Unloaded(if i < sections.length() | (sections[i] :~ elf.Section).name | "?")
+          | Unloaded(if i < sections.length() | (sections[i] :~ elf.Section).name | #"?")
       | _:
           fail("unsupported symbol section", error.val(~label: "symbol", sym.name))
     // A section symbol has an empty name, but its section's name is more

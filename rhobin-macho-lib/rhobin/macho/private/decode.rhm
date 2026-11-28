@@ -16,14 +16,14 @@ def who = "macho.Object.from_bytes"
 fun fail(msg :: String, detail, ...):
   error(~who: who, msg, detail, ...)
 
-fun string_at(table :~ Bytes, offset :~ Int, what :~ String) :~ String:
+fun string_at(table :~ Bytes, offset :~ Int, what :~ String) :~ ImmutableBytes:
   def len = table.length()
   unless offset < len
   | fail(
       what +& " name offset is outside the string table",
       error.val(~label: "offset", offset),
       error.val(~label: "string table size", len))
-  nul_terminated_string(table, offset, len)
+  nul_terminated_bytes(table, offset, len)
     || fail(
          what +& " name is not NUL-terminated",
          error.val(~label: "offset", offset))
@@ -33,8 +33,8 @@ class Raw(cmd :~ Int, pos :~ Int, size :~ Int)
 
 // A section header, as stored in the file.
 class Header(
-  sectname :~ String,
-  segname :~ String,
+  sectname :~ ImmutableBytes,
+  segname :~ ImmutableBytes,
   addr :~ Int,
   size :~ Int,
   offset :~ Int,
@@ -47,7 +47,7 @@ class Header(
 
 // A segment command, as stored in the file, with its section headers.
 class Segment(
-  name :~ String,
+  name :~ ImmutableBytes,
   maxprot :~ Int,
   initprot :~ Int,
   flags :~ Int,
@@ -85,8 +85,8 @@ fun decode(bstr :: Bytes, make_object :: Function):
     def n = u32(pos)
     Version(n bits.(>>) 16, (n bits.(>>) 8) bits.and 0xFF, n bits.and 0xFF)
   // A fixed-size, NUL-padded name.
-  fun name(pos :~ Int) :~ String:
-    utf8_string(bstr, pos, find_byte(bstr, 0, pos, pos + 16) || pos + 16)
+  fun name(pos :~ Int) :~ ImmutableBytes:
+    immutable_subbytes(bstr, pos, find_byte(bstr, 0, pos, pos + 16) || pos + 16)
 
   def header_size = if wide | 32 | 28
   def pointer_size = if wide | 8 | 4
@@ -184,10 +184,11 @@ fun decode(bstr :: Bytes, make_object :: Function):
       | ~else: n
 
   // Converts a Mach-O section ordinal to an index into the section list.
-  fun section_ref(ordinal :~ Int, what :~ Function.of_arity(0)) :~ Int:
+  fun section_ref(ordinal :~ Int, what :~ String, detail, ...) :~ Int:
     unless 1 <= ordinal && ordinal <= nsections
     | fail(
-        "invalid section ordinal in " +& what(),
+        "invalid section ordinal in " +& what,
+        detail, ...,
         error.val(~label: "ordinal", ordinal),
         error.val(~label: "section count", nsections))
     ordinal - 1
@@ -208,8 +209,8 @@ fun decode(bstr :: Bytes, make_object :: Function):
         check_span(symoff, nsyms * entsize, "symbol table")
         check_span(stroff, strsize, "string table")
         def strings = bstr.subbytes(stroff, stroff + strsize)
-        fun name_at(strx :~ Int) :~ String:
-          if strx == 0 | "" | string_at(strings, strx, "symbol")
+        fun name_at(strx :~ Int) :~ ImmutableBytes:
+          if strx == 0 | #"" | string_at(strings, strx, "symbol")
         build_list(
           nsyms,
           fun (k :~ Int):
@@ -240,7 +241,7 @@ fun decode(bstr :: Bytes, make_object :: Function):
                   | 0x0: #'undefined
                   | 0x2: #'absolute
                   | 0xC: #'prebound
-                  | 0xE: section_ref(n_sect, fun (): "symbol " +& name)
+                  | 0xE: section_ref(n_sect, "symbol", error.val(~label: "name", name))
                   | 0xA: Alias(name_at(n_value))
                   | _: fail("unsupported symbol type", error.val(~label: "n_type", n_type))
                 Symbol(
@@ -456,7 +457,7 @@ fun decode(bstr :: Bytes, make_object :: Function):
                         def nul :~ Int:
                           find_byte(bstr, 0, p, end)
                             || fail("LC_LINKER_OPTION has fewer strings than its count")
-                        def option = utf8_string(bstr, p, nul)
+                        def option = immutable_subbytes(bstr, p, nul)
                         p := nul + 1
                         option))
             | type :: LinkEditDataType:

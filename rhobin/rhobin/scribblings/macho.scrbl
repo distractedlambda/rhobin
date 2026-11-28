@@ -55,13 +55,24 @@ adjustment. A few fields whose meaning depends on context
 numbers, and so hold ordinals rather than indices.
 
 The string table is not stored directly. Instead, names are
-stored as strings in the symbols that have them, and the
-string table's contents are synthesized during encoding.
+stored in the symbols that have them, and the string table's
+contents are synthesized during encoding.
 Similarly, fields that follow from other information (such
 as file offsets, sizes, counts, the extent of each segment,
 the ranges of the dynamic symbol table, and each section's
 index into the indirect symbol table) are computed during
 encoding.
+
+Names (of symbols, sections, and segments) and linker
+options are byte strings rather than strings, since Mach-O
+gives them no particular encoding (in particular, it does
+not require them to be UTF-8); each is therefore always an
+@rhombus(ImmutableBytes, ~annot), which decoding reproduces
+exactly. For convenience, however, a field written below as
+@rhombus(Bytes || ReadableString, ~annot) also accepts a
+mutable byte string (which is copied) or a string (which is
+encoded as UTF-8), and converts it to an
+@rhombus(ImmutableBytes, ~annot).
 
 Many Mach-O fields hold values from an open-ended set of
 constants. Each such field has an enumeration annotation
@@ -102,10 +113,7 @@ The following are not currently supported:
   library, that refer to other parts of the file (such as
   @tt{LC_NOTE}); since their contents are kept as raw bytes,
   their offsets are not adjusted when the file's layout
-  changes.},
-
-  @item{Names that are not valid UTF-8; their invalid bytes
-  are replaced by @rhombus(Char"�") when decoding.})
+  changes.})
 
 @//=============================================================================
 @section(~tag: "macho-object"){Objects}
@@ -266,7 +274,7 @@ The following are not currently supported:
 
 @doc(
   class macho.SegmentCommand(
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~sections: sections :: List.of(macho.Section) = [],
     ~max_protection: max_protection :: Int.in(0, 0xFFFFFFFF) = 7,
     ~initial_protection: initial_protection :: Int.in(0, 0xFFFFFFFF) = 7,
@@ -383,12 +391,12 @@ The following are not currently supported:
 
 @doc(
   class macho.LinkerOptionCommand(
-    ~options: options :: List.of(String) = [],
+    ~options: options :: List.of(Bytes || ReadableString) = [],
   ):
     extends macho.Command
 ){
   Command-line options for a linker (@tt{LC_LINKER_OPTION}),
-  such as @rhombus(["-framework", "Foundation"]), which
+  such as @rhombus([#"-framework", #"Foundation"]), which
   compilers emit for autolinking.
 }
 
@@ -440,8 +448,8 @@ The following are not currently supported:
 
 @doc(
   class macho.Section(
-    ~segment: segment :: String = "",
-    ~name: name :: String = "",
+    ~segment: segment :: Bytes || ReadableString = #"",
+    ~name: name :: Bytes || ReadableString = #"",
     ~attributes: attributes :: Set.of(macho.SectionAttribute) = Set{},
     ~address: address :: Nat = 0,
     ~alignment: alignment :: PosInt = 1,
@@ -458,8 +466,8 @@ The following are not currently supported:
 
   The @rhombus(segment) and @rhombus(name) are the names of
   the section's segment and of the section itself (such as
-  @rhombus("__TEXT") and @rhombus("__text")), each of which
-  must fit in 16 bytes once encoded as UTF-8. The
+  @rhombus(#"__TEXT") and @rhombus(#"__text")), each of
+  which must fit in 16 bytes. The
   @rhombus(attributes) are the high 24 bits of the section's
   flags, and the @rhombus(address) is its address; unlike in
   typical ELF objects, sections in typical Mach-O objects
@@ -550,7 +558,7 @@ The following are not currently supported:
 
 @doc(
   class macho.SymbolEntry(
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~description: description :: Int.in(0, 0xFFFF) = 0,
     ~value: value :: Nat = 0,
   ):
@@ -598,7 +606,7 @@ The following are not currently supported:
   | prebound
   | ~is_a Nat
   | ~is_a macho.Alias
-  class macho.Alias(name :: String)
+  class macho.Alias(name :: Bytes || ReadableString)
 ){
   Where a symbol is defined, which is one of the following:
   @itemlist(

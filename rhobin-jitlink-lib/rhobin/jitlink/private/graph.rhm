@@ -45,7 +45,7 @@ enum BlockKind
 // block's size is that of its content. A block of a merged graph has the
 // index of the object it came from, for error messages.
 class Block(
-  name :~ String,
+  name :~ ImmutableBytes,
   kind :~ BlockKind,
   content :~ maybe(Bytes),
   size :~ Nat,
@@ -75,7 +75,7 @@ class Common(size :~ Nat, alignment :~ PosInt)
 
 // A definition in a section that is not loaded (such as debug information);
 // it is an error to refer to such a symbol, or to define a global one.
-class Unloaded(section :~ String)
+class Unloaded(section :~ ImmutableBytes)
 
 enum Definition
 | undefined
@@ -87,7 +87,7 @@ enum Definition
 // The name of a global or weak symbol is the name it has for the linker (so,
 // for example, without Mach-O's leading underscore); a local symbol's name is
 // used only in error messages, and can be empty.
-class LinkSymbol(name :~ String, scope :~ Scope, definition :~ Definition)
+class LinkSymbol(name :~ ImmutableBytes, scope :~ Scope, definition :~ Definition)
 
 //==============================================================================
 // Fixups

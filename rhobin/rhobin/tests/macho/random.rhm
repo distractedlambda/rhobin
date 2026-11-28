@@ -68,16 +68,24 @@ fun random_bytes(rnd :: Random, max :: Nat) :: ImmutableBytes:
   for (i in 0 .. bstr.length()): bstr[i] := rnd.random(256)
   bstr.snapshot()
 
-// Includes multibyte UTF-8 sequences, but not NUL, which names can't contain.
-def name_chars = ["a", "b", "x", "_", ".", "$", "0", "9", " ", "é", "λ", "→", "😀"]
+// Pieces of names: UTF-8 encodings of characters (some multibyte), and bytes
+// that aren't valid UTF-8, but not NUL, which names can't contain.
+def name_chars :: List:
+  def utf8:
+    for List (s in ["a", "b", "x", "_", ".", "$", "0", "9", " ", "é", "λ", "→", "😀"]):
+      s.utf8_bytes().snapshot()
+  utf8 ++ [#"\x80", #"\xCE", #"\xFF"]
 
 //==============================================================================
-// Names for sections and segments, which must fit in 16 bytes.
-def short_name_chars = ["a", "b", "x", "_", ".", "$", "0", "9", " "]
+// Names for sections and segments, which must fit in 16 bytes, and which
+// needn't be UTF-8.
+def short_name_chars = [#"a", #"b", #"x", #"_", #".", #"$", #"0", #"9", #" ", #"\xFF"]
 
-fun random_short_name(rnd :: Random) :: String:
+fun random_short_name(rnd :: Random) :: ImmutableBytes:
   def len = pick(rnd, [0, 1, 6, 16, rnd.random(17)])
-  for values(s :: String = "") (i in 0 .. len): s ++ pick(rnd, short_name_chars)
+  def s :: Bytes:
+    for values(s :: Bytes = #"") (i in 0 .. len): s ++ pick(rnd, short_name_chars)
+  s.snapshot()
 
 // Section types whose sections have one indirect symbol per entry.
 def indirect_types = [
@@ -105,13 +113,15 @@ fun random_object(rnd :: Random) :: macho.Object:
   // Names, which are often suffixes of earlier ones, to exercise the string
   // table's sharing of storage.
   def mutable names :: List = []
-  fun fresh_name() :: String:
-    def str :: String:
+  fun fresh_name() :: ImmutableBytes:
+    def str :: ImmutableBytes:
       if !names.is_empty() && chance(rnd, 0.3)
-      | def s :: String = pick(rnd, names)
-        s.substring(rnd.random(s.length() + 1), s.length())
-      | for values(s :: String = "") (i in 0 .. rnd.random(12)):
-          s ++ pick(rnd, name_chars)
+      | def s :: Bytes = pick(rnd, names)
+        s.subbytes(rnd.random(s.length() + 1), s.length()).snapshot()
+      | def s :: Bytes:
+          for values(s :: Bytes = #"") (i in 0 .. rnd.random(12)):
+            s ++ pick(rnd, name_chars)
+        s.snapshot()
     names := names.add(str)
     str
 

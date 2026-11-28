@@ -1,6 +1,6 @@
 #lang rhombus/static
 
-// String tables of the kind in ELF and Mach-O files: NUL-terminated UTF-8
+// String tables of the kind in ELF and Mach-O files: NUL-terminated byte
 // strings, referred to by offset, after a leading NUL (so that offset 0 is the
 // empty string). Each distinct string is stored once, and a string that is a
 // suffix of another shares its storage, as in tables produced by LLVM and GNU
@@ -16,12 +16,12 @@ export:
 // Strings are identified by the IDs that `add` returns, rather than by keys in
 // a map, and duplicates are merged when they're sorted (which is needed for
 // suffix sharing anyway). Hashing would be no help: Racket CS hashes only some
-// of the characters of a string longer than 16 characters, so names that
-// differ only in the middle (as C++ names often do) collide, and interning
-// strings as symbols, which hashes all of them, costs more than the sort.
+// of the bytes of a byte string longer than 16 bytes, so names that differ
+// only in the middle (as C++ names often do) collide, and interning them as
+// symbols, which hashes all of them, costs more than the sort.
 class StringTableBuilder(
-  // UTF-8 encodings of the added strings, by ID, with `#false` for the empty
-  // string, followed by unused slots.
+  // The added strings, by ID, with `#false` for the empty string, followed by
+  // unused slots.
   mutable strs :~ Array,
   mutable count :~ Nat,
   mutable nonempty :~ Nat,
@@ -31,15 +31,15 @@ class StringTableBuilder(
     super(Array.make(16, #false), 0, 0, #false)
 
   // Adds a string, returning the ID to look up its offset with, or `#false` if
-  // the string contains a NUL character.
-  method add(str :~ String) :~ maybe(Nat):
-    if str.length() .= 0
-    | push(#false)
-    | match utf8_without_nul(str)
-      | bstr :: Bytes:
-          nonempty := nonempty + 1
-          push(bstr)
-      | ~else: #false
+  // the string contains a NUL byte. The string is kept, not copied, so it
+  // must not change before `finish`.
+  method add(bstr :~ Bytes) :~ maybe(Nat):
+    cond
+    | bstr.length() .= 0: push(#false)
+    | has_nul(bstr): #false
+    | ~else:
+        nonempty := nonempty + 1
+        push(bstr)
 
   private method push(bstr :~ maybe(Bytes)) :~ Nat:
     def id = count
@@ -95,25 +95,6 @@ fun has_nul(bstr :~ Bytes) :~ Boolean:
   def len :~ Fixnum = bstr.length()
   recur loop(i :~ Fixnum = 0):
     i fx.(<) len && (rkt.#{bytes-ref}(bstr, i) fx.(==) 0 || loop(i fx.(+) 1))
-
-// The UTF-8 encoding of `str`, or `#false` if `str` contains a NUL character.
-// Converting ASCII directly is several times faster than Racket's general
-// conversion followed by a search for NUL.
-fun utf8_without_nul(str :~ String) :~ maybe(Bytes):
-  def len :~ Fixnum = str.length()
-  def bstr = Bytes.make(len)
-  recur loop(i :~ Fixnum = 0):
-    if i fx.(==) len
-    | bstr
-    | def c :~ Fixnum = rkt.#{char->integer}(rkt.#{string-ref}(str, i))
-      cond
-      | c fx.(==) 0: #false
-      | c fx.(<) 128:
-          rkt.#{bytes-set!}(bstr, i, c)
-          loop(i fx.(+) 1)
-      | ~else:
-          def utf8 = rkt.#{string->bytes/utf-8}(str)
-          !has_nul(utf8) && utf8
 
 // Whether `a` is a suffix of `b`.
 fun is_suffix(a :~ Bytes, b :~ Bytes) :~ Boolean:

@@ -142,13 +142,14 @@ block:
           ~tools: [macho.BuildTool(~tool: 77, ~version: macho.Version(1))]),
         macho.VersionMinCommand(~platform: #'tvos, ~min_os: macho.Version(9), ~sdk: macho.Version(10, 1)),
         macho.LinkEditDataCommand(~type: #'function_starts, ~content: #"\x01\x02\x03"),
-        macho.LinkerOptionCommand(~options: ["", "-lλ"]),
+        macho.LinkerOptionCommand(~options: ["", "-lλ", #"-l\xFF"]),
         macho.LinkerOptionCommand(),
         macho.SymbolTableCommand(
           ~symbols: [
             macho.Stab(~name: "/tmp/", ~type: #'so),
             macho.Stab(~name: "odd", ~type: 0x21, ~section_number: 200, ~description: 0xFFFF, ~value: 5),
             macho.Symbol(~name: "abs", ~section: #'absolute, ~value: 1 bits.(<<) 63),
+            macho.Symbol(~name: #"\xCE\x80\xFF", ~section: macho.Alias(Bytes.copy(#"\xFE"))),
             macho.Symbol(~name: "pext", ~section: 1, ~private_external: #true, ~description: 0x1234),
             macho.Symbol(~name: "ext", ~section: 0, ~external: #true, ~private_external: #true),
             macho.Symbol(~name: "pbud", ~section: #'prebound, ~external: #true)]),
@@ -157,6 +158,18 @@ block:
   def obj2 = macho.Object.from_bytes((obj with (cpu_type = 7)).to_bytes())
   check obj2.cpu_type ~is #'x86
   check (obj2.sections[0] :~ macho.ContentSection).relocations[1] is_a macho.ScatteredRelocation ~is #true
+  // Names and options are byte strings, which needn't be UTF-8.
+  def options_command :~ macho.LinkerOptionCommand:
+    find_command(
+      obj2,
+      fun (c):
+        match c
+        | lo :: macho.LinkerOptionCommand: lo.options != []
+        | ~else: #false)
+  check options_command.options ~is [#"", #"-l\xCE\xBB", #"-l\xFF"]
+  check:
+    obj2.symbols[3]
+    ~is macho.Symbol(~name: #"\xCE\x80\xFF", ~section: macho.Alias(#"\xFE"))
 
 // x86-64 objects have no scattered relocations, so the high bit of `r_address`
 // is part of the offset.
@@ -235,4 +248,4 @@ block:
         macho.SegmentCommand(~sections: [macho.ContentSection(~name: "b"), macho.ZeroFillSection(~name: "c")]),
         macho.SymbolTableCommand(~symbols: [macho.Symbol(~name: "in_c", ~section: 2)])])
   check round_trips(obj) ~is #true
-  check (for List (s in obj.sections): s.name) ~is ["a", "b", "c"]
+  check (for List (s in obj.sections): s.name) ~is [#"a", #"b", #"c"]

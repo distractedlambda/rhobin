@@ -1,6 +1,7 @@
 #lang rhombus/static
 
 import:
+  rhobin/common/bytes_like open
   "codes.rhm" open
 
 export:
@@ -42,7 +43,7 @@ enum SymbolSection
 | ~is_a ReservedSection
 
 class Symbol(
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~value: value :: Nat = 0,
   ~size: size :: Nat = 0,
   ~type: type :: SymbolType = #'notype,
@@ -59,7 +60,7 @@ class Relocation(
 
 //==============================================================================
 class Section(
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~flags: flags :: Set.of(SectionFlag) = Set{},
   ~address: address :: Nat = 0,
   ~alignment: alignment :: Nat = 1,

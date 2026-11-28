@@ -23,7 +23,7 @@ fun graph_of(name :: String) :: Graph:
   | macho_graph(macho.Object.from_bytes(bytes), ~who: who)
 
 // A made-up address for each name that isn't defined in a fixture.
-fun lookup(name :: String) :: Int:
+fun lookup(name :: Bytes) :: Int:
   0x7F12_0000_0000 + 16 * (name.length() + 1)
 
 // Links one fixture, or several as a batch.
@@ -74,15 +74,15 @@ for (source in sources):
       for ((name, address) in exports):
         check base <= address && address < base + p.size ~is #true
       when source == "basic"
-      | check exports.has_key("selftest") && exports.has_key("table") ~is #true
-        check exports.has_key("counter") ~is #false
+      | check exports.has_key(#"selftest") && exports.has_key(#"table") ~is #true
+        check exports.has_key(#"counter") ~is #false
 
 // Code compiled for the small code model without PIC links only when it ends
 // up in the low 2 GiB.
 check link("nopic-elf-x86_64.o") ~throws "relocation value is out of range"
 block:
   def (p, image, exports) = link("nopic-elf-x86_64.o", ~base: 0x10_0000, ~lookup: fun (_): 0x1000)
-  check exports.has_key("selftest") ~is #true
+  check exports.has_key(#"selftest") ~is #true
 
 // A call or jump to an undefined function goes directly to it when it is in
 // range of the branch (2 GiB on x86-64, but 128 MiB on AArch64), and through
@@ -120,7 +120,7 @@ for (format in formats):
   def (p, image, exports) = link(name, ~base: base)
   def strlen_index:
     for any (s :~ LinkSymbol in p.graph.symbols, i in 0 ..):
-      s.name == "strlen" && i
+      s.name == #"strlen" && i
   def stub = p.stubs[strlen_index]
   check image.subbytes(stub, stub + 6).snapshot() ~is #"\xFF\x25\x02\x00\x00\x00"
   // Some call or jump in the code is to the stub.
@@ -144,8 +144,8 @@ for (format in formats):
           prefix +& source +& "-" +& format +& "-" +& arch_name(format, arch) +& ".o"
       def base = 0x7F34_5678_0000
       def (p, image, exports) = link(names, ~base: base)
-      for (name in ["is_even", "is_odd", "a_value", "b_value", "chosen", "first_weak",
-                    "shared_common"]):
+      for (name in [#"is_even", #"is_odd", #"a_value", #"b_value", #"chosen", #"first_weak",
+                    #"shared_common"]):
         check base <= exports[name] && exports[name] < base + p.size ~is #true
       check:
         for List (t in p.stubs.keys()):
@@ -155,7 +155,7 @@ for (format in formats):
       // and alignment.
       check:
         for List (b :~ Block in p.blocks):
-          keep_when b.name == "shared_common"
+          keep_when b.name == #"shared_common"
           [b.kind, b.size, b.alignment >= 8]
         ~is [[#'zero, 16, #true]]
       // The blocks of a batch know their objects.

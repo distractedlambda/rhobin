@@ -6,6 +6,7 @@ import:
   rhombus/memory
   rhombus/meta open
   rhombus/thread.Semaphore
+  rhobin/common/bytes_like open
   rhobin/elf
   rhobin/macho
   "jitlink/private/elf.rhm" open
@@ -50,7 +51,7 @@ class Regions(mutable list :: List.of(Region))
 // then never collected, even though the callback is reachable only from the
 // linker; nothing refers to the regions, by contrast, but the state.
 class State(
-  mutable symbols :: Map.of(String, Entry),
+  mutable symbols :: Map.of(ImmutableBytes, Entry),
   mutable libraries :: List.of(Lib),
   regions :: Regions,
   lock :: Semaphore,
@@ -82,7 +83,7 @@ fun call_locked(state :: State, thunk :: Function.of_arity(0)):
 
 // Snapshots of the symbols and libraries of a state, safe to use from any
 // thread.
-fun symbols_of(state :: State) :~ Map.of(String, Entry):
+fun symbols_of(state :: State) :~ Map.of(ImmutableBytes, Entry):
   def symbols = state.symbols
   memory.order_acquire()
   symbols
@@ -92,7 +93,7 @@ fun libraries_of(state :: State) :~ List.of(Lib):
   memory.order_acquire()
   libraries
 
-fun find_in_libraries(libraries :: List.of(Lib), name :: String) :: maybe(ptr_t):
+fun find_in_libraries(libraries :: List.of(Lib), name :: ImmutableBytes) :: maybe(ptr_t):
   for any (lib in libraries):
     lib.find(name, ~fail: fun (): #false)
 
@@ -125,7 +126,10 @@ fun release_all(regions :: Regions) :: Void:
 // earlier) definition, in which case nothing is added and the conflicting
 // names are returned. A weak definition gives way to an existing one, rather
 // than conflicting.
-fun commit(state :: State, entries :: List.of(Pair.of(String, Entry))) :: List.of(String):
+fun commit(
+  state :: State,
+  entries :: List.of(Pair.of(ImmutableBytes, Entry)),
+) :: List.of(ImmutableBytes):
   def (symbols, conflicts):
     for values(symbols :~ Map = state.symbols, conflicts :~ List = []) (Pair(name, e) in entries):
       def new :~ Entry = e
@@ -139,7 +143,7 @@ fun commit(state :: State, entries :: List.of(Pair.of(String, Entry))) :: List.o
     state.symbols := symbols
   conflicts
 
-fun conflict_error(who :: String, names :: List.of(String)):
+fun conflict_error(who :: String, names :: List.of(ImmutableBytes)):
   error(
     ~who: who,
     if names.length() == 1
@@ -191,11 +195,11 @@ fun link_graph(state :: State, graph :: Graph, ~who: who :: String) :: Void:
   // Holding the lock, so no fences are needed.
   def symbols = state.symbols
   def libraries = state.libraries
-  fun defined(name :: String):
+  fun defined(name :: ImmutableBytes):
     match symbols.get(name, #false)
     | e :: Entry: e.address
     | ~else: #false
-  fun lookup(name :: String):
+  fun lookup(name :: ImmutableBytes):
     defined(name)
       || (match find_in_libraries(libraries, name)
           | #false: #false
@@ -246,7 +250,7 @@ class Linker(private state :: State):
       state.libraries := state.libraries.add(lib)
     #void
 
-  method define(name :: String, ptr :: ptr_t) :: Void:
+  method define(name :: bytes_like, ptr :: ptr_t) :: Void:
     def conflicts:
       locked state:
         commit(state, [Pair(name, Entry(ptr_to_uintptr(ptr), #false, ptr))])
@@ -254,7 +258,7 @@ class Linker(private state :: State):
     | conflict_error("jitlink.Linker.define", conflicts)
 
   method resolve(
-    name :: String,
+    name :: bytes_like,
     ~fail: fail :: maybe(() -> maybe(ptr_t)) = #false,
   ) :: maybe(ptr_t):
     match symbols_of(state).get(name, #false)

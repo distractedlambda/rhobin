@@ -67,8 +67,13 @@ fun random_bytes(rnd :: Random, max :: Nat) :: ImmutableBytes:
   for (i in 0 .. bstr.length()): bstr[i] := rnd.random(256)
   bstr.snapshot()
 
-// Includes multibyte UTF-8 sequences, but not NUL, which names can't contain.
-def name_chars = ["a", "b", "x", "_", ".", "$", "0", "9", " ", "é", "λ", "→", "😀"]
+// Pieces of names: UTF-8 encodings of characters (some multibyte), and bytes
+// that aren't valid UTF-8, but not NUL, which names can't contain.
+def name_chars :: List:
+  def utf8:
+    for List (s in ["a", "b", "x", "_", ".", "$", "0", "9", " ", "é", "λ", "→", "😀"]):
+      s.utf8_bytes().snapshot()
+  utf8 ++ [#"\x80", #"\xCE", #"\xFF"]
 
 // Kinds of sections to generate, repeated according to their weight.
 def kinds = [
@@ -86,13 +91,15 @@ fun random_object(rnd :: Random) :: elf.Object:
   // Names, which are often suffixes of earlier ones, to exercise string tables'
   // sharing of storage.
   def mutable names :: List = []
-  fun fresh_name() :: String:
-    def str :: String:
+  fun fresh_name() :: ImmutableBytes:
+    def str :: ImmutableBytes:
       if !names.is_empty() && chance(rnd, 0.3)
-      | def s :: String = pick(rnd, names)
-        s.substring(rnd.random(s.length() + 1), s.length())
-      | for values(s :: String = "") (i in 0 .. rnd.random(12)):
-          s ++ pick(rnd, name_chars)
+      | def s :: Bytes = pick(rnd, names)
+        s.subbytes(rnd.random(s.length() + 1), s.length()).snapshot()
+      | def s :: Bytes:
+          for values(s :: Bytes = #"") (i in 0 .. rnd.random(12)):
+            s ++ pick(rnd, name_chars)
+        s.snapshot()
     names := names.add(str)
     str
 

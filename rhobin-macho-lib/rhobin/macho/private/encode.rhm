@@ -39,10 +39,9 @@ fun align_up(n :~ Int, alignment :~ Int) :~ Int:
   | n
   | ((n + alignment - 1) div alignment) * alignment
 
-fun check_name(str :~ String, what :~ String) :~ Bytes:
-  def bstr = str.utf8_bytes()
+fun check_name(bstr :~ Bytes, what :~ String) :~ Bytes:
   when find_byte(bstr, 0, 0, bstr.length())
-  | fail(what +& " name contains a NUL character", error.val(~label: "name", str))
+  | fail(what +& " name contains a NUL character", error.val(~label: "name", bstr))
   bstr
 
 //==============================================================================
@@ -164,7 +163,7 @@ fun encode(
   // its alias target, if any (at index `2 * k + 1`).
   def strings = StringTableBuilder()
   def name_ids = Array.make(2 * nsyms, 0)
-  fun add_name(i :~ Int, str :~ String, what :~ String) :~ Void:
+  fun add_name(i :~ Int, str :~ Bytes, what :~ String) :~ Void:
     name_ids[i] := (strings.add(str)
                       || fail(
                            what +& " name contains a NUL character",
@@ -371,7 +370,7 @@ fun encode(
   fun version(pos :~ Int, v :~ Version) :~ Void:
     u32(pos, (v.major bits.(<<) 16) bits.or (v.minor bits.(<<) 8) bits.or v.patch)
   // A fixed-size, NUL-padded name.
-  fun name(pos :~ Int, str :~ String, what :~ String) :~ Void:
+  fun name(pos :~ Int, str :~ Bytes, what :~ String) :~ Void:
     def bstr = check_name(str, what)
     unless bstr.length() <= 16
     | fail(what +& " name is longer than 16 bytes", error.val(~label: "name", str))

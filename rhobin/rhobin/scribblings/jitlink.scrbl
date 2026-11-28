@@ -142,7 +142,14 @@ together.
   from the perspective of an object, all of the code in a
   linker forms a single @italic{linkage unit}, within which
   hidden symbols are just as visible as any others. Local
-  symbols are not added.
+  symbols are not added. Symbol names are byte strings, as
+  in @rhombusmodname(rhobin/elf) and
+  @rhombusmodname(rhobin/macho), and need not be UTF-8; a
+  name given as a string (to
+  @rhombus(jitlink.Linker.define) or
+  @rhombus(jitlink.Linker.resolve)) stands for its UTF-8
+  encoding, so @rhombus("main") and @rhombus(#"main") name
+  the same symbol.
 
   A reference resolves to a definition in the same batch if
   there is one, then to a definition in the namespace, and
@@ -214,7 +221,7 @@ together.
 
 @doc(
   method (linker :: jitlink.Linker).define(
-    name :: String,
+    name :: Bytes || ReadableString,
     ptr :: ptr_t
   ) :: Void
 ){
@@ -241,7 +248,7 @@ together.
 
 @doc(
   method (linker :: jitlink.Linker).resolve(
-    name :: String,
+    name :: Bytes || ReadableString,
     ~fail: fail :: maybe(() -> maybe(ptr_t)) = #false
   ) :: maybe(ptr_t)
 ){

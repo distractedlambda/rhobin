@@ -19,8 +19,8 @@ export:
 // Sections that are not loaded, by segment and by name: data that only a
 // static linker consumes, and unwind information, which would be useful only
 // if it were registered with an unwinder.
-def skipped_segments = {"__LD", "__LLVM", "__DWARF"}
-def skipped_sections = {"__eh_frame"}
+def skipped_segments = {#"__LD", #"__LLVM", #"__DWARF"}
+def skipped_sections = {#"__eh_frame"}
 
 def unsupported_section_types = {
   #'non_lazy_symbol_pointers,
@@ -44,9 +44,9 @@ def N_WEAK_DEF = 0x80
 
 // The name of an external symbol for the linker, without the leading
 // underscore of C names.
-fun link_name(name :: String) :: String:
-  if name.length() > 0 && name[0] == Char"_"
-  | name.substring(1, name.length())
+fun link_name(name :: ImmutableBytes) :: ImmutableBytes:
+  if name.length() > 0 && name[0] == Char"_".to_int()
+  | name.subbytes(1, name.length()).snapshot()
   | name
 
 fun macho_graph(obj :: macho.Object, ~who: who :: String) :: Graph:
@@ -60,8 +60,8 @@ fun macho_graph(obj :: macho.Object, ~who: who :: String) :: Graph:
     | #'arm64: #'aarch64
     | t: fail("unsupported Mach-O CPU type", error.val(~label: "CPU type", t))
   def sections :: List.of(macho.Section) = obj.sections
-  fun section_name(s :: macho.Section) :: String:
-    s.segment +& "," +& s.name
+  fun section_name(s :: macho.Section) :: ImmutableBytes:
+    (s.segment ++ #"," ++ s.name).snapshot()
 
   // Blocks, one for each loaded section.
   def blocks = MutableList()
@@ -86,7 +86,7 @@ fun macho_graph(obj :: macho.Object, ~who: who :: String) :: Graph:
             cond
             | #'pure_instructions in s.attributes || #'some_instructions in s.attributes:
                 #'code
-            | s.segment == "__TEXT" || s.segment == "__DATA_CONST":
+            | s.segment == #"__TEXT" || s.segment == #"__DATA_CONST":
                 #'rodata
             | ~else:
                 #'data
@@ -129,7 +129,7 @@ fun macho_graph(obj :: macho.Object, ~who: who :: String) :: Graph:
         LinkSymbol(if sym.external | link_name(sym.name) | sym.name, scope, definition)
     | ~else:
         // A debugging symbol, which relocations do not refer to.
-        LinkSymbol(e.name, #'local, Unloaded("(stab)"))
+        LinkSymbol(e.name, #'local, Unloaded(#"(stab)"))
   def symbol_count = entries.length()
   def block_list = blocks.snapshot()
   def symbols = Array.make(symbol_count + block_list.length(), #false)

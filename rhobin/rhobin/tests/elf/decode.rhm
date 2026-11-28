@@ -92,7 +92,7 @@ block:
       def symbols = symbol_table(obj).symbols
       def printf_relocs:
         for List (r in s.relocations):
-          skip_when !(r.symbol && symbols[r.symbol :~ Nat].name == "printf")
+          skip_when !(r.symbol && symbols[r.symbol :~ Nat].name == #"printf")
           r
       def [r :: elf.Relocation] = printf_relocs
       check r.type ~is 4 // R_X86_64_PLT32
@@ -103,8 +103,8 @@ block:
 block:
   def obj = load("hello-aarch64-gcc.o")
   check obj.machine ~is #'aarch64
-  check obj.sections[obj.section_names :~ Nat].name ~is ".shstrtab"
-  check obj.sections[symbol_table(obj).string_table].name ~is ".strtab"
+  check obj.sections[obj.section_names :~ Nat].name ~is #".shstrtab"
+  check obj.sections[symbol_table(obj).string_table].name ~is #".strtab"
   check find_symbol(obj, "answer").binding ~is #'global
 
 // A 32-bit object with relocations that have implicit addends.
@@ -145,6 +145,6 @@ block:
   check group.section_type ~is #'group
   check group.comdat ~is #true
   check obj.sections[group.symbol_table] is_a elf.SymbolTableSection ~is #true
-  check symbol_table(obj).symbols[group.signature].name ~is "_ZZ1fiE1s"
+  check symbol_table(obj).symbols[group.signature].name ~is #"_ZZ1fiE1s"
   check group.members ~is [section_index(obj, ".bss._ZZ1fiE1s")]
   check #'group in find_section(obj, ".bss._ZZ1fiE1s").flags ~is #true

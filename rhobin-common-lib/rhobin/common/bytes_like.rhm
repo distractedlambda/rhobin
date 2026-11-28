@@ -1,0 +1,24 @@
+#lang rhombus/static/and_meta
+
+// Byte strings that the public API also accepts as mutable byte strings or as
+// strings, for the names and other strings of binary formats that can validly
+// hold bytes that aren't UTF-8.
+
+import:
+  lib("racket/base.rkt") as rkt
+
+export:
+  bytes_like
+  to_bytes_like
+
+// A converter annotation that accepts a byte string or a string and converts
+// it to an immutable byte string: a string is encoded as UTF-8, a mutable byte
+// string is copied, and an immutable byte string is kept as it is.
+annot.macro 'bytes_like':
+  'converting(fun (v :: Bytes || ReadableString) :: ImmutableBytes: to_bytes_like(v))'
+
+fun to_bytes_like(v :: Bytes || ReadableString) :~ ImmutableBytes:
+  match v
+  | b :: ImmutableBytes: b
+  | b :: Bytes: rkt.#{bytes->immutable-bytes}(b)
+  | s :: ReadableString: rkt.#{bytes->immutable-bytes}(rkt.#{string->bytes/utf-8}(s))

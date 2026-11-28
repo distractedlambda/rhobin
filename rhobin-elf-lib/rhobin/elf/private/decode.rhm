@@ -29,14 +29,14 @@ class Shdr(
   entsize :~ Nat)
 
 // The string at `offset` in a string table.
-fun string_at(table :~ Bytes, offset :~ Nat, what :~ String) :~ String:
+fun string_at(table :~ Bytes, offset :~ Nat, what :~ String) :~ ImmutableBytes:
   def len = table.length()
   unless offset < len
   | fail(
       what +& " name offset is outside its string table",
       error.val(~label: "offset", offset),
       error.val(~label: "string table size", len))
-  nul_terminated_string(table, offset, len)
+  nul_terminated_bytes(table, offset, len)
     || fail(
          what +& " name is not NUL-terminated",
          error.val(~label: "offset", offset))
@@ -183,13 +183,13 @@ fun decode(bstr :: Bytes, make_object :: Function):
   def name_table :: maybe(Bytes):
     section_names && content(hdr(shstrndx), "section-name table")
 
-  fun section_name(h :~ Shdr) :~ String:
+  fun section_name(h :~ Shdr) :~ ImmutableBytes:
     match name_table
     | table :: Bytes: string_at(table, h.name, "section")
     | ~else:
         unless h.name .= 0
         | fail("section has a name but the object has no section-name table")
-        ""
+        #""
 
   // String tables whose contents are fully determined by section and symbol
   // names, so they're decoded as `StringTableSection`s, by ELF index.

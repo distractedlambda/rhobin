@@ -23,13 +23,14 @@ export:
 class Segment(offset :: Nat, size :: Nat, protection :: Symbol)
 
 // A global or weak symbol that a linked object defines.
-class Export(name :: String, address :: Int, weak :: Boolean)
+class Export(name :: ImmutableBytes, address :: Int, weak :: Boolean)
 
 // Where a symbol ends up: within a block of the region, at an address outside
-// the region, or nowhere (with the reason, for when something refers to it).
+// the region, or nowhere (with the reason and any error details, for when
+// something refers to it).
 class InBlock(block :~ Nat, offset :~ Int)
 class External(address :~ Int)
-class Unavailable(reason :~ String)
+class Unavailable(reason :~ String, details :~ List = [])
 
 // The arrays are not mutated once the plan is made.
 class Plan(
@@ -58,8 +59,11 @@ class Plan(
 fun round_up(n :: Nat, alignment :: PosInt) :: Nat:
   ((n + alignment - 1) div alignment) * alignment
 
-fun symbol_description(sym :: LinkSymbol) :: String:
-  if sym.name == "" | "(unnamed)" | sym.name
+// An error detail naming a symbol.
+fun symbol_detail(sym :: LinkSymbol):
+  if sym.name == #""
+  | error.text(~label: "symbol", "(unnamed)")
+  | error.val(~label: "symbol", sym.name)
 
 // Error details naming a block's section, and the object it came from when
 // the graph merges several.
@@ -101,7 +105,7 @@ fun plan(
     | Common(_, _): 1
     | ~else: -1
   for (sym :~ LinkSymbol in symbols, i in 0 ..):
-    skip_when sym.scope == #'local || sym.name == ""
+    skip_when sym.scope == #'local || sym.name == #""
     def r = rank(sym)
     skip_when r < 0
     def name = sym.name
@@ -136,7 +140,7 @@ fun plan(
   def common_locations = MutableMap()
   def yielded = MutableSet()
   def undefined = MutableList()
-  fun allocate_common(name :: String, size :: Nat, alignment :: PosInt):
+  fun allocate_common(name :: ImmutableBytes, size :: Nat, alignment :: PosInt):
     def block = graph.blocks.length() + common_blocks.length()
     common_blocks.add(Block(name, #'zero, #false, size, alignment))
     InBlock(block, 0)
@@ -157,7 +161,9 @@ fun plan(
                  common_locations[sym.name] := loc
                  loc
     | Unloaded(section):
-        Unavailable("symbol is defined in a section that is not loaded: " +& section)
+        Unavailable(
+          "symbol is defined in a section that is not loaded",
+          [error.val(~label: "symbol section", section)])
   fun locate(sym :: LinkSymbol):
     def w = sym.scope != #'local && winners.get(sym.name, #false)
     cond
@@ -193,7 +199,7 @@ fun plan(
   // Exports: the winner of each name, unless it gives way.
   def exports :: List:
     for List (sym :~ LinkSymbol in symbols, i in 0 ..):
-      skip_when sym.scope == #'local || sym.name == ""
+      skip_when sym.scope == #'local || sym.name == #""
       when sym.definition is_a Unloaded
       | fail(
           "global symbol is defined in a section that is not loaded",
@@ -208,9 +214,10 @@ fun plan(
   def got_set = MutableSet()
   for (f in graph.fixups):
     def block :: Block = blocks[f.block]
-    fun fixup_fail(msg :: String):
+    fun fixup_fail(msg :: String, detail, ...):
       fail(
         msg,
+        detail, ...,
         & section_details(block),
         error.val(~label: "offset", f.offset),
         error.val(~label: "kind", f.kind))
@@ -219,9 +226,10 @@ fun plan(
     for (i in [f.target, f.minus]):
       skip_when !i
       match locations[i]
-      | Unavailable(reason):
-          fixup_fail("relocation refers to an unusable symbol (" +& reason +& "): "
-                       +& symbol_description(graph.symbols[i]))
+      | Unavailable(reason, details):
+          fixup_fail(
+            "relocation refers to an unusable symbol (" +& reason +& ")",
+            symbol_detail(graph.symbols[i]), & details)
       | ~else: #void
     match f.kind
     | #'branch32 || #'branch26:
@@ -334,7 +342,7 @@ fun build(p :: Plan, base :: Int, ~who: who :: String) :: values(Bytes, List.of(
       error(
         ~who: who,
         "relocation " +& msg,
-        error.val(~label: "symbol", symbol_description(sym)),
+        symbol_detail(sym),
         & section_details(blocks[f.block]),
         error.val(~label: "offset", f.offset),
         error.val(~label: "kind", f.kind),

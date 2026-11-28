@@ -24,7 +24,7 @@ export:
   s64_set
   find_byte
   immutable_subbytes
-  nul_terminated_string
+  nul_terminated_bytes
   utf8_string
 
 //==============================================================================
@@ -89,20 +89,10 @@ fun immutable_subbytes(bstr :~ Bytes, start :~ Int, end :~ Int) :~ ImmutableByte
 fun utf8_string(bstr :~ Bytes, start :~ Int, end :~ Int) :~ String:
   rkt.#{string->immutable-string}(rkt.#{bytes->string/utf-8}(bstr, Char"�", start, end))
 
-// The string decoded, as by `utf8_string`, from `bstr` from `start` up to the
-// first NUL before `end` (or the end of `bstr`, if that comes first), or
-// `#false` if there is no such NUL.
-fun nul_terminated_string(bstr :~ Bytes, start :~ Int, end :~ Int) :~ maybe(String):
-  // Finds the NUL, and checks along the way whether the bytes before it are
-  // ASCII, which decode faster as Latin-1 (to the same characters).
-  def limit :~ Fixnum = math.min(end, bstr.length())
-  recur loop(i :~ Fixnum = start, bits :~ Fixnum = 0):
-    cond
-    | i fx.(>=) limit: #false
-    | ~else:
-        def b :~ Fixnum = rkt.#{bytes-ref}(bstr, i)
-        cond
-        | b fx.(!=) 0: loop(i fx.(+) 1, bits fx.bits.or b)
-        | bits fx.(<) 128:
-            rkt.#{string->immutable-string}(rkt.#{bytes->string/latin-1}(bstr, #false, start, i))
-        | ~else: utf8_string(bstr, start, i)
+// An immutable copy of `bstr` from `start` up to the first NUL before `end`
+// (or the end of `bstr`, if that comes first), or `#false` if there is no
+// such NUL.
+fun nul_terminated_bytes(bstr :~ Bytes, start :~ Int, end :~ Int) :~ maybe(ImmutableBytes):
+  match find_byte(bstr, 0, start, end)
+  | nul :: Int: immutable_subbytes(bstr, start, nul)
+  | ~else: #false

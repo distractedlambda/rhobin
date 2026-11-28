@@ -28,7 +28,7 @@ fun load(name :: String) :: elf.Object:
     elf.Object.read()
 
 fun section_index(obj :: elf.Object, name :: String) :: Nat:
-  (for any (s in obj.sections, i in 0 ..): s.name == name && i)
+  (for any (s in obj.sections, i in 0 ..): s.name is_now name.utf8_bytes() && i)
     || error(~who: "section_index", "no such section", error.val(~label: "name", name))
 
 fun find_section(obj :: elf.Object, name :: String) :: elf.Section:
@@ -43,7 +43,7 @@ fun symbol_table(obj :: elf.Object) :: elf.SymbolTableSection:
   table
 
 fun find_symbol(obj :: elf.Object, name :: String) :: elf.Symbol:
-  (for any (sym in symbol_table(obj).symbols): sym.name == name && sym)
+  (for any (sym in symbol_table(obj).symbols): sym.name is_now name.utf8_bytes() && sym)
     || error(~who: "find_symbol", "no such symbol", error.val(~label: "name", name))
 
 // Checks that encoding and then decoding produces an equal object, that

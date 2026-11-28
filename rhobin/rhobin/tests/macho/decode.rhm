@@ -38,7 +38,7 @@ check:
       for List (c in obj.commands):
         skip_when !(c is_a macho.SegmentCommand)
         c
-    seg.name == "" && seg.max_protection == 7 && seg.initial_protection == 7
+    seg.name == #"" && seg.max_protection == 7 && seg.initial_protection == 7
       && (for all (c in obj.commands): !(c is_a macho.RawCommand))
       && (for any (c in obj.commands): c is_a macho.SymbolTableCommand)
       && (for any (c in obj.commands): c is_a macho.DynamicSymbolTableCommand)
@@ -102,7 +102,7 @@ block:
   check find_symbol(obj, "_common_var") ~is:
     macho.Symbol(
       ~name: "_common_var", ~external: #true, ~value: 4, ~description: 0x200)
-  check obj.sections[find_symbol(obj, "_tls_var").section :~ Nat].name ~is "__thread_vars"
+  check obj.sections[find_symbol(obj, "_tls_var").section :~ Nat].name ~is #"__thread_vars"
 
   // Locals precede defined externals, which precede undefined externals.
   check:
@@ -186,7 +186,7 @@ block:
     for List (c in obj.commands):
       skip_when !(c is_a macho.LinkerOptionCommand)
       (c :~ macho.LinkerOptionCommand).options
-  check options ~is [["-lz"], ["-framework", "Foundation"]]
+  check options ~is [[#"-lz"], [#"-framework", #"Foundation"]]
 
   match find_command(obj, fun (c): c is_a macho.LinkEditDataCommand)
   | le :: macho.LinkEditDataCommand:
@@ -218,6 +218,6 @@ block:
     check sym.description bits.and 0x20 ~is 0x20 // N_NO_DEAD_STRIP
   match obj.sections[find_symbol(obj, "_big").section :~ Nat]
   | s :: macho.ZeroFillSection:
-      check s.name ~is "__bigbss"
+      check s.name ~is #"__bigbss"
       check s.size ~is 4096
       check s.alignment ~is 16

@@ -86,15 +86,16 @@ fun encode(
     if wide | s64_set(buf, pos, x, big) | s32_set(buf, pos, x, big)
 
   // Adds a name to a string table, returning its ID there.
-  fun add_name(table :~ StringTableBuilder, name :~ String, what :~ String) :~ Nat:
+  fun add_name(table :~ StringTableBuilder, name :~ Bytes, what :~ String) :~ Nat:
     table.add(name)
       || fail(what +& " name contains a NUL character", error.val(~label: "name", name))
 
   check_uint(e_flags, 32, "object flags")
 
-  fun bad_section_ref(i :: Nat, what :: String):
+  fun bad_section_ref(i :: Nat, what :: String, detail, ...):
     fail(
       what +& " refers to a nonexistent section",
+      detail, ...,
       error.val(~label: "index", i),
       error.val(~label: "section count", n))
 
@@ -204,7 +205,7 @@ fun encode(
           | r :: ReservedSection: r.index
           | j :~ Nat: // The only remaining possibility.
               def elf_index:
-                if j < n | j + 1 | bad_section_ref(j, "symbol " +& sym.name)
+                if j < n | j + 1 | bad_section_ref(j, "symbol", error.val(~label: "name", sym.name))
               cond
               | elf_index < 0xFF00: elf_index
               | ~else:

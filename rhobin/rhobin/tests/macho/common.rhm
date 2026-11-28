@@ -29,7 +29,7 @@ fun load(name :: String) :: macho.Object:
     macho.Object.read()
 
 fun section_index(obj :: macho.Object, segment :: String, name :: String) :: Nat:
-  (for any (s in obj.sections, i in 0 ..): s.segment == segment && s.name == name && i)
+  (for any (s in obj.sections, i in 0 ..): s.segment is_now segment.utf8_bytes() && s.name is_now name.utf8_bytes() && i)
     || error(
          ~who: "section_index",
          "no such section",
@@ -40,7 +40,7 @@ fun find_section(obj :: macho.Object, segment :: String, name :: String) :: mach
   obj.sections[section_index(obj, segment, name)]
 
 fun symbol_index(obj :: macho.Object, name :: String) :: Nat:
-  (for any (sym in obj.symbols, i in 0 ..): sym.name == name && i)
+  (for any (sym in obj.symbols, i in 0 ..): sym.name is_now name.utf8_bytes() && i)
     || error(~who: "symbol_index", "no such symbol", error.val(~label: "name", name))
 
 fun find_symbol(obj :: macho.Object, name :: String) :: macho.Symbol:
