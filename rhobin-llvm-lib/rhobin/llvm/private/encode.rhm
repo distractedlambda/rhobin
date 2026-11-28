@@ -38,6 +38,7 @@
 // is harmless.
 
 import:
+  lib("racket/base.rkt") as rkt
   "bitstream.rhm" as bs
   "codes.rhm" open
   "dwarf.rhm" open
@@ -64,15 +65,19 @@ def mask32 = 0xFFFFFFFF
 
 def mask64 = (1 bits.(<<) 64) - 1
 
-// A name as a hash-table key: a string as an interned symbol, and a number
-// as itself.
-fun key(name :~ String || Nat):
+// A name as a hash-table key: a string or byte string as an interned symbol
+// (since Racket hashes only some of the characters of a long string, and of
+// the bytes of a long byte string), and a number as itself. A byte string's
+// symbol has a character for each byte, so distinct byte strings give
+// distinct symbols, but a table must not mix strings and byte strings.
+fun key(name :~ String || Bytes || Nat):
   match name
+  | b :: Bytes: Symbol.from_string(rkt.#{bytes->string/latin-1}(b))
   | s :: String: Symbol.from_string(s)
   | n: n
 
 fun check_name(name, what :~ String) :~ Void:
-  when name == ""
+  when name == #""
   | fail(what +& " has an empty name (a number means unnamed)")
 
 //==============================================================================
@@ -90,9 +95,14 @@ class Fields(mutable arr :~ Array, mutable count :~ Int):
     arr[count] := v
     count := count + 1
 
-  // The bytes of a string's UTF-8 encoding, each as a field.
-  method add_string(s :~ String) :~ Void:
-    for (b in s.utf8_bytes()):
+  // The bytes of a byte string, or of a string's UTF-8 encoding, each as a
+  // field.
+  method add_string(s :~ String || Bytes) :~ Void:
+    def bstr :~ Bytes:
+      match s
+      | b :: Bytes: b
+      | s :~ String: s.utf8_bytes()
+    for (b in bstr):
       add(b)
 
   // The fields, after which the accumulator is empty.
@@ -101,7 +111,7 @@ class Fields(mutable arr :~ Array, mutable count :~ Int):
     count := 0
     a
 
-fun string_fields(s :~ String) :~ Array:
+fun string_fields(s :~ String || Bytes) :~ Array:
   def f = Fields()
   f.add_string(s)
   f.take()
@@ -360,7 +370,7 @@ fun write_types(w :~ bs.BitWriter, en :~ En) :~ Void:
     | nt :: NamedType:
         def s :~ NamedStruct = en.struct_defs[key(nt.name)]
         match nt.name
-        | name :: String: w.record(type_code_struct_name, string_fields(name))
+        | name :: Bytes: w.record(type_code_struct_name, string_fields(name))
         | ~else: #void
         match s.body
         | body :: List:
@@ -378,7 +388,7 @@ fun write_types(w :~ bs.BitWriter, en :~ En) :~ Void:
 //==============================================================================
 // Global values
 
-fun declare_global(en :~ En, name :~ GlobalName, id :~ Int, what :~ String) :~ Void:
+fun declare_global(en :~ En, name :~ PlainName, id :~ Int, what :~ String) :~ Void:
   check_name(name, what)
   def k = key(name)
   when en.global_ids.has_key(k)
@@ -408,9 +418,9 @@ fun check_local_linkage(
       "global value with local linkage has a visibility or DLL storage class",
       val("name", name))
 
-fun section_id(en :~ En, s :~ maybe(String)) :~ Int:
+fun section_id(en :~ En, s :~ maybe(Bytes)) :~ Int:
   match s
-  | name :: String:
+  | name :: Bytes:
       def k = key(name)
       en.section_ids.get(k, #false)
         || (block:
@@ -432,9 +442,9 @@ fun gc_id(en :~ En, s :~ maybe(String)) :~ Int:
               id)
   | ~else: 0
 
-fun comdat_id(en :~ En, c :~ maybe(String)) :~ Int:
+fun comdat_id(en :~ En, c :~ maybe(Bytes)) :~ Int:
   match c
-  | name :: String:
+  | name :: Bytes:
       en.comdat_ids.get(key(name), #false)
         || fail("reference to an undefined comdat", val("comdat", name))
   | ~else: 0
@@ -901,7 +911,7 @@ fun write_constants(
         f.add(
           (if k.side_effects | 1 | 0) + (if k.align_stack | 2 | 0)
             + (if k.intel_dialect | 4 | 0) + (if k.can_throw | 8 | 0))
-        def asm = k.asm.utf8_bytes()
+        def asm :~ Bytes = k.asm
         f.add(asm.length())
         for (x in asm): f.add(x)
         def cons = k.constraints.utf8_bytes()
@@ -913,7 +923,7 @@ fun write_constants(
 //==============================================================================
 // Metadata
 
-fun md_string(en :~ En, s :~ String) :~ Int:
+fun md_string(en :~ En, s :~ Bytes) :~ Int:
   def k = key(s)
   match en.md_string_ids.get(k, #false)
   | i :: Int: i
@@ -949,7 +959,7 @@ fun use_md(en :~ En, md) :~ Void:
 // for both.
 fun md_code(en :~ En, md) :~ Int:
   match md
-  | s :: String: 4 * md_string(en, s) + 1
+  | s :: Bytes: 4 * md_string(en, s) + 1
   | n :: Nat:
       check_node(en, n)
       4 * n + 2
@@ -1000,7 +1010,7 @@ def hash_mask = (1 bits.(<<) 48) - 1
 // The metadata ID of an element or operand.
 fun md_id(en :~ En, md) :~ Int:
   match md
-  | s :: String: en.md_string_ids[key(s)]
+  | s :: Bytes: en.md_string_ids[key(s)]
   | n :: Nat: en.md_strings.count + en.md_values.count + n
   | c :: Constant: en.md_strings.count + en.md_value_ids[const_id(en, #false, 0, c)]
 
@@ -1099,7 +1109,7 @@ fun write_metadata(
     | def lengths = bs.BitWriter(~magic: #false, ~who: who)
       def chars = Port.Output.open_bytes()
       for (i in 0 .. nstrings):
-        def b = (en.md_strings.get(i) :~ String).utf8_bytes()
+        def b :~ Bytes = en.md_strings.get(i)
         lengths.vbr(b.length(), 6)
         chars.write_bytes(b)
       def lbytes = lengths.bytes()
@@ -1164,9 +1174,9 @@ fun ptr_auth_bits(ptr_auth :~ maybe(DIPtrAuthData)) :~ Int:
 fun di_record(node, f :~ Fields, md :~ Function) :~ values(Int, Boolean):
   fun add(v :~ List) :~ Void:
     for (x in v): f.add(x)
-  // A canonical string, where "" means null.
-  fun s(str :~ String) :~ Int:
-    md(if str == "" | #false | str)
+  // A canonical string, where #"" means null.
+  fun s(str :~ Bytes) :~ Int:
+    md(if str == #"" | #false | str)
   fun wide(c :~ IntConstant) :~ List:
     bs.wide_words(c.value, (c.type :~ IntType).bits)
   match node
@@ -1242,7 +1252,7 @@ fun di_record(node, f :~ Fields, md :~ Function) :~ values(Int, Boolean):
            match n.checksum_kind | k :: DIChecksumKind: encode_checksum_kind(k) | ~else: 0,
            s(n.checksum)])
       match n.source
-      | src :: String: f.add(md(src))
+      | src :: Bytes: f.add(md(src))
       | ~else: #void
       values(metadata_file, n.distinct)
   | n :: DICompileUnit:
@@ -1334,7 +1344,7 @@ fun is_odr_type(metadata :~ List, scope) :~ Boolean:
   match scope
   | i :: Nat:
       match metadata[i]
-      | t :: DICompositeType: t.identifier != ""
+      | t :: DICompositeType: t.identifier != #""
       | ~else: #false
   | ~else: #false
 
@@ -1347,12 +1357,12 @@ fun odr_key(metadata :~ List, node, code :~ Function) :~ maybe(List):
   match node
   | n :: DIDerivedType:
       encode_dwarf_tag(n.tag) == 0x0d
-        && n.name != ""
+        && n.name != #""
         && is_odr_type(metadata, n.scope)
         && [-1, code(n.name), code(n.scope)]
   | n :: DISubprogram:
       !(#'definition in (n.sp_flags :~ Set))
-        && n.linkage_name != ""
+        && n.linkage_name != #""
         && is_odr_type(metadata, n.scope)
         && [-2, code(n.scope), code(n.linkage_name), code(n.template_params)]
   | ~else: #false
@@ -1418,7 +1428,7 @@ class FnInfo(fn :~ model.Function, params :~ Array, insts :~ Array):
   field gid :~ Int: -1
   field blockaddr_seen :~ MutableMap: MutableMap.by(===){}
 
-fun declare_local(info :~ FnInfo, name :~ LocalName, d :~ Int, what :~ String) :~ Void:
+fun declare_local(info :~ FnInfo, name :~ PlainName, d :~ Int, what :~ String) :~ Void:
   check_name(name, what)
   def k = key(name)
   when info.locals.has_key(k) || info.blocks.has_key(k)
@@ -1427,7 +1437,7 @@ fun declare_local(info :~ FnInfo, name :~ LocalName, d :~ Int, what :~ String) :
       val("name", name), val("function", info.fn.name))
   info.locals[k] := d
 
-fun declare_block(info :~ FnInfo, name :~ LocalName, bb :~ Int) :~ Void:
+fun declare_block(info :~ FnInfo, name :~ PlainName, bb :~ Int) :~ Void:
   check_name(name, "block")
   def k = key(name)
   when info.locals.has_key(k) || info.blocks.has_key(k)
@@ -1451,7 +1461,7 @@ fun local_def(info :~ FnInfo, l :~ LocalRef) :~ Int:
       info.lref_eq[l] := d
       d
 
-fun block_index(info :~ FnInfo, name :~ LocalName) :~ Int:
+fun block_index(info :~ FnInfo, name :~ PlainName) :~ Int:
   info.blocks.get(key(name), #false)
     || fail("reference to an undefined block", val("block", name), val("function", info.fn.name))
 
@@ -1744,7 +1754,7 @@ fun note_blockaddr_users(en :~ En, info :~ FnInfo, c :~ Constant) :~ Void:
 
 // Registers metadata used as an operand within a function, which can be
 // function-local.
-fun use_fn_md(en :~ En, info :~ FnInfo, md :~ MDOperand) :~ Void:
+fun use_fn_md(en :~ En, info :~ FnInfo, md :~ PlainMDOperand) :~ Void:
   match md
   | l :: LocalRef: md_local(info, l)
   | a :: DIArgList:
@@ -1855,7 +1865,7 @@ class IW(
 
   // The ID of metadata used within the function, which can be
   // function-local.
-  method fn_md_id(md :~ MDOperand) :~ Int:
+  method fn_md_id(md :~ PlainMDOperand) :~ Int:
     match md
     | l :: LocalRef: md_base + info.md_local_ids[local_def(info, l)]
     | a :: DIArgList: md_base + info.md_locals.count + info.md_list_eq[a]
@@ -1870,7 +1880,7 @@ class IW(
           what +& " of metadata type is not metadata",
           val("operand", v), val("function", info.fn.name))
 
-  method bb(name :~ LocalName) :~ Void:
+  method bb(name :~ PlainName) :~ Void:
     f.add(block_index(info, name))
 
   method emit(code :~ Int) :~ Void:
@@ -2269,7 +2279,7 @@ fun write_debug_records(iw :~ IW, records :~ List) :~ Void:
   def en = iw.en
   fun node(n :~ Nat) :~ Void:
     iw.add(md_id(en, n))
-  fun operand(md :~ MDOperand) :~ Void:
+  fun operand(md :~ PlainMDOperand) :~ Void:
     iw.add(iw.fn_md_id(md))
   fun common(variable :~ Nat, expression :~ Nat, location :~ Nat) :~ Void:
     node(location)
@@ -2366,28 +2376,28 @@ fun write_function(w :~ bs.BitWriter, en :~ En, info :~ FnInfo) :~ Void:
   | ~else: #void
   // The symbol table.
   def f = Fields()
-  def named_params = for any (p in fn.param_names): p is_a String
-  def named_insts = for any (inst :~ Instruction in insts): inst.name is_a String
-  def named_blocks = for any (b :~ model.Block in fn.blocks): b.name is_a String
+  def named_params = for any (p in fn.param_names): p is_a Bytes
+  def named_insts = for any (inst :~ Instruction in insts): inst.name is_a Bytes
+  def named_blocks = for any (b :~ model.Block in fn.blocks): b.name is_a Bytes
   when named_params || named_insts || named_blocks
   | w.enter_block(value_symtab_block_id, ~abbrev_width: 2)
     for (p in fn.param_names, i in 0 ..):
       match p
-      | s :: String:
+      | s :: Bytes:
           f.add(nmod + i)
           f.add_string(s)
           w.record(vst_code_entry, f.take())
       | ~else: #void
     for (inst :~ Instruction in insts, k in 0 ..):
       match inst.name
-      | s :: String:
+      | s :: Bytes:
           f.add(vids[k])
           f.add_string(s)
           w.record(vst_code_entry, f.take())
       | ~else: #void
     for (b :~ model.Block in fn.blocks, bb in 0 ..):
       match b.name
-      | s :: String:
+      | s :: Bytes:
           f.add(bb)
           f.add_string(s)
           w.record(vst_code_bbentry, f.take())
@@ -2412,7 +2422,7 @@ fun write_function(w :~ bs.BitWriter, en :~ En, info :~ FnInfo) :~ Void:
 // The module
 
 fun encode(
-  ~source_filename: source_filename :~ String,
+  ~source_filename: source_filename :~ Bytes,
   ~triple: triple :~ String,
   ~datalayout: datalayout :~ String,
   ~asm: asm :~ List,
@@ -2542,17 +2552,16 @@ fun encode(
   w.exit_block()
   def strtab = Port.Output.open_bytes()
   def mutable strtab_size :~ Int = 0
-  // A partition, where `""` means none.
-  fun partition_name(f :~ Fields, p :~ String) :~ Void:
-    strtab_name(f, if p == "" | 0 | p)
+  // A partition, where `#""` means none.
+  fun partition_name(f :~ Fields, p :~ Bytes) :~ Void:
+    strtab_name(f, if p == #"" | 0 | p)
   fun constant_field(c :~ maybe(Constant)) :~ Int:
     match c
     | c :: Constant: const_id(en, #false, 0, c) + 1
     | ~else: 0
   fun strtab_name(f :~ Fields, name) :~ Void:
     match name
-    | s :: String:
-        def b = s.utf8_bytes()
+    | b :: Bytes:
         f.add(strtab_size)
         f.add(b.length())
         strtab.write_bytes(b)

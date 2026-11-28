@@ -26,21 +26,29 @@ def modules :: Map:
   for Map (name in good_fixtures):
     values(name, decode(name))
 
+// A name given to the helpers below as a model name, so that a string
+// stands for its UTF-8 encoding.
+fun model_name(name :: llvm.GlobalName) :: llvm.GlobalName:
+  name
+
 fun function(m :: llvm.Module, name) :: llvm.Function:
+  def n = model_name(name)
   (for any (f :: llvm.Function in m.functions):
-     f.name == name && f)
+     f.name == n && f)
     || error("no function", name)
 
 fun global(m :: llvm.Module, name) :: llvm.GlobalVariable:
+  def n = model_name(name)
   (for any (g :: llvm.GlobalVariable in m.globals):
-     g.name == name && g)
+     g.name == n && g)
     || error("no global", name)
 
 // The instruction named `name` in a function.
 fun inst(f :: llvm.Function, name) :: llvm.Instruction:
+  def n = model_name(name)
   (for any (b :: llvm.Block in f.blocks):
      for any (i :: llvm.Instruction in b.instructions):
-       i.name == name && i)
+       i.name == n && i)
     || error("no instruction", name)
 
 fun insts(f :: llvm.Function) :: List:
@@ -89,15 +97,32 @@ class Shape(
   nodes :: Int,
 )
 
-// A name as printed after `@`, `%`, or `!`, as a model name.
+// A name as printed after `@`, `%`, or `!`, as a model name: a number, or
+// else a byte string, with the escapes of a quoted name (`\\` and `\XX`)
+// decoded.
 fun parse_name(s :: String) :: llvm.GlobalName:
-  def t:
-    if s.length() > 1 && s[0] == Char"\""
-    | s.substring(1, s.length() - 1)
-    | s
-  match s[0] != Char"\"" && rkt.#{string->number}(t, 10)
+  def quoted = s.length() > 1 && s[0] == Char"\""
+  def t = if quoted | s.substring(1, s.length() - 1) | s
+  match !quoted && rkt.#{string->number}(t, 10)
   | n :: Nat: n
-  | ~else: t
+  | ~else:
+      def b = t.utf8_bytes()
+      def out = Port.Output.open_bytes()
+      def backslash = Char"\\".to_int()
+      recur loop(i = 0):
+        cond
+        | i >= b.length(): #void
+        | b[i] == backslash && i + 1 < b.length() && b[i + 1] == backslash:
+            out.write_bytes(#"\\")
+            loop(i + 2)
+        | b[i] == backslash && i + 2 < b.length():
+            def code = String.to_int(b.subbytes(i + 1, i + 3).utf8_string(), ~radix: 16)
+            out.write_bytes(Bytes.make(1, code))
+            loop(i + 3)
+        | ~else:
+            out.write_bytes(b.subbytes(i, i + 1))
+            loop(i + 1)
+      out.get_bytes().snapshot()
 
 // The name at the start of `s` (after its sigil), up to a character that
 // can't be in an unquoted name.
@@ -190,7 +215,8 @@ fun dis_shape(text :: String) :: Shape:
     | starts(line, "!"):
         match leading_name(line.substring(1, line.length()))
         | n :: Nat: nodes := nodes + 1
-        | n: named_md := named_md.add(n)
+        // Named metadata's names are kept as strings.
+        | n :: Bytes: named_md := named_md.add(n.utf8_string())
     | ~else: #void
   Shape(
     globals, aliases, ifuncs, functions, bodies, named_structs, unnamed_structs, named_md, nodes)
@@ -251,10 +277,10 @@ fun model_shape(m :: llvm.Module) :: Shape:
             for List (i :: llvm.Instruction in b.instructions):
               Pair(i.name, opcode(i)))),
     for List (s :: llvm.NamedStruct in m.structs):
-      skip_when !(s.name is_a String)
+      skip_when !(s.name is_a Bytes)
       s.name,
     for List (s :: llvm.NamedStruct in m.structs):
-      skip_when s.name is_a String
+      skip_when s.name is_a Bytes
       s.name,
     for List (nm :: llvm.NamedMetadata in m.named_metadata): nm.name,
     // llvm-dis prints each DIExpression where it's used, not as a node; and
@@ -334,7 +360,7 @@ for (name in good_fixtures):
 
 block:
   def m :: llvm.Module = modules["hello.bc"]
-  check m.source_filename ~is "hello.c"
+  check m.source_filename ~is #"hello.c"
   check m.triple ~is "aarch64-unknown-linux-gnu"
   check m.datalayout ~is "e-m:e-i64:64-i128:128-n32:64-S128"
   check m.asm ~is []
@@ -358,7 +384,7 @@ check:
 block:
   def m :: llvm.Module = modules["instructions.bc"]
   def arith = function(m, "arith")
-  check arith.param_names ~is ["a", "b", "x", "y", "v"]
+  check arith.param_names ~is [#"a", #"b", #"x", #"y", #"v"]
   check:
     inst(arith, "add")
     ~is llvm.Binary(#'add, local("a"), local("b"), ~name: "add")
@@ -413,7 +439,7 @@ block:
   def control = function(m, "control")
   check:
     for List (b :: llvm.Block in control.blocks): b.name
-    ~is ["entry", "zero", "one", "loop", "default"]
+    ~is [#"entry", #"zero", #"one", #"loop", #"default"]
   check:
     (control.blocks[0] :~ llvm.Block).instructions
     ~is [llvm.Switch(
@@ -439,7 +465,7 @@ block:
   check unnamed.param_names ~is [0, 1]
   check:
     for List (b :: llvm.Block in unnamed.blocks): b.name
-    ~is [2, 4, "named"]
+    ~is [2, 4, #"named"]
   check:
     for List (i :: llvm.Instruction in insts(unnamed)): i.name
     ~is [3, #false, #false, 5, #false, #false, 6, #false]
@@ -739,8 +765,8 @@ block:
       linkage(n)
     ~is [#'external, #'internal, #'private, #'appending, #'linkonce, #'linkonce_odr, #'weak,
          #'weak_odr, #'common, #'extern_weak, #'available_externally]
-  check global(m, "linkonce").comdat ~is "any"
-  check global(m, "dllexport").comdat ~is "same"
+  check global(m, "linkonce").comdat ~is #"any"
+  check global(m, "dllexport").comdat ~is #"same"
   check global(m, "external").initializer ~is int(i32, 1)
   check global(m, "extern_weak").initializer ~is #false
   check global(m, "declared").type ~is llvm.NamedType("opaque")
@@ -758,10 +784,10 @@ block:
   check global(m, "aligned").alignment ~is 32
   check global(m, "common").alignment ~is 4
   check global(m, "external").alignment ~is #false
-  check global(m, "sectioned").section ~is "mysection"
-  check global(m, "sectioned2").section ~is "mysection"
+  check global(m, "sectioned").section ~is #"mysection"
+  check global(m, "sectioned2").section ~is #"mysection"
   check global(m, "sectioned2").alignment ~is 8
-  check global(m, "gc.root").section ~is "other"
+  check global(m, "gc.root").section ~is #"other"
   check global(m, "addrspace").addrspace ~is 3
   check global(m, "dso").dso_local ~is #true
   check global(m, "external").dso_local ~is #false
@@ -776,8 +802,8 @@ block:
     ~is llvm.Alias("alias", i32, llvm.GlobalRef("external"))
   check:
     for List (a :: llvm.Alias in m.aliases): a.name
-    ~is ["alias", "alias.internal", "alias.hidden", "alias.tls", "alias.ua", "alias.gep",
-         "alias.as", 2, "alias.dllexport"]
+    ~is [#"alias", #"alias.internal", #"alias.hidden", #"alias.tls", #"alias.ua", #"alias.gep",
+         #"alias.as", 2, #"alias.dllexport"]
   check (m.aliases[1] :~ llvm.Alias).linkage ~is #'internal
   check (m.aliases[2] :~ llvm.Alias).visibility ~is #'hidden
   check (m.aliases[3] :~ llvm.Alias).thread_local ~is #'localdynamic
@@ -792,9 +818,9 @@ block:
   check function(m, "weak_fn").linkage ~is #'extern_weak
   check function(m, "imported").dll_storage ~is #'dllimport
   def with_gc = function(m, "with_gc")
-  check [with_gc.gc, with_gc.section, with_gc.alignment] ~is ["shadow-stack", "text.gc", 16]
+  check [with_gc.gc, with_gc.section, with_gc.alignment] ~is ["shadow-stack", #"text.gc", 16]
   check function(m, "with_gc2").gc ~is "statepoint-example"
-  check [function(m, "same_gc").gc, function(m, "same_gc").comdat] ~is ["shadow-stack", "any"]
+  check [function(m, "same_gc").gc, function(m, "same_gc").comdat] ~is ["shadow-stack", #"any"]
   check:
     [function(m, "internal_fn").cc, function(m, "internal_fn").unnamed_addr]
     ~is [#'fastcc, #'global]
@@ -802,7 +828,7 @@ block:
   check [function(m, "hidden_fn").cc, function(m, "hidden_fn").visibility] ~is [#'coldcc, #'hidden]
   check function(m, "protected_fn").cc ~is #'intel_ocl_bicc
   check function(m, "exported").dll_storage ~is #'dllexport
-  check function(m, "linkonce_fn").comdat ~is "exact"
+  check function(m, "linkonce_fn").comdat ~is #"exact"
   check function(m, 3).linkage ~is #'internal
   check (insts(function(m, "unnamed_user"))[0] :~ llvm.Call).callee ~is llvm.GlobalRef(3)
   check [function(m, "dso_fn").dso_local, function(m, "dso_fn").addrspace] ~is [#true, 1]
@@ -888,12 +914,12 @@ block:
          llvm.IFunc(
            1, llvm.FunctionType(#'void), llvm.GlobalRef("resolver"),
            ~visibility: #'protected, ~dso_local: #true)]
-  check global(m, "g").partition ~is "part1"
-  check global(m, "large").partition ~is "part2"
-  check global(m, "kernel").partition ~is ""
-  check (m.aliases[0] :~ llvm.Alias).partition ~is "part1"
-  check function(m, "both").partition ~is "part1"
-  check function(m, "decl").partition ~is "part4"
+  check global(m, "g").partition ~is #"part1"
+  check global(m, "large").partition ~is #"part2"
+  check global(m, "kernel").partition ~is #""
+  check (m.aliases[0] :~ llvm.Alias).partition ~is #"part1"
+  check function(m, "both").partition ~is #"part1"
+  check function(m, "decl").partition ~is #"part4"
   check global(m, "sanitized").sanitizer ~is {#'no_sanitize_address, #'no_sanitize_hwaddress}
   check global(m, "tagged").sanitizer ~is {#'sanitize_memtag, #'sanitize_address_dyninit}
   check global(m, "g").sanitizer ~is Set{}
@@ -929,13 +955,13 @@ block:
   def m :: llvm.Module = modules["ifunc.bc"]
   check:
     for List (i :: llvm.IFunc in m.ifuncs): [i.name, i.resolver, i.linkage]
-    ~is [["add", llvm.GlobalRef("resolve_add"), #'external],
-         ["scale", llvm.GlobalRef("scale.resolver"), #'weak_odr]]
+    ~is [[#"add", llvm.GlobalRef("resolve_add"), #'external],
+         [#"scale", llvm.GlobalRef("scale.resolver"), #'weak_odr]]
   check:
     global(m, "counter").attributes
     ~is {llvm.StringAttr("bss-section", "my_bss"), llvm.StringAttr("data-section", "my_data"),
          llvm.StringAttr("rodata-section", "my_rodata")}
-  check function(m, "scale.resolver").comdat ~is "scale.resolver"
+  check function(m, "scale.resolver").comdat ~is #"scale.resolver"
 
 // From C under AddressSanitizer: a global that is exempt from it.
 block:
@@ -1020,7 +1046,7 @@ block:
   check node(many[1]) ~is llvm.MDNode([])
   def distinct_named = node(many[2])
   check distinct_named.distinct ~is #true
-  check distinct_named.elements[0] ~is "distinct named"
+  check distinct_named.elements[0] ~is #"distinct named"
   check node(distinct_named.elements[1]) ~is llvm.MDNode(["forward reference target"])
   check:
     for List (n in named["llvm.module.flags"]): node(n)
@@ -1052,7 +1078,7 @@ block:
   check tbaa.elements[0] ~is tbaa.elements[1]
   check tbaa.elements[2] ~is int(i64, 0)
   def int_node = node(tbaa.elements[0])
-  check int_node.elements[0] ~is "int"
+  check int_node.elements[0] ~is #"int"
   check node(node(int_node.elements[1]).elements[1]) ~is llvm.MDNode(["Simple C/C++ TBAA"])
   // A self-referential node is distinct.
   def next = inst(attached, "next")
@@ -1078,7 +1104,7 @@ block:
   // Nodes that only one function uses come from that function's metadata
   // block, after the module's nodes.
   def local_node = node((bar_args[0] :~ llvm.MetadataValue).md)
-  check local_node.elements[0] ~is "function-local node"
+  check local_node.elements[0] ~is #"function-local node"
   def only_attached = (calls[4] :~ llvm.Call).metadata["local"]
   check local_node.elements[1] ~is only_attached
   check:
@@ -1181,7 +1207,7 @@ block:
       each r: i.debug_records
       skip_when !(r is_a llvm.DbgDeclare)
       (m0.metadata[(r :~ llvm.DbgDeclare).variable] :~ llvm.DILocalVariable).name
-    ~is {"p", "xs", "n", "total", "i", "buf", "a", "b", "d", "unused", "local", "v"}
+    ~is {#"p", #"xs", #"n", #"total", #"i", #"buf", #"a", #"b", #"d", #"unused", #"local", #"v"}
 
 //==============================================================================
 // Debug-info metadata
@@ -1260,7 +1286,7 @@ block:
     ~is llvm.DIDerivedType(
       #'pointer_type, int_type, ~size: int(i64, 64), ~align: 64, ~dwarf_address_space: 1)
   def pair :: llvm.DICompositeType = md[pair_i]
-  check [pair.identifier, pair.size, pair.line] ~is ["_ZTS4pair", int(i64, 64), 5]
+  check [pair.identifier, pair.size, pair.line] ~is [#"_ZTS4pair", int(i64, 64), 5]
   def [first_i, second_i] = tuple(pair.elements)
   check:
     md[first_i]
@@ -1279,7 +1305,7 @@ block:
     ~is [llvm.DITemplateTypeParameter(int_type, ~name: "T", ~defaulted: #true),
          llvm.DITemplateValueParameter(int(i32, 3), ~name: "N", ~type: int_type)]
   def typedef :: llvm.DIDerivedType = md[typedef_i]
-  check [typedef.tag, typedef.name, typedef.base_type] ~is [#'typedef, "pair_t", pair_i]
+  check [typedef.tag, typedef.name, typedef.base_type] ~is [#'typedef, #"pair_t", pair_i]
   check md[tuple(typedef.annotations)[0]] ~is llvm.MDNode(["annotation", int(i32, 1)])
   // Imports and macros.
   def imp :: llvm.DIImportedEntity = md[tuple(cu.imports)[0]]
@@ -1511,8 +1537,8 @@ block:
   check:
     (function(m, "_Z4safei").personality)
     ~is llvm.GlobalRef("__gxx_personality_v0")
-  check (for any (c :: llvm.Comdat in m.comdats): c.name == "_Z5twiceIiET_S0_") ~is #true
-  check function(m, "_Z5twiceIiET_S0_").comdat ~is "_Z5twiceIiET_S0_"
+  check (for any (c :: llvm.Comdat in m.comdats): c.name == #"_Z5twiceIiET_S0_") ~is #true
+  check function(m, "_Z5twiceIiET_S0_").comdat ~is #"_Z5twiceIiET_S0_"
   check function(m, "_Z5twiceIiET_S0_").linkage ~is #'linkonce_odr
 
 //==============================================================================
@@ -1662,8 +1688,8 @@ block:
       !g.inrange
         || ((g.inrange :~ llvm.InRange).bits == 64
               && (g.inrange :~ llvm.InRange).start < 0
-              && (g.base :~ llvm.GlobalRef).name is_a String
-              && ((g.base :~ llvm.GlobalRef).name :~ String).substring(0, 4) == "_ZTV")
+              && (g.base :~ llvm.GlobalRef).name is_a Bytes
+              && ((g.base :~ llvm.GlobalRef).name :~ Bytes).subbytes(0, 4) is_now #"_ZTV")
     ~is #true
 
 //==============================================================================
@@ -2145,7 +2171,7 @@ block:
     def m = di_rewrite(15, fun (fs :: List): [0, fs[1], fs[2], 32, 0, 7])
     check:
       nodes_of(
-        m, fun (n): n is_a llvm.DIBasicType && (n :~ llvm.DIBasicType).name == "unsigned int")
+        m, fun (n): n is_a llvm.DIBasicType && (n :~ llvm.DIBasicType).name == #"unsigned int")
       ~is [llvm.DIBasicType(~name: "unsigned int", ~size: int(i64, 32), ~encoding: #'unsigned)]
   block:
     // DISubranges of versions 0 and 1, with numbers for the bounds.

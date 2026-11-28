@@ -119,6 +119,40 @@ check_hand_built(
               llvm.CondBr(local("done"), "exit", "loop")]),
           llvm.Block("exit", [llvm.Ret(local("acc.next"))])])]))
 
+// Names, metadata strings, and the other byte strings of the model needn't be
+// UTF-8; strings and mutable byte strings are converted to immutable byte
+// strings.
+block:
+  def m:
+    llvm.Module(
+      ~source_filename: #"src\xFF.c",
+      ~asm: [llvm.AsmFragment(#"# \xFE\n")],
+      ~structs: [llvm.NamedStruct(#"struct.\xCE", ~body: [i32])],
+      ~comdats: [llvm.Comdat(#"g\xFF")],
+      ~globals: [
+        llvm.GlobalVariable(
+          #"g\xFF", i32,
+          ~initializer: int(i32, 0),
+          ~section: Bytes.copy(#".data.\x80"),
+          ~comdat: #"g\xFF",
+          ~partition: #"part\xFF")],
+      ~functions: [
+        llvm.Function(
+          "λ", llvm.FunctionType(i32, [i32]),
+          ~param_names: [#"x\xFF"],
+          ~blocks: [
+            llvm.Block(
+              #"entry\xFF",
+              [llvm.Binary(#'add, local(#"x\xFF"), int(i32, 1), ~name: #"y\xFE"),
+               llvm.Ret(local(#"y\xFE"))])])],
+      ~metadata: [llvm.MDNode([#"\xFF\xFE", "λ"]), llvm.DIFile(#"f\xFF.c", "/tmp")],
+      ~named_metadata: [llvm.NamedMetadata("named", [0, 1])])
+  check_hand_built(m)
+  check m.functions[0].name ~is #"\xCE\xBB"
+  check (m.metadata[0] :~ llvm.MDNode).elements ~is [#"\xFF\xFE", #"\xCE\xBB"]
+  check m.globals[0].section ~is #".data.\x80"
+  check m.globals[0].section is_a ImmutableBytes ~is #true
+
 // Struct-typed globals with aggregate initializers, including an unnamed
 // struct and a literal one, and blocks and values that are unnamed.
 check_hand_built(

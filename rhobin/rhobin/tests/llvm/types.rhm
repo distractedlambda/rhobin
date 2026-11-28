@@ -28,11 +28,12 @@ def locals:
    "arr": ArrayType(3, StructType([i8, i16])),
    "c": i1}
 
+// Names are byte strings, which `locals` has as strings.
 fun global_type(name) :: Type:
-  if name == "tls" | PtrType(5) | ptr
+  if name == #"tls" | PtrType(5) | ptr
 
 fun type_of(v :: Value) :: Type:
-  value_type(v, fun (name): locals[name], global_type)
+  value_type(v, fun (name :~ Bytes): locals[name.utf8_string()], global_type)
 
 fun result(inst :: Instruction) :: Type:
   result_type(inst, type_of, structs)

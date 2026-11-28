@@ -59,7 +59,7 @@ aliases, and ifuncs) are referred to by name, as are
 identified structs, comdats, sections, and garbage
 collectors; within a function, parameters, blocks, and the
 results of instructions (the function's @deftech{locals})
-are also referred to by name. A name that is a string
+are also referred to by name. A name that is a byte string
 corresponds to a named value in textual IR (such as
 @tt{@"@"main} or @tt{%sum}), and a name that is a natural
 number corresponds to an unnamed one (such as @tt{@"@"0} or
@@ -82,12 +82,31 @@ comdats, and named metadata each have their own. Within each
 namespace, names must be distinct; moreover, since bitcode
 represents an unnamed value (or struct) by the empty name,
 the name of a global value, identified struct, or local
-cannot be @rhombus(""). Encoding fails with an error
+cannot be @rhombus(#""). Encoding fails with an error
 otherwise. In contrast, the name of a comdat or of named
-metadata can be @rhombus(""), since bitcode has no unnamed
+metadata can be empty, since bitcode has no unnamed
 comdats or named metadata; LLVM reads, verifies, and writes
 such names (although only the comdat's, as @tt{$""}, has a
 form in textual IR), and so does this library.
+
+Names are byte strings rather than strings, since LLVM gives
+them no particular encoding (in particular, it does not
+require them to be UTF-8), and so are the names of sections
+and partitions, the strings of metadata (including those of
+@tech{specialized nodes}), inline assembly, and a module's
+source file name; each is therefore always an
+@rhombus(ImmutableBytes, ~annot), which decoding reproduces
+exactly. For convenience, however, a field written below as
+@rhombus(Bytes || ReadableString, ~annot) also accepts a
+mutable byte string (which is copied) or a string (which is
+encoded as UTF-8), and converts it to an
+@rhombus(ImmutableBytes, ~annot); so do the annotations that
+include a name or a metadata string, such as
+@rhombus(llvm.GlobalName, ~annot) and
+@rhombus(llvm.MDElement, ~annot). The other strings of the
+model, which name things that LLVM or a target defines (such
+as attributes, synchronization scopes, and target CPUs), are
+strings.
 
 @//=============================================================================
 @subsection(~tag: "llvm-operands"){Operands and Types}
@@ -259,9 +278,9 @@ nothing uses), and moreover:
 
   @item{The strings of @tech{specialized nodes} (other than
   the source of an @rhombus(llvm.DIFile, ~class)) are
-  @tech{canonical}; decoding gives @rhombus("") for either
-  an empty string or null, and encoding writes @rhombus("")
-  as null.},
+  @tech{canonical}; decoding gives @rhombus(#"") for
+  either an empty string or null, and encoding writes
+  @rhombus(#"") as null.},
 
   @item{Decoding gives a specialized node in the current
   form whatever the layout of its record, including the
@@ -360,9 +379,9 @@ begins with ``unsupported'', unless noted otherwise:
   instructions with case ranges, and files with several
   modules.},
 
-  @item{Names and other strings (other than the contents of
-  @rhombus(llvm.StringConstant, ~class)s) that are not valid
-  UTF-8; their invalid bytes are replaced by
+  @item{Strings that the model keeps as strings, rather than
+  byte strings (see @secref("llvm-names")), that are not
+  valid UTF-8; their invalid bytes are replaced by
   @rhombus(Char"�") when decoding, without an error.})
 
 @//=============================================================================
@@ -370,7 +389,7 @@ begins with ``unsupported'', unless noted otherwise:
 
 @doc(
   class llvm.Module(
-    ~source_filename: source_filename :: String = "",
+    ~source_filename: source_filename :: Bytes || ReadableString = #"",
     ~triple: triple :: String = "",
     ~datalayout: datalayout :: String = "",
     ~asm: asm :: List.of(llvm.AsmFragment) = [],
@@ -387,8 +406,8 @@ begins with ``unsupported'', unless noted otherwise:
 
   The @rhombus(source_filename), @rhombus(triple), and
   @rhombus(datalayout) are the module's source file name,
-  target triple, and data layout, respectively, where
-  @rhombus("") means that the module has none. The
+  target triple, and data layout, respectively, where an
+  empty one means that the module has none. The
   @rhombus(asm) is the module's inline assembly, in
   fragments (see @rhombus(llvm.AsmFragment, ~class)). The
   @rhombus(structs) define the module's identified structs,
@@ -485,7 +504,7 @@ begins with ``unsupported'', unless noted otherwise:
   following cases:
   @itemlist(
     @item{a name is used twice within its namespace, or is
-    @rhombus("") where that is not allowed (see
+    empty where that is not allowed (see
     @secref("llvm-names"));},
 
     @item{a name refers to an undefined global value,
@@ -519,9 +538,10 @@ begins with ``unsupported'', unless noted otherwise:
 ){
   The names of global values and identified structs (and
   @tech{locals} and blocks, respectively), which are
-  satisfied by any string (for a named value) or natural
-  number (for an unnamed one), as described in
-  @secref("llvm-names").
+  satisfied by any byte string or string (for a named value,
+  converting a string to its UTF-8 encoding and a mutable
+  byte string to an immutable one) or natural number (for an
+  unnamed one), as described in @secref("llvm-names").
 }
 
 @doc(
@@ -546,11 +566,11 @@ begins with ``unsupported'', unless noted otherwise:
     ~externally_initialized: externally_initialized :: Boolean = #false,
     ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
     ~alignment: alignment :: maybe(llvm.Alignment) = #false,
-    ~section: section :: maybe(String) = #false,
-    ~comdat: comdat :: maybe(String) = #false,
+    ~section: section :: maybe(Bytes || ReadableString) = #false,
+    ~comdat: comdat :: maybe(Bytes || ReadableString) = #false,
     ~dso_local: dso_local :: Boolean = #false,
     ~metadata: metadata :: Map.of(String, Nat) = {},
-    ~partition: partition :: String = "",
+    ~partition: partition :: Bytes || ReadableString = #"",
     ~sanitizer: sanitizer :: Set.of(llvm.SanitizerFlag) = Set{},
     ~code_model: code_model :: maybe(llvm.CodeModel) = #false,
     ~attributes: attributes :: Set.of(llvm.Attribute) = Set{})
@@ -580,7 +600,7 @@ begins with ``unsupported'', unless noted otherwise:
     program (in the sense of a linker that splits a program
     into a main part and parts that are loaded separately,
     as LLD can) to which the variable belongs, where
-    @rhombus("") means the main one; this is @tt{partition
+    @rhombus(#"") means the main one; this is @tt{partition
     "@italic{name}"} in textual IR.},
 
     @item{The @rhombus(sanitizer) flags exempt the variable
@@ -637,10 +657,10 @@ begins with ``unsupported'', unless noted otherwise:
     ~cc: cc :: llvm.CallingConv = #'ccc,
     ~attributes: attributes :: llvm.AttributeList = llvm.AttributeList(),
     ~alignment: alignment :: maybe(llvm.Alignment) = #false,
-    ~section: section :: maybe(String) = #false,
+    ~section: section :: maybe(Bytes || ReadableString) = #false,
     ~gc: gc :: maybe(String) = #false,
     ~unnamed_addr: unnamed_addr :: llvm.UnnamedAddr = #'none,
-    ~comdat: comdat :: maybe(String) = #false,
+    ~comdat: comdat :: maybe(Bytes || ReadableString) = #false,
     ~personality: personality :: maybe(llvm.Constant) = #false,
     ~dso_local: dso_local :: Boolean = #false,
     ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
@@ -648,7 +668,7 @@ begins with ``unsupported'', unless noted otherwise:
     ~prefix: prefix :: maybe(llvm.Constant) = #false,
     ~prologue: prologue :: maybe(llvm.Constant) = #false,
     ~preferred_alignment: preferred_alignment :: maybe(llvm.Alignment) = #false,
-    ~partition: partition :: String = "")
+    ~partition: partition :: Bytes || ReadableString = #"")
   property (fn :: llvm.Function).is_declaration :: Boolean
 ){
   A function, which is a definition if it has
@@ -715,7 +735,7 @@ begins with ``unsupported'', unless noted otherwise:
     ~thread_local: thread_local :: llvm.ThreadLocal = #'none,
     ~unnamed_addr: unnamed_addr :: llvm.UnnamedAddr = #'none,
     ~dso_local: dso_local :: Boolean = #false,
-    ~partition: partition :: String = "")
+    ~partition: partition :: Bytes || ReadableString = #"")
 ){
   An alias, which is another name for the address that the
   @rhombus(aliasee) computes (usually an
@@ -736,7 +756,7 @@ begins with ``unsupported'', unless noted otherwise:
     ~linkage: linkage :: llvm.Linkage = #'external,
     ~visibility: visibility :: llvm.Visibility = #'default,
     ~dso_local: dso_local :: Boolean = #false,
-    ~partition: partition :: String = "",
+    ~partition: partition :: Bytes || ReadableString = #"",
     ~metadata: metadata :: Map.of(String, Nat) = {})
 ){
   An ifunc, which is a name for an address that a dynamic
@@ -757,7 +777,7 @@ begins with ``unsupported'', unless noted otherwise:
 
 @doc(
   class llvm.AsmFragment(
-    asm :: String,
+    asm :: Bytes || ReadableString,
     ~target_cpu: target_cpu :: String = "",
     ~target_features: target_features :: String = "")
 ){
@@ -780,7 +800,7 @@ begins with ``unsupported'', unless noted otherwise:
 
 @doc(
   class llvm.Comdat(
-    name :: String,
+    name :: Bytes || ReadableString,
     selection :: llvm.ComdatSelection = #'any)
   enum llvm.ComdatSelection
   | any
@@ -1360,7 +1380,7 @@ begins with ``unsupported'', unless noted otherwise:
 @doc(
   class llvm.InlineAsm(
     type :: llvm.FunctionType,
-    asm :: String,
+    asm :: Bytes || ReadableString,
     constraints :: String = "",
     ~side_effects: side_effects :: Boolean = #false,
     ~align_stack: align_stack :: Boolean = #false,
@@ -1468,7 +1488,8 @@ begins with ``unsupported'', unless noted otherwise:
 ){
   A metadata tuple (@tt{!{ ... }}, or @tt{distinct !{ ... }}
   when @rhombus(distinct)), and an element of one. An
-  element is a string (an @tt{MDString}), a natural number
+  element is a byte string (an @tt{MDString}), a natural
+  number
   (the @tech{metadata index} of a node), a @tech{constant}
   (as metadata), or @rhombus(#false) (@tt{null}); the
   @rhombus(llvm.MDElement, ~annot) annotation is satisfied
@@ -1543,8 +1564,8 @@ specifically:
   types of types) can also be strings, which identify types
   by their @tt{identifier}s.},
 
-  @item{A field that LLVM keeps as a string is a
-  @rhombus(String), where @rhombus("") means @tt{null}; LLVM
+  @item{A field that LLVM keeps as a string is a byte
+  string, where @rhombus(#"") means @tt{null}; LLVM
   keeps such strings @deftech{canonical}, i.e., null rather
   than empty. The @rhombus(llvm.DIFile.source) is an
   exception, since it distinguishes an empty file from
@@ -1607,11 +1628,11 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
     ~language: language :: maybe(llvm.DwarfLang) = #false,
     ~source_language_name: source_language_name :: maybe(llvm.DwarfLName) = #false,
     ~source_language_version: source_language_version :: Int.in(0, 0xFFFFFFFF) = 0,
-    ~producer: producer :: String = "",
+    ~producer: producer :: Bytes || ReadableString = #"",
     ~is_optimized: is_optimized :: Boolean = #false,
-    ~flags: flags :: String = "",
+    ~flags: flags :: Bytes || ReadableString = #"",
     ~runtime_version: runtime_version :: Int.in(0, 0xFFFFFFFF) = 0,
-    ~split_debug_filename: split_debug_filename :: String = "",
+    ~split_debug_filename: split_debug_filename :: Bytes || ReadableString = #"",
     ~emission_kind: emission_kind :: llvm.DIEmissionKind = #'no_debug,
     ~enums: enums :: llvm.MDElement = #false,
     ~retained_types: retained_types :: llvm.MDElement = #false,
@@ -1623,8 +1644,8 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
     ~debug_info_for_profiling: debug_info_for_profiling :: Boolean = #false,
     ~name_table_kind: name_table_kind :: llvm.DINameTableKind = #'default,
     ~ranges_base_address: ranges_base_address :: Boolean = #false,
-    ~sysroot: sysroot :: String = "",
-    ~sdk: sdk :: String = "",
+    ~sysroot: sysroot :: Bytes || ReadableString = #"",
+    ~sdk: sdk :: Bytes || ReadableString = #"",
     ~dialect: dialect :: maybe(llvm.DwarfDialect) = #false)
   property (cu :: llvm.DICompileUnit).distinct :: Boolean
 ){
@@ -1651,11 +1672,11 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 
 @doc(
   class llvm.DIFile(
-    filename :: String,
-    directory :: String,
+    filename :: Bytes || ReadableString,
+    directory :: Bytes || ReadableString,
     ~checksum_kind: checksum_kind :: maybe(llvm.DIChecksumKind) = #false,
-    ~checksum: checksum :: String = "",
-    ~source: source :: maybe(String) = #false,
+    ~checksum: checksum :: Bytes || ReadableString = #"",
+    ~source: source :: maybe(Bytes || ReadableString) = #false,
     ~distinct: distinct :: Boolean = #false)
 ){
   A source file (@tt{!DIFile(...)}). A checksum has both a
@@ -1663,7 +1684,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
   a @rhombus(checksum_kind) without a @rhombus(checksum) (or
   vice versa). Unlike other strings, the @rhombus(source)
   (the file's contents, as embedded with @tt{clang
-  -gembed-source}) distinguishes @rhombus("") (an empty
+  -gembed-source}) distinguishes @rhombus(#"") (an empty
   file) from @rhombus(#false) (none).
 }
 
@@ -1671,8 +1692,8 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
   class llvm.DISubprogram(
     type :: llvm.MDElement,
     ~scope: scope :: llvm.MDElement = #false,
-    ~name: name :: String = "",
-    ~linkage_name: linkage_name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
+    ~linkage_name: linkage_name :: Bytes || ReadableString = #"",
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
     ~scope_line: scope_line :: Int.in(0, 0xFFFFFFFF) = 0,
@@ -1687,7 +1708,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
     ~retained_nodes: retained_nodes :: llvm.MDElement = #false,
     ~thrown_types: thrown_types :: llvm.MDElement = #false,
     ~annotations: annotations :: llvm.MDElement = #false,
-    ~target_func_name: target_func_name :: String = "",
+    ~target_func_name: target_func_name :: Bytes || ReadableString = #"",
     ~key_instructions: key_instructions :: Boolean = #false,
     ~distinct: distinct :: Boolean = #false)
 ){
@@ -1729,15 +1750,15 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 @doc(
   class llvm.DINamespace(
     scope :: llvm.MDElement,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~export_symbols: export_symbols :: Boolean = #false,
     ~distinct: distinct :: Boolean = #false)
   class llvm.DIModule(
     scope :: llvm.MDElement,
-    name :: String,
-    ~config_macros: config_macros :: String = "",
-    ~include_path: include_path :: String = "",
-    ~apinotes: apinotes :: String = "",
+    name :: Bytes || ReadableString,
+    ~config_macros: config_macros :: Bytes || ReadableString = #"",
+    ~include_path: include_path :: Bytes || ReadableString = #"",
+    ~apinotes: apinotes :: Bytes || ReadableString = #"",
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
     ~is_decl: is_decl :: Boolean = #false,
@@ -1745,7 +1766,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
   class llvm.DICommonBlock(
     scope :: llvm.MDElement,
     ~declaration: declaration :: llvm.MDElement = #false,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
     ~distinct: distinct :: Boolean = #false)
@@ -1762,7 +1783,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 @doc(
   class llvm.DIBasicType(
     ~tag: tag :: llvm.DwarfTag = #'base_type,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
     ~scope: scope :: llvm.MDElement = #false,
@@ -1775,7 +1796,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
     ~distinct: distinct :: Boolean = #false)
   class llvm.DIFixedPointType(
     ~tag: tag :: llvm.DwarfTag = #'base_type,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
     ~scope: scope :: llvm.MDElement = #false,
@@ -1790,7 +1811,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
     ~distinct: distinct :: Boolean = #false)
   class llvm.DIStringType(
     ~tag: tag :: llvm.DwarfTag = #'string_type,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~string_length: string_length :: llvm.MDElement = #false,
     ~string_length_expression: string_length_expression :: llvm.MDElement = #false,
     ~string_location_expression: string_location_expression :: llvm.MDElement = #false,
@@ -1820,7 +1841,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
   class llvm.DIDerivedType(
     tag :: llvm.DwarfTag,
     base_type :: llvm.MDElement,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
     ~scope: scope :: llvm.MDElement = #false,
@@ -1863,7 +1884,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 @doc(
   class llvm.DICompositeType(
     tag :: llvm.DwarfTag,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
     ~scope: scope :: llvm.MDElement = #false,
@@ -1877,7 +1898,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
     ~enum_kind: enum_kind :: maybe(llvm.DwarfEnumKind) = #false,
     ~vtable_holder: vtable_holder :: llvm.MDElement = #false,
     ~template_params: template_params :: llvm.MDElement = #false,
-    ~identifier: identifier :: String = "",
+    ~identifier: identifier :: Bytes || ReadableString = #"",
     ~discriminator: discriminator :: llvm.MDElement = #false,
     ~data_location: data_location :: llvm.MDElement = #false,
     ~associated: associated :: llvm.MDElement = #false,
@@ -1927,7 +1948,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
     ~stride: stride :: llvm.MDElement = #false,
     ~distinct: distinct :: Boolean = #false)
   class llvm.DISubrangeType(
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
     ~scope: scope :: llvm.MDElement = #false,
@@ -1953,7 +1974,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 
 @doc(
   class llvm.DIEnumerator(
-    name :: String,
+    name :: Bytes || ReadableString,
     value :: llvm.IntConstant,
     ~is_unsigned: is_unsigned :: Boolean = #false,
     ~distinct: distinct :: Boolean = #false)
@@ -1972,13 +1993,13 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 @doc(
   class llvm.DITemplateTypeParameter(
     type :: llvm.MDElement,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~defaulted: defaulted :: Boolean = #false,
     ~distinct: distinct :: Boolean = #false)
   class llvm.DITemplateValueParameter(
     value :: llvm.MDElement,
     ~tag: tag :: llvm.DwarfTag = #'template_value_parameter,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~type: type :: llvm.MDElement = #false,
     ~defaulted: defaulted :: Boolean = #false,
     ~distinct: distinct :: Boolean = #false)
@@ -1992,11 +2013,11 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 
 @doc(
   class llvm.DIObjCProperty(
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
-    ~setter: setter :: String = "",
-    ~getter: getter :: String = "",
+    ~setter: setter :: Bytes || ReadableString = #"",
+    ~getter: getter :: Bytes || ReadableString = #"",
     ~attributes: attributes :: Int.in(0, 0xFFFFFFFF) = 0,
     ~type: type :: llvm.MDElement = #false,
     ~distinct: distinct :: Boolean = #false)
@@ -2009,9 +2030,9 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 
 @doc(
   class llvm.DIGlobalVariable(
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~scope: scope :: llvm.MDElement = #false,
-    ~linkage_name: linkage_name :: String = "",
+    ~linkage_name: linkage_name :: Bytes || ReadableString = #"",
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
     ~type: type :: llvm.MDElement = #false,
@@ -2024,7 +2045,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
     ~distinct: distinct :: Boolean = #false)
   class llvm.DIGlobalVariableExpression(
     var :: llvm.MDElement,
-    expr :: String || Nat || llvm.Constant,
+    expr :: Bytes || ReadableString || Nat || llvm.Constant,
     ~distinct: distinct :: Boolean = #false)
 ){
   A global variable (@tt{!DIGlobalVariable(...)}), and the
@@ -2042,7 +2063,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 @doc(
   class llvm.DILocalVariable(
     scope :: llvm.MDElement,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~arg: arg :: Int.in(0, 0xFFFF) = 0,
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
@@ -2053,7 +2074,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
     ~distinct: distinct :: Boolean = #false)
   class llvm.DILabel(
     scope :: llvm.MDElement,
-    name :: String,
+    name :: Bytes || ReadableString,
     file :: llvm.MDElement,
     line :: Int.in(0, 0xFFFFFFFF),
     ~column: column :: Int.in(0, 0xFFFFFFFF) = 0,
@@ -2068,7 +2089,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 
 @doc(
   class llvm.DILocation(
-    scope :: String || Nat || llvm.Constant,
+    scope :: Bytes || ReadableString || Nat || llvm.Constant,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
     ~column: column :: Int.in(0, 0xFFFF) = 0,
     ~inlined_at: inlined_at :: llvm.MDElement = #false,
@@ -2111,7 +2132,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
     ~entity: entity :: llvm.MDElement = #false,
     ~file: file :: llvm.MDElement = #false,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
-    ~name: name :: String = "",
+    ~name: name :: Bytes || ReadableString = #"",
     ~elements: elements :: llvm.MDElement = #false,
     ~distinct: distinct :: Boolean = #false)
 ){
@@ -2123,9 +2144,9 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 @doc(
   class llvm.DIMacro(
     type :: llvm.DwarfMacinfo,
-    name :: String,
+    name :: Bytes || ReadableString,
     ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
-    ~value: value :: String = "",
+    ~value: value :: Bytes || ReadableString = #"",
     ~distinct: distinct :: Boolean = #false)
   class llvm.DIMacroFile(
     file :: llvm.MDElement,
@@ -2159,7 +2180,7 @@ verifier (e.g., @tt{opt -passes=verify}) reports.
 @doc(
   class llvm.GenericDINode(
     tag :: llvm.DwarfTag,
-    ~header: header :: String = "",
+    ~header: header :: Bytes || ReadableString = #"",
     ~operands: operands :: List.of(llvm.MDElement) = [],
     ~distinct: distinct :: Boolean = #false)
 ){
@@ -3768,7 +3789,7 @@ an index is of the right kind, but LLVM's verifier does.
   record}; and a list of values as metadata
   (@tt{!DIArgList(...)}), which serves as the location of a
   debug record whose variable is computed from several
-  values. Such an operand is a string, the @tech{metadata
+  values. Such an operand is a byte string, the @tech{metadata
   index} of a node, a @tech{constant} (as metadata), or
   @deftech{function-local metadata}, which is an
   @rhombus(llvm.LocalRef, ~class) (a local as metadata, as

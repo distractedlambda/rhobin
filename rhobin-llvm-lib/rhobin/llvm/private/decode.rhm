@@ -71,8 +71,8 @@ def mask32 = 0xFFFFFFFF
 //==============================================================================
 // Records
 
-// A record's fields, as characters, from `start` to `end`.
-fun chars_string(fields :~ Array, start :~ Int, end :~ Int, what :~ String) :~ String:
+// A record's fields, as characters (i.e., bytes), from `start` to `end`.
+fun chars_bytes(fields :~ Array, start :~ Int, end :~ Int, what :~ String) :~ ImmutableBytes:
   def n = end - start
   def b = Bytes.make(n)
   for (i in 0 .. n):
@@ -80,7 +80,16 @@ fun chars_string(fields :~ Array, start :~ Int, end :~ Int, what :~ String) :~ S
     unless c is_a Int && (c :~ Int) < 256
     | fail(what +& " has a character code above 255", val("code", c))
     b[i] := c
-  utf8_string(b, 0, n)
+  b.snapshot()
+
+fun record_bytes(r :~ bs.Record, what :~ String) :~ ImmutableBytes:
+  chars_bytes(r.fields, 0, r.fields.length(), what)
+
+// The characters of `chars_bytes`, decoded as UTF-8, for the strings that the
+// model keeps as strings.
+fun chars_string(fields :~ Array, start :~ Int, end :~ Int, what :~ String) :~ String:
+  def b = chars_bytes(fields, start, end, what)
+  utf8_string(b, 0, b.length())
 
 fun record_string(r :~ bs.Record, what :~ String) :~ String:
   chars_string(r.fields, 0, r.fields.length(), what)
@@ -129,7 +138,7 @@ fun layout_addrspace(datalayout :~ String, letter :~ Char) :~ Int:
 // A global variable, function, alias, or ifunc from its record, before the
 // module's values are complete.
 class GVarRec(
-  name :~ maybe(String),
+  name :~ maybe(Bytes),
   type :~ Type,
   init_id :~ maybe(Int),
   constant :~ Boolean,
@@ -141,40 +150,40 @@ class GVarRec(
   externally_initialized :~ Boolean,
   addrspace :~ Int,
   alignment :~ maybe(Alignment),
-  section :~ maybe(String),
-  comdat :~ maybe(String),
+  section :~ maybe(Bytes),
+  comdat :~ maybe(Bytes),
   dso_local :~ Boolean,
-  partition :~ String,
+  partition :~ Bytes,
   sanitizer :~ Set,
   code_model :~ maybe(CodeModel),
   attributes :~ Set,
 ):
-  field gname :~ GlobalName: 0
+  field gname :~ PlainName: 0
   field metadata :~ Map: {}
 
 class FnRec(
-  name :~ maybe(String),
+  name :~ maybe(Bytes),
   type :~ FunctionType,
   cc :~ CallingConv,
   is_proto :~ Boolean,
   linkage :~ Linkage,
   attributes :~ AttributeList,
   alignment :~ maybe(Alignment),
-  section :~ maybe(String),
+  section :~ maybe(Bytes),
   visibility :~ Visibility,
   gc :~ maybe(String),
   unnamed_addr :~ UnnamedAddr,
   dll_storage :~ DllStorage,
-  comdat :~ maybe(String),
+  comdat :~ maybe(Bytes),
   personality_id :~ maybe(Int),
   dso_local :~ Boolean,
   addrspace :~ Int,
   prologue_id :~ maybe(Int),
   prefix_id :~ maybe(Int),
   preferred_alignment :~ maybe(Alignment),
-  partition :~ String,
+  partition :~ Bytes,
 ):
-  field gname :~ GlobalName: 0
+  field gname :~ PlainName: 0
   field metadata :~ Map: {}
   field param_names :~ List: []
   field blocks :~ List: []
@@ -188,7 +197,7 @@ class FnRec(
   field layout: #false
 
 class AliasRec(
-  name :~ maybe(String),
+  name :~ maybe(Bytes),
   type :~ Type,
   addrspace :~ Int,
   aliasee_id :~ Int,
@@ -198,27 +207,27 @@ class AliasRec(
   thread_local :~ ThreadLocal,
   unnamed_addr :~ UnnamedAddr,
   dso_local :~ Boolean,
-  partition :~ String,
+  partition :~ Bytes,
 ):
-  field gname :~ GlobalName: 0
+  field gname :~ PlainName: 0
 
 class IFuncRec(
-  name :~ maybe(String),
+  name :~ maybe(Bytes),
   type :~ Type,
   addrspace :~ Int,
   resolver_id :~ Int,
   linkage :~ Linkage,
   visibility :~ Visibility,
   dso_local :~ Boolean,
-  partition :~ String,
+  partition :~ Bytes,
 ):
-  field gname :~ GlobalName: 0
+  field gname :~ PlainName: 0
   field metadata :~ Map: {}
 
 class St(strtab :~ maybe(Bytes), struct_numbers :~ maybe(Map)):
   // Module records
   field version :~ maybe(Int): #false
-  field source_filename :~ String: ""
+  field source_filename :~ Bytes: #""
   field triple :~ String: ""
   field datalayout :~ String: ""
   field alloca_as :~ maybe(Int): #false
@@ -318,10 +327,10 @@ fun decode(bstr :: Bytes, make_module):
 fun renumbering(d :~ Decoded) :~ maybe(Map):
   def structs :~ List = d.fields[#'structs]
   def nunnamed = for values(k = 0) (s :~ NamedStruct in structs):
-    if s.name is_a String | k | k + 1
+    if s.name is_a Bytes | k | k + 1
   def found :~ List:
     for List (n in d.struct_order):
-      skip_when n is_a String
+      skip_when n is_a Bytes
       n
   if found == (for List (i in 0 .. found.length()): i)
   | #false
@@ -420,16 +429,16 @@ fun module_record(st :~ St, r :~ bs.Record) :~ Void:
       st.version := v
   | module_code_triple: st.triple := record_string(r, "triple")
   | module_code_datalayout: st.datalayout := record_string(r, "datalayout")
-  | module_code_source_filename: st.source_filename := record_string(r, "source filename")
+  | module_code_source_filename: st.source_filename := record_bytes(r, "source filename")
   | module_code_asm: asm_record(st, r)
   | module_code_asm_property: asm_property_record(st, r)
-  | module_code_sectionname: st.sections.add(record_string(r, "section name"))
+  | module_code_sectionname: st.sections.add(record_bytes(r, "section name"))
   | module_code_gcname: st.gcs.add(record_string(r, "GC name"))
   | module_code_comdat:
       check_length(r, 3, "comdat")
       def sel = decode_comdat_selection(r.fields[2])
         || fail("unknown comdat selection kind", val("kind", r.fields[2]))
-      st.comdats.add(Comdat(strtab_name(st, r) || "", sel))
+      st.comdats.add(Comdat(strtab_name(st, r) || #"", sel))
   | module_code_globalvar: global_var_record(st, r)
   | module_code_function: function_record(st, r)
   | module_code_alias: alias_record(st, r)
@@ -445,11 +454,11 @@ fun module_record(st :~ St, r :~ bs.Record) :~ Void:
 // Like LLVM's reader, which merges a fragment into the previous one if their
 // properties are the same, and drops it if it's empty.
 fun asm_record(st :~ St, r :~ bs.Record) :~ Void:
-  def s = record_string(r, "module asm")
+  def s = record_bytes(r, "module asm")
   def props = st.asm_props
   st.asm_props := {}
-  unless s == ""
-  | def asm = (if s[s.length() - 1] == Char"\n" | s | s ++ "\n")
+  unless s == #""
+  | def asm = (if s[s.length() - 1] == Char"\n".to_int() | s | s ++ #"\n")
     def cpu = props.get("target_cpu", "")
     def features = props.get("target_features", "")
     def n = st.asm.count
@@ -475,21 +484,21 @@ fun asm_property_record(st :~ St, r :~ bs.Record) :~ Void:
   st.asm_props := st.asm_props ++ { name: value }
 
 // A string from the string table, by its offset and size.
-fun strtab_string(st :~ St, off :~ Int, size :~ Int, what :~ String) :~ String:
+fun strtab_bytes(st :~ St, off :~ Int, size :~ Int, what :~ String) :~ ImmutableBytes:
   def tab :~ Bytes = st.strtab || fail(what +& " needs a string table")
   unless off + size <= tab.length()
   | fail(
       what +& " extends past the end of the string table",
       val("offset", off), val("size", size), val("string table size", tab.length()))
-  utf8_string(tab, off, off + size)
+  immutable_subbytes(tab, off, off + size)
 
 // A global value's name from the string table (the first two fields), or
 // `#false` for an unnamed one.
-fun strtab_name(st :~ St, r :~ bs.Record) :~ maybe(String):
+fun strtab_name(st :~ St, r :~ bs.Record) :~ maybe(ImmutableBytes):
   def size :~ Int = r.fields[1]
   if size == 0
   | #false
-  | strtab_string(st, r.fields[0], size, "name")
+  | strtab_bytes(st, r.fields[0], size, "name")
 
 fun record_linkage(n :~ Int) :~ Linkage:
   match n
@@ -504,13 +513,13 @@ fun is_local_linkage(l :~ Linkage) :~ Boolean:
 fun implicit_dso_local(l :~ Linkage, v :~ Visibility) :~ Boolean:
   is_local_linkage(l) || (v != #'default && l != #'extern_weak)
 
-fun section_ref(st :~ St, n :~ Int) :~ maybe(String):
+fun section_ref(st :~ St, n :~ Int) :~ maybe(Bytes):
   cond
   | n == 0: #false
   | n <= st.sections.count: st.sections.get(n - 1)
   | ~else: fail("invalid section index", val("index", n))
 
-fun comdat_ref(st :~ St, n :~ Int) :~ maybe(String):
+fun comdat_ref(st :~ St, n :~ Int) :~ maybe(Bytes):
   cond
   | n == 0: #false
   | n <= st.comdats.count: (st.comdats.get(n - 1) :~ Comdat).name
@@ -528,11 +537,11 @@ fun tls_of(n :~ Int) :~ ThreadLocal:
 fun unnamed_addr_of(n :~ Int) :~ UnnamedAddr:
   decode_unnamed_addr(n) || fail("unknown unnamed_addr kind", val("kind", n))
 
-// A partition from the string table (fields `i` and `i + 1`), or `""`.
-fun partition_of(st :~ St, f :~ Array, i :~ Int) :~ String:
+// A partition from the string table (fields `i` and `i + 1`), or `#""`.
+fun partition_of(st :~ St, f :~ Array, i :~ Int) :~ Bytes:
   if f.length() > i + 1 && (f[i + 1] :~ Int) != 0
-  | strtab_string(st, f[i], f[i + 1], "partition")
-  | ""
+  | strtab_bytes(st, f[i], f[i + 1], "partition")
+  | #""
 
 fun add_global(st :~ St, rec) :~ Void:
   when st.globals_done
@@ -670,9 +679,9 @@ fun finish_globals(st :~ St) :~ Void:
     // in that order, as by `llvm-dis`.
     def mutable next :~ Int = 0
     def names = MutableMap{}
-    fun name_of(name :~ maybe(String)) :~ GlobalName:
+    fun name_of(name :~ maybe(Bytes)) :~ PlainName:
       match name
-      | s :: String:
+      | s :: Bytes:
           when names.has_key(s)
           | fail("duplicate global name", val("name", s))
           names[s] := #true
@@ -744,7 +753,7 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
   def ident_names = Array.make(ndefs, #false)
   def target_names = Array.make(ndefs, "")
   block:
-    def mutable pending :~ maybe(String) = #false
+    def mutable pending :~ maybe(Bytes) = #false
     def mutable k :~ Int = 0
     def mutable unnamed :~ Int = 0
     for (r :~ bs.Record in recs.drop(1)):
@@ -752,11 +761,11 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
       | type_code_struct_name:
           when pending
           | fail("struct name record not followed by an identified struct")
-          pending := record_string(r, "struct name")
+          pending := record_bytes(r, "struct name")
       | code:
           cond
           | is_identified_struct_code(code):
-              def name :~ GlobalName:
+              def name :~ PlainName:
                 pending
                   || (block:
                         def prov = unnamed
@@ -768,7 +777,10 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
               types[k] := NamedType(name)
               pending := #false
           | code == type_code_target_type:
-              target_names[k] := pending || ""
+              // Target extension types' names are kept as strings.
+              target_names[k] := (match pending
+                                  | b :: Bytes: utf8_string(b, 0, b.length())
+                                  | ~else: "")
               pending := #false
           | pending:
               fail("struct name record not followed by an identified struct")
@@ -1267,7 +1279,7 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       unless 4 + asm_len + cons_len == n
       | fail("inline asm record has the wrong number of fields")
       InlineAsm(
-        fnty, chars_string(f, 3, 3 + asm_len, "inline asm"),
+        fnty, chars_bytes(f, 3, 3 + asm_len, "inline asm"),
         chars_string(f, 4 + asm_len, n, "inline asm constraints"),
         ~side_effects: (flags bits.and 1) != 0, ~align_stack: (flags bits.and 2) != 0,
         ~intel_dialect: (flags bits.and 4) != 0, ~can_throw: (flags bits.and 8) != 0)
@@ -1409,7 +1421,7 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
     | r :: bs.Record:
         match r.code
         | metadata_strings: md_strings(st, r)
-        | metadata_string_old: elems.add(record_string(r, "metadata string"))
+        | metadata_string_old: elems.add(record_bytes(r, "metadata string"))
         | metadata_value:
             check_exact(r, 2, "metadata value")
             def t = type_at(st, r.fields[0], "a metadata value")
@@ -1468,11 +1480,11 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
     | ~else: #void
   // Then the nodes, named metadata, and attachments.
   def count = elems.count
-  fun elem(id) :~ MDElement:
+  fun elem(id) :~ PlainMDElement:
     unless id is_a Int && (id :~ Int) < count
     | fail("invalid metadata ID", val("metadata ID", id))
     match elems.get(id)
-    | e :: MDElement: e
+    | e :: PlainMDElement: e
     | e: fail("function-local metadata in a node", val("metadata", e))
   fun node(id) :~ Nat:
     match elem(id)
@@ -1556,7 +1568,7 @@ fun md_strings(st :~ St, r :~ bs.Record) :~ Void:
     def len = lengths.vbr(6)
     unless pos + len <= blob.length()
     | fail("metadata string extends past the end of its blob")
-    st.md_elems.add(utf8_string(blob, pos, pos + len))
+    st.md_elems.add(immutable_subbytes(blob, pos, pos + len))
     pos := pos + len
 
 // The element of a metadata ID as an operand.
@@ -1564,7 +1576,7 @@ fun md_operand(st :~ St, id :~ Int) :~ MetadataValue:
   unless id < st.md_elems.count
   | fail("invalid metadata ID in an operand", val("metadata ID", id))
   match st.md_elems.get(id)
-  | e :: MDOperand: MetadataValue(e)
+  | e :: PlainMDOperand: MetadataValue(e)
   | e: fail("invalid metadata operand", val("metadata", e))
 
 //==============================================================================
@@ -1653,18 +1665,18 @@ class DIFields(r :~ bs.Record, what :~ String, elem :~ Function):
     | unsupported(
         what +& " record field that LLVM ignores", val("field", i), val("value", r.fields[i]))
 
-  method ref(i :~ Int) :~ MDElement:
+  method ref(i :~ Int) :~ PlainMDElement:
     def id :~ Int = r.fields[i]
     if id == 0 | #false | elem(id - 1)
 
-  method str(i :~ Int) :~ String:
+  method str(i :~ Int) :~ Bytes:
     match ref(i)
-    | #false: ""
-    | s :: String: s
+    | #false: #""
+    | s :: Bytes: s
     | e: fail(what +& " record field is not a string", val("field", i), val("metadata", e))
 
   // A size or offset: metadata, or a number in older layouts.
-  method size(is_md :~ Boolean, i :~ Int) :~ MDElement:
+  method size(is_md :~ Boolean, i :~ Int) :~ PlainMDElement:
     if is_md | ref(i) | IntConstant(i64, u64(i))
 
   method tag(i :~ Int) :~ DwarfTag:
@@ -1846,7 +1858,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       def b0 = d.bits0(7)
       def size_md = b0 bits.and 4 != 0
       def identifier = d.str(15)
-      when b0 bits.and 2 == 0 && identifier != ""
+      when b0 bits.and 2 == 0 && identifier != #""
       | unsupported("old-style type references (a DICompositeType used by identifier)")
       when n == 19
       | d.ignored(18)
@@ -1895,14 +1907,14 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       def (kind, checksum):
         if n > 4 && (f[3] != 0 || f[4] != 0)
         | def checksum = d.str(4)
-          when f[3] == 0 || checksum == ""
+          when f[3] == 0 || checksum == #""
           | fail("DIFile record has a checksum without both a kind and a value")
           values(d.closed(3, decode_checksum_kind, "checksum kind"), checksum)
-        | values(#false, "")
-      // Unlike other strings, the source distinguishes "" from null.
+        | values(#false, #"")
+      // Unlike other strings, the source distinguishes #"" from null.
       def source:
         match n > 5 && d.ref(5)
-        | e :: (String || False): e
+        | e :: (Bytes || False): e
         | e: fail("DIFile record field is not a string", val("field", 5), val("metadata", e))
       DIFile(
         d.str(1), d.str(2),
@@ -1940,8 +1952,8 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
                           | d.closed(18, decode_name_table_kind, "name table kind")
                           | #'default,
         ~ranges_base_address: n > 19 && d.flag(19),
-        ~sysroot: if n > 20 | d.str(20) | "",
-        ~sdk: if n > 21 | d.str(21) | "",
+        ~sysroot: if n > 20 | d.str(20) | #"",
+        ~sdk: if n > 21 | d.str(21) | #"",
         ~dialect: n > 23 && f[23] != 0 && d.closed(23, decode_dwarf_dialect, "language dialect"))
   | metadata_subprogram:
       d.sizes([18, 19, 20, 21, 22])
@@ -1969,7 +1981,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
         ~unit: d.ref(12), ~template_params: d.ref(13), ~declaration: d.ref(14),
         ~retained_nodes: d.ref(15), ~thrown_types: d.ref(17),
         ~annotations: if n > 18 | d.ref(18) | #false,
-        ~target_func_name: if n > 19 | d.str(19) | "",
+        ~target_func_name: if n > 19 | d.str(19) | #"",
         ~key_instructions: n > 20 && d.flag(20),
         // All definitions are distinct.
         ~distinct: b0 bits.and 1 != 0 || #'definition in sp_flags)
@@ -2192,10 +2204,10 @@ fun layout_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Layout:
               match r.code
               | vst_code_entry:
                   check_length(r, 1, "value symbol table entry")
-                  value_names[r.fields[0]] := chars_string(r.fields, 1, r.fields.length(), "value name")
+                  value_names[r.fields[0]] := chars_bytes(r.fields, 1, r.fields.length(), "value name")
               | vst_code_bbentry:
                   check_length(r, 1, "value symbol table entry")
-                  block_names_raw[r.fields[0]] := chars_string(r.fields, 1, r.fields.length(), "block name")
+                  block_names_raw[r.fields[0]] := chars_bytes(r.fields, 1, r.fields.length(), "block name")
               | code: fail("unknown function symbol table record", val("code", code))
           | ~else: #void
     | ~else: #void
@@ -2204,9 +2216,9 @@ fun layout_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Layout:
   fun next_number() :~ Int:
     counter := counter + 1
     counter - 1
-  fun local_name(id :~ Int) :~ LocalName:
+  fun local_name(id :~ Int) :~ PlainName:
     match value_names.get(id, #false)
-    | s :: String: s
+    | s :: Bytes: s
     | ~else: next_number()
   def nparams = fr.type.params.length()
   def param_names:
@@ -2389,9 +2401,9 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
 
 def empty_map :~ Map = {}
 
-fun block_name(names :~ MutableMap, bb :~ Int, next) :~ LocalName:
+fun block_name(names :~ MutableMap, bb :~ Int, next) :~ PlainName:
   match names.get(bb, #false)
-  | s :: String: s
+  | s :: Bytes: s
   | ~else: next()
 
 // The value ID of the function's first instruction.
@@ -2502,7 +2514,7 @@ fun is_debug_record_code(code :~ Int) :~ Boolean:
     || code == func_code_debug_record_label || code == func_code_debug_record_declare_value
 
 // The metadata of a function by its (absolute) ID, as an operand.
-fun fn_md(st :~ St, id, what :~ String) :~ MDOperand:
+fun fn_md(st :~ St, id, what :~ String) :~ PlainMDOperand:
   unless id is_a Int && (id :~ Int) < st.md_elems.count
   | fail("invalid metadata ID in " +& what, val("metadata ID", id))
   st.md_elems.get(id)
@@ -2554,7 +2566,7 @@ fun debug_record(st :~ St, r :~ bs.Record, next_id :~ Int) :~ DebugRecord:
   def f = r.fields
   fun node(i :~ Int, what :~ String) :~ Nat:
     fn_md_node(st, f[i], "a debug record's " +& what)
-  fun operand(i :~ Int, what :~ String) :~ MDOperand:
+  fun operand(i :~ Int, what :~ String) :~ PlainMDOperand:
     fn_md(st, f[i], "a debug record's " +& what)
   match r.code
   | func_code_debug_record_label:
@@ -2692,7 +2704,7 @@ class Cx(st :~ St, block_names :~ Array, nvals :~ Int):
   method type(id) :~ Type:
     type_at(st, id, "an instruction")
 
-  method block(id) :~ LocalName:
+  method block(id) :~ PlainName:
     unless id is_a Int && (id :~ Int) < block_names.length()
     | fail("invalid block index in an instruction", val("block", id))
     block_names[id]
@@ -3580,7 +3592,7 @@ class Finder(st :~ St, metadata :~ Array):
       | ~else: #void
 
   // The constants of a debug record's location, as LLVM's `location_ops`.
-  method location(md :~ MDOperand) :~ Void:
+  method location(md :~ PlainMDOperand) :~ Void:
     match md
     | c :: Constant: value(c)
     | a :: DIArgList: for (x in a.args): value(x)

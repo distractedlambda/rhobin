@@ -405,11 +405,11 @@ check llvm.Store(local("v"), local("p"), ~ordering: #'bogus) ~throws "does not s
 check:
   def br = llvm.CondBr(local("c"), "yes", 3)
   [br.cond, br.then, br.else]
-  ~is [local("c"), "yes", 3]
+  ~is [local("c"), #"yes", 3]
 check:
   def s = llvm.Switch(local("x"), "default", [llvm.SwitchCase(llvm.IntConstant(i32, -1), "neg")])
   [s.default, s.cases[0].value.value]
-  ~is ["default", 0xFFFFFFFF]
+  ~is [#"default", 0xFFFFFFFF]
 check:
   llvm.Switch(local("x"), "d", [llvm.SwitchCase(local("y"), "e")])
   ~throws "does not satisfy annotation"
@@ -425,7 +425,7 @@ check:
     ~bundles: [llvm.OperandBundle("deopt", [local("x")])],
     ~name: "n")
   [call.tail, call.cc, call.bundles[0].tag, call.name]
-  ~is [#'tail, #'ccc, "deopt", "n"]
+  ~is [#'tail, #'ccc, "deopt", #"n"]
 check:
   llvm.Call(llvm.FunctionType(#'void), llvm.GlobalRef("f"), [], ~tail: #'always)
   ~throws "does not satisfy annotation"
@@ -450,12 +450,12 @@ check llvm.CmpXchg(local("p"), local("c"), local("n"), #'seq_cst, #'monotonic).n
 check:
   def cs = llvm.CatchSwitch(llvm.NullConstant(#'token), ["a", 1], ~name: "cs")
   [cs.parent, cs.handlers, cs.unwind, cs.name]
-  ~is [llvm.NullConstant(#'token), ["a", 1], #false, "cs"]
-check llvm.CatchSwitch(local("p"), [], ~unwind: "u").unwind ~is "u"
+  ~is [llvm.NullConstant(#'token), [#"a", 1], #false, #"cs"]
+check llvm.CatchSwitch(local("p"), [], ~unwind: "u").unwind ~is #"u"
 check llvm.CatchSwitch(local("p"), [local("a")]) ~throws "does not satisfy annotation"
 check llvm.CatchPad(local("cs")).args ~is []
 check llvm.CleanupPad(local("p"), [llvm.IntConstant(i32, 7)]).args ~is [llvm.IntConstant(i32, 7)]
-check llvm.CatchRet(local("cp"), "done").dest ~is "done"
+check llvm.CatchRet(local("cp"), "done").dest ~is #"done"
 check llvm.CleanupRet(local("cp")) == llvm.CleanupRet(local("cp"), ~unwind: #false) ~is #true
 check llvm.CleanupRet(local("cp"), ~unwind: 3).unwind ~is 3
 check:
@@ -463,7 +463,7 @@ check:
     llvm.FunctionType(#'void), llvm.InlineAsm(llvm.FunctionType(#'void), "", "!i"), [], "next",
     ["other"])
   [cb.default, cb.indirect, cb.cc, cb.bundles]
-  ~is ["next", ["other"], #'ccc, []]
+  ~is [#"next", [#"other"], #'ccc, []]
 check llvm.CallBr(llvm.FunctionType(#'void), local("f"), [], "next").indirect ~is []
 check:
   llvm.AtomicRmw(#'fmaximumnum, local("p"), local("v"), #'acq_rel, ~elementwise: #true).op
@@ -514,7 +514,7 @@ check llvm.IFunc("i", fty, local("r")) ~throws "does not satisfy annotation"
 check:
   def g = llvm.GlobalVariable("g", i32)
   [g.partition, g.sanitizer, g.code_model, g.attributes]
-  ~is ["", Set{}, #false, Set{}]
+  ~is [#"", Set{}, #false, Set{}]
 check llvm.GlobalVariable("g", i32, ~code_model: #'huge) ~throws "does not satisfy annotation"
 check llvm.GlobalVariable("g", i32, ~sanitizer: {#'memtag}) ~throws "does not satisfy annotation"
 check:
@@ -523,7 +523,7 @@ check:
 check:
   def f = llvm.Function("f", fty)
   [f.prefix, f.prologue, f.preferred_alignment, f.partition]
-  ~is [#false, #false, #false, ""]
+  ~is [#false, #false, #false, #""]
 check llvm.Function("f", fty, ~preferred_alignment: 3) ~throws "does not satisfy annotation"
 check llvm.Function("f", fty, ~prefix: local("x")) ~throws "does not satisfy annotation"
 check:

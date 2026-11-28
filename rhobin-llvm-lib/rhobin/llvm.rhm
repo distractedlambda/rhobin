@@ -9,6 +9,7 @@
 // fields; that way, neither depends on this module.
 
 import:
+  rhobin/common/bytes_like open
   "llvm/private/codes.rhm" open
   "llvm/private/dwarf.rhm" open
   "llvm/private/decode.rhm" open
@@ -218,7 +219,7 @@ export:
 annot.delayed_declare AModule
 
 class Module(
-  ~source_filename: source_filename :: String = "",
+  ~source_filename: source_filename :: bytes_like = #"",
   ~triple: triple :: String = "",
   ~datalayout: datalayout :: String = "",
   ~asm: asm :: List.of(AsmFragment) = [],

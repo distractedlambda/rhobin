@@ -11,12 +11,16 @@
 // names or the types of operands, are left to the encoder.
 
 import:
+  rhobin/common/bytes_like open
   "codes.rhm" open
   "dwarf.rhm" open
 
 export:
   LocalName
   GlobalName
+  PlainName
+  PlainMDElement
+  PlainMDOperand
   Alignment
   Type
   PrimitiveType
@@ -204,11 +208,15 @@ fun is_alignment(v) :~ Boolean:
   | ~else: #false
 
 //==============================================================================
-// Names. A `Nat` name means that the value (or struct) is unnamed; decoding
-// numbers unnamed values in order, like `llvm-dis`, and encoding never writes
-// them.
-annot.macro 'LocalName': 'String || Nat'
-annot.macro 'GlobalName': 'String || Nat'
+// Names, which are byte strings (as in LLVM, where they needn't be UTF-8). A
+// `Nat` name means that the value (or struct) is unnamed; decoding numbers
+// unnamed values in order, like `llvm-dis`, and encoding never writes them.
+annot.macro 'LocalName': 'bytes_like || Nat'
+annot.macro 'GlobalName': 'bytes_like || Nat'
+
+// The values of the converter annotations above and below, as predicate
+// annotations, for unchecked positions (which converters can't be in).
+annot.macro 'PlainName': 'ImmutableBytes || Nat'
 
 // A power of two that is at most 2^32, as in LLVM.
 annot.macro 'Alignment': 'satisfying(is_alignment)'
@@ -415,11 +423,18 @@ interface Constant:
 class LocalRef(name :: LocalName):
   implements Value
 
-annot.delayed_declare MDOperand
+// A list of values as metadata (`!DIArgList(...)`), for the location of a
+// debug record.
+class DIArgList(args :: List.of(Constant || LocalRef) = [])
 
-// Metadata as an operand (of a call, e.g. an intrinsic): an MDString, the
-// index of a node in the module's `metadata`, a constant (as
-// ValueAsMetadata), or function-local metadata (see `MDOperand`).
+// Metadata as an operand of a call or a debug record: an MDString (as a byte
+// string), a node's index in the module's `metadata`, a constant (as
+// ValueAsMetadata), or function-local metadata, which is a local (as
+// LocalAsMetadata) or a `DIArgList`.
+annot.macro 'MDOperand': 'bytes_like || Nat || Constant || LocalRef || DIArgList'
+annot.macro 'PlainMDOperand': 'ImmutableBytes || Nat || Constant || LocalRef || DIArgList'
+
+// Metadata as an operand (of a call, e.g. an intrinsic).
 class MetadataValue(md :: MDOperand):
   implements Value
 
@@ -648,7 +663,7 @@ class GepConstant(
 // Inline assembly, which can only be the callee of a call or invoke.
 class InlineAsm(
   type :: FunctionType,
-  asm :: String,
+  asm :: bytes_like,
   constraints :: String = "",
   ~side_effects: side_effects :: Boolean = #false,
   ~align_stack: align_stack :: Boolean = #false,
@@ -677,9 +692,11 @@ fun check_binary_flags(
 //==============================================================================
 // Metadata. Nodes are referred to by their indices in the module's `metadata`.
 
-// An element of a node: an MDString, the index of a node, a constant (as
-// ValueAsMetadata), or `#false` for null.
-annot.macro 'MDElement': 'String || Nat || Constant || False'
+// An element of a node: an MDString (as a byte string, since an MDString
+// needn't be UTF-8), the index of a node, a constant (as ValueAsMetadata), or
+// `#false` for null.
+annot.macro 'MDElement': 'bytes_like || Nat || Constant || False'
+annot.macro 'PlainMDElement': 'ImmutableBytes || Nat || Constant || False'
 
 // A tuple; uniqued, or else distinct.
 class MDNode(elements :: List.of(MDElement) = [], ~distinct: distinct :: Boolean = #false)
@@ -690,15 +707,6 @@ class NamedMetadata(name :: String, nodes :: List.of(Nat) = [])
 // Function-local metadata and debug information. Like other metadata, the
 // nodes that these refer to (such as a DILocation or DILocalVariable) are
 // referred to by their indices in the module's `metadata`.
-
-// A list of values as metadata (`!DIArgList(...)`), for the location of a
-// debug record.
-class DIArgList(args :: List.of(Constant || LocalRef) = [])
-
-// Metadata as an operand of a call or a debug record: an MDString, a node's
-// index, a constant (as ValueAsMetadata), or function-local metadata, which
-// is a local (as LocalAsMetadata) or a `DIArgList`.
-annot.delayed_complete MDOperand: String || Nat || Constant || LocalRef || DIArgList
 
 // The largest atom group of a DILocation, which LLVM keeps in 61 bits.
 def max_atom_group = (1 bits.(<<) 61) - 1
@@ -1073,7 +1081,7 @@ class Freeze(value :: Value):
 // Global values and blocks. Sections, GC names, and comdats are referred to
 // by their names.
 
-class Comdat(name :: String, selection :: ComdatSelection = #'any)
+class Comdat(name :: bytes_like, selection :: ComdatSelection = #'any)
 
 // The `type` is the type of the variable's value.
 class GlobalVariable(
@@ -1089,11 +1097,11 @@ class GlobalVariable(
   ~externally_initialized: externally_initialized :: Boolean = #false,
   ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
   ~alignment: alignment :: maybe(Alignment) = #false,
-  ~section: section :: maybe(String) = #false,
-  ~comdat: comdat :: maybe(String) = #false,
+  ~section: section :: maybe(bytes_like) = #false,
+  ~comdat: comdat :: maybe(bytes_like) = #false,
   ~dso_local: dso_local :: Boolean = #false,
   ~metadata: metadata :: Map.of(String, Nat) = {},
-  ~partition: partition :: String = "",
+  ~partition: partition :: bytes_like = #"",
   ~sanitizer: sanitizer :: Set.of(SanitizerFlag) = Set{},
   ~code_model: code_model :: maybe(CodeModel) = #false,
   ~attributes: attributes :: Set.of(Attribute) = Set{},
@@ -1102,7 +1110,7 @@ class GlobalVariable(
 class Block(name :: LocalName, instructions :: List.of(Instruction) = [])
 
 // A function without blocks is a declaration, which has no parameter names;
-// a definition has one name per parameter. A `partition` of `""` means none,
+// a definition has one name per parameter. A `partition` of `#""` means none,
 // as for the other global values.
 class Function(
   name :: GlobalName,
@@ -1115,10 +1123,10 @@ class Function(
   ~cc: cc :: CallingConv = #'ccc,
   ~attributes: attributes :: AttributeList = AttributeList(),
   ~alignment: alignment :: maybe(Alignment) = #false,
-  ~section: section :: maybe(String) = #false,
+  ~section: section :: maybe(bytes_like) = #false,
   ~gc: gc :: maybe(String) = #false,
   ~unnamed_addr: unnamed_addr :: UnnamedAddr = #'none,
-  ~comdat: comdat :: maybe(String) = #false,
+  ~comdat: comdat :: maybe(bytes_like) = #false,
   ~personality: personality :: maybe(Constant) = #false,
   ~dso_local: dso_local :: Boolean = #false,
   ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
@@ -1126,7 +1134,7 @@ class Function(
   ~prefix: prefix :: maybe(Constant) = #false,
   ~prologue: prologue :: maybe(Constant) = #false,
   ~preferred_alignment: preferred_alignment :: maybe(Alignment) = #false,
-  ~partition: partition :: String = "",
+  ~partition: partition :: bytes_like = #"",
 ):
   constructor (
     name :: GlobalName,
@@ -1139,10 +1147,10 @@ class Function(
     ~cc: cc :: CallingConv = #'ccc,
     ~attributes: attributes :: AttributeList = AttributeList(),
     ~alignment: alignment :: maybe(Alignment) = #false,
-    ~section: section :: maybe(String) = #false,
+    ~section: section :: maybe(bytes_like) = #false,
     ~gc: gc :: maybe(String) = #false,
     ~unnamed_addr: unnamed_addr :: UnnamedAddr = #'none,
-    ~comdat: comdat :: maybe(String) = #false,
+    ~comdat: comdat :: maybe(bytes_like) = #false,
     ~personality: personality :: maybe(Constant) = #false,
     ~dso_local: dso_local :: Boolean = #false,
     ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
@@ -1150,7 +1158,7 @@ class Function(
     ~prefix: prefix :: maybe(Constant) = #false,
     ~prologue: prologue :: maybe(Constant) = #false,
     ~preferred_alignment: preferred_alignment :: maybe(Alignment) = #false,
-    ~partition: partition :: String = "",
+    ~partition: partition :: bytes_like = #"",
   ):
     def expected = if blocks.length() == 0 | 0 | type.params.length()
     unless param_names.length() == expected
@@ -1186,7 +1194,7 @@ class Alias(
   ~thread_local: thread_local :: ThreadLocal = #'none,
   ~unnamed_addr: unnamed_addr :: UnnamedAddr = #'none,
   ~dso_local: dso_local :: Boolean = #false,
-  ~partition: partition :: String = "",
+  ~partition: partition :: bytes_like = #"",
 )
 
 //==============================================================================
@@ -1202,14 +1210,14 @@ class IFunc(
   ~linkage: linkage :: Linkage = #'external,
   ~visibility: visibility :: Visibility = #'default,
   ~dso_local: dso_local :: Boolean = #false,
-  ~partition: partition :: String = "",
+  ~partition: partition :: bytes_like = #"",
   ~metadata: metadata :: Map.of(String, Nat) = {},
 )
 
 // A piece of module asm, with the target CPU and features (`""` for none)
 // for which to assemble it.
 class AsmFragment(
-  asm :: String,
+  asm :: bytes_like,
   ~target_cpu: target_cpu :: String = "",
   ~target_features: target_features :: String = "",
 )
@@ -1286,7 +1294,7 @@ class CallBr(
 //
 // Metadata operands are `MDElement`s, with `#false` for null, except that
 // strings, which LLVM keeps canonical (i.e., null rather than empty), are
-// `String`s, where "" means null. Sizes and offsets are operands too, since
+// byte strings, where #"" means null. Sizes and offsets are operands too, since
 // LLVM holds them as metadata, so a number is an `IntConstant` of type `i64`.
 
 interface SpecializedMDNode
@@ -1294,7 +1302,7 @@ interface SpecializedMDNode
 annot.macro 'AnyMDNode': 'MDNode || SpecializedMDNode'
 
 // An operand that can't be null.
-annot.macro 'MDRef': 'String || Nat || Constant'
+annot.macro 'MDRef': 'bytes_like || Nat || Constant'
 
 annot.macro 'UInt16': 'Int.in(0, 0xFFFF)'
 annot.macro 'UInt32': 'Int.in(0, 0xFFFFFFFF)'
@@ -1326,7 +1334,7 @@ class DILocation(
 
 class GenericDINode(
   tag :: DwarfTag,
-  ~header: header :: String = "",
+  ~header: header :: bytes_like = #"",
   ~operands: operands :: List.of(MDElement) = [],
   ~distinct: distinct :: Boolean = #false,
 ):
@@ -1351,7 +1359,7 @@ class DIGenericSubrange(
   implements SpecializedMDNode
 
 class DIEnumerator(
-  name :: String,
+  name :: bytes_like,
   value :: APInt,
   ~is_unsigned: is_unsigned :: Boolean = #false,
   ~distinct: distinct :: Boolean = #false,
@@ -1360,7 +1368,7 @@ class DIEnumerator(
 
 class DIBasicType(
   ~tag: tag :: DwarfTag = #'base_type,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
   ~scope: scope :: MDElement = #false,
@@ -1376,7 +1384,7 @@ class DIBasicType(
 
 class DIFixedPointType(
   ~tag: tag :: DwarfTag = #'base_type,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
   ~scope: scope :: MDElement = #false,
@@ -1394,7 +1402,7 @@ class DIFixedPointType(
 
 class DIStringType(
   ~tag: tag :: DwarfTag = #'string_type,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~string_length: string_length :: MDElement = #false,
   ~string_length_expression: string_length_expression :: MDElement = #false,
   ~string_location_expression: string_location_expression :: MDElement = #false,
@@ -1433,7 +1441,7 @@ class DIPtrAuthData(
 class DIDerivedType(
   tag :: DwarfTag,
   base_type :: MDElement,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
   ~scope: scope :: MDElement = #false,
@@ -1453,7 +1461,7 @@ class DIDerivedType(
   constructor (
     tag :: DwarfTag,
     base_type :: MDElement,
-    ~name: name :: String = "",
+    ~name: name :: bytes_like = #"",
     ~file: file :: MDElement = #false,
     ~line: line :: UInt32 = 0,
     ~scope: scope :: MDElement = #false,
@@ -1485,7 +1493,7 @@ class DIDerivedType(
       ~ptr_auth: ptr_auth, ~distinct: distinct)
 
 class DISubrangeType(
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
   ~scope: scope :: MDElement = #false,
@@ -1503,7 +1511,7 @@ class DISubrangeType(
 
 class DICompositeType(
   tag :: DwarfTag,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
   ~scope: scope :: MDElement = #false,
@@ -1517,7 +1525,7 @@ class DICompositeType(
   ~enum_kind: enum_kind :: maybe(DwarfEnumKind) = #false,
   ~vtable_holder: vtable_holder :: MDElement = #false,
   ~template_params: template_params :: MDElement = #false,
-  ~identifier: identifier :: String = "",
+  ~identifier: identifier :: bytes_like = #"",
   ~discriminator: discriminator :: MDElement = #false,
   ~data_location: data_location :: MDElement = #false,
   ~associated: associated :: MDElement = #false,
@@ -1540,25 +1548,25 @@ class DISubroutineType(
   implements SpecializedMDNode
 
 // A checksum has both a kind and a value, or neither. Unlike other strings,
-// the `source` distinguishes "" (an empty file) from `#false` (none).
+// the `source` distinguishes #"" (an empty file) from `#false` (none).
 class DIFile(
-  filename :: String,
-  directory :: String,
+  filename :: bytes_like,
+  directory :: bytes_like,
   ~checksum_kind: checksum_kind :: maybe(DIChecksumKind) = #false,
-  ~checksum: checksum :: String = "",
-  ~source: source :: maybe(String) = #false,
+  ~checksum: checksum :: bytes_like = #"",
+  ~source: source :: maybe(bytes_like) = #false,
   ~distinct: distinct :: Boolean = #false,
 ):
   implements SpecializedMDNode
   constructor (
-    filename :: String,
-    directory :: String,
+    filename :: bytes_like,
+    directory :: bytes_like,
     ~checksum_kind: checksum_kind :: maybe(DIChecksumKind) = #false,
-    ~checksum: checksum :: String = "",
-    ~source: source :: maybe(String) = #false,
+    ~checksum: checksum :: bytes_like = #"",
+    ~source: source :: maybe(bytes_like) = #false,
     ~distinct: distinct :: Boolean = #false,
   ):
-    unless (checksum_kind == #false) == (checksum == "")
+    unless (checksum_kind == #false) == (checksum == #"")
     | invalid(
         "llvm.DIFile", "a checksum needs both a kind and a value",
         error.val(~label: "checksum kind", checksum_kind),
@@ -1576,11 +1584,11 @@ class DICompileUnit(
   ~language: language :: maybe(DwarfLang) = #false,
   ~source_language_name: source_language_name :: maybe(DwarfLName) = #false,
   ~source_language_version: source_language_version :: UInt32 = 0,
-  ~producer: producer :: String = "",
+  ~producer: producer :: bytes_like = #"",
   ~is_optimized: is_optimized :: Boolean = #false,
-  ~flags: flags :: String = "",
+  ~flags: flags :: bytes_like = #"",
   ~runtime_version: runtime_version :: UInt32 = 0,
-  ~split_debug_filename: split_debug_filename :: String = "",
+  ~split_debug_filename: split_debug_filename :: bytes_like = #"",
   ~emission_kind: emission_kind :: DIEmissionKind = #'no_debug,
   ~enums: enums :: MDElement = #false,
   ~retained_types: retained_types :: MDElement = #false,
@@ -1592,8 +1600,8 @@ class DICompileUnit(
   ~debug_info_for_profiling: debug_info_for_profiling :: Boolean = #false,
   ~name_table_kind: name_table_kind :: DINameTableKind = #'default,
   ~ranges_base_address: ranges_base_address :: Boolean = #false,
-  ~sysroot: sysroot :: String = "",
-  ~sdk: sdk :: String = "",
+  ~sysroot: sysroot :: bytes_like = #"",
+  ~sdk: sdk :: bytes_like = #"",
   ~dialect: dialect :: maybe(DwarfDialect) = #false,
 ):
   implements SpecializedMDNode
@@ -1602,11 +1610,11 @@ class DICompileUnit(
     ~language: language :: maybe(DwarfLang) = #false,
     ~source_language_name: source_language_name :: maybe(DwarfLName) = #false,
     ~source_language_version: source_language_version :: UInt32 = 0,
-    ~producer: producer :: String = "",
+    ~producer: producer :: bytes_like = #"",
     ~is_optimized: is_optimized :: Boolean = #false,
-    ~flags: flags :: String = "",
+    ~flags: flags :: bytes_like = #"",
     ~runtime_version: runtime_version :: UInt32 = 0,
-    ~split_debug_filename: split_debug_filename :: String = "",
+    ~split_debug_filename: split_debug_filename :: bytes_like = #"",
     ~emission_kind: emission_kind :: DIEmissionKind = #'no_debug,
     ~enums: enums :: MDElement = #false,
     ~retained_types: retained_types :: MDElement = #false,
@@ -1618,8 +1626,8 @@ class DICompileUnit(
     ~debug_info_for_profiling: debug_info_for_profiling :: Boolean = #false,
     ~name_table_kind: name_table_kind :: DINameTableKind = #'default,
     ~ranges_base_address: ranges_base_address :: Boolean = #false,
-    ~sysroot: sysroot :: String = "",
-    ~sdk: sdk :: String = "",
+    ~sysroot: sysroot :: bytes_like = #"",
+    ~sdk: sdk :: bytes_like = #"",
     ~dialect: dialect :: maybe(DwarfDialect) = #false,
   ):
     unless (language == #false) != (source_language_name == #false)
@@ -1653,8 +1661,8 @@ class DICompileUnit(
 class DISubprogram(
   type :: MDElement,
   ~scope: scope :: MDElement = #false,
-  ~name: name :: String = "",
-  ~linkage_name: linkage_name :: String = "",
+  ~name: name :: bytes_like = #"",
+  ~linkage_name: linkage_name :: bytes_like = #"",
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
   ~scope_line: scope_line :: UInt32 = 0,
@@ -1669,7 +1677,7 @@ class DISubprogram(
   ~retained_nodes: retained_nodes :: MDElement = #false,
   ~thrown_types: thrown_types :: MDElement = #false,
   ~annotations: annotations :: MDElement = #false,
-  ~target_func_name: target_func_name :: String = "",
+  ~target_func_name: target_func_name :: bytes_like = #"",
   ~key_instructions: key_instructions :: Boolean = #false,
   ~distinct: distinct :: Boolean = #false,
 ):
@@ -1677,8 +1685,8 @@ class DISubprogram(
   constructor (
     type :: MDElement,
     ~scope: scope :: MDElement = #false,
-    ~name: name :: String = "",
-    ~linkage_name: linkage_name :: String = "",
+    ~name: name :: bytes_like = #"",
+    ~linkage_name: linkage_name :: bytes_like = #"",
     ~file: file :: MDElement = #false,
     ~line: line :: UInt32 = 0,
     ~scope_line: scope_line :: UInt32 = 0,
@@ -1693,7 +1701,7 @@ class DISubprogram(
     ~retained_nodes: retained_nodes :: MDElement = #false,
     ~thrown_types: thrown_types :: MDElement = #false,
     ~annotations: annotations :: MDElement = #false,
-    ~target_func_name: target_func_name :: String = "",
+    ~target_func_name: target_func_name :: bytes_like = #"",
     ~key_instructions: key_instructions :: Boolean = #false,
     ~distinct: distinct :: Boolean = #false,
   ):
@@ -1732,7 +1740,7 @@ class DILexicalBlockFile(
 class DICommonBlock(
   scope :: MDElement,
   ~declaration: declaration :: MDElement = #false,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
   ~distinct: distinct :: Boolean = #false,
@@ -1741,7 +1749,7 @@ class DICommonBlock(
 
 class DINamespace(
   scope :: MDElement,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~export_symbols: export_symbols :: Boolean = #false,
   ~distinct: distinct :: Boolean = #false,
 ):
@@ -1749,9 +1757,9 @@ class DINamespace(
 
 class DIMacro(
   type :: DwarfMacinfo,
-  name :: String,
+  name :: bytes_like,
   ~line: line :: UInt32 = 0,
-  ~value: value :: String = "",
+  ~value: value :: bytes_like = #"",
   ~distinct: distinct :: Boolean = #false,
 ):
   implements SpecializedMDNode
@@ -1767,10 +1775,10 @@ class DIMacroFile(
 
 class DIModule(
   scope :: MDElement,
-  name :: String,
-  ~config_macros: config_macros :: String = "",
-  ~include_path: include_path :: String = "",
-  ~apinotes: apinotes :: String = "",
+  name :: bytes_like,
+  ~config_macros: config_macros :: bytes_like = #"",
+  ~include_path: include_path :: bytes_like = #"",
+  ~apinotes: apinotes :: bytes_like = #"",
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
   ~is_decl: is_decl :: Boolean = #false,
@@ -1786,7 +1794,7 @@ class DIAssignID():
 
 class DITemplateTypeParameter(
   type :: MDElement,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~defaulted: defaulted :: Boolean = #false,
   ~distinct: distinct :: Boolean = #false,
 ):
@@ -1795,7 +1803,7 @@ class DITemplateTypeParameter(
 class DITemplateValueParameter(
   value :: MDElement,
   ~tag: tag :: DwarfTag = #'template_value_parameter,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~type: type :: MDElement = #false,
   ~defaulted: defaulted :: Boolean = #false,
   ~distinct: distinct :: Boolean = #false,
@@ -1803,9 +1811,9 @@ class DITemplateValueParameter(
   implements SpecializedMDNode
 
 class DIGlobalVariable(
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~scope: scope :: MDElement = #false,
-  ~linkage_name: linkage_name :: String = "",
+  ~linkage_name: linkage_name :: bytes_like = #"",
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
   ~type: type :: MDElement = #false,
@@ -1821,7 +1829,7 @@ class DIGlobalVariable(
 
 class DILocalVariable(
   scope :: MDElement,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~arg: arg :: UInt16 = 0,
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
@@ -1835,7 +1843,7 @@ class DILocalVariable(
 
 class DILabel(
   scope :: MDElement,
-  name :: String,
+  name :: bytes_like,
   file :: MDElement,
   line :: UInt32,
   ~column: column :: UInt32 = 0,
@@ -1861,11 +1869,11 @@ class DIGlobalVariableExpression(
   implements SpecializedMDNode
 
 class DIObjCProperty(
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
-  ~setter: setter :: String = "",
-  ~getter: getter :: String = "",
+  ~setter: setter :: bytes_like = #"",
+  ~getter: getter :: bytes_like = #"",
   ~attributes: attributes :: UInt32 = 0,
   ~type: type :: MDElement = #false,
   ~distinct: distinct :: Boolean = #false,
@@ -1878,7 +1886,7 @@ class DIImportedEntity(
   ~entity: entity :: MDElement = #false,
   ~file: file :: MDElement = #false,
   ~line: line :: UInt32 = 0,
-  ~name: name :: String = "",
+  ~name: name :: bytes_like = #"",
   ~elements: elements :: MDElement = #false,
   ~distinct: distinct :: Boolean = #false,
 ):
