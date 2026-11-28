@@ -425,7 +425,7 @@ check:
     ~bundles: [llvm.OperandBundle("deopt", [local("x")])],
     ~name: "n")
   [call.tail, call.cc, call.bundles[0].tag, call.name]
-  ~is [#'tail, #'ccc, "deopt", #"n"]
+  ~is [#'tail, #'ccc, #"deopt", #"n"]
 check:
   llvm.Call(llvm.FunctionType(#'void), llvm.GlobalRef("f"), [], ~tail: #'always)
   ~throws "does not satisfy annotation"

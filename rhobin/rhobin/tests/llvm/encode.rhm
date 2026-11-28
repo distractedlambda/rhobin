@@ -135,7 +135,8 @@ block:
           ~initializer: int(i32, 0),
           ~section: Bytes.copy(#".data.\x80"),
           ~comdat: #"g\xFF",
-          ~partition: #"part\xFF")],
+          ~partition: #"part\xFF",
+          ~attributes: {llvm.StringAttr(#"key\xFF", #"value\xFE")})],
       ~functions: [
         llvm.Function(
           "λ", llvm.FunctionType(i32, [i32]),
@@ -144,9 +145,13 @@ block:
             llvm.Block(
               #"entry\xFF",
               [llvm.Binary(#'add, local(#"x\xFF"), int(i32, 1), ~name: #"y\xFE"),
-               llvm.Ret(local(#"y\xFE"))])])],
+               llvm.Call(
+                 llvm.FunctionType(i32, [i32]), llvm.GlobalRef("λ"), [local(#"y\xFE")],
+                 ~bundles: [llvm.OperandBundle(#"tag\xFF", [int(i32, 1)])],
+                 ~name: #"z"),
+               llvm.Ret(local(#"z"))])])],
       ~metadata: [llvm.MDNode([#"\xFF\xFE", "λ"]), llvm.DIFile(#"f\xFF.c", "/tmp")],
-      ~named_metadata: [llvm.NamedMetadata("named", [0, 1])])
+      ~named_metadata: [llvm.NamedMetadata(#"named\xFF", [0, 1])])
   check_hand_built(m)
   check m.functions[0].name ~is #"\xCE\xBB"
   check (m.metadata[0] :~ llvm.MDNode).elements ~is [#"\xFF\xFE", #"\xCE\xBB"]

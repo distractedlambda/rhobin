@@ -958,7 +958,7 @@ fun attributes_of(st :~ St, f :~ Array) :~ Set:
     i := i + 1
     v
   // A string up to a NUL.
-  fun cstring() :~ String:
+  fun cstring() :~ ImmutableBytes:
     def start = i
     def end:
       recur loop(j :~ Int = start):
@@ -967,7 +967,7 @@ fun attributes_of(st :~ St, f :~ Array) :~ Set:
         | f[j] == 0: j
         | ~else: loop(j + 1)
     i := end + 1
-    chars_string(f, start, end, "attribute string")
+    chars_bytes(f, start, end, "attribute string")
   fun range(w :~ Int) :~ Pair:
     if w <= 64
     | def lo = bs.decode_signed(next())
@@ -1490,7 +1490,7 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
     match elem(id)
     | n :: Nat: n
     | e: fail("metadata is not a node", val("metadata", e))
-  def mutable name :~ maybe(String) = #false
+  def mutable name :~ maybe(Bytes) = #false
   def mutable next_node :~ Int = first_node
   for (i in 0 .. later.count):
     def r :~ bs.Record = later.get(i)
@@ -1510,7 +1510,7 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
             ~distinct: r.code == metadata_distinct_node))
         next_node := next_node + 1
     | metadata_name:
-        name := record_string(r, "metadata name")
+        name := record_bytes(r, "metadata name")
     | metadata_named_node:
         unless name
         | fail("named metadata without a name")
@@ -2107,7 +2107,7 @@ fun decode_bundle_tags(st :~ St, b :~ bs.Block) :~ Void:
       def r :~ bs.Record = item
       unless r.code == operand_bundle_tag
       | fail("unknown operand bundle tag record", val("code", r.code))
-      record_string(r, "operand bundle tag"))
+      record_bytes(r, "operand bundle tag"))
 
 fun decode_sync_scopes(st :~ St, b :~ bs.Block) :~ Void:
   st.sync_scopes := list_to_array(

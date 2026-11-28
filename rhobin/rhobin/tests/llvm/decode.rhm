@@ -215,8 +215,7 @@ fun dis_shape(text :: String) :: Shape:
     | starts(line, "!"):
         match leading_name(line.substring(1, line.length()))
         | n :: Nat: nodes := nodes + 1
-        // Named metadata's names are kept as strings.
-        | n :: Bytes: named_md := named_md.add(n.utf8_string())
+        | n: named_md := named_md.add(n)
     | ~else: #void
   Shape(
     globals, aliases, ifuncs, functions, bodies, named_structs, unnamed_structs, named_md, nodes)
@@ -1036,8 +1035,8 @@ block:
     md[i]
   check:
     for List (nm :: llvm.NamedMetadata in m.named_metadata): nm.name
-    ~is ["llvm.ident", "named.empty", "named.many", "llvm.module.flags"]
-  def named :: Map.of(String, List) = for Map (nm :: llvm.NamedMetadata in m.named_metadata): values(nm.name, nm.nodes)
+    ~is [#"llvm.ident", #"named.empty", #"named.many", #"llvm.module.flags"]
+  def named :: Map.of(String, List) = for Map (nm :: llvm.NamedMetadata in m.named_metadata): values(nm.name.utf8_string(), nm.nodes)
   check node(named["llvm.ident"][0]) ~is llvm.MDNode(["metadata fixture"])
   check named["named.empty"] ~is []
   def many = named["named.many"]
@@ -1216,7 +1215,7 @@ block:
   def m :: llvm.Module = modules["debug-info.bc"]
   def md = m.metadata
   def named :: Map.of(String, List):
-    for Map (nm :: llvm.NamedMetadata in m.named_metadata): values(nm.name, nm.nodes)
+    for Map (nm :: llvm.NamedMetadata in m.named_metadata): values(nm.name.utf8_string(), nm.nodes)
   fun tuple(i) :: List:
     (md[i] :~ llvm.MDNode).elements
   // Global variables' attachments lead to their variables, and from there
@@ -1639,7 +1638,7 @@ block:
           for any (b :: llvm.OperandBundle in (if c is_a llvm.Call
                                                | (c :~ llvm.Call).bundles
                                                | (c :~ llvm.Invoke).bundles)):
-            b.tag == "funclet"
+            b.tag == #"funclet"
       | ~else: #false
     ~is #true
 

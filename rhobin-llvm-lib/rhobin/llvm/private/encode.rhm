@@ -501,9 +501,9 @@ fun attr_same(a, b) :~ Boolean:
       | _ :: StringAttr: #false
       | ~else: attr_code(a) == attr_code(b)
 
-fun check_no_nul(s :~ String) :~ Void:
-  for (c in s):
-    when c == Char"\0"
+fun check_no_nul(s :~ Bytes) :~ Void:
+  for (b in s):
+    when b == 0
     | fail("attribute string contains a NUL character", val("string", s))
 
 fun range_fields(f :~ Fields, width :~ Int, lo :~ Int, hi :~ Int) :~ Void:
@@ -529,7 +529,7 @@ fun attribute_fields(en :~ En, set :~ Set) :~ Array:
     | s :: StringAttr:
         check_no_nul(s.key)
         check_no_nul(s.value)
-        if s.value == ""
+        if s.value == #""
         | f.add(attr_string)
           f.add_string(s.key)
           f.add(0)
@@ -1370,7 +1370,7 @@ fun odr_key(metadata :~ List, node, code :~ Function) :~ maybe(List):
 //==============================================================================
 // Operand bundle tags and sync scopes
 
-fun tag_id(en :~ En, tag :~ String) :~ Int:
+fun tag_id(en :~ En, tag :~ Bytes) :~ Int:
   def k = key(tag)
   en.tag_ids.get(k, #false)
     || (block:

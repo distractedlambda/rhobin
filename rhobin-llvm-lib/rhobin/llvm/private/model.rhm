@@ -701,7 +701,7 @@ annot.macro 'PlainMDElement': 'ImmutableBytes || Nat || Constant || False'
 // A tuple; uniqued, or else distinct.
 class MDNode(elements :: List.of(MDElement) = [], ~distinct: distinct :: Boolean = #false)
 
-class NamedMetadata(name :: String, nodes :: List.of(Nat) = [])
+class NamedMetadata(name :: bytes_like, nodes :: List.of(Nat) = [])
 
 //==============================================================================
 // Function-local metadata and debug information. Like other metadata, the
@@ -760,8 +760,8 @@ class DbgLabel(label :: Nat, location :: Nat):
 // for async).
 class IntAttr(kind :: AttrKind, value :: Nat)
 
-// A string attribute; a `value` of `""` means that it has only a key.
-class StringAttr(key :: String, value :: String = "")
+// A string attribute; a `value` of `#""` means that it has only a key.
+class StringAttr(key :: bytes_like, value :: bytes_like = #"")
 
 class TypeAttr(kind :: AttrKind, type :: maybe(Type) = #false)
 
@@ -851,7 +851,7 @@ class Switch(value :: Value, default :: LocalName, cases :: List.of(SwitchCase) 
 class IndirectBr(address :: Value, dests :: List.of(LocalName) = []):
   extends Instruction
 
-class OperandBundle(tag :: String, inputs :: List.of(Value) = [])
+class OperandBundle(tag :: bytes_like, inputs :: List.of(Value) = [])
 
 class Invoke(
   type :: FunctionType,

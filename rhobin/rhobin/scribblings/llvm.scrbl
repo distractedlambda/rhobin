@@ -91,10 +91,12 @@ form in textual IR), and so does this library.
 
 Names are byte strings rather than strings, since LLVM gives
 them no particular encoding (in particular, it does not
-require them to be UTF-8), and so are the names of sections
-and partitions, the strings of metadata (including those of
-@tech{specialized nodes}), inline assembly, and a module's
-source file name; each is therefore always an
+require them to be UTF-8), and so are the names of sections,
+partitions, and named metadata, the strings of metadata
+(including those of @tech{specialized nodes}), the keys and
+values of string attributes, the tags of operand bundles,
+inline assembly, and a module's source file name; each is
+therefore always an
 @rhombus(ImmutableBytes, ~annot), which decoding reproduces
 exactly. For convenience, however, a field written below as
 @rhombus(Bytes || ReadableString, ~annot) also accepts a
@@ -105,8 +107,8 @@ include a name or a metadata string, such as
 @rhombus(llvm.GlobalName, ~annot) and
 @rhombus(llvm.MDElement, ~annot). The other strings of the
 model, which name things that LLVM or a target defines (such
-as attributes, synchronization scopes, and target CPUs), are
-strings.
+as metadata kinds, synchronization scopes, and target CPUs),
+are strings.
 
 @//=============================================================================
 @subsection(~tag: "llvm-operands"){Operands and Types}
@@ -1505,7 +1507,7 @@ begins with ``unsupported'', unless noted otherwise:
 }
 
 @doc(
-  class llvm.NamedMetadata(name :: String, nodes :: List.of(Nat) = [])
+  class llvm.NamedMetadata(name :: Bytes || ReadableString, nodes :: List.of(Nat) = [])
 ){
   Named metadata (@tt{!@italic{name} = !{ ... }}), which
   lists nodes by their
@@ -2733,13 +2735,15 @@ name is a symbol in @tech{normal form}.
 }
 
 @doc(
-  class llvm.StringAttr(key :: String, value :: String = "")
+  class llvm.StringAttr(
+    key :: Bytes || ReadableString,
+    value :: Bytes || ReadableString = #"")
 ){
   A string attribute (@tt{"@italic{key}"="@italic{value}"}),
-  where a @rhombus(value) of @rhombus("") means that it has
+  where a @rhombus(value) of @rhombus(#"") means that it has
   only a key (@tt{"@italic{key}"}). Neither the
   @rhombus(key) nor the @rhombus(value) can contain a NUL
-  character; encoding fails with an error otherwise.
+  byte; encoding fails with an error otherwise.
 }
 
 @doc(
@@ -3418,13 +3422,15 @@ name is a symbol in @tech{normal form}.
 }
 
 @doc(
-  class llvm.OperandBundle(tag :: String, inputs :: List.of(llvm.Value) = [])
+  class llvm.OperandBundle(
+    tag :: Bytes || ReadableString,
+    inputs :: List.of(llvm.Value) = [])
 ){
   An operand bundle of a call, invoke, or callbr (as in
   @tt{[ "deopt"(i32 1) ]}), whose inputs can include
   @rhombus(llvm.MetadataValue, ~class)s. A call or invoke
   within a funclet (see @secref("llvm-funclets")) has a
-  @rhombus("funclet") bundle, whose input is the funclet's
+  @rhombus(#"funclet") bundle, whose input is the funclet's
   pad.
 }
 
@@ -3471,7 +3477,7 @@ type @rhombus(#'token), which instructions in the funclet
 refer to: the @rhombus(llvm.CatchRet, ~class) or
 @rhombus(llvm.CleanupRet, ~class) that leaves it, a nested
 pad or @rhombus(llvm.CatchSwitch, ~class) (as its
-@rhombus(parent)), and the @rhombus("funclet") operand
+@rhombus(parent)), and the @rhombus(#"funclet") operand
 bundles of calls and invokes within it.
 
 The @rhombus(parent) of an instruction that is not within a
