@@ -1288,7 +1288,7 @@ begins with ``unsupported'', unless noted otherwise:
 }
 
 @doc(
-  class llvm.StringConstant(bytes :: ImmutableBytes):
+  class llvm.StringConstant(bytes :: Bytes || ReadableString):
     implements llvm.Constant
 ){
   An array of bytes, whose type is @tt{[@italic{n} x i8]}
@@ -1297,6 +1297,12 @@ begins with ``unsupported'', unless noted otherwise:
   terminating NUL is part of the @rhombus(bytes). (An array
   of the byte type @tt{b8} is an
   @rhombus(llvm.DataConstant, ~class), instead.)
+
+  The @rhombus(bytes) are always an
+  @rhombus(ImmutableBytes, ~annot); as for names, the
+  constructor copies a mutable byte string, and encodes a
+  string as UTF-8 (so that, for instance,
+  @rhombus(llvm.StringConstant("hi\0")) is a C string).
 }
 
 @doc(

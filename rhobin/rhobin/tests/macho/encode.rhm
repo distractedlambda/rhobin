@@ -167,6 +167,23 @@ block:
         | lo :: macho.LinkerOptionCommand: lo.options != []
         | ~else: #false)
   check options_command.options ~is [#"", #"-l\xCE\xBB", #"-l\xFF"]
+  // Contents are byte strings, which are copied if they're mutable.
+  check:
+    def b = Bytes.make(2, 0)
+    def cs = [
+      macho.ContentSection(~content: b),
+      macho.LinkEditDataCommand(~type: #'function_starts, ~content: b),
+      macho.RawCommand(~type: #'uuid, ~content: b)]
+    b[0] := 1
+    for List (c in cs):
+      def content :~ Bytes:
+        match c
+        | s :: macho.ContentSection: s.content
+        | l :: macho.LinkEditDataCommand: l.content
+        | r :: macho.RawCommand: r.content
+      [content, content is_a ImmutableBytes]
+    ~is [[#"\0\0", #true], [#"\0\0", #true], [#"\0\0", #true]]
+  check macho.RawCommand(~type: #'uuid, ~content: "x") ~throws "does not satisfy annotation"
   check:
     obj2.symbols[3]
     ~is macho.Symbol(~name: #"\xCE\x80\xFF", ~section: macho.Alias(#"\xFE"))

@@ -115,7 +115,7 @@ enum IndirectSymbol
 // per entry, and their `reserved1` is synthesized when encoding.
 class ContentSection(
   ~type: type :: SectionType = #'regular,
-  ~content: content :: ImmutableBytes = #"",
+  ~content: content :: bytes_snapshot = #"",
   ~relocations: relocations :: List.of(RelocationEntry) = [],
   ~indirect_symbols: indirect_symbols :: List.of(IndirectSymbol) = [],
   ~reserved2: reserved2 :: Int.in(0, 0xFFFFFFFF) = 0,
@@ -183,7 +183,7 @@ class LinkerOptionCommand(~options: options :: List.of(bytes_like) = []):
 // such as LC_DATA_IN_CODE.
 class LinkEditDataCommand(
   ~type: type :: CommandType,
-  ~content: content :: ImmutableBytes = #"",
+  ~content: content :: bytes_snapshot = #"",
 ):
   extends Command
 
@@ -191,6 +191,6 @@ class LinkEditDataCommand(
 // uninterpreted bytes.
 class RawCommand(
   ~type: type :: CommandType,
-  ~content: content :: ImmutableBytes = #"",
+  ~content: content :: bytes_snapshot = #"",
 ):
   extends Command

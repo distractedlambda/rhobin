@@ -109,6 +109,14 @@ block:
           ~symbols: [elf.Symbol(~name: #"\xCE\x80\xFF", ~section: 1)])])
   check obj.sections[0].name ~is #".strtab"
   check obj.sections[1].name ~is #"\xCE\xBB"
+  // Contents are byte strings too, which are copied if they're mutable.
+  check:
+    def b = Bytes.make(2, 0)
+    def s = elf.RawSection(~content: b)
+    b[0] := 1
+    [s.content, s.content is_a ImmutableBytes]
+    ~is [#"\0\0", #true]
+  check elf.RawSection(~content: "text") ~throws "does not satisfy annotation"
   check round_trips(obj) ~is #true
   def obj2 = elf.Object.from_bytes(obj.to_bytes())
   check obj2.sections[2].name ~is #".symtab\xFF"

@@ -579,7 +579,7 @@ class DataConstant(type :: ArrayType || VectorType, elements :: List.of(Nat)):
     super(type, elements)
 
 // An array of bytes, of type `[n x i8]`.
-class StringConstant(bytes :: ImmutableBytes):
+class StringConstant(bytes :: bytes_like):
   implements Constant
 
 // A cast, which must be one that LLVM 23 still has as a constant expression:

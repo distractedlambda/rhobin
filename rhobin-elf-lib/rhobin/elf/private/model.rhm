@@ -71,7 +71,7 @@ class Section(
 // A section whose contents are kept as uninterpreted bytes.
 class RawSection(
   ~type: type :: SectionType = #'progbits,
-  ~content: content :: ImmutableBytes = #"",
+  ~content: content :: bytes_snapshot = #"",
   ~link: link :: maybe(Nat) = #false,
   ~info: info :: Int.in(0, 0xFFFFFFFF) = 0,
   ~entry_size: entry_size :: Nat = 0,

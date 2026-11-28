@@ -160,7 +160,15 @@ check llvm.DataConstant(llvm.ArrayType(2, i8), [1]) ~throws "wrong number of ele
 check llvm.DataConstant(llvm.ArrayType(1, ptr), [0]) ~throws "not an integer, floating-point, or byte type"
 
 check llvm.StringConstant(#"hi\0") == llvm.StringConstant(#"hi\0") ~is #true
-check llvm.StringConstant(Bytes.make(2, 0)) ~throws "does not satisfy annotation"
+// A mutable byte string is copied, and a string is encoded as UTF-8.
+check:
+  def b = Bytes.make(2, 0)
+  def k = llvm.StringConstant(b)
+  b[0] := 1
+  [k.bytes, k.bytes is_a ImmutableBytes]
+  ~is [#"\0\0", #true]
+check llvm.StringConstant("λ\0") ~is llvm.StringConstant(#"\xCE\xBB\0")
+check llvm.StringConstant(#'hi) ~throws "does not satisfy annotation"
 
 check:
   llvm.BinaryConstant(

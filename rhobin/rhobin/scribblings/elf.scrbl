@@ -65,7 +65,10 @@ exactly. For convenience, however, a field written below as
 @rhombus(Bytes || ReadableString, ~annot) also accepts a
 mutable byte string (which is copied) or a string (which is
 encoded as UTF-8), and converts it to an
-@rhombus(ImmutableBytes, ~annot).
+@rhombus(ImmutableBytes, ~annot). Similarly, the contents of
+a section are always an @rhombus(ImmutableBytes, ~annot),
+but a mutable byte string is accepted (and copied) in their
+place.
 
 Many ELF fields hold values from an open-ended set of
 constants. Each such field has an enumeration annotation
@@ -255,7 +258,7 @@ The following are not currently supported:
 @doc(
   class elf.RawSection(
     ~type: type :: elf.SectionType = #'progbits,
-    ~content: content :: ImmutableBytes = #"",
+    ~content: content :: Bytes = #"",
     ~link: link :: maybe(Nat) = #false,
     ~info: info :: Int.in(0, 0xFFFFFFFF) = 0,
     ~entry_size: entry_size :: Nat = 0,

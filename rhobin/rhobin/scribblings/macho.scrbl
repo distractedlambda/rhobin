@@ -72,7 +72,10 @@ exactly. For convenience, however, a field written below as
 @rhombus(Bytes || ReadableString, ~annot) also accepts a
 mutable byte string (which is copied) or a string (which is
 encoded as UTF-8), and converts it to an
-@rhombus(ImmutableBytes, ~annot).
+@rhombus(ImmutableBytes, ~annot). Similarly, the contents of
+sections and commands are always an
+@rhombus(ImmutableBytes, ~annot), but a mutable byte string
+is accepted (and copied) in their place.
 
 Many Mach-O fields hold values from an open-ended set of
 constants. Each such field has an enumeration annotation
@@ -403,7 +406,7 @@ The following are not currently supported:
 @doc(
   class macho.LinkEditDataCommand(
     ~type: type :: macho.CommandType,
-    ~content: content :: ImmutableBytes = #"",
+    ~content: content :: Bytes = #"",
   ):
     extends macho.Command
 ){
@@ -427,7 +430,7 @@ The following are not currently supported:
 @doc(
   class macho.RawCommand(
     ~type: type :: macho.CommandType,
-    ~content: content :: ImmutableBytes = #"",
+    ~content: content :: Bytes = #"",
   ):
     extends macho.Command
 ){
@@ -485,7 +488,7 @@ The following are not currently supported:
 @doc(
   class macho.ContentSection(
     ~type: type :: macho.SectionType = #'regular,
-    ~content: content :: ImmutableBytes = #"",
+    ~content: content :: Bytes = #"",
     ~relocations: relocations :: List.of(macho.RelocationEntry) = [],
     ~indirect_symbols: indirect_symbols :: List.of(macho.IndirectSymbol) = [],
     ~reserved2: reserved2 :: Int.in(0, 0xFFFFFFFF) = 0,
