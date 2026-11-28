@@ -46,6 +46,12 @@ is not at the start of its block, or a use that is not
 dominated by its definition), which LLVM's verifier (e.g.,
 @tt{opt -passes=verify}) reports.
 
+A module can be constructed directly, as one expression of
+immutable values, or a piece at a time with a @tech{module
+builder} and @tech{function builders} (see
+@secref("llvm-builders")), which suit a compiler that
+generates code as it goes.
+
 @local_table_of_contents()
 
 @//=============================================================================
@@ -3914,4 +3920,576 @@ an index is of the right kind, but LLVM's verifier does.
   bitcode writes a debug record after the instruction that
   it precedes, the result of that instruction is not a
   later one in this sense.
+}
+
+@//=============================================================================
+@section(~tag: "llvm-builders"){Builders}
+
+A @deftech{function builder} and a @deftech{module builder}
+construct an @rhombus(llvm.Function, ~class) and an
+@rhombus(llvm.Module, ~class), respectively, a piece at a
+time, as a compiler typically generates them; each is a
+mutable object whose @rhombus(build) method constructs the
+immutable counterpart of what has been added to it so far
+(and which can therefore be called again after more is
+added). Beyond collecting the pieces, the builders take
+care of the bookkeeping that constructing the model directly
+would leave to a program: a function builder chooses unique
+names for @tech{locals}, keeps an insertion point among its
+blocks, completes phis after the fact, attaches debug
+information to the instructions that it inserts, and infers
+the types of values; a module builder turns declarations
+into definitions, chooses unique names for global values on
+request, and assigns
+@tech(~key: "metadata index"){metadata indices}, sharing one
+among equal uniqued nodes.
+
+Other than resolving or reporting conflicts between names,
+the builders check no more than the model's constructors do;
+that is, they accept whatever the model can represent, and
+leave it to encoding (or to LLVM's verifier) to report what
+is invalid, as described for
+@rhombus(llvm.Module.to_bytes).
+
+@examples(
+  ~eval: llvm_eval
+  ~defn:
+    // Defines `sum`, which adds up the numbers below a
+    // positive `n`.
+    fun define_sum(mb :: llvm.ModuleBuilder):
+      def fb:
+        mb.define(
+          "sum", llvm.FunctionType(llvm.i32, [llvm.i32]),
+          ~param_names: ["n"])
+      def [n] = fb.params
+      def entry = fb.block("entry")
+      def loop = fb.block("loop")
+      def exit = fb.block("exit")
+      def zero = llvm.IntConstant(llvm.i32, 0)
+      fb.position_at_end(entry)
+      fb.emit(llvm.Br(loop))
+      fb.position_at_end(loop)
+      def i:
+        fb.emit(llvm.Phi(llvm.i32, [llvm.PhiIncoming(zero, entry)], ~name: "i"))
+      def acc:
+        fb.emit(llvm.Phi(llvm.i32, [llvm.PhiIncoming(zero, entry)], ~name: "acc"))
+      def acc_next = fb.emit(llvm.Binary(#'add, acc, i, ~name: "acc"))
+      def i_next:
+        fb.emit(llvm.Binary(#'add, i, llvm.IntConstant(llvm.i32, 1), ~name: "i"))
+      fb.add_incoming(i, i_next, loop)
+      fb.add_incoming(acc, acc_next, loop)
+      def done = fb.emit(llvm.ICmp(#'eq, i_next, n))
+      fb.emit(llvm.CondBr(done, exit, loop))
+      fb.position_at_end(exit)
+      fb.emit(llvm.Ret(acc_next))
+      fb
+  ~repl:
+    def mb = llvm.ModuleBuilder(~triple: "aarch64-unknown-linux-gnu")
+    def fb = define_sum(mb)
+    def mod = mb.build()
+    for List (inst in mod.functions[0].blocks[1].instructions):
+      inst.name
+    fb.type_of(llvm.LocalRef(0))
+    llvm.Module.from_bytes(mod.to_bytes()) == mod
+)
+
+@//=============================================================================
+@subsection(~tag: "llvm-function-builders"){Function Builders}
+
+@doc(
+  class llvm.FunctionBuilder():
+    constructor (
+      name :: llvm.GlobalName,
+      type :: llvm.FunctionType,
+      ~param_names: param_names :: maybe(List.of(maybe(Bytes || ReadableString))) = #false,
+      ~& options :: Map)
+  property (fb :: llvm.FunctionBuilder).name :: ImmutableBytes || Nat
+  property (fb :: llvm.FunctionBuilder).type :: llvm.FunctionType
+  property (fb :: llvm.FunctionBuilder).params :: List.of(llvm.LocalRef)
+  property (fb :: llvm.FunctionBuilder).ref :: llvm.GlobalRef
+){
+  A @tech{function builder} for a function of the given
+  @rhombus(name) and @rhombus(type), which starts with no
+  blocks and no insertion point. The @rhombus(options) are
+  keyword arguments for the constructor of
+  @rhombus(llvm.Function, ~class), other than
+  @rhombus(~param_names) and @rhombus(~blocks), that give
+  the function's other properties (such as its
+  @rhombus(~linkage) and @rhombus(~attributes)); the
+  constructor checks them by constructing a declaration with
+  them, and so fails with that constructor's error if any of
+  them is not valid.
+
+  The @rhombus(param_names) name the parameters, where
+  @rhombus(#false) (for the list, or for one of its
+  elements) leaves a parameter unnamed; the list must have
+  exactly one element for each parameter of the
+  @rhombus(type), and the constructor fails with an error
+  otherwise. The @rhombus(llvm.FunctionBuilder.params)
+  property gives a reference to each parameter, by the name
+  that it actually gets (see below), and the
+  @rhombus(llvm.FunctionBuilder.ref) property a reference to
+  the function itself.
+
+  Each of the function's @tech{locals} (its parameters,
+  blocks, and the results of instructions) gets a name that
+  no other local of the function has: a requested name is
+  used as it is if it is free, and otherwise with a number
+  appended (e.g., @rhombus(#"x1") for @rhombus("x")), where
+  the numbers come from a counter that the whole function
+  shares, as LLVM makes the names of locals unique; and a
+  local without a requested name (or with an empty one, or a
+  number) gets the least number that is free and greater
+  than the previous such number, which makes it unnamed in
+  the sense of @secref("llvm-names"). Unnamed locals are
+  therefore numbered in the order in which they are created,
+  rather than in the order in which decoding numbers them,
+  so a function built with unnamed locals is in
+  @tech{normal form} only if they were created in the latter
+  order.
+}
+
+@doc(
+  method (fb :: llvm.FunctionBuilder).update(~& options :: Map) :: Void
+){
+  Changes the function's properties, as given to the
+  constructor of @rhombus(llvm.FunctionBuilder, ~class), to
+  include the @rhombus(options), each of which replaces any
+  earlier option with the same keyword; this can be useful
+  when a property (such as a @rhombus(~personality)) is
+  known only once the body has been generated. The
+  @rhombus(options) are checked in the same way as the
+  constructor's.
+}
+
+@doc(
+  method (fb :: llvm.FunctionBuilder).block(
+    name :: maybe(Bytes || ReadableString) = #false
+  ) :: ImmutableBytes || Nat
+  method (fb :: llvm.FunctionBuilder).move_block_to_end(
+    block :: llvm.LocalName
+  ) :: Void
+){
+  Adds an empty block to the end of the function and returns
+  its name, which is the @rhombus(name) made unique (the
+  first form), or moves the @rhombus(block) to the end of
+  the function (the second form). The first block added is
+  the entry block. Moving a block changes only the order in
+  which blocks are listed, which is useful for putting a
+  block that is added early (such as the block that a loop
+  exits to, which the loop's branches refer to) after the
+  blocks that are generated in the meantime.
+}
+
+@doc(
+  method (fb :: llvm.FunctionBuilder).position_at_end(
+    block :: llvm.LocalName
+  ) :: Void
+  method (fb :: llvm.FunctionBuilder).position_at_start(
+    block :: llvm.LocalName
+  ) :: Void
+  property (fb :: llvm.FunctionBuilder).insertion_block
+    :: maybe(ImmutableBytes || Nat)
+  method (fb :: llvm.FunctionBuilder).is_terminated(
+    block :: maybe(llvm.LocalName) = #false
+  ) :: Boolean
+){
+  Sets the insertion point, at which
+  @rhombus(llvm.FunctionBuilder.emit) inserts instructions,
+  to the end of the @rhombus(block) (the first form) or to
+  its start (the second form). Since each instruction is
+  inserted after the one inserted before it at the same
+  position, instructions inserted at the start of a block
+  stay in the order in which they are inserted, before the
+  instructions that the block already had; this suits the
+  @rhombus(llvm.Alloca, ~class)s of an entry block, for
+  instance, which a compiler may generate after the entry
+  block is otherwise complete.
+
+  The @rhombus(llvm.FunctionBuilder.insertion_block)
+  property reports the block of the insertion point, or
+  @rhombus(#false) if none has been set, and
+  @rhombus(llvm.FunctionBuilder.is_terminated) reports
+  whether the @rhombus(block) (or else the insertion block)
+  ends with a terminator, so that a compiler can avoid
+  adding a branch after, e.g., an
+  @rhombus(llvm.Ret, ~class).
+
+  Each fails with an error if there is no such block, or
+  (for @rhombus(llvm.FunctionBuilder.is_terminated) without
+  a @rhombus(block)) no insertion point.
+}
+
+@doc(
+  method (fb :: llvm.FunctionBuilder).emit(inst :: llvm.Instruction)
+    :: maybe(llvm.LocalRef)
+){
+  Inserts @rhombus(inst) at the insertion point, and returns
+  a reference to its result, or @rhombus(#false) if it has
+  none (i.e., if it is an @rhombus(llvm.Store, ~class), an
+  @rhombus(llvm.Fence, ~class), a terminator other than an
+  @rhombus(llvm.Invoke, ~class) or
+  @rhombus(llvm.CallBr, ~class), or a call of a function
+  whose result type is @rhombus(#'void)).
+
+  The inserted instruction is @rhombus(inst) with three of
+  its fields replaced (using @rhombus(with)):
+  @itemlist(
+    @item{its @rhombus(name) is made unique, as described
+    for @rhombus(llvm.FunctionBuilder, ~class), so that the
+    name of @rhombus(inst) is only a request, and the
+    returned reference has the name that the instruction
+    actually gets;},
+
+    @item{if it has no @rhombus(debug_loc), it gets the
+    builder's @rhombus(llvm.FunctionBuilder.debug_loc);
+    and},
+
+    @item{the debug records added with
+    @rhombus(llvm.FunctionBuilder.add_debug_record) since
+    the previous instruction was inserted precede its own
+    @rhombus(debug_records).})
+
+  Inserting fails with an error if there is no insertion
+  point, or if @rhombus(inst) has a name but no result.
+  Nothing else about @rhombus(inst) is checked; in
+  particular, an instruction can be inserted after a
+  terminator, and its operands can refer to locals that do
+  not exist (yet), although encoding the built function
+  fails with an error if either is still the case.
+}
+
+@doc(
+  property (fb :: llvm.FunctionBuilder).debug_loc
+    :: maybe(llvm.DebugLoc)
+  property (fb :: llvm.FunctionBuilder).debug_loc
+    := (loc :: maybe(llvm.DebugLoc))
+  method (fb :: llvm.FunctionBuilder).add_debug_record(
+    rec :: llvm.DebugRecord
+  ) :: Void
+){
+  The @rhombus(llvm.FunctionBuilder.debug_loc) property is
+  the builder's current debug location, which (unless it is
+  @rhombus(#false), as it is initially) becomes the debug
+  location of each instruction that
+  @rhombus(llvm.FunctionBuilder.emit) inserts without one of
+  its own; assigning it therefore changes the location of
+  the instructions inserted afterward, much as
+  @tt{SetCurrentDebugLocation} does for LLVM's
+  @tt{IRBuilder}.
+
+  The @rhombus(llvm.FunctionBuilder.add_debug_record) method
+  adds a @tech{debug record} to precede the next instruction
+  that is inserted, wherever that is inserted. Building the
+  function fails with an error while there are records that
+  no instruction has followed.
+}
+
+@doc(
+  method (fb :: llvm.FunctionBuilder).add_incoming(
+    phi :: llvm.LocalRef,
+    value :: llvm.Value,
+    block :: llvm.LocalName
+  ) :: Void
+){
+  Adds an incoming @rhombus(value) from the @rhombus(block)
+  to the end of the @rhombus(llvm.Phi, ~class) whose result
+  @rhombus(phi) refers to, replacing the phi in its block;
+  this permits a phi to be inserted before the values that
+  flow into it exist, as for a loop's induction variable. It
+  fails with an error if @rhombus(phi) is not the result of
+  a phi that the builder has inserted.
+}
+
+@doc(
+  method (fb :: llvm.FunctionBuilder).type_of(v :: llvm.Value)
+    :: llvm.Type
+){
+  Infers the type of @rhombus(v) as encoding does: from the
+  type of a parameter, from an instruction and the types of
+  its operands, or from a constant, where a reference to a
+  global value has the type @tt{ptr} in that value's address
+  space.
+
+  The types of references to global values other than the
+  function itself are known only once the builder belongs to
+  a @tech{module builder} (see
+  @rhombus(llvm.ModuleBuilder.add_function)), and only for
+  the global values that the module builder has; similarly,
+  the identified structs that a result's type can depend on
+  (as for an @rhombus(llvm.ExtractValue, ~class)) are those
+  of that module builder, and there are none otherwise.
+  Inference fails with an error if a local or global value
+  does not exist (yet), if an instruction's result depends
+  on itself, or if an operand has a type that its
+  instruction does not allow (e.g., a non-vector operand of
+  an @rhombus(llvm.ExtractElement, ~class)).
+}
+
+@doc(
+  method (fb :: llvm.FunctionBuilder).build() :: llvm.Function
+){
+  Constructs the function as it stands: a definition with
+  the builder's blocks in order, or a declaration (without
+  parameter names) if the builder has no blocks yet. The
+  builder remains usable afterward. Building fails with an
+  error if a debug record added with
+  @rhombus(llvm.FunctionBuilder.add_debug_record) has not
+  been followed by an instruction.
+}
+
+@//=============================================================================
+@subsection(~tag: "llvm-module-builders"){Module Builders}
+
+@doc(
+  class llvm.ModuleBuilder():
+    constructor (
+      ~source_filename: source_filename :: Bytes || ReadableString = #"",
+      ~triple: triple :: String = "",
+      ~datalayout: datalayout :: String = "")
+  property (mb :: llvm.ModuleBuilder).source_filename :: ImmutableBytes
+  property (mb :: llvm.ModuleBuilder).source_filename
+    := (name :: Bytes || ReadableString)
+  property (mb :: llvm.ModuleBuilder).triple :: String
+  property (mb :: llvm.ModuleBuilder).triple := (triple :: String)
+  property (mb :: llvm.ModuleBuilder).datalayout :: String
+  property (mb :: llvm.ModuleBuilder).datalayout := (layout :: String)
+  method (mb :: llvm.ModuleBuilder).build() :: llvm.Module
+){
+  A @tech{module builder}, which starts with the given
+  source file name, target triple, and data layout (each of
+  which is also an assignable property), and is otherwise
+  empty.
+
+  The @rhombus(llvm.ModuleBuilder.build) method constructs
+  the module as it stands, with the global values of each
+  kind, the identified structs, the comdats, and the named
+  metadata each in the order in which they were first added,
+  and with each @tech{function builder} that was added built
+  by its own @rhombus(llvm.FunctionBuilder.build) method.
+  The builder remains usable afterward. Building fails with
+  an error if a @tech{metadata index} reserved by
+  @rhombus(llvm.ModuleBuilder.reserve_metadata) has not been
+  set, or if a function builder cannot be built.
+}
+
+@doc(
+  method (mb :: llvm.ModuleBuilder).add_global(
+    gv :: llvm.GlobalVariable
+  ) :: llvm.GlobalRef
+  method (mb :: llvm.ModuleBuilder).add_function(
+    f :: llvm.Function || llvm.FunctionBuilder
+  ) :: llvm.GlobalRef
+  method (mb :: llvm.ModuleBuilder).add_alias(a :: llvm.Alias)
+    :: llvm.GlobalRef
+  method (mb :: llvm.ModuleBuilder).add_ifunc(i :: llvm.IFunc)
+    :: llvm.GlobalRef
+){
+  Adds a global variable, function, alias, or ifunc to the
+  module, and returns a reference to it by name. A
+  @tech{function builder} that is added is built along with
+  the module, and can refer to the module's global values
+  and identified structs from then on (see
+  @rhombus(llvm.FunctionBuilder.type_of)); it can be added
+  to only one module builder, and only once.
+
+  Like LLVM's @tt{getOrInsertFunction}, adding a value under
+  a name that is taken is not necessarily an error; instead,
+  a declaration and a definition of the same global variable
+  (or function) are merged. More specifically, when the name
+  belongs to a global variable (or function) of the same
+  type and address space as the new one:
+  @itemlist(
+    @item{if the new value is equal to the existing one, or
+    is a declaration (i.e., a global variable without an
+    initializer, or a function without blocks), the existing
+    value is kept, and the new one is ignored;},
+
+    @item{otherwise, if the existing value is a declaration,
+    the new value replaces it, taking its position among the
+    module's values; and},
+
+    @item{otherwise, both are definitions, and adding fails
+    with an error.})
+
+  A function builder counts as a definition, even while it
+  has no blocks. An alias or ifunc, which is always a
+  definition, is ignored if it is equal to the one that has
+  its name, and adding fails with an error otherwise.
+  Adding also fails with an error if the name belongs to a
+  value of another kind, or to a global variable (or
+  function) of a different type or address space.
+}
+
+@doc(
+  method (mb :: llvm.ModuleBuilder).define(
+    name :: llvm.GlobalName,
+    type :: llvm.FunctionType,
+    ~param_names: param_names :: maybe(List.of(maybe(Bytes || ReadableString))) = #false,
+    ~& options :: Map
+  ) :: llvm.FunctionBuilder
+){
+  Makes a @tech{function builder} from the arguments, as the
+  constructor of @rhombus(llvm.FunctionBuilder, ~class)
+  does, adds it to the module with
+  @rhombus(llvm.ModuleBuilder.add_function), and returns it.
+  If the module has a declaration of a function with the
+  same @rhombus(name) and @rhombus(type), the declaration's
+  properties are the defaults for the @rhombus(options);
+  that is, the definition takes the declaration's place
+  @italic{and} its properties, except where the
+  @rhombus(options) override them.
+}
+
+@doc(
+  method (mb :: llvm.ModuleBuilder).fresh_name(
+    base :: maybe(Bytes || ReadableString) = #false
+  ) :: ImmutableBytes || Nat
+){
+  Returns a name that no global value of the module has, and
+  reserves it for a value that is added later: the
+  @rhombus(base) if that is free, and otherwise the
+  @rhombus(base) followed by a period and a number (e.g.,
+  @rhombus(#"str.1") for @rhombus("str")), as LLVM makes the
+  names of global values unique; or, if the @rhombus(base)
+  is @rhombus(#false) or empty, a number, for an unnamed
+  value. A reserved name that no value is added under does
+  not appear in the built module.
+
+  Unlike the names of @tech{locals}, the names of global
+  values are significant beyond the module (to a linker,
+  for instance), so a module builder makes them unique only
+  on request; adding a value under a name that is taken is
+  handled as described for
+  @rhombus(llvm.ModuleBuilder.add_global).
+}
+
+@doc(
+  method (mb :: llvm.ModuleBuilder).global_string(
+    bstr :: Bytes || ReadableString,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~nul_terminated: nul_terminated :: Boolean = #true,
+    ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0
+  ) :: llvm.GlobalRef
+){
+  Adds a global variable that holds the bytes of
+  @rhombus(bstr), followed by a 0 byte if
+  @rhombus(nul_terminated), as an
+  @rhombus(llvm.StringConstant, ~class) of type
+  @tt{[@italic{n} x i8]}, and returns a reference to it.
+  Like the strings that LLVM's
+  @tt{IRBuilder::CreateGlobalString} makes, the variable is
+  private, constant, and @tt{unnamed_addr}, with an
+  alignment of 1.
+
+  Without a @rhombus(name), the variable is unnamed, and it
+  is shared by every call with the same contents and address
+  space. With a @rhombus(name), the variable is named by
+  @rhombus(llvm.ModuleBuilder.fresh_name) after it (so that,
+  e.g., all of a module's strings can be named after
+  @rhombus(".str"), as by clang), and is not shared.
+}
+
+@doc(
+  method (mb :: llvm.ModuleBuilder).add_struct(
+    s :: llvm.NamedStruct
+  ) :: llvm.NamedType
+  method (mb :: llvm.ModuleBuilder).add_comdat(c :: llvm.Comdat)
+    :: Void
+){
+  Adds an identified struct, returning a reference to it by
+  name (the first form), or a comdat (the second form).
+  Adding a struct (or comdat) that is equal to one already
+  added has no effect. Moreover, an opaque struct (i.e., one
+  whose @rhombus(body) is @rhombus(#false)) acts like a
+  declaration: it can be added before its body is known, and
+  then completed by adding the struct with its body, which
+  replaces it; and adding an opaque struct under a name that
+  is already defined has no effect. (A struct that refers to
+  itself, however, needs no such declaration, since an
+  @rhombus(llvm.NamedType, ~class) refers to a struct by
+  name.)
+
+  Adding fails with an error if the name belongs to a struct
+  with a different body, or to a comdat with a different
+  selection kind.
+}
+
+@doc(
+  method (mb :: llvm.ModuleBuilder).add_asm(
+    text :: Bytes || ReadableString,
+    ~target_cpu: target_cpu :: String = "",
+    ~target_features: target_features :: String = ""
+  ) :: Void
+){
+  Appends @rhombus(text) to the module's inline assembly,
+  adding a newline if it does not end with one, as LLVM's
+  @tt{Module::appendModuleInlineAsm} does. The
+  @rhombus(text) is appended to the last
+  @rhombus(llvm.AsmFragment, ~class) if that has the same
+  target CPU and features, and starts a new fragment
+  otherwise; empty @rhombus(text) is ignored. The module's
+  assembly is therefore always in the form that decoding
+  gives (see @secref("llvm-normalization")).
+}
+
+@doc(
+  method (mb :: llvm.ModuleBuilder).add_metadata(
+    node :: llvm.AnyMDNode
+  ) :: Nat
+  method (mb :: llvm.ModuleBuilder).reserve_metadata() :: Nat
+  method (mb :: llvm.ModuleBuilder).set_metadata(
+    index :: Nat,
+    node :: llvm.AnyMDNode
+  ) :: Void
+){
+  Adds a metadata node to the end of the module's
+  @rhombus(llvm.Module.metadata) and returns its
+  @tech{metadata index} (the first form), unless the node is
+  uniqued and equal (by @rhombus(==)) to a uniqued node
+  already added, in which case it returns that node's index
+  instead; since LLVM merges equal uniqued nodes, encoding
+  would reject a module with two of them (see
+  @rhombus(llvm.MDNode, ~class)). A distinct node is always
+  added. LLVM's broader notion of equality for ODR members
+  (see @secref("llvm-debug-info")) is not taken into
+  account, however, so two such members can still be added.
+
+  Since nodes refer to each other by index, a node in a
+  cycle (such as the distinct node of a loop's
+  @tt{llvm.loop} metadata, which refers to itself) needs its
+  index before it can be constructed;
+  @rhombus(llvm.ModuleBuilder.reserve_metadata) therefore
+  reserves the next index for a node (the second form), and
+  @rhombus(llvm.ModuleBuilder.set_metadata) sets the node at
+  a reserved index (the third form), which it can do only
+  once for each index. Setting fails with an error if the
+  @rhombus(index) is not reserved or is already set, or if
+  the @rhombus(node) is uniqued and equal to another
+  uniqued node.
+}
+
+@doc(
+  method (mb :: llvm.ModuleBuilder).add_named_metadata(
+    name :: Bytes || ReadableString,
+    index :: Nat, ...
+  ) :: Void
+){
+  Appends each @rhombus(index) (a
+  @tech{metadata index}) to the nodes of the named metadata
+  of the given @rhombus(name), which is added to the module
+  (after the named metadata already added) if the module
+  does not have it yet. Named metadata that accumulates
+  nodes (such as @tt{llvm.module.flags} or
+  @tt{llvm.dbg.cu}) can therefore be extended by each part
+  of a compiler that needs to.
+}
+
+@doc(
+  method (mb :: llvm.ModuleBuilder).type_of(c :: llvm.Constant)
+    :: llvm.Type
+){
+  Infers the type of a @tech{constant}, as
+  @rhombus(llvm.FunctionBuilder.type_of) does; a reference
+  to a global value must refer to one that the module has.
 }
