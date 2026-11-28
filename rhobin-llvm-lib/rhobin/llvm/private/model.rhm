@@ -11,6 +11,7 @@
 // names or the types of operands, are left to the encoder.
 
 import:
+  lib("racket/base.rkt") as rkt
   rhobin/common/bytes_like open
   "codes.rhm" open
   "dwarf.rhm" open
@@ -133,6 +134,8 @@ export:
   scalar_type
   max_int_bits
   is_scalable
+  name_key
+  is_terminator
   // Block addresses, other constants of global values, inrange, funclet-based
   // exception handling, and callbr.
   InRange
@@ -213,6 +216,17 @@ fun is_alignment(v) :~ Boolean:
 // unnamed values in order, like `llvm-dis`, and encoding never writes them.
 annot.macro 'LocalName': 'bytes_like || Nat'
 annot.macro 'GlobalName': 'bytes_like || Nat'
+
+// A name as a hash-table key: a string or byte string as an interned symbol
+// (since Racket hashes only some of the characters of a long string, and of
+// the bytes of a long byte string), and a number as itself. A byte string's
+// symbol has a character for each byte, so distinct byte strings give
+// distinct symbols, but a table must not mix strings and byte strings.
+fun name_key(name :~ String || Bytes || Nat):
+  match name
+  | b :: Bytes: Symbol.from_string(rkt.#{bytes->string/latin-1}(b))
+  | s :: String: Symbol.from_string(s)
+  | n: n
 
 // The values of the converter annotations above and below, as predicate
 // annotations, for unchecked positions (which converters can't be in).
@@ -819,6 +833,9 @@ class AttributeList(
 
 //==============================================================================
 // Instructions. Blocks are referred to by their names, and values by `Value`s.
+//
+// The classes with custom constructors have reconstructors, so that `with`
+// can update the fields of any instruction (as `Instruction`).
 
 enum TailKind
 | none
@@ -894,6 +911,14 @@ class Binary(
     super(
       ~name: name, ~metadata: metadata, ~debug_loc: debug_loc, ~debug_records: debug_records)(
       op, lhs, rhs, ~flags: flags, ~fast_math: fast_math)
+  reconstructor (
+    name, metadata, debug_loc, debug_records,
+    op = this.op, lhs = this.lhs, rhs = this.rhs, flags = this.flags, fast_math = this.fast_math,
+  ):
+    Binary(
+      op, lhs, rhs,
+      ~flags: flags, ~fast_math: fast_math, ~name: name, ~metadata: metadata,
+      ~debug_loc: debug_loc, ~debug_records: debug_records)
 
 class FNeg(value :: Value, ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{}):
   extends Instruction
@@ -930,6 +955,15 @@ class Cast(
     super(
       ~name: name, ~metadata: metadata, ~debug_loc: debug_loc, ~debug_records: debug_records)(
       op, value, type, ~flags: flags, ~fast_math: fast_math)
+  reconstructor (
+    name, metadata, debug_loc, debug_records,
+    op = this.op, value = this.value, type = this.type, flags = this.flags,
+    fast_math = this.fast_math,
+  ):
+    Cast(
+      op, value, type,
+      ~flags: flags, ~fast_math: fast_math, ~name: name, ~metadata: metadata,
+      ~debug_loc: debug_loc, ~debug_records: debug_records)
 
 class ICmp(
   pred :: ICmpPredicate,
@@ -1076,6 +1110,10 @@ class VaArg(type :: Type, list :: Value):
 
 class Freeze(value :: Value):
   extends Instruction
+
+fun is_terminator(inst :~ Instruction) :~ Boolean:
+  inst is_a (Ret || Br || CondBr || Switch || IndirectBr || Invoke || Resume || Unreachable)
+    || inst is_a (CatchSwitch || CatchRet || CleanupRet || CallBr)
 
 //==============================================================================
 // Global values and blocks. Sections, GC names, and comdats are referred to

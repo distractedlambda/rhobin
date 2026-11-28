@@ -38,7 +38,6 @@
 // is harmless.
 
 import:
-  lib("racket/base.rkt") as rkt
   "bitstream.rhm" as bs
   "codes.rhm" open
   "dwarf.rhm" open
@@ -64,17 +63,6 @@ fun val(label :~ String, v):
 def mask32 = 0xFFFFFFFF
 
 def mask64 = (1 bits.(<<) 64) - 1
-
-// A name as a hash-table key: a string or byte string as an interned symbol
-// (since Racket hashes only some of the characters of a long string, and of
-// the bytes of a long byte string), and a number as itself. A byte string's
-// symbol has a character for each byte, so distinct byte strings give
-// distinct symbols, but a table must not mix strings and byte strings.
-fun key(name :~ String || Bytes || Nat):
-  match name
-  | b :: Bytes: Symbol.from_string(rkt.#{bytes->string/latin-1}(b))
-  | s :: String: Symbol.from_string(s)
-  | n: n
 
 fun check_name(name, what :~ String) :~ Void:
   when name == #""
@@ -268,7 +256,7 @@ fun type_id(en :~ En, t :~ Type) :~ Int:
 fun new_type_id(en :~ En, t :~ Type) :~ Int:
   match t
   | nt :: NamedType:
-      def k = key(nt.name)
+      def k = name_key(nt.name)
       match en.named_type_ids.get(k, #false)
       | id :: Int: id
       | ~else:
@@ -368,7 +356,7 @@ fun write_types(w :~ bs.BitWriter, en :~ En) :~ Void:
         ids(s.elements)
         w.record(type_code_struct_anon, f.take())
     | nt :: NamedType:
-        def s :~ NamedStruct = en.struct_defs[key(nt.name)]
+        def s :~ NamedStruct = en.struct_defs[name_key(nt.name)]
         match nt.name
         | name :: Bytes: w.record(type_code_struct_name, string_fields(name))
         | ~else: #void
@@ -390,7 +378,7 @@ fun write_types(w :~ bs.BitWriter, en :~ En) :~ Void:
 
 fun declare_global(en :~ En, name :~ PlainName, id :~ Int, what :~ String) :~ Void:
   check_name(name, what)
-  def k = key(name)
+  def k = name_key(name)
   when en.global_ids.has_key(k)
   | fail("duplicate global name", val("name", name))
   en.global_ids[k] := id
@@ -401,7 +389,7 @@ fun global_ref_id(en :~ En, g :~ GlobalRef) :~ Int:
   | id :: Int: id
   | ~else:
       def id:
-        en.global_ids.get(key(g.name), #false)
+        en.global_ids.get(name_key(g.name), #false)
           || fail("reference to an undefined global value", val("name", g.name))
       en.gref_eq[g] := id
       id
@@ -421,7 +409,7 @@ fun check_local_linkage(
 fun section_id(en :~ En, s :~ maybe(Bytes)) :~ Int:
   match s
   | name :: Bytes:
-      def k = key(name)
+      def k = name_key(name)
       en.section_ids.get(k, #false)
         || (block:
               check_open(en)
@@ -433,7 +421,7 @@ fun section_id(en :~ En, s :~ maybe(Bytes)) :~ Int:
 fun gc_id(en :~ En, s :~ maybe(String)) :~ Int:
   match s
   | name :: String:
-      def k = key(name)
+      def k = name_key(name)
       en.gc_ids.get(k, #false)
         || (block:
               check_open(en)
@@ -445,7 +433,7 @@ fun gc_id(en :~ En, s :~ maybe(String)) :~ Int:
 fun comdat_id(en :~ En, c :~ maybe(Bytes)) :~ Int:
   match c
   | name :: Bytes:
-      en.comdat_ids.get(key(name), #false)
+      en.comdat_ids.get(name_key(name), #false)
         || fail("reference to an undefined comdat", val("comdat", name))
   | ~else: 0
 
@@ -774,11 +762,11 @@ fun block_address_index(en :~ En, k :~ BlockAddressConstant) :~ Int:
       || (block:
             def tab = MutableMap{}
             for (b :~ model.Block in fn.blocks, bb in 0 ..):
-              tab[key(b.name)] := bb
+              tab[name_key(b.name)] := bb
             en.block_tabs[id] := tab
             tab)
   def bb :~ Int:
-    tab.get(key(k.block), #false)
+    tab.get(name_key(k.block), #false)
       || fail("blockaddress of an undefined block", val("block", k.block), val("function", fn.name))
   when bb == 0
   | fail("blockaddress of a function's entry block", val("function", fn.name))
@@ -924,7 +912,7 @@ fun write_constants(
 // Metadata
 
 fun md_string(en :~ En, s :~ Bytes) :~ Int:
-  def k = key(s)
+  def k = name_key(s)
   match en.md_string_ids.get(k, #false)
   | i :: Int: i
   | ~else:
@@ -1010,7 +998,7 @@ def hash_mask = (1 bits.(<<) 48) - 1
 // The metadata ID of an element or operand.
 fun md_id(en :~ En, md) :~ Int:
   match md
-  | s :: Bytes: en.md_string_ids[key(s)]
+  | s :: Bytes: en.md_string_ids[name_key(s)]
   | n :: Nat: en.md_strings.count + en.md_values.count + n
   | c :: Constant: en.md_strings.count + en.md_value_ids[const_id(en, #false, 0, c)]
 
@@ -1034,7 +1022,7 @@ def fixed_kinds :~ Map:
     values(Symbol.from_string(name), i)
 
 fun kind_id(en :~ En, name :~ String) :~ Int:
-  def k = key(name)
+  def k = name_key(name)
   match en.kind_ids.get(k, #false)
   | id :: Int: id
   | ~else:
@@ -1371,7 +1359,7 @@ fun odr_key(metadata :~ List, node, code :~ Function) :~ maybe(List):
 // Operand bundle tags and sync scopes
 
 fun tag_id(en :~ En, tag :~ Bytes) :~ Int:
-  def k = key(tag)
+  def k = name_key(tag)
   en.tag_ids.get(k, #false)
     || (block:
           check_open(en)
@@ -1382,7 +1370,7 @@ fun tag_id(en :~ En, tag :~ Bytes) :~ Int:
 // A sync scope's ID: 0 is "singlethread" and 1 is the system scope, as in
 // LLVM's reader without a block of names, and others follow.
 fun scope_id(en :~ En, scope :~ String) :~ Int:
-  def k = key(scope)
+  def k = name_key(scope)
   en.scope_ids.get(k, #false)
     || (block:
           check_open(en)
@@ -1430,7 +1418,7 @@ class FnInfo(fn :~ model.Function, params :~ Array, insts :~ Array):
 
 fun declare_local(info :~ FnInfo, name :~ PlainName, d :~ Int, what :~ String) :~ Void:
   check_name(name, what)
-  def k = key(name)
+  def k = name_key(name)
   when info.locals.has_key(k) || info.blocks.has_key(k)
   | fail(
       "duplicate local name",
@@ -1439,7 +1427,7 @@ fun declare_local(info :~ FnInfo, name :~ PlainName, d :~ Int, what :~ String) :
 
 fun declare_block(info :~ FnInfo, name :~ PlainName, bb :~ Int) :~ Void:
   check_name(name, "block")
-  def k = key(name)
+  def k = name_key(name)
   when info.locals.has_key(k) || info.blocks.has_key(k)
   | fail(
       "duplicate local name",
@@ -1450,7 +1438,7 @@ fun local_def(info :~ FnInfo, l :~ LocalRef) :~ Int:
   match info.lref_eq.get(l, #false)
   | d :: Int: d
   | ~else:
-      def k = key(l.name)
+      def k = name_key(l.name)
       def d:
         info.locals.get(k, #false)
           || (if info.blocks.has_key(k)
@@ -1462,7 +1450,7 @@ fun local_def(info :~ FnInfo, l :~ LocalRef) :~ Int:
       d
 
 fun block_index(info :~ FnInfo, name :~ PlainName) :~ Int:
-  info.blocks.get(key(name), #false)
+  info.blocks.get(name_key(name), #false)
     || fail("reference to an undefined block", val("block", name), val("function", info.fn.name))
 
 fun operand_type(en :~ En, info :~ FnInfo, v :~ Value) :~ Type:
@@ -1487,10 +1475,6 @@ fun inst_type(en :~ En, info :~ FnInfo, k :~ Int) :~ Type:
   | c when c === computing:
       fail("instruction's result type depends on itself", val("function", info.fn.name))
   | t: t
-
-fun is_terminator(inst :~ Instruction) :~ Boolean:
-  inst is_a (Ret || Br || CondBr || Switch || IndirectBr || Invoke || Resume || Unreachable)
-    || inst is_a (CatchSwitch || CatchRet || CleanupRet || CallBr)
 
 // Whether a type can carry fast-math flags on a phi, select, or call
 // (LLVM's `FPMathOperator::isSupportedFloatingPointType`).
@@ -1558,7 +1542,7 @@ fun analyze_function(en :~ En, fn :~ model.Function) :~ FnInfo:
       each inst in b.instructions
       inst
   def info = FnInfo(fn, list_to_array(fn.type.params), insts)
-  info.gid := en.global_ids[key(fn.name)]
+  info.gid := en.global_ids[name_key(fn.name)]
   def np = info.params.length()
   // Names, and the blocks' terminators.
   for (name in fn.param_names, i in 0 ..):
@@ -2439,12 +2423,12 @@ fun encode(
   // Names.
   for (s :~ NamedStruct in structs):
     check_name(s.name, "struct")
-    def k = key(s.name)
+    def k = name_key(s.name)
     when en.struct_defs.has_key(k)
     | fail("duplicate struct name", val("name", s.name))
     en.struct_defs[k] := s
   for (c :~ Comdat in comdats, i in 1 ..):
-    def k = key(c.name)
+    def k = name_key(c.name)
     when en.comdat_ids.has_key(k)
     | fail("duplicate comdat name", val("name", c.name))
     en.comdat_ids[k] := i
@@ -2526,7 +2510,7 @@ fun encode(
   block:
     def names = MutableMap{}
     for (nm :~ NamedMetadata in named_metadata):
-      def k = key(nm.name)
+      def k = name_key(nm.name)
       when names.has_key(k)
       | fail("duplicate named metadata", val("name", nm.name))
       names[k] := #true

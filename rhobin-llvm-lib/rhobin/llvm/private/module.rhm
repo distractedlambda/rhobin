@@ -1,0 +1,53 @@
+#lang rhombus/static/and_meta
+
+// The module, whose methods call the decoder and encoder; see `llvm.rhm`.
+
+import:
+  rhobin/common/bytes_like open
+  "decode.rhm" open
+  "encode.rhm" open
+  "model.rhm" open
+
+export:
+  Module
+
+annot.delayed_declare AModule
+
+class Module(
+  ~source_filename: source_filename :: bytes_like = #"",
+  ~triple: triple :: String = "",
+  ~datalayout: datalayout :: String = "",
+  ~asm: asm :: List.of(AsmFragment) = [],
+  ~structs: structs :: List.of(NamedStruct) = [],
+  ~comdats: comdats :: List.of(Comdat) = [],
+  ~globals: globals :: List.of(GlobalVariable) = [],
+  ~functions: functions :: List.of(Function) = [],
+  ~aliases: aliases :: List.of(Alias) = [],
+  ~ifuncs: ifuncs :: List.of(IFunc) = [],
+  ~metadata: metadata :: List.of(AnyMDNode) = [],
+  ~named_metadata: named_metadata :: List.of(NamedMetadata) = [],
+):
+  export:
+    read
+    from_bytes
+
+  fun read(in :: Port.Input = Port.Input.current()) :: AModule:
+    def out = Port.Output.open_bytes()
+    in.copy_to(out)
+    from_bytes(out.get_bytes())
+
+  fun from_bytes(bstr :: Bytes) :: AModule:
+    decode(bstr, Module)
+
+  method write(out :: Port.Output = Port.Output.current()) :: Void:
+    out.write_bytes(to_bytes())
+    #void
+
+  method to_bytes() :: Bytes:
+    encode(
+      ~source_filename: source_filename, ~triple: triple, ~datalayout: datalayout, ~asm: asm,
+      ~structs: structs, ~comdats: comdats, ~globals: globals, ~functions: functions,
+      ~aliases: aliases, ~ifuncs: ifuncs, ~metadata: metadata,
+      ~named_metadata: named_metadata)
+
+annot.delayed_complete AModule: Module

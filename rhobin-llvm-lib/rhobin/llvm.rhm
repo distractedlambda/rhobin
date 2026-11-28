@@ -3,21 +3,24 @@
 // LLVM IR as Rhombus data, with bitcode reading and writing.
 //
 // The model is in `llvm/private/model.rhm`, and its enumerations in
-// `llvm/private/codes.rhm`. `Module` is defined here, like `macho.Object`,
-// so that its methods can call the decoder and encoder, which build modules
-// through the constructor passed to them and take modules apart by their
-// fields; that way, neither depends on this module.
+// `llvm/private/codes.rhm`. `Module` is in `llvm/private/module.rhm`, apart
+// from the rest of the model, so that its methods can call the decoder and
+// encoder, which build modules through the constructor passed to them and
+// take modules apart by their fields; that way, neither depends on it. The
+// builders, in `llvm/private/builder.rhm`, construct modules and functions.
 
 import:
-  rhobin/common/bytes_like open
+  "llvm/private/builder.rhm" open
   "llvm/private/codes.rhm" open
   "llvm/private/dwarf.rhm" open
-  "llvm/private/decode.rhm" open
-  "llvm/private/encode.rhm" open
   "llvm/private/model.rhm" open
+  "llvm/private/module.rhm" open
 
 export:
   Module
+  // Builders
+  ModuleBuilder
+  FunctionBuilder
   // Names
   LocalName
   GlobalName
@@ -215,44 +218,3 @@ export:
   DINameTableKind
   DIChecksumKind
   DIFixedPointKind
-
-annot.delayed_declare AModule
-
-class Module(
-  ~source_filename: source_filename :: bytes_like = #"",
-  ~triple: triple :: String = "",
-  ~datalayout: datalayout :: String = "",
-  ~asm: asm :: List.of(AsmFragment) = [],
-  ~structs: structs :: List.of(NamedStruct) = [],
-  ~comdats: comdats :: List.of(Comdat) = [],
-  ~globals: globals :: List.of(GlobalVariable) = [],
-  ~functions: functions :: List.of(Function) = [],
-  ~aliases: aliases :: List.of(Alias) = [],
-  ~ifuncs: ifuncs :: List.of(IFunc) = [],
-  ~metadata: metadata :: List.of(AnyMDNode) = [],
-  ~named_metadata: named_metadata :: List.of(NamedMetadata) = [],
-):
-  export:
-    read
-    from_bytes
-
-  fun read(in :: Port.Input = Port.Input.current()) :: AModule:
-    def out = Port.Output.open_bytes()
-    in.copy_to(out)
-    from_bytes(out.get_bytes())
-
-  fun from_bytes(bstr :: Bytes) :: AModule:
-    decode(bstr, Module)
-
-  method write(out :: Port.Output = Port.Output.current()) :: Void:
-    out.write_bytes(to_bytes())
-    #void
-
-  method to_bytes() :: Bytes:
-    encode(
-      ~source_filename: source_filename, ~triple: triple, ~datalayout: datalayout, ~asm: asm,
-      ~structs: structs, ~comdats: comdats, ~globals: globals, ~functions: functions,
-      ~aliases: aliases, ~ifuncs: ifuncs, ~metadata: metadata,
-      ~named_metadata: named_metadata)
-
-annot.delayed_complete AModule: Module

@@ -1,0 +1,657 @@
+#lang rhombus/static/and_meta
+
+// The builders, which construct functions and modules a piece at a time, as
+// a code generator produces them, rather than as one expression:
+// `FunctionBuilder` inserts instructions at an insertion point among a
+// function's blocks, giving their results unique names, and `ModuleBuilder`
+// collects global values and metadata, merging declarations with
+// definitions and uniqued metadata nodes with equal ones. Each `build`
+// method constructs the immutable counterpart as things stand, so it can be
+// called again after more is added.
+
+import:
+  rhobin/common/bytes_like open
+  "model.rhm" open
+  "module.rhm" open
+  "types.rhm" open
+
+export:
+  FunctionBuilder
+  ModuleBuilder
+
+fun fail(who :~ String, msg :~ String, detail, ...):
+  error(~who: who, msg, detail, ...)
+
+fun val(label :~ String, v):
+  error.val(~label: label, v)
+
+//==============================================================================
+// Namespaces
+
+// The names of a namespace, each mapped (by its `name_key`) to what it
+// names, and the counters with which `fresh` makes new ones.
+class Names(table :~ MutableMap, sep :~ Bytes, mutable next_number :~ Nat, mutable last_unique :~ Nat):
+  constructor (sep :~ Bytes):
+    super(MutableMap{}, sep, 0, 0)
+
+  method get(name :~ PlainName):
+    table.get(name_key(name), #false)
+
+  method set(name :~ PlainName, v) :~ Void:
+    table[name_key(name)] := v
+
+  // A name that is not in the namespace yet: the `base` if it's free, and
+  // otherwise the `base` followed by `sep` and a number, as LLVM makes names
+  // unique; or, for a `base` of `#false` or `#""`, the least free number
+  // after the previous one.
+  method fresh(base :~ maybe(ImmutableBytes)) :~ PlainName:
+    match base
+    | bstr :: Bytes when bstr.length() > 0:
+        if table.has_key(name_key(bstr))
+        | recur loop ():
+            last_unique := last_unique + 1
+            def name = to_bytes_like(bstr ++ sep ++ to_bytes_like(to_string(last_unique)))
+            if table.has_key(name_key(name)) | loop() | name
+        | bstr
+    | ~else:
+        recur loop (n :~ Nat = next_number):
+          if table.has_key(n)
+          | loop(n + 1)
+          | next_number := n + 1
+            n
+
+//==============================================================================
+// Function builders
+
+// A block, whose list of instructions is replaced as they are inserted.
+class BlockState(name :~ PlainName, mutable insts :~ List)
+
+// The instruction that defines a local, and its block.
+class InstDef(block :~ BlockState, mutable inst :~ Instruction)
+
+// What a function builder needs from the module builder that it belongs to:
+// the type of a reference to a global value by name (with the `who` of an
+// error), and the module's identified structs (as `struct_table` gives).
+class ModuleLink(global_type :~ Function, structs :~ Function)
+
+// Whether an instruction has a result; cf. `result_type`.
+fun has_result(inst :~ Instruction) :~ Boolean:
+  match inst
+  | i :: Call: i.type.ret != #'void
+  | i :: Invoke: i.type.ret != #'void
+  | i :: CallBr: i.type.ret != #'void
+  | _ :: (Ret || Br || CondBr || Switch || IndirectBr || Resume || Unreachable || Store):
+      #false
+  | _ :: (Fence || CatchRet || CleanupRet): #false
+  | ~else: #true
+
+// The keyword arguments of `Function`'s constructor that give a function's
+// properties, i.e., all but `~param_names` and `~blocks`.
+fun function_options(f :~ Function) :~ Map:
+  {
+    #'~linkage: f.linkage, #'~visibility: f.visibility, #'~dll_storage: f.dll_storage,
+    #'~cc: f.cc, #'~attributes: f.attributes, #'~alignment: f.alignment,
+    #'~section: f.section, #'~gc: f.gc, #'~unnamed_addr: f.unnamed_addr,
+    #'~comdat: f.comdat, #'~personality: f.personality, #'~dso_local: f.dso_local,
+    #'~addrspace: f.addrspace, #'~metadata: f.metadata, #'~prefix: f.prefix,
+    #'~prologue: f.prologue, #'~preferred_alignment: f.preferred_alignment,
+    #'~partition: f.partition,
+  }
+
+// Checks keyword arguments for `Function`'s constructor, other than
+// `~param_names` and `~blocks`, by constructing a declaration with them.
+fun check_options(who :~ String, name, type, options :~ Map) :~ Void:
+  for (kw in [#'~param_names, #'~blocks]):
+    when options.has_key(kw)
+    | fail(who, "keyword argument not allowed", val("keyword", kw))
+  Function(name, type, ~& options)
+  #void
+
+// Marks a local whose type is being inferred.
+def computing = Box(#false)
+
+class FunctionBuilder(
+  name :: PlainName,
+  type :: FunctionType,
+  params :: List.of(LocalRef),
+  mutable debug_loc :: maybe(DebugLoc),
+  private mutable options :~ Map,
+  // Each local's type, if it's a parameter, or `InstDef`, if it's the
+  // result of an instruction; and each block's `BlockState`.
+  private locals :~ Names,
+  // The `BlockState`s, in order.
+  private mutable blocks :~ List,
+  // The insertion point: a block, and the index of the instruction before
+  // which to insert, or `#false` to insert at its end.
+  private mutable cursor :~ maybe(BlockState),
+  private mutable cursor_index :~ maybe(Nat),
+  // Debug records for the next instruction.
+  private mutable pending :~ List,
+  // The types of locals that `type_of` has inferred, by name key, or
+  // `computing`.
+  private mutable types :~ MutableMap,
+  private mutable module :~ maybe(ModuleLink),
+):
+  internal _FunctionBuilder
+
+  constructor (
+    name :: GlobalName,
+    type :: FunctionType,
+    ~param_names: param_names :: maybe(List.of(maybe(bytes_like))) = #false,
+    ~& options :~ Map,
+  ):
+    def who = "llvm.FunctionBuilder"
+    check_options(who, name, type, options)
+    def n = type.params.length()
+    def names :~ List = param_names || (for List (_ in 0 .. n): #false)
+    unless names.length() == n
+    | fail(
+        who, "wrong number of parameter names",
+        val("name", name), val("parameter names", names.length()), val("parameters", n))
+    def locals = Names(#"")
+    def params:
+      for List (pn in names, t in type.params):
+        def nm = locals.fresh(pn)
+        locals.set(nm, t)
+        LocalRef(nm)
+    super(name, type, params, #false, options, locals, [], #false, #false, [], MutableMap{}, #false)
+
+  property ref :: GlobalRef:
+    GlobalRef(name)
+
+  property insertion_block :: maybe(PlainName):
+    match cursor
+    | b :: BlockState: b.name
+    | ~else: #false
+
+  private property addrspace :~ Int:
+    options.get(#'~addrspace, 0)
+
+  method update(~& new_options :~ Map) :: Void:
+    def merged = options ++ new_options
+    check_options("llvm.FunctionBuilder.update", name, type, merged)
+    options := merged
+    types := MutableMap{}
+
+  //----------------------------------------------------------------------------
+  // Blocks and the insertion point
+
+  method block(name :: maybe(bytes_like) = #false) :: PlainName:
+    def nm = locals.fresh(name)
+    def b = BlockState(nm, [])
+    locals.set(nm, b)
+    blocks := blocks.add(b)
+    nm
+
+  private method find_block(who :~ String, b :~ PlainName) :~ BlockState:
+    match locals.get(b)
+    | s :: BlockState: s
+    | ~else: fail(who, "no such block", val("function", name), val("block", b))
+
+  private method current_block(who :~ String) :~ BlockState:
+    cursor || fail(who, "no insertion point", val("function", name))
+
+  method position_at_end(b :: LocalName) :: Void:
+    cursor := find_block("llvm.FunctionBuilder.position_at_end", b)
+    cursor_index := #false
+
+  method position_at_start(b :: LocalName) :: Void:
+    cursor := find_block("llvm.FunctionBuilder.position_at_start", b)
+    cursor_index := 0
+
+  method is_terminated(b :: maybe(LocalName) = #false) :: Boolean:
+    def who = "llvm.FunctionBuilder.is_terminated"
+    def s = if b | find_block(who, b) | current_block(who)
+    def insts = s.insts
+    insts.length() > 0 && is_terminator(insts[insts.length() - 1])
+
+  method move_block_to_end(b :: LocalName) :: Void:
+    def s = find_block("llvm.FunctionBuilder.move_block_to_end", b)
+    blocks := (for List (x in blocks): skip_when x === s; x).add(s)
+
+  //----------------------------------------------------------------------------
+  // Instructions
+
+  method emit(inst :: Instruction) :: maybe(LocalRef):
+    def who = "llvm.FunctionBuilder.emit"
+    def b = current_block(who)
+    def nm:
+      cond
+      | has_result(inst):
+          locals.fresh(
+            match inst.name
+            | bstr :: Bytes: bstr
+            | ~else: #false)
+      | inst.name:
+          fail(who, "instruction without a result has a name", val("name", inst.name))
+      | ~else: #false
+    def dl = inst.debug_loc || debug_loc
+    def drs = if pending == [] | inst.debug_records | pending ++ inst.debug_records
+    pending := []
+    def new_inst :~ Instruction:
+      if nm == inst.name && dl == inst.debug_loc && drs === inst.debug_records
+      | inst
+      | inst with (name = nm, debug_loc = dl, debug_records = drs)
+    match cursor_index
+    | i :: Nat:
+        b.insts := b.insts.insert(i, new_inst)
+        cursor_index := i + 1
+    | ~else:
+        b.insts := b.insts.add(new_inst)
+    match nm
+    | #false: #false
+    | ~else:
+        locals.set(nm, InstDef(b, new_inst))
+        LocalRef(nm)
+
+  method add_debug_record(rec :: DebugRecord) :: Void:
+    pending := pending.add(rec)
+
+  method add_incoming(phi :: LocalRef, value :: Value, block :: LocalName) :: Void:
+    def who = "llvm.FunctionBuilder.add_incoming"
+    match locals.get(phi.name)
+    | d :: InstDef:
+        match d.inst
+        | p :: Phi:
+            def new_p = p with (incoming = p.incoming.add(PhiIncoming(value, block)))
+            def s = d.block
+            def i = for any (x in s.insts, i in 0 ..): x === p && i
+            s.insts := s.insts.set(i, new_p)
+            d.inst := new_p
+        | ~else: fail(who, "local is not the result of a phi", val("local", phi.name))
+    | ~else: fail(who, "local is not the result of a phi", val("local", phi.name))
+
+  //----------------------------------------------------------------------------
+  // Types
+
+  method type_of(v :: Value) :: Type:
+    value_type(
+      v, fun (n): local_type(n), fun (g): global_type(g),
+      ~who: "llvm.FunctionBuilder.type_of")
+
+  private method local_type(n :~ PlainName) :~ Type:
+    def who = "llvm.FunctionBuilder.type_of"
+    def k = name_key(n)
+    match types.get(k, #false)
+    | #false:
+        match locals.get(n)
+        | d :: InstDef:
+            def t:
+              try:
+                types[k] := computing
+                result_type(d.inst, fun (v): type_of(v), structs(), ~who: who)
+                ~finally:
+                  types.remove(k)
+            types[k] := t
+            t
+        | _ :: BlockState: fail(who, "local is a block", val("local", n))
+        | #false: fail(who, "no such local", val("function", name), val("local", n))
+        | t: t
+    | c when c === computing:
+        fail(who, "instruction's result type depends on itself", val("local", n))
+    | t: t
+
+  private method global_type(g :~ PlainName) :~ Type:
+    def who = "llvm.FunctionBuilder.type_of"
+    match module
+    | m :: ModuleLink: m.global_type(g, who)
+    | ~else:
+        if g == name
+        | PtrType(addrspace)
+        | fail(who, "no such global value", val("name", g))
+
+  private method structs() :~ Map:
+    match module
+    | m :: ModuleLink: m.structs()
+    | ~else: {}
+
+  //----------------------------------------------------------------------------
+
+  method build() :: Function:
+    unless pending == []
+    | fail(
+        "llvm.FunctionBuilder.build", "debug records do not precede an instruction",
+        val("function", name))
+    if blocks == []
+    | Function(name, type, ~& options)
+    | Function(
+        name, type,
+        ~param_names: for List (p :~ LocalRef in params): p.name,
+        ~blocks: for List (b :~ BlockState in blocks): Block(b.name, b.insts),
+        ~& options)
+
+// A function's type, address space, and whether it's a definition.
+fun function_info(f :~ Function || FunctionBuilder) :~ values(FunctionType, Int, Boolean):
+  match f
+  | f :: Function: values(f.type, f.addrspace, !f.is_declaration)
+  | b :: FunctionBuilder: values(b.type, (b :~ _FunctionBuilder).addrspace, #true)
+
+//==============================================================================
+// Module builders
+
+// The kind of a global value's name, as a string for error messages, and
+// its index in the list of that kind; a name reserved by `fresh_name` has
+// the kind `"reserved"`.
+class GlobalSlot(mutable kind :~ String, mutable index :~ Nat)
+
+// Whether a metadata node is distinct.
+fun md_distinct(node) :~ Boolean:
+  use_dynamic
+  node.distinct
+
+class ModuleBuilder(
+  mutable source_filename :: bytes_like,
+  mutable triple :: String,
+  mutable datalayout :: String,
+  // A `GlobalSlot` for each global value's name.
+  private names :~ Names,
+  // The list of each kind of global value, where a function is a
+  // `Function` or a `FunctionBuilder`.
+  private lists :~ MutableMap,
+  private mutable structs :~ List,
+  private struct_index :~ MutableMap,
+  private mutable struct_map :~ Map,
+  private mutable comdats :~ List,
+  private comdat_index :~ MutableMap,
+  private mutable asm :~ List,
+  // The metadata nodes, with `#false` for each reserved index that is not
+  // yet set, which `unset` counts.
+  private mutable metadata :~ List,
+  private mutable unset :~ Nat,
+  // The index of each uniqued node.
+  private uniqued :~ MutableMap,
+  // The names of named metadata, in order, and their nodes by name key.
+  private mutable named :~ List,
+  private named_nodes :~ MutableMap,
+  // The unnamed strings of `global_string`, by contents and address space.
+  private strings :~ MutableMap,
+):
+  internal _ModuleBuilder
+
+  constructor (
+    ~source_filename: source_filename :: bytes_like = #"",
+    ~triple: triple :: String = "",
+    ~datalayout: datalayout :: String = "",
+  ):
+    super(
+      source_filename, triple, datalayout, Names(#"."),
+      MutableMap{"global variable": [], "function": [], "alias": [], "ifunc": []},
+      [], MutableMap{}, {}, [], MutableMap{}, [], [], 0, MutableMap{}, [], MutableMap{},
+      MutableMap{})
+
+  //----------------------------------------------------------------------------
+  // Global values
+
+  method fresh_name(base :: maybe(bytes_like) = #false) :: PlainName:
+    def nm = names.fresh(base)
+    names.set(nm, GlobalSlot("reserved", 0))
+    nm
+
+  // Adds a global value of a kind by its name, unless a value of that kind
+  // already has the name; then `merge` gets that value, and returns the
+  // value to keep in its place.
+  private method add_value(
+    who :~ String,
+    kind :~ String,
+    name :~ PlainName,
+    v,
+    merge :~ Function,
+  ) :~ GlobalRef:
+    def lst :~ List = lists[kind]
+    match names.get(name)
+    | s :: GlobalSlot:
+        cond
+        | s.kind == "reserved":
+            s.kind := kind
+            s.index := lst.length()
+            lists[kind] := lst.add(v)
+        | s.kind == kind:
+            lists[kind] := lst.set(s.index, merge(lst[s.index]))
+        | ~else:
+            fail(
+              who, "name already belongs to another kind of global value",
+              val("name", name), val("other kind", s.kind))
+    | ~else:
+        names.set(name, GlobalSlot(kind, lst.length()))
+        lists[kind] := lst.add(v)
+    GlobalRef(name)
+
+  method add_global(gv :: GlobalVariable) :: GlobalRef:
+    def who = "llvm.ModuleBuilder.add_global"
+    add_value(
+      who, "global variable", gv.name, gv,
+      fun (old :~ GlobalVariable):
+        unless old.type == gv.type && old.addrspace == gv.addrspace
+        | fail(
+            who, "global variable already exists with a different type or address space",
+            val("name", gv.name), val("type", old.type), val("address space", old.addrspace))
+        cond
+        | old == gv || !gv.initializer: old
+        | !old.initializer: gv
+        | ~else: fail(who, "global variable is already defined", val("name", gv.name)))
+
+  method add_function(f :: Function || FunctionBuilder) :: GlobalRef:
+    def who = "llvm.ModuleBuilder.add_function"
+    def name:
+      match f
+      | f :: Function: f.name
+      | b :: FunctionBuilder:
+          when (b :~ _FunctionBuilder).module
+          | fail(who, "function builder already belongs to a module", val("name", b.name))
+          b.name
+    def (type, addrspace, is_def) = function_info(f)
+    def ref:
+      add_value(
+        who, "function", name, f,
+        fun (old):
+          def (old_type, old_addrspace, old_def) = function_info(old)
+          unless old_type == type && old_addrspace == addrspace
+          | fail(
+              who, "function already exists with a different type or address space",
+              val("name", name), val("type", old_type), val("address space", old_addrspace))
+          cond
+          | old == f || !is_def: old
+          | !old_def: f
+          | ~else: fail(who, "function is already defined", val("name", name)))
+    match f
+    | b :: FunctionBuilder:
+        (b :~ _FunctionBuilder).module := ModuleLink(
+          fun (g, who): global_type(g, who),
+          fun (): struct_map)
+    | ~else: #void
+    ref
+
+  method define(
+    name :: GlobalName,
+    type :: FunctionType,
+    ~param_names: param_names :: maybe(List.of(maybe(bytes_like))) = #false,
+    ~& options :~ Map,
+  ) :: FunctionBuilder:
+    // The properties of a declaration that this defines.
+    def declared :~ Map:
+      match names.get(name)
+      | s :: GlobalSlot when s.kind == "function":
+          match (lists["function"] :~ List)[s.index]
+          | f :: Function when f.is_declaration && f.type == type: function_options(f)
+          | ~else: {}
+      | ~else: {}
+    def merged = declared ++ options
+    def fb = FunctionBuilder(name, type, ~param_names: param_names, ~& merged)
+    add_function(fb)
+    fb
+
+  method add_alias(a :: Alias) :: GlobalRef:
+    def who = "llvm.ModuleBuilder.add_alias"
+    add_value(
+      who, "alias", a.name, a,
+      fun (old): if old == a | old | fail(who, "alias already exists", val("name", a.name)))
+
+  method add_ifunc(i :: IFunc) :: GlobalRef:
+    def who = "llvm.ModuleBuilder.add_ifunc"
+    add_value(
+      who, "ifunc", i.name, i,
+      fun (old): if old == i | old | fail(who, "ifunc already exists", val("name", i.name)))
+
+  method global_string(
+    bstr :: bytes_like,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~nul_terminated: nul_terminated :: Boolean = #true,
+    ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
+  ) :: GlobalRef:
+    def contents :~ ImmutableBytes:
+      if nul_terminated | to_bytes_like(bstr ++ #"\0") | bstr
+    def k = [name_key(contents), addrspace]
+    match !name && strings.get(k, #false)
+    | ref :: GlobalRef: ref
+    | ~else:
+        def ref:
+          add_global(
+            GlobalVariable(
+              fresh_name(name), ArrayType(contents.length(), i8),
+              ~initializer: StringConstant(contents),
+              ~constant: #true,
+              ~linkage: #'private,
+              ~unnamed_addr: #'global,
+              ~alignment: 1,
+              ~dso_local: #true,
+              ~addrspace: addrspace))
+        unless name
+        | strings[k] := ref
+        ref
+
+  // The type of a reference to a global value.
+  private method global_type(g :~ PlainName, who :~ String) :~ Type:
+    match names.get(g)
+    | s :: GlobalSlot when s.kind != "reserved":
+        def addrspace:
+          match (lists[s.kind] :~ List)[s.index]
+          | v :: GlobalVariable: v.addrspace
+          | v :: Function: v.addrspace
+          | v :: FunctionBuilder: (v :~ _FunctionBuilder).addrspace
+          | v :: Alias: v.addrspace
+          | v :: IFunc: v.addrspace
+        PtrType(addrspace)
+    | ~else: fail(who, "no such global value", val("name", g))
+
+  method type_of(c :: Constant) :: Type:
+    def who = "llvm.ModuleBuilder.type_of"
+    constant_type(c, fun (g): global_type(g, who), ~who: who)
+
+  //----------------------------------------------------------------------------
+  // Structs, comdats, and module asm
+
+  method add_struct(s :: NamedStruct) :: NamedType:
+    def k = name_key(s.name)
+    match struct_index.get(k, #false)
+    | i :: Nat:
+        def old :~ NamedStruct = structs[i]
+        cond
+        | old == s || !s.body: #void
+        | !old.body:
+            structs := structs.set(i, s)
+            struct_map := struct_map ++ {s.name: s}
+        | ~else:
+            fail(
+              "llvm.ModuleBuilder.add_struct", "struct already has a different body",
+              val("name", s.name))
+    | ~else:
+        struct_index[k] := structs.length()
+        structs := structs.add(s)
+        struct_map := struct_map ++ {s.name: s}
+    NamedType(s.name)
+
+  method add_comdat(c :: Comdat) :: Void:
+    def k = name_key(c.name)
+    match comdat_index.get(k, #false)
+    | i :: Nat:
+        unless comdats[i] == c
+        | fail(
+            "llvm.ModuleBuilder.add_comdat", "comdat already exists with a different selection kind",
+            val("name", c.name))
+    | ~else:
+        comdat_index[k] := comdats.length()
+        comdats := comdats.add(c)
+
+  method add_asm(
+    text :: bytes_like,
+    ~target_cpu: target_cpu :: String = "",
+    ~target_features: target_features :: String = "",
+  ) :: Void:
+    def n = text.length()
+    unless n == 0
+    | def line:
+        if text[n - 1] == 10
+        | text
+        | text ++ #"\n"
+      def k = asm.length()
+      match k > 0 && asm[k - 1]
+      | last :: AsmFragment when (last.target_cpu == target_cpu
+                                    && last.target_features == target_features):
+          asm := asm.set(
+            k - 1,
+            AsmFragment(
+              last.asm ++ line, ~target_cpu: target_cpu, ~target_features: target_features))
+      | ~else:
+          asm := asm.add(
+            AsmFragment(line, ~target_cpu: target_cpu, ~target_features: target_features))
+
+  //----------------------------------------------------------------------------
+  // Metadata
+
+  private method append_metadata(node) :~ Nat:
+    metadata := metadata.add(node)
+    metadata.length() - 1
+
+  method add_metadata(node :: AnyMDNode) :: Nat:
+    if md_distinct(node)
+    | append_metadata(node)
+    | match uniqued.get(node, #false)
+      | i :: Nat: i
+      | ~else:
+          def i = append_metadata(node)
+          uniqued[node] := i
+          i
+
+  method reserve_metadata() :: Nat:
+    unset := unset + 1
+    append_metadata(#false)
+
+  method set_metadata(index :: Nat, node :: AnyMDNode) :: Void:
+    def who = "llvm.ModuleBuilder.set_metadata"
+    unless index < metadata.length() && !metadata[index]
+    | fail(who, "metadata index is not reserved, or is already set", val("index", index))
+    unless md_distinct(node)
+    | match uniqued.get(node, #false)
+      | i :: Nat:
+          fail(who, "an equal uniqued node already exists", val("index", index), val("other index", i))
+      | ~else:
+          uniqued[node] := index
+    metadata := metadata.set(index, node)
+    unset := unset - 1
+
+  method add_named_metadata(name :: bytes_like, index :: Nat, ...) :: Void:
+    def k = name_key(name)
+    def nodes :~ List:
+      match named_nodes.get(k, #false)
+      | l :: List: l
+      | ~else:
+          named := named.add(name)
+          []
+    named_nodes[k] := nodes ++ [index, ...]
+
+  //----------------------------------------------------------------------------
+
+  method build() :: Module:
+    unless unset == 0
+    | fail(
+        "llvm.ModuleBuilder.build", "reserved metadata index is not set",
+        val("index", for any (md in metadata, i in 0 ..): !md && i))
+    Module(
+      ~source_filename: source_filename, ~triple: triple, ~datalayout: datalayout, ~asm: asm,
+      ~structs: structs, ~comdats: comdats, ~globals: lists["global variable"],
+      ~functions: (for List (f in (lists["function"] :~ List)):
+                     match f
+                     | b :: FunctionBuilder: b.build()
+                     | ~else: f),
+      ~aliases: lists["alias"], ~ifuncs: lists["ifunc"], ~metadata: metadata,
+      ~named_metadata: for List (n in named): NamedMetadata(n, named_nodes[name_key(n)]))
