@@ -26,11 +26,11 @@ class Segment(offset :: Nat, size :: Nat, protection :: Symbol)
 class Export(name :: ImmutableBytes, address :: Int, weak :: Boolean)
 
 // Where a symbol ends up: within a block of the region, at an address outside
-// the region, or nowhere (with the reason and any error details, for when
-// something refers to it).
+// the region, or nowhere (with the reason, and a thunk for any error details,
+// for when something refers to it).
 class InBlock(block :~ Nat, offset :~ Int)
 class External(address :~ Int)
-class Unavailable(reason :~ String, details :~ List = [])
+class Unavailable(reason :~ String, details :~ Function.of_arity(0) = fun (): [])
 
 // The arrays are not mutated once the plan is made.
 class Plan(
@@ -163,7 +163,7 @@ fun plan(
     | Unloaded(section):
         Unavailable(
           "symbol is defined in a section that is not loaded",
-          [error.val(~label: "symbol section", section)])
+          fun (): [error.val(~label: "symbol section", section)])
   fun locate(sym :: LinkSymbol):
     def w = sym.scope != #'local && winners.get(sym.name, #false)
     cond
@@ -229,7 +229,7 @@ fun plan(
       | Unavailable(reason, details):
           fixup_fail(
             "relocation refers to an unusable symbol (" +& reason +& ")",
-            symbol_detail(graph.symbols[i]), & details)
+            symbol_detail(graph.symbols[i]), & details())
       | ~else: #void
     match f.kind
     | #'branch32 || #'branch26:

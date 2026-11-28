@@ -184,11 +184,13 @@ fun decode(bstr :: Bytes, make_object :: Function):
       | ~else: n
 
   // Converts a Mach-O section ordinal to an index into the section list.
-  fun section_ref(ordinal :~ Int, what :~ String, detail, ...) :~ Int:
+  // The `details` thunk gives error details naming what refers to the
+  // section, which are made only when needed.
+  fun section_ref(ordinal :~ Int, what :~ String, details :~ Function.of_arity(0)) :~ Int:
     unless 1 <= ordinal && ordinal <= nsections
     | fail(
         "invalid section ordinal in " +& what,
-        detail, ...,
+        & details(),
         error.val(~label: "ordinal", ordinal),
         error.val(~label: "section count", nsections))
     ordinal - 1
@@ -241,7 +243,7 @@ fun decode(bstr :: Bytes, make_object :: Function):
                   | 0x0: #'undefined
                   | 0x2: #'absolute
                   | 0xC: #'prebound
-                  | 0xE: section_ref(n_sect, "symbol", error.val(~label: "name", name))
+                  | 0xE: section_ref(n_sect, "symbol", fun (): [error.val(~label: "name", name)])
                   | 0xA: Alias(name_at(n_value))
                   | _: fail("unsupported symbol type", error.val(~label: "n_type", n_type))
                 Symbol(
