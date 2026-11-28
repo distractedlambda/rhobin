@@ -30,7 +30,12 @@ fun val(label :~ String, v):
 
 // The names of a namespace, each mapped (by its `name_key`) to what it
 // names, and the counters with which `fresh` makes new ones.
-class Names(table :~ MutableMap, sep :~ Bytes, mutable next_number :~ Nat, mutable last_unique :~ Nat):
+class Names(
+  table :~ MutableMap,
+  sep :~ Bytes,
+  mutable next_number :~ Nat,
+  mutable last_unique :~ Nat,
+):
   constructor (sep :~ Bytes):
     super(MutableMap{}, sep, 0, 0)
 
@@ -566,7 +571,8 @@ class ModuleBuilder(
     | i :: Nat:
         unless comdats[i] == c
         | fail(
-            "llvm.ModuleBuilder.add_comdat", "comdat already exists with a different selection kind",
+            "llvm.ModuleBuilder.add_comdat",
+            "comdat already exists with a different selection kind",
             val("name", c.name))
     | ~else:
         comdat_index[k] := comdats.length()
@@ -623,7 +629,9 @@ class ModuleBuilder(
     unless md_distinct(node)
     | match uniqued.get(node, #false)
       | i :: Nat:
-          fail(who, "an equal uniqued node already exists", val("index", index), val("other index", i))
+          fail(
+            who, "an equal uniqued node already exists",
+            val("index", index), val("other index", i))
       | ~else:
           uniqued[node] := index
     metadata := metadata.set(index, node)
