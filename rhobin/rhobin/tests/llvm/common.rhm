@@ -11,6 +11,7 @@ export:
   fixture_path
   find_tool
   run_tool
+  verifies
 
 runtime_path.def fixtures: "fixtures"
 
@@ -42,3 +43,11 @@ fun run_tool(exe :: Path, args :: List, ~input: input :: Bytes = #"") :: maybe(B
     }:
       system.#{system*}(exe, & args)
   ok && out.get_bytes()
+
+def opt = find_tool("opt")
+
+// Whether `opt` verifies bitcode, or `#true` without `opt`.
+fun verifies(bstr :: Bytes) :: Boolean:
+  match opt
+  | exe :: Path: run_tool(exe, ["-passes=verify", "-disable-output", "-"], ~input: bstr) && #true
+  | ~else: #true

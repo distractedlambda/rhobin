@@ -22,15 +22,9 @@ import:
   rhobin/llvm/private/bitstream as bs
   "common.rhm" open
 
-def opt = find_tool("opt")
 
 fun encode(m :: llvm.Module) :: Bytes:
   m.to_bytes().snapshot()
-
-fun verifies(bstr :: Bytes) :: Boolean:
-  match opt
-  | exe :: Path: run_tool(exe, ["-passes=verify", "-disable-output", "-"], ~input: bstr) && #true
-  | ~else: #true
 
 fun check_round_trip(m :: llvm.Module, ~verify: verify = #true):
   def out = encode(m)

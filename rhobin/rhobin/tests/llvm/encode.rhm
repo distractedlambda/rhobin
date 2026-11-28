@@ -18,7 +18,6 @@ def good_fixtures:
     "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc", "debug-info.bc",
     "debug.bc", "debug-O0.bc"]
 
-def opt = find_tool("opt")
 def llvm_dis = find_tool("llvm-dis")
 
 fun encode(m :: llvm.Module) :: Bytes:
@@ -26,12 +25,6 @@ fun encode(m :: llvm.Module) :: Bytes:
 
 fun round_trip(m :: llvm.Module) :: llvm.Module:
   llvm.Module.from_bytes(encode(m))
-
-// Whether `opt` verifies the bitcode, or `#true` without `opt`.
-fun verifies(bstr :: Bytes) :: Boolean:
-  match opt
-  | exe :: Path: run_tool(exe, ["-passes=verify", "-disable-output", "-"], ~input: bstr) && #true
-  | ~else: #true
 
 // The text that `llvm-dis` prints for bitcode, without the comments that
 // list each block's predecessors: those come in the order of the blocks'

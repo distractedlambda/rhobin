@@ -1,0 +1,499 @@
+#lang rhombus/static
+
+// The builders: function builders' insertion points, naming, phis, debug
+// information, and type inference; module builders' merging of global
+// values, metadata, named metadata, module asm, and strings; and modules
+// built with them, which encode to bitcode that `opt` verifies (when it's
+// on PATH).
+
+import:
+  rhobin/llvm
+  "common.rhm" open
+
+def i1 = llvm.i1
+def i8 = llvm.i8
+def i32 = llvm.i32
+def i64 = llvm.i64
+def ptr = llvm.ptr
+
+fun int(t, v) :: llvm.IntConstant:
+  llvm.IntConstant(t, v)
+
+fun fn(ret, params) :: llvm.FunctionType:
+  llvm.FunctionType(ret, params)
+
+fun encode(m :: llvm.Module) :: Bytes:
+  m.to_bytes().snapshot()
+
+// The instructions of a function's blocks, by block name.
+fun block_insts(f :: llvm.Function) :: Map:
+  for Map (b in f.blocks):
+    values(b.name, b.instructions)
+
+//==============================================================================
+// A loop, built as a code generator would: blocks made before they're
+// filled, and phis completed once the values coming around the loop exist.
+
+block:
+  def mb = llvm.ModuleBuilder(~triple: "aarch64-unknown-linux-gnu")
+  def puts = mb.add_function(llvm.Function("puts", fn(i32, [ptr])))
+  def fb = mb.define("sum", fn(i32, [i32]), ~param_names: ["n"], ~dso_local: #true)
+  check fb.ref ~is llvm.GlobalRef("sum")
+  def [n] = fb.params
+  check n ~is llvm.LocalRef("n")
+  def entry = fb.block("entry")
+  def loop = fb.block("loop")
+  def exit = fb.block("exit")
+  check fb.insertion_block ~is #false
+  fb.position_at_end(entry)
+  check fb.insertion_block ~is #"entry"
+  check fb.emit(llvm.Call(fn(i32, [ptr]), puts, [mb.global_string("sum")])) ~is llvm.LocalRef(0)
+  check fb.emit(llvm.Br(loop)) ~is #false
+  check fb.is_terminated() ~is #true
+  fb.position_at_end(loop)
+  check fb.is_terminated() ~is #false
+  def i = fb.emit(llvm.Phi(i32, [llvm.PhiIncoming(int(i32, 0), entry)], ~name: "i"))
+  def acc = fb.emit(llvm.Phi(i32, [llvm.PhiIncoming(int(i32, 0), entry)], ~name: "acc"))
+  def acc_next = fb.emit(llvm.Binary(#'add, acc, i, ~flags: {#'nsw}, ~name: "acc"))
+  def i_next = fb.emit(llvm.Binary(#'add, i, int(i32, 1), ~flags: {#'nuw}, ~name: "i"))
+  // Names are made unique as LLVM makes them.
+  check:
+    [i, acc, acc_next, i_next]
+    ~is [llvm.LocalRef("i"), llvm.LocalRef("acc"), llvm.LocalRef("acc1"), llvm.LocalRef("i2")]
+  fb.add_incoming(i, i_next, loop)
+  fb.add_incoming(acc, acc_next, loop)
+  def done = fb.emit(llvm.ICmp(#'eq, i_next, n))
+  check done ~is llvm.LocalRef(1)
+  fb.emit(llvm.CondBr(done, exit, loop))
+  fb.position_at_end(exit)
+  fb.emit(llvm.Ret(acc_next))
+  def m = mb.build()
+  check:
+    m.functions[1]
+    ~is llvm.Function(
+      "sum", fn(i32, [i32]),
+      ~param_names: ["n"],
+      ~dso_local: #true,
+      ~blocks: [
+        llvm.Block(
+          "entry",
+          [llvm.Call(fn(i32, [ptr]), puts, [llvm.GlobalRef(0)], ~name: 0), llvm.Br("loop")]),
+        llvm.Block(
+          "loop",
+          [
+            llvm.Phi(
+              i32,
+              [
+                llvm.PhiIncoming(int(i32, 0), "entry"),
+                llvm.PhiIncoming(llvm.LocalRef("i2"), "loop")],
+              ~name: "i"),
+            llvm.Phi(
+              i32,
+              [
+                llvm.PhiIncoming(int(i32, 0), "entry"),
+                llvm.PhiIncoming(llvm.LocalRef("acc1"), "loop")],
+              ~name: "acc"),
+            llvm.Binary(#'add, acc, i, ~flags: {#'nsw}, ~name: "acc1"),
+            llvm.Binary(#'add, i, int(i32, 1), ~flags: {#'nuw}, ~name: "i2"),
+            llvm.ICmp(#'eq, i_next, n, ~name: 1),
+            llvm.CondBr(done, "exit", "loop")]),
+        llvm.Block("exit", [llvm.Ret(acc_next)])])
+  def out = encode(m)
+  check verifies(out) ~is #true
+  // The values happen to be numbered as decoding numbers them.
+  check llvm.Module.from_bytes(out) ~is m
+  // Building again gives the same module.
+  check mb.build() ~is m
+
+//==============================================================================
+// Function builders
+
+// Parameters, blocks, and results share a namespace; a missing or empty
+// name, or a number, makes an unnamed value, which gets the next number.
+block:
+  def fb = llvm.FunctionBuilder("f", fn(i32, [i32, i32, i32]), ~param_names: ["x", #false, "x"])
+  check fb.params ~is [llvm.LocalRef("x"), llvm.LocalRef(0), llvm.LocalRef("x1")]
+  check fb.block() ~is 1
+  check fb.block("x") ~is #"x2"
+  check fb.block(#"") ~is 2
+  fb.position_at_end(1)
+  check fb.emit(llvm.Freeze(llvm.LocalRef(0), ~name: 7)) ~is llvm.LocalRef(3)
+  check fb.emit(llvm.Freeze(llvm.LocalRef(0), ~name: "x2")) ~is llvm.LocalRef("x23")
+  check fb.emit(llvm.Freeze(llvm.LocalRef(0), ~name: "x3")) ~is llvm.LocalRef("x3")
+  check fb.emit(llvm.Freeze(llvm.LocalRef(0), ~name: "x3")) ~is llvm.LocalRef("x34")
+  check fb.build().param_names ~is [#"x", 0, #"x1"]
+block:
+  def fb = llvm.FunctionBuilder("f", fn(#'void, [i32, i32]))
+  check fb.params ~is [llvm.LocalRef(0), llvm.LocalRef(1)]
+  check fb.block() ~is 2
+
+check llvm.FunctionBuilder("f", fn(#'void, [i32]), ~param_names: []) ~throws "wrong number"
+check:
+  llvm.FunctionBuilder("f", fn(#'void, []), ~linkage: #'bogus)
+  ~throws "does not satisfy annotation"
+check llvm.FunctionBuilder("f", fn(#'void, []), ~blocks: []) ~throws "keyword argument not allowed"
+check:
+  llvm.FunctionBuilder("f", fn(#'void, []), ~bogus: 1)
+  ~throws "does not expect an argument with given keyword"
+
+// A function without blocks builds as a declaration.
+check:
+  llvm.FunctionBuilder("f", fn(i32, [i32]), ~param_names: ["x"], ~linkage: #'extern_weak).build()
+  ~is llvm.Function("f", fn(i32, [i32]), ~linkage: #'extern_weak)
+
+// `update` changes the function's other properties.
+block:
+  def fb = llvm.FunctionBuilder("f", fn(#'void, []), ~linkage: #'internal)
+  fb.update(~personality: llvm.GlobalRef("p"), ~gc: "shadow-stack")
+  def f = fb.build()
+  check [f.linkage, f.personality, f.gc] ~is [#'internal, llvm.GlobalRef("p"), "shadow-stack"]
+  check fb.update(~param_names: []) ~throws "keyword argument not allowed"
+  check fb.update(~cc: "c") ~throws "does not satisfy annotation"
+  check fb.build().cc ~is #'ccc
+
+// Errors in emitting.
+block:
+  def fb = llvm.FunctionBuilder("f", fn(#'void, [ptr]))
+  check fb.emit(llvm.Ret()) ~throws "no insertion point"
+  check fb.is_terminated() ~throws "no insertion point"
+  check fb.position_at_end("b") ~throws "no such block"
+  check fb.position_at_end(0) ~throws "no such block"
+  def b = fb.block("b")
+  fb.position_at_start(b)
+  check fb.emit(llvm.Store(int(i32, 1), llvm.LocalRef(0), ~name: "s")) ~throws "has a name"
+  check fb.emit(llvm.Call(fn(#'void, []), llvm.GlobalRef("g"), ~name: "c")) ~throws "has a name"
+  check fb.add_incoming(llvm.LocalRef(0), int(i32, 0), b) ~throws "not the result of a phi"
+  def l = fb.emit(llvm.Load(i32, llvm.LocalRef(0)))
+  check fb.add_incoming(l, int(i32, 0), b) ~throws "not the result of a phi"
+  check fb.add_incoming(llvm.LocalRef("q"), int(i32, 0), b) ~throws "not the result of a phi"
+
+// Inserting at the start of a block inserts in order, before what was
+// there, as for allocas in the entry block; the end is then still the end.
+block:
+  def fb = llvm.FunctionBuilder("f", fn(i32, []))
+  def entry = fb.block("entry")
+  def body = fb.block("body")
+  fb.position_at_end(entry)
+  fb.emit(llvm.Br(body))
+  fb.position_at_end(body)
+  fb.position_at_start(entry)
+  def a = fb.emit(llvm.Alloca(i32, ~name: "a"))
+  def b = fb.emit(llvm.Alloca(i32, ~name: "b"))
+  fb.position_at_end(body)
+  fb.emit(llvm.Store(int(i32, 1), a))
+  fb.emit(llvm.Ret(fb.emit(llvm.Load(i32, b, ~name: "v"))))
+  check fb.is_terminated(entry) ~is #true
+  check:
+    block_insts(fb.build())
+    ~is {
+      #"entry": [
+        llvm.Alloca(i32, ~name: "a"), llvm.Alloca(i32, ~name: "b"), llvm.Br("body")],
+      #"body": [
+        llvm.Store(int(i32, 1), a), llvm.Load(i32, b, ~name: "v"),
+        llvm.Ret(llvm.LocalRef("v"))],
+    }
+  check verifies(encode(llvm.Module(~functions: [fb.build()]))) ~is #true
+
+// Moving a block to the end.
+block:
+  def fb = llvm.FunctionBuilder("f", fn(#'void, []))
+  def a = fb.block("a")
+  def b = fb.block("b")
+  def c = fb.block("c")
+  fb.move_block_to_end(b)
+  for (blk in [a, b, c]):
+    fb.position_at_end(blk)
+    fb.emit(llvm.Ret())
+  check (for List (blk in fb.build().blocks): blk.name) ~is [#"a", #"c", #"b"]
+  fb.move_block_to_end(b)
+  check (for List (blk in fb.build().blocks): blk.name) ~is [#"a", #"c", #"b"]
+  check fb.move_block_to_end("d") ~throws "no such block"
+
+//==============================================================================
+// Types
+
+block:
+  def mb = llvm.ModuleBuilder()
+  def pair = mb.add_struct(llvm.NamedStruct("pair", ~body: [i32, i64]))
+  def g = mb.add_global(llvm.GlobalVariable("g", pair, ~addrspace: 3))
+  def fb = mb.define("f", fn(#'void, [pair, llvm.VectorType(4, i32)]), ~addrspace: 1)
+  def [p, v] = fb.params
+  fb.position_at_end(fb.block())
+  def x = fb.emit(llvm.ExtractValue(p, [1]))
+  def c = fb.emit(llvm.ICmp(#'slt, v, v))
+  def q = fb.emit(llvm.Gep(pair, g, [int(i32, 0)]))
+  def r = fb.emit(llvm.Phi(i8, []))
+  def s = fb.emit(llvm.Binary(#'add, fb.emit(llvm.Freeze(p, ~name: "t")), r))
+  check fb.type_of(p) ~is pair
+  check fb.type_of(x) ~is i64
+  check fb.type_of(c) ~is llvm.VectorType(4, i1)
+  check fb.type_of(q) ~is llvm.PtrType(3)
+  check fb.type_of(r) ~is i8
+  check fb.type_of(s) ~is pair
+  check fb.type_of(g) ~is llvm.PtrType(3)
+  check fb.type_of(fb.ref) ~is llvm.PtrType(1)
+  check fb.type_of(int(i32, 1)) ~is i32
+  check fb.type_of(llvm.MetadataValue(0)) ~is #'metadata
+  check fb.type_of(llvm.GlobalRef("h")) ~throws "no such global value"
+  check fb.type_of(llvm.LocalRef("z")) ~throws "no such local"
+  check p ~is llvm.LocalRef(0)
+  check fb.type_of(llvm.LocalRef(2)) ~throws "local is a block"
+  check mb.type_of(g) ~is llvm.PtrType(3)
+  check mb.type_of(llvm.GlobalRef("f")) ~is llvm.PtrType(1)
+  check mb.type_of(llvm.GlobalRef(mb.fresh_name())) ~throws "no such global value"
+  // An instruction that refers to itself has no type.
+  def y = fb.emit(llvm.Freeze(llvm.LocalRef("y"), ~name: "y"))
+  check fb.type_of(y) ~throws "depends on itself"
+  check fb.type_of(y) ~throws "depends on itself"
+
+// A function builder that isn't in a module knows only its own reference,
+// and no structs.
+block:
+  def fb = llvm.FunctionBuilder("f", fn(#'void, [llvm.NamedType("s")]), ~addrspace: 2)
+  check fb.type_of(fb.ref) ~is llvm.PtrType(2)
+  check fb.type_of(llvm.GlobalRef("g")) ~throws "no such global value"
+  fb.position_at_end(fb.block())
+  check fb.type_of(fb.emit(llvm.ExtractValue(fb.params[0], [0]))) ~throws "not valid for the type"
+
+//==============================================================================
+// Debug information: a default debug location, and debug records, which
+// precede the next instruction.
+
+block:
+  def mb = llvm.ModuleBuilder()
+  def file = mb.add_metadata(llvm.DIFile("d.c", "/tmp"))
+  def cu:
+    mb.add_metadata(
+      llvm.DICompileUnit(file, ~language: #'C11, ~producer: "rhobin", ~emission_kind: #'full_debug))
+  def int_type:
+    mb.add_metadata(llvm.DIBasicType(~name: "int", ~size: int(i64, 32), ~encoding: #'signed))
+  def sp_type:
+    mb.add_metadata(llvm.DISubroutineType(mb.add_metadata(llvm.MDNode([int_type, int_type]))))
+  def sp:
+    mb.add_metadata(
+      llvm.DISubprogram(
+        sp_type,
+        ~name: "id", ~scope: file, ~file: file, ~line: 1, ~scope_line: 1, ~unit: cu,
+        ~sp_flags: {#'definition}, ~distinct: #true))
+  def var:
+    mb.add_metadata(
+      llvm.DILocalVariable(sp, ~name: "x", ~arg: 1, ~file: file, ~line: 1, ~type: int_type))
+  def expr = mb.add_metadata(llvm.DIExpression())
+  def loc = mb.add_metadata(llvm.DILocation(sp, ~line: 1, ~column: 12))
+  mb.add_named_metadata("llvm.dbg.cu", cu)
+  mb.add_named_metadata(
+    "llvm.module.flags",
+    mb.add_metadata(llvm.MDNode([int(i32, 2), "Debug Info Version", int(i32, 3)])))
+  def fb = mb.define("id", fn(i32, [i32]), ~param_names: ["x"], ~metadata: {"dbg": sp})
+  fb.position_at_end(fb.block("entry"))
+  fb.add_debug_record(llvm.DbgValue(fb.params[0], var, expr, loc))
+  fb.debug_loc := llvm.DebugLoc(2, 3, sp)
+  def y = fb.emit(llvm.Freeze(fb.params[0], ~name: "y"))
+  fb.add_debug_record(llvm.DbgValue(y, var, expr, loc))
+  fb.emit(llvm.Ret(y, ~debug_loc: llvm.DebugLoc(4, 5, sp)))
+  def m = mb.build()
+  check:
+    block_insts(m.functions[0])[#"entry"]
+    ~is [
+      llvm.Freeze(
+        fb.params[0],
+        ~name: "y", ~debug_loc: llvm.DebugLoc(2, 3, sp),
+        ~debug_records: [llvm.DbgValue(fb.params[0], var, expr, loc)]),
+      llvm.Ret(
+        y,
+        ~debug_loc: llvm.DebugLoc(4, 5, sp), ~debug_records: [llvm.DbgValue(y, var, expr, loc)])]
+  def out = encode(m)
+  check verifies(out) ~is #true
+  check llvm.Module.from_bytes(out) ~is m
+  // Records that no instruction follows.
+  fb.add_debug_record(llvm.DbgValue(y, var, expr, loc))
+  check fb.build() ~throws "debug records do not precede an instruction"
+  check mb.build() ~throws "debug records do not precede an instruction"
+
+//==============================================================================
+// Module builders: global values
+
+block:
+  def mb = llvm.ModuleBuilder(~source_filename: "m.c")
+  check mb.source_filename ~is #"m.c"
+  mb.source_filename := "n.c"
+  check mb.source_filename ~is #"n.c"
+  mb.triple := "x86_64-unknown-linux-gnu"
+  mb.datalayout := "e"
+  // A declaration, then a definition that takes its place and properties.
+  def f_type = fn(i32, [i32])
+  def f = mb.add_function(llvm.Function("f", f_type, ~linkage: #'internal, ~dso_local: #true))
+  mb.add_function(llvm.Function("puts", fn(i32, [ptr])))
+  check mb.add_function(llvm.Function("f", f_type)) ~is f
+  def fb = mb.define("f", f_type, ~param_names: ["x"], ~cc: #'fastcc)
+  check mb.define("f", f_type) ~throws "already defined"
+  check mb.add_function(llvm.Function("f", f_type)) ~is f
+  check mb.add_function(llvm.Function("f", fn(i32, []))) ~throws "different type"
+  check mb.add_function(llvm.Function("f", f_type, ~addrspace: 1)) ~throws "different type"
+  check mb.add_function(fb) ~throws "already belongs to a module"
+  fb.position_at_end(fb.block("entry"))
+  fb.emit(llvm.Ret(fb.params[0]))
+  // Global variables, likewise.
+  def g = mb.add_global(llvm.GlobalVariable("g", i32))
+  check mb.add_global(llvm.GlobalVariable("g", i32, ~initializer: int(i32, 1), ~alignment: 4)) ~is g
+  check mb.add_global(llvm.GlobalVariable("g", i32)) ~is g
+  check mb.add_global(llvm.GlobalVariable("g", i32, ~initializer: int(i32, 1), ~alignment: 4)) ~is g
+  check:
+    mb.add_global(llvm.GlobalVariable("g", i32, ~initializer: int(i32, 2)))
+    ~throws "already defined"
+  check mb.add_global(llvm.GlobalVariable("g", i64)) ~throws "different type"
+  check mb.add_global(llvm.GlobalVariable("f", i32)) ~throws "another kind of global value"
+  check mb.add_function(llvm.Function("g", f_type)) ~throws "another kind of global value"
+  // Aliases and ifuncs are always definitions.
+  def a = mb.add_alias(llvm.Alias("a", i32, g))
+  check mb.add_alias(llvm.Alias("a", i32, g)) ~is a
+  check mb.add_alias(llvm.Alias("a", i64, g)) ~throws "alias already exists"
+  def resolver_fb = mb.define("resolve", fn(ptr, []))
+  resolver_fb.position_at_end(resolver_fb.block())
+  resolver_fb.emit(llvm.Ret(f))
+  def resolver = resolver_fb.ref
+  def i = mb.add_ifunc(llvm.IFunc("i", f_type, resolver))
+  check mb.add_ifunc(llvm.IFunc("i", f_type, resolver)) ~is i
+  check mb.add_ifunc(llvm.IFunc("i", f_type, g)) ~throws "ifunc already exists"
+  check mb.add_ifunc(llvm.IFunc("a", f_type, resolver)) ~throws "another kind of global value"
+  // Fresh names, which are reserved until they're used.
+  check mb.fresh_name("g") ~is #"g.1"
+  def h = mb.fresh_name("h")
+  check h ~is #"h"
+  check mb.fresh_name("h") ~is #"h.2"
+  check mb.fresh_name() ~is 0
+  check mb.add_global(llvm.GlobalVariable(h, i8, ~initializer: int(i8, 0))) ~is llvm.GlobalRef("h")
+  // Strings, which are shared unless they're named.
+  def s = mb.global_string("hi")
+  check s ~is llvm.GlobalRef(1)
+  check mb.global_string(#"hi") ~is s
+  check mb.global_string("hi", ~addrspace: 1) ~is llvm.GlobalRef(2)
+  check mb.global_string("hi\0", ~nul_terminated: #false) ~is s
+  check mb.global_string("hi", ~nul_terminated: #false) ~is llvm.GlobalRef(3)
+  check mb.global_string("hi", ~name: ".str") ~is llvm.GlobalRef(".str")
+  check mb.global_string("hi", ~name: ".str") ~is llvm.GlobalRef(".str.3")
+  mb.add_global(llvm.GlobalVariable(0, i8))
+  mb.add_global(llvm.GlobalVariable("g.1", i8))
+  mb.add_global(llvm.GlobalVariable("h.2", i8))
+  def m = mb.build()
+  check [m.source_filename, m.triple, m.datalayout] ~is [#"n.c", "x86_64-unknown-linux-gnu", "e"]
+  check:
+    m.functions
+    ~is [
+      llvm.Function(
+        "f", f_type,
+        ~param_names: ["x"],
+        ~blocks: [llvm.Block("entry", [llvm.Ret(llvm.LocalRef("x"))])],
+        ~linkage: #'internal, ~dso_local: #true, ~cc: #'fastcc),
+      llvm.Function("puts", fn(i32, [ptr])),
+      resolver_fb.build()]
+  check:
+    for List (gv in m.globals): gv.name
+    ~is [#"g", #"h", 1, 2, 3, #".str", #".str.3", 0, #"g.1", #"h.2"]
+  check m.globals[0] ~is llvm.GlobalVariable("g", i32, ~initializer: int(i32, 1), ~alignment: 4)
+  check:
+    m.globals[2]
+    ~is llvm.GlobalVariable(
+      1, llvm.ArrayType(3, i8),
+      ~initializer: llvm.StringConstant("hi\0"), ~constant: #true, ~linkage: #'private,
+      ~unnamed_addr: #'global, ~alignment: 1, ~dso_local: #true)
+  check m.aliases ~is [llvm.Alias("a", i32, g)]
+  check m.ifuncs ~is [llvm.IFunc("i", f_type, resolver)]
+  check verifies(encode(m)) ~is #true
+
+// A function builder added to a module after it's made.
+block:
+  def mb = llvm.ModuleBuilder()
+  def g = mb.add_global(llvm.GlobalVariable("g", i32, ~addrspace: 5))
+  def fb = llvm.FunctionBuilder("f", fn(#'void, []))
+  check fb.type_of(g) ~throws "no such global value"
+  check mb.add_function(fb) ~is fb.ref
+  check fb.type_of(g) ~is llvm.PtrType(5)
+  check mb.add_function(fb) ~throws "already belongs to a module"
+  check llvm.ModuleBuilder().add_function(fb) ~throws "already belongs to a module"
+  // It builds as a declaration while it has no blocks.
+  check mb.build().functions ~is [llvm.Function("f", fn(#'void, []))]
+
+//==============================================================================
+// Module builders: structs, comdats, and module asm
+
+block:
+  def mb = llvm.ModuleBuilder()
+  // An opaque struct, which a later body completes.
+  def node = mb.add_struct(llvm.NamedStruct("node"))
+  check node ~is llvm.NamedType("node")
+  check mb.add_struct(llvm.NamedStruct("node", ~body: [i32, ptr])) ~is node
+  check mb.add_struct(llvm.NamedStruct("node")) ~is node
+  check mb.add_struct(llvm.NamedStruct("node", ~body: [i32, ptr])) ~is node
+  check:
+    mb.add_struct(llvm.NamedStruct("node", ~body: [i32, ptr], ~packed: #true))
+    ~throws "different body"
+  mb.add_struct(llvm.NamedStruct("opaque"))
+  mb.add_comdat(llvm.Comdat("c"))
+  mb.add_comdat(llvm.Comdat("c"))
+  check mb.add_comdat(llvm.Comdat("c", #'largest)) ~throws "different selection kind"
+  mb.add_global(llvm.GlobalVariable("v", node, ~initializer: llvm.NullConstant(node), ~comdat: "c"))
+  // Asm gets newlines, and fragments with the same properties are joined.
+  mb.add_asm(".text")
+  mb.add_asm("nop\n")
+  mb.add_asm("")
+  mb.add_asm("ret", ~target_cpu: "cortex-a57")
+  mb.add_asm("ret", ~target_cpu: "cortex-a57")
+  mb.add_asm("nop")
+  def m = mb.build()
+  check:
+    m.structs
+    ~is [llvm.NamedStruct("node", ~body: [i32, ptr]), llvm.NamedStruct("opaque")]
+  check m.comdats ~is [llvm.Comdat("c")]
+  check:
+    m.asm
+    ~is [
+      llvm.AsmFragment(".text\nnop\n"),
+      llvm.AsmFragment("ret\nret\n", ~target_cpu: "cortex-a57"),
+      llvm.AsmFragment("nop\n")]
+  check llvm.Module.from_bytes(encode(m)) ~is m
+
+//==============================================================================
+// Module builders: metadata
+
+block:
+  def mb = llvm.ModuleBuilder()
+  // Uniqued nodes are shared, and distinct ones are not.
+  def a = mb.add_metadata(llvm.MDNode(["a"]))
+  check mb.add_metadata(llvm.MDNode([#"a"])) ~is a
+  def b = mb.add_metadata(llvm.MDNode([a]))
+  check mb.add_metadata(llvm.MDNode([a], ~distinct: #true)) ~is 2
+  check mb.add_metadata(llvm.MDNode([a], ~distinct: #true)) ~is 3
+  check mb.add_metadata(llvm.DIFile("f.c", "/")) ~is 4
+  check mb.add_metadata(llvm.DIFile("f.c", "/")) ~is 4
+  check mb.add_metadata(llvm.DICompileUnit(4, ~language: #'C)) ~is 5
+  check mb.add_metadata(llvm.DICompileUnit(4, ~language: #'C)) ~is 6
+  // A reserved index, for a node that refers to itself (as loop metadata
+  // does).
+  def loop = mb.reserve_metadata()
+  check loop ~is 7
+  check mb.build() ~throws "reserved metadata index is not set"
+  check mb.set_metadata(a, llvm.MDNode()) ~throws "is not reserved"
+  check mb.set_metadata(8, llvm.MDNode()) ~throws "is not reserved"
+  check mb.set_metadata(loop, llvm.MDNode([a])) ~throws "an equal uniqued node already exists"
+  mb.set_metadata(loop, llvm.MDNode([loop, b], ~distinct: #true))
+  check mb.set_metadata(loop, llvm.MDNode()) ~throws "is not reserved"
+  def u = mb.reserve_metadata()
+  mb.set_metadata(u, llvm.MDNode(["u"]))
+  check mb.add_metadata(llvm.MDNode(["u"])) ~is u
+  // Named metadata accumulates.
+  mb.add_named_metadata("n", a)
+  mb.add_named_metadata("e")
+  mb.add_named_metadata("n", b, loop)
+  def m = mb.build()
+  check:
+    m.metadata
+    ~is [
+      llvm.MDNode(["a"]), llvm.MDNode([0]), llvm.MDNode([0], ~distinct: #true),
+      llvm.MDNode([0], ~distinct: #true), llvm.DIFile("f.c", "/"),
+      llvm.DICompileUnit(4, ~language: #'C), llvm.DICompileUnit(4, ~language: #'C),
+      llvm.MDNode([7, 1], ~distinct: #true), llvm.MDNode(["u"])]
+  check:
+    m.named_metadata
+    ~is [llvm.NamedMetadata("n", [0, 1, 7]), llvm.NamedMetadata("e")]
+  check llvm.Module.from_bytes(encode(m)) ~is m
