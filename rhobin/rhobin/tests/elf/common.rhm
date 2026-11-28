@@ -12,6 +12,7 @@ export:
   section_index
   symbol_table
   find_symbol
+  same_object
   round_trips
 
 runtime_path.def fixtures: "fixtures"
@@ -46,6 +47,17 @@ fun find_symbol(obj :: elf.Object, name :: String) :: elf.Symbol:
   (for any (sym in symbol_table(obj).symbols): sym.name is_now name.utf8_bytes() && sym)
     || error(~who: "find_symbol", "no such symbol", error.val(~label: "name", name))
 
+// Whether two objects are equal, comparing their sections one at a time.
+// Racket CS's `equal?` can take quadratic time on a long list when the
+// elements of one side share a value that the other side's elements hold
+// separate (but equal) copies of, which is the case when comparing a decoded
+// object (whose sections share flag sets) to one built from scratch. Each
+// separate `==` starts its search afresh, which avoids that.
+fun same_object(a :: elf.Object, b :: elf.Object) :: Boolean:
+  (a with (sections = [])) == (b with (sections = []))
+    && a.sections.length() == b.sections.length()
+    && (for all (s1 in a.sections, s2 in b.sections): s1 == s2)
+
 // Checks that encoding and then decoding produces an equal object, that
 // decoding and re-encoding reproduces the same bytes, and that writing to and
 // reading from ports agrees with converting to and from bytes.
@@ -54,6 +66,6 @@ fun round_trips(obj :: elf.Object) :: Boolean:
   def obj2 = elf.Object.from_bytes(bstr)
   def out = Port.Output.open_bytes()
   obj2.write(out)
-  obj2 == obj
+  same_object(obj2, obj)
     && out.get_bytes() is_now bstr
-    && elf.Object.read(Port.Input.open_bytes(bstr)) == obj
+    && same_object(elf.Object.read(Port.Input.open_bytes(bstr)), obj)

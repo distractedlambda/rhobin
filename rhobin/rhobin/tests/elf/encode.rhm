@@ -189,13 +189,13 @@ block:
   def bstr = obj.to_bytes()
   check u16(bstr, 60) ~is 0 // e_shnum
   check u16(bstr, 62) ~is 0xFFFF // e_shstrndx = SHN_XINDEX
-  check elf.Object.from_bytes(bstr) ~is obj
+  check same_object(elf.Object.from_bytes(bstr), obj) ~is #true
   check elf.Object.from_bytes(bstr).to_bytes() ~is_now bstr
 
   // Without the SymbolIndexSection, only a symbol in a high section is a problem.
   def without_index:
     obj with (sections = filler ++ [elf.StringTableSection(~name: ".strtab"), make_symtab(0)])
-  check elf.Object.from_bytes(without_index.to_bytes()) ~is without_index
+  check same_object(elf.Object.from_bytes(without_index.to_bytes()), without_index) ~is #true
   check:
     def sections = filler ++ [elf.StringTableSection(~name: ".strtab"), make_symtab(count - 1)]
     (without_index with (sections = sections)).to_bytes()
