@@ -45,54 +45,54 @@ fun is_pc_relative_field(i :: x86.Instruction, f :: x86.Field) :: Boolean:
 
 //==============================================================================
 // ELF relocations: for each type that an instruction's field can carry, the
-// specifier that makes LLVM's assembler choose it, and whether it's
-// PC-relative (or `#'got` for R_386_GOTPC, an immediate relative to the
-// GOT that the assembler makes from `_GLOBAL_OFFSET_TABLE_`). For i386,
-// whose relocations are REL, the addend is the value in place.
+// specifier that makes LLVM's assembler choose it; whether it's PC-relative
+// is the relocation's `pc_relative`. (R_386_GOTPC, an immediate relative to
+// the GOT, is instead what the assembler makes from
+// `_GLOBAL_OFFSET_TABLE_`.) For i386, whose relocations are REL, the addend
+// is the value in place.
 
 def elf_table :: Map:
-  {"R_X86_64_PC32": [#false, #true],
-   "R_X86_64_PC16": [#false, #true],
-   "R_X86_64_PC8": [#false, #true],
-   "R_X86_64_PLT32": ["PLT", #true],
-   "R_X86_64_GOTPCREL": ["GOTPCREL", #true],
-   "R_X86_64_GOTPCRELX": ["GOTPCREL", #true],
-   "R_X86_64_REX_GOTPCRELX": ["GOTPCREL", #true],
-   "R_X86_64_TLSGD": ["TLSGD", #true],
-   "R_X86_64_TLSLD": ["TLSLD", #true],
-   "R_X86_64_GOTTPOFF": ["GOTTPOFF", #true],
-   "R_X86_64_GOTPC32_TLSDESC": ["tlsdesc", #true],
-   "R_X86_64_64": [#false, #false],
-   "R_X86_64_32": [#false, #false],
-   "R_X86_64_32S": [#false, #false],
-   "R_X86_64_16": [#false, #false],
-   "R_X86_64_8": [#false, #false],
-   "R_X86_64_TPOFF32": ["TPOFF", #false],
-   "R_X86_64_TPOFF64": ["TPOFF", #false],
-   "R_X86_64_DTPOFF32": ["DTPOFF", #false],
-   "R_X86_64_DTPOFF64": ["DTPOFF", #false],
-   "R_X86_64_GOTOFF64": ["GOTOFF", #false],
-   "R_X86_64_SIZE32": ["SIZE", #false],
-   "R_X86_64_SIZE64": ["SIZE", #false],
-   "R_386_32": [#false, #false],
-   "R_386_16": [#false, #false],
-   "R_386_8": [#false, #false],
-   "R_386_PC32": [#false, #true],
-   "R_386_PC16": [#false, #true],
-   "R_386_PC8": [#false, #true],
-   "R_386_PLT32": ["PLT", #true],
-   "R_386_GOT32": ["GOT", #false],
-   "R_386_GOT32X": ["GOT", #false],
-   "R_386_GOTOFF": ["GOTOFF", #false],
-   "R_386_GOTPC": [#false, #'got],
-   "R_386_TLS_GD": ["tlsgd", #false],
-   "R_386_TLS_LDM": ["tlsldm", #false],
-   "R_386_TLS_LDO_32": ["dtpoff", #false],
-   "R_386_TLS_IE": ["indntpoff", #false],
-   "R_386_TLS_GOTIE": ["gotntpoff", #false],
-   "R_386_TLS_LE": ["ntpoff", #false],
-   "R_386_TLS_IE_32": ["gottpoff", #false],
-   "R_386_TLS_LE_32": ["tpoff", #false]}
+  {"R_X86_64_PC32": #false,
+   "R_X86_64_PC16": #false,
+   "R_X86_64_PC8": #false,
+   "R_X86_64_PLT32": "PLT",
+   "R_X86_64_GOTPCREL": "GOTPCREL",
+   "R_X86_64_GOTPCRELX": "GOTPCREL",
+   "R_X86_64_REX_GOTPCRELX": "GOTPCREL",
+   "R_X86_64_TLSGD": "TLSGD",
+   "R_X86_64_TLSLD": "TLSLD",
+   "R_X86_64_GOTTPOFF": "GOTTPOFF",
+   "R_X86_64_GOTPC32_TLSDESC": "tlsdesc",
+   "R_X86_64_64": #false,
+   "R_X86_64_32": #false,
+   "R_X86_64_32S": #false,
+   "R_X86_64_16": #false,
+   "R_X86_64_8": #false,
+   "R_X86_64_TPOFF32": "TPOFF",
+   "R_X86_64_TPOFF64": "TPOFF",
+   "R_X86_64_DTPOFF32": "DTPOFF",
+   "R_X86_64_DTPOFF64": "DTPOFF",
+   "R_X86_64_GOTOFF64": "GOTOFF",
+   "R_X86_64_SIZE32": "SIZE",
+   "R_X86_64_SIZE64": "SIZE",
+   "R_386_32": #false,
+   "R_386_16": #false,
+   "R_386_8": #false,
+   "R_386_PC32": #false,
+   "R_386_PC16": #false,
+   "R_386_PC8": #false,
+   "R_386_PLT32": "PLT",
+   "R_386_GOT32": "GOT",
+   "R_386_GOT32X": "GOT",
+   "R_386_GOTOFF": "GOTOFF",
+   "R_386_TLS_GD": "tlsgd",
+   "R_386_TLS_LDM": "tlsldm",
+   "R_386_TLS_LDO_32": "dtpoff",
+   "R_386_TLS_IE": "indntpoff",
+   "R_386_TLS_GOTIE": "gotntpoff",
+   "R_386_TLS_LE": "ntpoff",
+   "R_386_TLS_IE_32": "gottpoff",
+   "R_386_TLS_LE_32": "tpoff"}
 
 // The reference for an ELF relocation of an instruction at offset `off` in
 // its section, with `symbol` as the relocation's symbol, or `#false` if the
@@ -104,11 +104,14 @@ fun x64_elf_ref(
   symbol :: ImmutableBytes || Location,
 ) :: maybe(Ref):
   def k = r.offset - off
-  match [x64_field(i, k), elf_table.get(r.type_name, #false)]
-  | [f :: x86.Field, [_, #'got]] when f.size == r.size && f.kind == #'immediate:
+  def pcrel = r.pc_relative
+  match [x64_field(i, k), elf_table.get(r.type_name, #'none)]
+  | [f :: x86.Field, _] when r.type_name == "R_386_GOTPC" && f.size == r.size
+                               && f.kind == #'immediate:
       // The assembler adds the field's offset in the instruction.
       Ref(~field: k, ~expr: Expr(~symbol: symbol, ~addend: r.addend - k), ~relocation: r)
-  | [f :: x86.Field, [spec, pcrel]] when f.size == r.size && pcrel == is_pc_relative_field(i, f):
+  | [f :: x86.Field, spec] when spec != #'none && f.size == r.size
+                                  && pcrel == is_pc_relative_field(i, f):
       // A PC-relative expression is relative to the end of the instruction,
       // and the relocation to the field.
       def addend = if pcrel | r.addend + (i.size - k) | r.addend

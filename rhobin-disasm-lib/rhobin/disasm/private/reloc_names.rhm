@@ -5,6 +5,7 @@
 
 export:
   elf_reloc_name
+  elf_reloc_pc_relative
   macho_reloc_name
 
 fun table(names :: List) :: Map:
@@ -362,6 +363,33 @@ fun elf_reloc_name(machine, type :: Int) :: maybe(String):
   | #'x86_64: x86_64_names.get(type, #false)
   | #'x86: i386_names.get(type, #false)
   | #'aarch64: aarch64_names.get(type, #false)
+  | ~else: #false
+
+// Whether an ELF relocation type (by name) is PC-relative: whether the
+// value it computes depends on the relocated place, or on its page (as in
+// `S + A - P`, `G + GOT + A - P`, or `Page(S + A) - Page(P)`).
+fun elf_reloc_pc_relative(type_name :: String) :: Boolean:
+  fun base(prefix :: String) :: String:
+    type_name.substring(prefix.length(), type_name.length())
+  cond
+  | type_name.starts_with("R_AARCH64_"):
+      def b0 = base("R_AARCH64_")
+      def b = if b0.starts_with("P32_") | b0.substring(4, b0.length()) | b0
+      match b
+      | "LD_PREL_LO19" || "ADR_PREL_LO21" || "ADR_PREL_PG_HI21" || "ADR_PREL_PG_HI21_NC"
+          || "TSTBR14" || "CONDBR19" || "JUMP26" || "CALL26" || "ADR_GOT_PAGE"
+          || "AUTH_ADR_GOT_PAGE" || "AUTH_GOT_ADR_PREL_LO21" || "PLT32" || "GOTPCREL32":
+          #true
+      | ~else:
+          b.starts_with("PREL") || b.starts_with("MOVW_PREL_") || b.ends_with("_PAGE21")
+            || b.ends_with("_PREL21") || b.ends_with("_PREL19")
+  | type_name.starts_with("R_X86_64_"):
+      def b = base("R_X86_64_")
+      b.starts_with("PC") || b == "PLT32" || b.contains("GOTPC") || b == "TLSGD"
+        || b == "TLSLD" || b.ends_with("GOTTPOFF")
+  | type_name.starts_with("R_386_"):
+      def b = base("R_386_")
+      b.starts_with("PC") || b == "PLT32" || b == "GOTPC"
   | ~else: #false
 
 // The name of a Mach-O relocation type for a CPU type (a `macho.CpuType`),

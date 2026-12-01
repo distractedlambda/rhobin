@@ -145,6 +145,32 @@ check:
   ~is ["R_X86_64_TLSDESC_CALL", "R_AARCH64_TLSDESC_CALL", "R_AARCH64_TLSGD_ADR_PAGE21",
        "R_AARCH64_TLSLD_ADD_LO12_NC"]
 
+// ELF relocations are PC-relative by their types.
+check:
+  for List:
+    each name: ["relocs-x86_64-linux-gnu.o", "relocs-aarch64-linux-gnu.o",
+                "relocs-i386-linux-gnu.o"]
+    def types:
+      for Set:
+        each s :: disasm.Section: listing(name).sections
+        each r :: disasm.Relocation: s.relocations
+        skip_when !r.pc_relative
+        r.type_name
+    types.to_list().sort(fun (a :: String, b :: String): a < b)
+  ~is [["R_X86_64_GOTPC32_TLSDESC", "R_X86_64_GOTPCREL", "R_X86_64_GOTPCRELX",
+        "R_X86_64_GOTTPOFF", "R_X86_64_PC32", "R_X86_64_PC64", "R_X86_64_PLT32",
+        "R_X86_64_REX_GOTPCRELX", "R_X86_64_TLSGD", "R_X86_64_TLSLD"],
+       ["R_AARCH64_ADR_GOT_PAGE", "R_AARCH64_ADR_PREL_LO21", "R_AARCH64_ADR_PREL_PG_HI21",
+        "R_AARCH64_ADR_PREL_PG_HI21_NC", "R_AARCH64_CALL26", "R_AARCH64_CONDBR19",
+        "R_AARCH64_GOT_LD_PREL19", "R_AARCH64_JUMP26", "R_AARCH64_LD_PREL_LO19",
+        "R_AARCH64_MOVW_PREL_G0", "R_AARCH64_MOVW_PREL_G0_NC", "R_AARCH64_MOVW_PREL_G1",
+        "R_AARCH64_MOVW_PREL_G1_NC", "R_AARCH64_MOVW_PREL_G2", "R_AARCH64_MOVW_PREL_G2_NC",
+        "R_AARCH64_MOVW_PREL_G3", "R_AARCH64_PLT32", "R_AARCH64_PREL16", "R_AARCH64_PREL32",
+        "R_AARCH64_PREL64", "R_AARCH64_TLSDESC_ADR_PAGE21", "R_AARCH64_TLSGD_ADR_PAGE21",
+        "R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21", "R_AARCH64_TLSIE_LD_GOTTPREL_PREL19",
+        "R_AARCH64_TSTBR14"],
+       ["R_386_GOTPC", "R_386_PC32", "R_386_PLT32"]]
+
 // Relocated fields print as symbolic operands: position-independent code
 // (and Mach-O) at -O2, ...
 check:

@@ -188,7 +188,8 @@ fun convert_relocation(
     ~type_name: type_name,
     ~symbol: name,
     ~section: section,
-    ~addend: addend)
+    ~addend: addend,
+    ~pc_relative: elf_reloc_pc_relative(type_name))
 
 fun sext(v :: Int, width :: Nat) :: Int:
   if v bits.and (1 bits.(<<) (width - 1)) != 0

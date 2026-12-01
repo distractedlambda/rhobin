@@ -900,10 +900,20 @@ they print.
   its @tt{ARM64_RELOC_ADDEND}, if any; and otherwise, for
   Mach-O, the value in place.
 
-  The @rhombus(pc_relative) field is Mach-O's
-  @tt{r_pcrel}; for ELF, whose relocation types imply
-  whether they are PC-relative, it is always
-  @rhombus(#false). The @rhombus(minus) is the subtracted
+  The @rhombus(pc_relative) field tells whether the
+  relocation is PC-relative, i.e., whether the value that it
+  computes depends on the place that it relocates (or on
+  that place's page): for Mach-O, it is the relocation's
+  @tt{r_pcrel}, and for ELF, whose relocation types imply
+  whether they are PC-relative, it follows from the type (so
+  that it is @rhombus(#true) for @tt{R_X86_64_PC32},
+  @tt{R_X86_64_PLT32}, @tt{R_X86_64_GOTPCRELX},
+  @tt{R_386_GOTPC}, @tt{R_AARCH64_CALL26},
+  @tt{R_AARCH64_ADR_PREL_PG_HI21}, @tt{R_AARCH64_PREL32},
+  and the like, and @rhombus(#false) for
+  @tt{R_X86_64_64}, @tt{R_386_GOTOFF},
+  @tt{R_AARCH64_ADD_ABS_LO12_NC}, and the like). The
+  @rhombus(minus) is the subtracted
   symbol of a Mach-O @tt{SUBTRACTOR} pair, which becomes a
   single relocation, with the type of the pair's second
   relocation; similarly, an @tt{ARM64_RELOC_ADDEND} becomes
