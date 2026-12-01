@@ -2,7 +2,8 @@
 
 // The details of an instruction's encoding that its operands don't capture,
 // and that printing the exact encoding needs. Offsets are relative to the
-// start of the instruction.
+// start of the instruction. (Only the decoder makes these, positionally,
+// since a constructor with keywords would be much slower.)
 
 import:
   "spec.rhm" open
@@ -79,32 +80,32 @@ def vex_evex = 4
 //   or 0.
 // - `flags`: a combination of the `enc_` flags.
 class Encoding(
-  ~entry: entry :: Entry,
-  ~mode: mode :: Int,
-  ~prefix_end: prefix_end :: Int,
-  ~rex: rex :: Int,
-  ~rex_used: rex_used :: Int,
-  ~opcode_offset: opcode_offset :: Int,
-  ~map: map :: Int,
-  ~opcode: opcode :: Int,
-  ~modrm: modrm :: Int,
-  ~sib: sib :: Int,
-  ~disp_offset: disp_offset :: Int,
-  ~disp_size: disp_size :: Int,
-  ~imm_offset: imm_offset :: Int,
-  ~imm_size: imm_size :: Int,
-  ~imm2_offset: imm2_offset :: Int,
-  ~imm2_size: imm2_size :: Int,
-  ~operand_size: operand_size :: Int,
-  ~address_size: address_size :: Int,
-  ~mandatory: mandatory :: Int,
-  ~segment: segment :: Int,
-  ~flags: flags :: Int,
-  ~vex: vex :: Int = 0,
-  ~vvvv: vvvv :: Int = 0,
-  ~vector_length: vector_length :: Int = 0,
-  ~evex: evex :: Int = 0,
-  ~disp_scale: disp_scale :: Int = 1,
+  entry :~ Entry,
+  mode :~ Int,
+  prefix_end :~ Int,
+  rex :~ Int,
+  rex_used :~ Int,
+  opcode_offset :~ Int,
+  map :~ Int,
+  opcode :~ Int,
+  modrm :~ Int,
+  sib :~ Int,
+  disp_offset :~ Int,
+  disp_size :~ Int,
+  imm_offset :~ Int,
+  imm_size :~ Int,
+  imm2_offset :~ Int,
+  imm2_size :~ Int,
+  operand_size :~ Int,
+  address_size :~ Int,
+  mandatory :~ Int,
+  segment :~ Int,
+  flags :~ Int,
+  vex :~ Int,
+  vvvv :~ Int,
+  vector_length :~ Int,
+  evex :~ Int,
+  disp_scale :~ Int,
 ):
   method has(flag :~ Int) :~ Boolean:
     (flags bits.and flag) != 0

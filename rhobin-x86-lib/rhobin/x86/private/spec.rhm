@@ -223,7 +223,7 @@ def mask_kinds :~ Map = { "KG": #'KG, "KR": #'KR, "KH": #'KH, "KE": #'KE, "VS": 
 
 // The size, in bits, of an operand whose size depends on the operand size,
 // or on the vector length `vlen` (in bits).
-fun resolve_size(code :~ Int, osize :~ Int, vlen :~ Int = 128) :~ Int:
+fun resolve_size(code :~ Int, osize :~ Int, vlen :~ Int) :~ Int:
   cond
   | code >= 0: code
   | code == size_v: osize
@@ -573,7 +573,7 @@ fun suffix_size(e :~ Entry, which :~ Int, osize :~ Int) :~ Int:
   fun size_of(spec :~ OpSpec) :~ Int:
     match spec.kind
     | #'fixed: (spec.reg :~ Register).size
-    | ~else: resolve_size(spec.size, osize)
+    | ~else: resolve_size(spec.size, osize, 128)
   if which > 0
   | size_of(ops[which - 1])
   | def found:

@@ -53,19 +53,20 @@ fun decode_all(
   ~end: end :: maybe(Nat) = #false,
   ~address: address :: Nat = 0,
   ~mode: mode :: Any.of(64, 32) = 64,
-) :: List.of(Instruction):
+) :~ List.of(Instruction):
   def stop = end || bstr.length()
   unless start <= stop && stop <= bstr.length()
   | error(
       ~who: "x86.decode_all",
       "bad range",
       error.val(~label: "start", start), error.val(~label: "end", stop))
-  // (Consing and reversing is much faster than adding to a `List`.)
-  recur loop(pos :~ Int = start, acc :~ PairList = PairList[]):
+  // (Consing and reversing is much faster than adding to a `List`, and
+  // Racket's `cons` doesn't check that `acc` is a list.)
+  recur loop(pos :~ Int = start, acc = PairList[]):
     if pos >= stop
-    | acc.reverse().to_list()
+    | (rkt.reverse(acc) :~ PairList).to_list()
     | def insn = decode_at(bstr, pos, stop, address + (pos - start), mode)
-      loop(pos + insn.size, PairList.cons(insn, acc))
+      loop(pos + insn.size, rkt.cons(insn, acc))
 
 //==============================================================================
 // Helpers
@@ -920,32 +921,32 @@ fun decode_operands(
         mnemonic,
         operands2,
         Encoding(
-          ~entry: e,
-          ~mode: mode,
-          ~prefix_end: (cond
-                        | vex: (vex :~ VexInfo).offset
-                        | rex != 0: opcode_offset - 1 - start
-                        | ~else: opcode_offset - start),
-          ~rex: rex,
-          ~rex_used: rex_used,
-          ~opcode_offset: opcode_offset - start,
-          ~map: map,
-          ~opcode: opcode,
-          ~modrm: modrm,
-          ~sib: sib,
-          ~disp_offset: if disp_size == 0 | 0 | disp_offset - start,
-          ~disp_size: disp_size,
-          ~imm_offset: if imm_size == 0 | 0 | imm_offset - start,
-          ~imm_size: imm_size,
-          ~imm2_offset: if imm2_size == 0 | 0 | imm2_offset - start,
-          ~imm2_size: imm2_size,
-          ~operand_size: osize,
-          ~address_size: asize,
-          ~mandatory: mandatory,
-          ~segment: seg,
-          ~flags: flags,
-          ~vex: if vex | (vex :~ VexInfo).kind | vex_none,
-          ~vvvv: vvvv,
-          ~vector_length: if vex | (vex :~ VexInfo).l | 0,
-          ~evex: if ev | (ev :~ EvexInfo).payload | 0,
-          ~disp_scale: disp_scale))
+          e,
+          mode,
+          (cond
+           | vex: (vex :~ VexInfo).offset
+           | rex != 0: opcode_offset - 1 - start
+           | ~else: opcode_offset - start),
+          rex,
+          rex_used,
+          opcode_offset - start,
+          map,
+          opcode,
+          modrm,
+          sib,
+          if disp_size == 0 | 0 | disp_offset - start,
+          disp_size,
+          if imm_size == 0 | 0 | imm_offset - start,
+          imm_size,
+          if imm2_size == 0 | 0 | imm2_offset - start,
+          imm2_size,
+          osize,
+          asize,
+          mandatory,
+          seg,
+          flags,
+          if vex | (vex :~ VexInfo).kind | vex_none,
+          vvvv,
+          if vex | (vex :~ VexInfo).l | 0,
+          if ev | (ev :~ EvexInfo).payload | 0,
+          disp_scale))
