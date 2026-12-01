@@ -45,7 +45,10 @@ fun decode_branch(w :~ Int, a :~ Int) :~ maybe(Instruction):
                     w, a, if bit(w, 21) == 0 | #'retaasppc | #'retabsppc,
                     [Target(a - (fld(w, 5, 16) bits.(<<) 2))])
               | ~else: #false
-          | 0b11010100: decode_exception(w, a)
+          | 0b11010100:
+              if fld(w, 21, 3) == 7
+              | decode_tenter(w, a)
+              | decode_exception(w, a)
           | 0b11010101:
               match fld(w, 22, 2)
               | 0: decode_system(w, a)
@@ -137,9 +140,13 @@ fun decode_system(w :~ Int, a :~ Int) :~ maybe(Instruction):
   match op0
   | 0:
       cond
-      | l == 1: generic_msr(w, a, l)
-      | crn == 2 && op1 == 3 && t == 31:
+      | crn == 2 && op1 == 3 && t == 31 && l == 0:
           mk(w, a, #'hint, [imm((crm bits.(<<) 3) bits.or op2)])
+      | crn == 2:
+          // HINTE, in the rest of the space of hints
+          def v = (l bits.(<<) 15) bits.or (op1 bits.(<<) 12) bits.or fld(w, 0, 12)
+          mk(w, a, #'hinte, [imm(v)])
+      | l == 1: generic_msr(w, a, l)
       | crn == 3 && op1 == 3 && t == 31: decode_barrier(w, a, crm, op2)
       | crn == 4 && t == 31: decode_pstate(w, a, op1, crm, op2)
       | crn == 1 && op1 == 3 && crm == 0 && op2 <= 1:
@@ -165,16 +172,14 @@ fun generic_msr(w :~ Int, a :~ Int, l :~ Int) :~ maybe(Instruction):
 
 fun decode_barrier(w :~ Int, a :~ Int, crm :~ Int, op2 :~ Int) :~ maybe(Instruction):
   match op2
-  | 1:
-      if (crm bits.and 3) == 2
-      | mk(w, a, #'dsb, [Barrier((crm bits.or 3), ~nxs: #true)])
-      | #false
+  | 1 when (crm bits.and 3) == 2:
+      mk(w, a, #'dsb, [Barrier((crm bits.or 3), ~nxs: #true)])
   | 2: mk(w, a, #'clrex, [imm(crm)])
   | 4: mk(w, a, #'dsb, [Barrier(crm)])
   | 5: mk(w, a, #'dmb, [Barrier(crm)])
   | 6: mk(w, a, #'isb, [Barrier(crm)])
   | 7: mk_nc(w, a, #'sb, [], crm == 0)
-  | ~else: #false
+  | ~else: generic_msr(w, a, 0)
 
 fun decode_pstate(w :~ Int, a :~ Int, op1 :~ Int, crm :~ Int, op2 :~ Int) :~ maybe(Instruction):
   fun pstate(field :~ Symbol): mk(w, a, #'msr, [PState(field), imm(crm)])
@@ -247,6 +252,9 @@ fun decode_branch_reg(w :~ Int, a :~ Int) :~ maybe(Instruction):
   | opc == 4 && (op3 == 2 || op3 == 3) && n == 31 && op4 == 31:
       mk(w, a, if op3 == 2 | #'eretaa | #'eretab, [])
   | opc == 5 && op3 == 0 && n == 31 && op4 == 0: mk(w, a, #'drps, [])
+  | opc == 7 && (op3 bits.and 0b111110) == 0 && n == 31 && op4 == 0:
+      // The TEV `texit`
+      mk(w, a, #'texit, if (op3 bits.and 1) == 1 | [Name("nb")] | [])
   | (opc == 8 || opc == 9) && (op3 == 2 || op3 == 3):
       def opcode:
         match (opc bits.and 1) * 2 + (op3 bits.and 1)
@@ -266,3 +274,11 @@ fun decode_tchange(w :~ Int, a :~ Int) :~ maybe(Instruction):
       | #false
   | ~else:
       mk_nc(w, a, opcode, [X(rd(w)), imm(fld(w, 5, 7)), & nb], fld(w, 12, 5) == 0)
+
+// The TEV `tenter`.
+fun decode_tenter(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  cond
+  | fld(w, 18, 3) != 0 || fld(w, 0, 5) != 0: #false
+  | ~else:
+      def nb = if bit(w, 17) == 1 | [Name("nb")] | []
+      mk_nc(w, a, #'tenter, [imm(fld(w, 5, 7)), & nb], fld(w, 12, 5) == 0)

@@ -302,9 +302,9 @@ fun bitfield_alias(opcode :: Symbol, rd, rn, immr :: Int, imms :: Int) :: maybe(
       | sf == 0 && immr == 0 && imms == 15: syn("uxth", [rd, rn])
       | ~else: #false
   | ~else:
+      // (LLVM doesn't print `bfc`, although it's the Arm ARM's preferred
+      // alias with the zero register.)
       cond
-      | imms < immr && is_zr(rn):
-          syn("bfc", [rd, Imm(size - immr, #true), Imm(imms + 1, #true)])
       | imms < immr: syn("bfi", [rd, rn, Imm(size - immr, #true), Imm(imms + 1, #true)])
       | ~else: syn("bfxil", [rd, rn, Imm(immr, #true), Imm(imms - immr + 1, #true)])
 

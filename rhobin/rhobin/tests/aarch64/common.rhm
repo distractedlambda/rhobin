@@ -1,0 +1,147 @@
+#lang rhombus/static
+
+// Helpers for the aarch64 tests: running `llvm-mc` to assemble text (and to
+// disassemble words, as an oracle for which encodings are allocated), seeded
+// randomness, and fixtures.
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/system.rkt") as system
+  rhombus/envvar
+  rhombus/random open
+  rhombus/meta open
+  rhombus/runtime_path
+  rhobin/elf
+  rhobin/aarch64
+
+export:
+  llvm_mc
+  assemble
+  llvm_decodes
+  fixture_path
+  fixture_bytes
+  text_section
+  env_nat
+  base_seed
+  trials
+  seeded
+
+runtime_path.def fixtures: "fixtures"
+
+fun fixture_path(name :: String) :: Path:
+  Path.add(fixtures, name)
+
+fun fixture_bytes(name :: String) :: Bytes:
+  def in = Port.Input.open_file(fixture_path(name))
+  def out = Port.Output.open_bytes()
+  in.copy_to(out)
+  in.close()
+  out.get_bytes()
+
+//==============================================================================
+// Tools
+
+// `llvm-mc`, or `#false` without one on PATH, in which case the checks that
+// need it are skipped.
+def llvm_mc :: maybe(Path) = rkt.#{find-executable-path}("llvm-mc")
+
+// Runs an executable with arguments and `input` as its standard input, and
+// returns whether it succeeded, its standard output, and its standard error.
+fun run(exe :: Path, args :: List, input :: Bytes) :: values(Boolean, Bytes, String):
+  def out = Port.Output.open_bytes()
+  def err = Port.Output.open_bytes()
+  def ok:
+    parameterize {
+      Port.Input.current: Port.Input.open_bytes(input),
+      Port.Output.current: out,
+      Port.Output.current_error: err,
+    }:
+      system.#{system*}(exe, & args)
+  values(ok, out.get_bytes(), err.get_string())
+
+fun text_section(obj :: elf.Object) :: Bytes:
+  def [text :: elf.RawSection, _, ...]:
+    for List (s in obj.sections):
+      skip_when !(s.name is_now #".text")
+      s
+  text.content
+
+// The line numbers (counting from 1) of `<stdin>` diagnostics that start
+// with `kind`, mapped to their messages.
+fun diagnostics(err :: String, kind :: String) :: Map:
+  def rx = rkt.#{regexp}("^<stdin>:([0-9]+):[0-9]+: " ++ kind)
+  for Map (line in err.split("\n")):
+    def m = rkt.#{regexp-match}(rx, line)
+    skip_when !m
+    values(String.to_int(rkt.cadr(m)), line)
+
+// Assembles one line per instruction with `llvm-mc` (each line must give one
+// 4-byte word), and returns a list with the word of each line, or the
+// error message for lines that LLVM rejects.
+fun assemble(lines :: List.of(String)) :: List:
+  def mc :~ Path = llvm_mc
+  fun attempt(lines :: List.of(String)) :: values(Boolean, Bytes, String):
+    def src = String.append(& for List (l in lines): l ++ "\n").utf8_bytes()
+    run(mc, ["-triple=aarch64", "-mattr=+all", "-filetype=obj", "-o", "-"], src)
+  def values(ok, out, err) = attempt(lines)
+  if ok
+  | words(elf.Object.from_bytes(out), lines.length())
+  | // Find the bad lines, and assemble the others in their place.
+    def bad = diagnostics(err, "error")
+    when bad.length() == 0
+    | error(~who: "assemble", "llvm-mc failed", error.text(~label: "stderr", err))
+    def lines2:
+      for List (l in lines, i in 1 ..):
+        if bad.has_key(i) | ".inst 0" | l
+    def values(ok2, out2, err2) = attempt(lines2)
+    unless ok2
+    | error(~who: "assemble", "llvm-mc failed again", error.text(~label: "stderr", err2))
+    def ws = words(elf.Object.from_bytes(out2), lines.length())
+    for List (w in ws, i in 1 ..):
+      bad.get(i, w)
+
+fun words(obj :: elf.Object, n :: Nat) :: List:
+  def text = text_section(obj)
+  unless text.length() == 4 * n
+  | error(~who: "assemble", "unexpected code size", error.val(~label: "size", text.length()))
+  for List (i in 0 .. n):
+    rkt.#{integer-bytes->integer}(text, #false, #false, 4 * i, 4 * i + 4)
+
+// Whether LLVM's disassembler (with every feature) accepts each word, as an
+// instruction or as one with a ``potentially undefined'' encoding.
+fun llvm_decodes(ws :: List.of(Int)) :: List.of(Boolean):
+  def src:
+    String.append(
+      & for List (w :: Int in ws):
+        def b :~ Bytes = rkt.#{integer->integer-bytes}(w, 4, #false, #false)
+        String.append(
+          & for List (i in 0 .. 4): "0x" ++ rkt.#{number->string}(b[i], 16) ++ " ")
+          ++ "\n")
+  def values(ok, out, err) = run(llvm_mc :~ Path, ["--disassemble", "-triple=aarch64", "-mattr=+all"], src.utf8_bytes())
+  def invalid = diagnostics(err, "warning: invalid instruction encoding")
+  for List (w in ws, i in 1 ..):
+    !invalid.has_key(i)
+
+//==============================================================================
+// Randomness, as in the other randomized tests: each run picks a base seed,
+// which RHOBIN_TEST_SEED overrides; RHOBIN_TEST_TRIALS sets the number of
+// trials.
+
+def seed_limit = 1 bits.(<<) 31
+
+fun env_nat(name :: String, default :: Nat) :: Nat:
+  match envvar.getenv(name)
+  | s :: String:
+      match String.to_int(s)
+      | n :: Nat: n
+      | ~else: error(~who: "aarch64 tests", "expected a natural number", error.val(~label: name, s))
+  | ~else: default
+
+def base_seed = env_nat("RHOBIN_TEST_SEED", Random().random(seed_limit))
+def trials = env_nat("RHOBIN_TEST_TRIALS", 20000)
+
+fun seeded(seed :: Nat) :: Random:
+  def rnd = Random()
+  parameterize { Random.current: rnd }:
+    rkt.#{random-seed}(seed)
+  rnd

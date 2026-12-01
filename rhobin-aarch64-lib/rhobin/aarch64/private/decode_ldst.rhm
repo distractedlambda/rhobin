@@ -439,7 +439,7 @@ fun decode_atomic128(w :~ Int, a :~ Int) :~ maybe(Instruction):
     | mk(w, a, sym(base ++ order), [X(t), X(s), mem])
   fun cas_pair(base :~ String):
     cond
-    | (s bits.and 1) == 1 || (t bits.and 1) == 1 || s == 30 || t == 30: #false
+    | (s bits.and 1) == 1 || (t bits.and 1) == 1: #false
     | ~else: mk(w, a, sym(base ++ order), [X(s), X(s + 1), X(t), X(t + 1), mem])
   match (if size <= 1 | fld(w, 10, 6) | -1)
   | 0b000001: op3("ldtadd")
