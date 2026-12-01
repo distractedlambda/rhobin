@@ -217,7 +217,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
   // The directives for an instruction: `.reloc`s for relocations that its
   // fields don't express, then the instruction.
   method code_lines(s :: Section, c :: Code) :: List.of(String):
-    def covered = for Set (r :: Ref in c.refs): r.relocation
+    def covered = for Set (r :: Ref in kept_refs(c)): r.relocation
     def relocs:
       for List (r :: Relocation in c.relocations):
         skip_when covered.contains(r)
@@ -240,49 +240,113 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         "// unsupported relocation: " ++ r.type_name ++ " "
           ++ (match r.symbol | n :: Bytes: name_string(n) | ~else: "")
 
+  // The references of an instruction that assembly can express: those
+  // whose relocations LLVM's assembler would make against the same symbol.
+  method kept_refs(c :: Code) :: List.of(Ref):
+    for List (r :: Ref in c.refs):
+      skip_when !keeps_symbol(r.relocation)
+      r
+
+  // Whether LLVM's assembler makes a relocation against the symbol that an
+  // expression names, rather than against its section. An ELF object from
+  // another assembler (such as GNU's) can have relocations against local
+  // symbols that LLVM's would make against their sections, and those need
+  // `.reloc`. LLVM keeps the symbol for GOT and TLS relocations, for
+  // symbols of indirect functions and in TLS sections, and with an addend
+  // in mergeable sections.
+  method keeps_symbol(r :: maybe(Relocation)) :: Boolean:
+    match r
+    | rel :: Relocation when format == #'elf && !rel.section:
+        match elf_local_symbols.get(rel.symbol, #false)
+        | sym :: elf.Symbol:
+            def sec :~ elf.Section = elf_object().sections[sym.section]
+            def n = rel.type_name
+            sym.type == #'gnu_ifunc || sym.type == #'tls || sec.flags.contains(#'tls)
+              || (sec.flags.contains(#'merge) && rel.addend != 0)
+              || n.contains("GOT") || n.contains("TLS") || n.contains("TPREL")
+              || n.contains("DTPREL") || n.contains("TPOFF") || n.contains("DTPOFF")
+        | ~else: #true
+    | ~else: #true
+
+  // Local ELF symbols defined in sections, by name.
+  field elf_local_symbols :: Map:
+    match l.object
+    | obj :: elf.Object:
+        def n = obj.sections.length()
+        def syms:
+          for values(syms :: List = []) (s in obj.sections):
+            final_when s is_a elf.SymbolTableSection
+            match s
+            | t :: elf.SymbolTableSection: t.symbols
+            | ~else: syms
+        for values(m :: Map = {}) (sym :: elf.Symbol in syms):
+          if sym.binding == #'local && sym.section is_a Nat && (sym.section :~ Nat) < n
+               && sym.type != #'section && sym.type != #'file && !m.has_key(sym.name)
+          | m ++ {sym.name: sym}
+          | m
+    | ~else: {}
+
+  // The location of an instruction's target that its kept references
+  // leave as a number: where the listing found it, or else in the same
+  // section.
+  method branch_location(s :: Section, c :: Code, t :: Int) :: Location:
+    match c.target
+    | loc :: Location when kept_refs(c).length() == c.refs.length(): loc
+    | ~else: Location(s.index, t - s.address)
+
+  // The text of the instruction's relocatable field (AArch64) or branch
+  // target (x86) that isn't an expression of a reference: a label, or
+  // `#'inst` for an `adrp`, which can't be reassembled without a
+  // relocation.
+  method target_text(s :: Section, c :: Code, refs :: List.of(Ref)) :: maybe(String || Any.of(#'inst)):
+    match c.instruction
+    | i :: aarch64.Instruction:
+        match [refs, a64_target(i)]
+        | [[], t :: Int]:
+            if i.opcode == #'adrp
+            | #'inst
+            | local_target(branch_location(s, c, t), s, c)
+        | ~else: #false
+    | i :: x86.Instruction:
+        def relative_ref:
+          for any (r :: Ref in refs):
+            match x64_field(i, r.field :~ Int)
+            | f :: x86.Field: f.kind == #'relative
+            | ~else: #false
+        match x64_branch_target(i)
+        | t :: Int when !relative_ref: local_target(branch_location(s, c, t), s, c)
+        | ~else: #false
+
   // Resolves the references of an instruction as `instruction_text` does,
   // without printing it.
   method code_wants(s :: Section, c :: Code) :: Void:
-    for (r :: Ref in c.refs):
+    def refs = kept_refs(c)
+    for (r :: Ref in refs):
       expr(r.expr)
-    match c.target
-    | loc :: Location:
-        match c.instruction
-        | i :: aarch64.Instruction when c.refs == [] && i.opcode != #'adrp:
-            local_target(loc, s, c)
-        | i :: x86.Instruction when x64_branch_target(i):
-            local_target(loc, s, c)
-        | ~else: #void
-    | ~else: #void
+    target_text(s, c, refs)
     for (r :: Relocation in c.relocations):
       reloc_directive(r, 0)
 
   method instruction_text(s :: Section, c :: Code) :: String:
+    def refs = kept_refs(c)
     match c.instruction
     | i :: aarch64.Instruction:
         def field:
-          match c.refs
+          match refs
           | [r :: Ref, & _]: expr(r.expr)
-          | ~else:
-              match c.target
-              | loc :: Location:
-                  if i.opcode == #'adrp
-                  | #'inst
-                  | local_target(loc, s, c)
-              | ~else: #false
+          | ~else: target_text(s, c, refs)
         match field
         | #'inst: inst_text(i.word)
         | ~else: a64_text(i, field, ~aliases: aliases, ~exact: #true, ~separator: " ")
     | i :: x86.Instruction:
         def with_refs:
-          for values(acc :~ x86.Instruction = i) (r :: Ref in c.refs):
+          for values(acc :~ x86.Instruction = i) (r :: Ref in refs):
             acc.symbolize(r.field :~ Nat, x86.Symbolic(expr(r.expr)))
         // A branch target without a relocation needs a label (where a
         // RIP-relative displacement can stay a number).
         def with_target :~ x86.Instruction:
-          match [c.target, x64_branch_target(with_refs)]
-          | [loc :: Location, _ :: Int]:
-              with_refs.symbolize(#'relative, x86.Symbolic(local_target(loc, s, c)))
+          match target_text(s, c, refs)
+          | t :: String: with_refs.symbolize(#'relative, x86.Symbolic(t))
           | ~else: with_refs
         with_target.to_string(~syntax: syntax, ~aliases: aliases, ~exact: #true)
 
@@ -389,7 +453,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           | ~else: #false
         def zero = for all (b in data_bytes(d, off, size)): b == 0
         match natural
-        | [dir :: String, pcrel, n, & spec] when n == size && zero:
+        | [dir :: String, pcrel, n, & spec] when n == size && zero && keeps_symbol(rel):
             def sym:
               match rel.section
               | i :: Nat: Location(i, 0)
