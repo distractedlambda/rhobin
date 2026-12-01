@@ -99,7 +99,9 @@ fun instruction_text(
           && (match c.refs
               | [r :: Ref, & _]: expr_text(r.expr, fun (s): names.text_symbol(s), names.style)
               | ~else: #false)
+      // (With a relocation line after it, if the field can't show it.)
       a64_text(i, field, ~aliases: aliases, ~exact: #false, ~separator: "\t")
+        || i.to_string(~aliases: aliases, ~exact: #false, ~separator: "\t")
   | i :: x86.Instruction:
       def sym:
         if symbolize

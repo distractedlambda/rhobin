@@ -226,7 +226,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     // A reference is lost if the instruction can only be printed as bytes.
     def covered:
       for Set (r :: Ref in kept_refs(c)):
-        skip_when !text.contains(expr(r.expr))
+        skip_when text.starts_with(".inst ") || !text.contains(expr(r.expr))
         r.relocation
     def relocs:
       for List (r :: Relocation in c.relocations):
@@ -350,9 +350,13 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           match refs
           | [r :: Ref, & _]: expr(r.expr)
           | ~else: target_text(s, c, refs)
+        // An instruction that can't have its field is `.inst`, and its
+        // relocation then a `.reloc` (see `code_lines`).
         match field
         | #'inst: inst_text(i.word)
-        | ~else: a64_text(i, field, ~aliases: aliases, ~exact: #true, ~separator: " ")
+        | ~else:
+            a64_text(i, field, ~aliases: aliases, ~exact: #true, ~separator: " ")
+              || inst_text(i.word)
     | i :: x86.Instruction:
         def with_refs:
           for values(acc :~ x86.Instruction = i) (r :: Ref in refs):

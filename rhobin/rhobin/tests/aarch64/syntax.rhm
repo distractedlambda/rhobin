@@ -478,3 +478,12 @@ check:
     symbolized(0x00010000, "foo"),
   ]
   ~is [#false, #false, #false, #false, #false]
+
+// An instruction with a quirk has no relocatable value, since it could
+// print as `.inst` (and lose the expression).
+check:
+  def i = aarch64.decode(0x91000000)
+  def nc = aarch64.Instruction(i.address, i.word, i.opcode, i.operands, #'noncanonical)
+  def up = aarch64.Instruction(i.address, i.word, i.opcode, i.operands, #'unpredictable)
+  [nc.symbolize(aarch64.Symbolic("foo")), up.symbolize(aarch64.Symbolic("foo"))]
+  ~is [#false, #false]

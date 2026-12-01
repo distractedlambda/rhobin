@@ -199,21 +199,23 @@ fun a64_macho_ref(
 //==============================================================================
 // Printing
 
-// The instruction's text, with `field` (if any) as its relocatable value.
+// The instruction's text, with `field` (if any) as its relocatable value,
+// or `#false` if it can't have `field`: it has no relocatable value, or a
+// quirk that could make it print as `.inst` (see `symbolize`). The caller
+// then has to keep the field's relocation some other way.
 fun a64_text(
   i :: aarch64.Instruction,
   field :: maybe(String),
   ~aliases: aliases :: Boolean,
   ~exact: exact :: Boolean,
   ~separator: separator :: String,
-) :: String:
-  def sym:
-    match field
-    | text :: String: i.symbolize(aarch64.Symbolic(text))
-    | ~else: #false
-  match sym
-  | s :: aarch64.Instruction:
-      s.to_string(~aliases: aliases, ~exact: exact, ~separator: separator)
+) :: maybe(String):
+  match field
+  | text :: String:
+      match i.symbolize(aarch64.Symbolic(text))
+      | s :: aarch64.Instruction:
+          s.to_string(~aliases: aliases, ~exact: exact, ~separator: separator)
+      | ~else: #false
   | ~else:
       i.to_string(~aliases: aliases, ~exact: exact, ~separator: separator)
 

@@ -495,13 +495,18 @@ instruction has at most one relocatable value.
     alike, with an unsigned immediate offset (i.e., an
     @rhombus(aarch64.MemOffset, ~class)).})
 
-  The result keeps the @rhombus(aarch64.Instruction.word)
-  and @rhombus(aarch64.Instruction.quirk) of @rhombus(insn);
-  consequently, it prints as @tt{.inst} (without
-  @rhombus(sym)) wherever @rhombus(insn) does, such as when
-  its quirk is @rhombus(#'unpredictable), or when it is
-  @rhombus(#'noncanonical) and is printed with
-  @rhombus(~exact: #true).
+  The result is also @rhombus(#false) if @rhombus(insn) has
+  a @rhombus(aarch64.Instruction.quirk), even though it has
+  a relocatable value, since such an instruction prints as
+  @tt{.inst} in some or all modes, which would leave out
+  @rhombus(sym). Consequently, the text of a result always
+  includes @rhombus(sym), whatever the @rhombus(~aliases)
+  and @rhombus(~exact) that it is printed with; when the
+  result is @rhombus(#false), a client that needs the value
+  to be symbolic has to express it some other way (such as
+  with an @tt{.inst} directive and a @tt{.reloc} directive
+  for the relocation). The result keeps the
+  @rhombus(aarch64.Instruction.word) of @rhombus(insn).
 
   The text of @rhombus(sym) is printed as it is, so it must
   be whatever LLVM's assembler expects in that position,

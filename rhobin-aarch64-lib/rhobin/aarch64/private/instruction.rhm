@@ -61,9 +61,10 @@ class Instruction(
   // `sub`, `adds`, or `subs` (immediate), and of `movz`, `movn`, or `movk`
   // (whose shift is then left to the expression); or the offset of a load or
   // store with an unsigned immediate offset. Gives `#false` if the
-  // instruction has none of these.
+  // instruction has none of these, or if it has a quirk, since it might then
+  // print as `.inst` (without `sym`); so the result's text always has `sym`.
   method symbolize(sym :: Symbolic) :: maybe(Instruction):
-    match symbolized_operands(opcode, operands, sym)
+    match (!quirk && symbolized_operands(opcode, operands, sym))
     | ops :: List: Instruction(address, word, opcode, ops, quirk)
     | ~else: #false
 
