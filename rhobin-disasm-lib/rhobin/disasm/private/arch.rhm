@@ -4,8 +4,10 @@
 
 import:
   rhobin/aarch64
+  rhobin/x86
   "model.rhm" open
   "a64.rhm" open
+  "x64.rhm" open
 
 export:
   decode_range
@@ -17,19 +19,18 @@ export:
 // AArch64 word, for instance); the caller treats the rest as data.
 fun decode_range(arch :: Arch, bstr :: Bytes, start :: Nat, end :: Nat, address :: Nat) :: List:
   match arch
-  | #'aarch64:
-      // Instructions are aligned, so a range that starts unaligned is data
-      // up to the next word.
-      aarch64.decode_bytes(bstr, ~start: start, ~end: end, ~address: address)
-  | ~else:
-      error(~who: "disasm", "architecture is not supported yet", error.val(~label: "arch", arch))
+  | #'aarch64: aarch64.decode_bytes(bstr, ~start: start, ~end: end, ~address: address)
+  | #'x86_64: x86.decode_all(bstr, ~start: start, ~end: end, ~address: address, ~mode: 64)
+  | #'x86: x86.decode_all(bstr, ~start: start, ~end: end, ~address: address, ~mode: 32)
 
 fun instruction_size(i) :: Nat:
   match i
   | i :: aarch64.Instruction: 4
+  | i :: x86.Instruction: i.size
 
 // The address of an instruction's PC-relative target, if it has one that
 // none of its references (by field) replaces.
 fun instruction_target(arch :: Arch, i, ref_fields :: List) :: maybe(Int):
   match i
   | i :: aarch64.Instruction: ref_fields == [] && a64_target(i)
+  | i :: x86.Instruction: x64_target(i, ref_fields)

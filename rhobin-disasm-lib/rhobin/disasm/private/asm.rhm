@@ -11,11 +11,13 @@ import:
   rhobin/elf
   rhobin/macho
   rhobin/aarch64
+  rhobin/x86
   rhobin/common/binary open
   rhobin/common/list open
   "model.rhm" open
   "expr.rhm" open
   "a64.rhm" open
+  "x64.rhm" open
   "names.rhm" open
 
 export:
@@ -247,26 +249,39 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
               | loc :: Location:
                   if i.opcode == #'adrp
                   | #'inst
-                  | local_target(loc, i.address, c.address)
+                  | local_target(loc, s, c)
               | ~else: #false
         match field
         | #'inst: inst_text(i.word)
         | ~else: a64_text(i, field, ~aliases: aliases, ~exact: #true, ~separator: " ")
+    | i :: x86.Instruction:
+        def with_refs:
+          for values(acc :~ x86.Instruction = i) (r :: Ref in c.refs):
+            acc.symbolize(r.field :~ Nat, x86.Symbolic(expr(r.expr)))
+        // A branch target without a relocation needs a label (where a
+        // RIP-relative displacement can stay a number).
+        def with_target :~ x86.Instruction:
+          match [c.target, x64_branch_target(with_refs)]
+          | [loc :: Location, _ :: Int]:
+              with_refs.symbolize(#'relative, x86.Symbolic(local_target(loc, s, c)))
+          | ~else: with_refs
+        with_target.to_string(~syntax: syntax, ~aliases: aliases, ~exact: #true)
 
   // A target without a relocation: a label, if one can be placed there, or
   // an offset from the instruction.
-  method local_target(loc :: Location, target_address :: Int, address :: Int) :: String:
+  // (Not `.` plus an offset, since exact x86 text may start with prefixes
+  // as separate statements, which move `.`.)
+  method local_target(loc :: Location, s :: Section, c :: Code) :: String:
     match local_symbols.get([loc.section, loc.offset], #false)
     | n :: Bytes: name(n)
-    | ~else: local_label_or_offset(loc, address)
-
-  method local_label_or_offset(loc :: Location, address :: Int) :: String:
-    if placeable(loc)
-    | want(loc)
-      label_name(loc)
-    | def sec :~ Section = sections[loc.section]
-      def delta = sec.address + loc.offset - address
-      if delta >= 0 | ".+" ++ hex(delta) | ".-" ++ hex(-delta)
+    | ~else:
+        if placeable(loc)
+        | want(loc)
+          label_name(loc)
+        | def here = Location(s.index, c.offset)
+          want(here)
+          def target_sec :~ Section = sections[loc.section]
+          label_name(here) ++ hex_signed(target_sec.address + loc.offset - c.address)
 
   //============================================================================
   // Data
@@ -341,16 +356,22 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         def natural:
           match l.arch
           | #'aarch64: a64_elf_data_directive(rel.type_name)
+          | #'x86_64: x64_elf_data_directive(rel.type_name)
           | ~else: #false
         def zero = for all (b in data_bytes(d, off, size)): b == 0
         match natural
-        | [dir :: String, pcrel, n] when n == size && zero:
+        | [dir :: String, pcrel, n, & spec] when n == size && zero:
             def sym:
               match rel.section
               | i :: Nat: Location(i, 0)
               | ~else: rel.symbol || #""
             dir ++ " "
-              ++ expr(Expr(~symbol: sym, ~addend: rel.addend, ~minus: pcrel && #'here))
+              ++ expr(
+                Expr(
+                  ~symbol: sym,
+                  ~addend: rel.addend,
+                  ~specifier: (match spec | [s]: s | ~else: #false),
+                  ~minus: pcrel && #'here))
         | ~else: raw_with_reloc(s, d, rel, off, size)
     | #'macho: macho_data_reloc(s, d, rel, off, size)
     | ~else: raw_with_reloc(s, d, rel, off, size)

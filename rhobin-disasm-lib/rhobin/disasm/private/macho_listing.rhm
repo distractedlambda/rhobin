@@ -9,6 +9,7 @@ import:
   "model.rhm" open
   "build.rhm" open
   "a64.rhm" open
+  "x64.rhm" open
   "names.rhm" open
   "reloc_names.rhm" open
 
@@ -98,11 +99,18 @@ fun macho_listing(
           ~labels: sort_labels(labels.get(i, [])),
           ~data: data_in_code.get(i, []),
           ~relocations: rs,
-          ~ref: fun (r :: Relocation, inst):
+          ~ref: fun (r :: Relocation, inst, off :: Int):
                   match arch
                   | #'aarch64:
                       def (sym, addend) = expr_symbol(secs, generated, r, 0)
                       a64_macho_ref(r, inst, sym, addend)
+                  | #'x86_64:
+                      x64_macho_ref(
+                        r,
+                        inst,
+                        off,
+                        fun (sec :: Nat, target :: Int):
+                          Location(sec, target - (secs[sec] :~ macho.Section).address))
                   | ~else: #false,
           ~locate: locate))
   ListingData(~format: #'macho, ~arch: arch, ~sections: sections, ~object: obj, ~demangle: demangle)

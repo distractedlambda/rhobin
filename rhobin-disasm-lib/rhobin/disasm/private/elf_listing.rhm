@@ -8,6 +8,7 @@ import:
   "model.rhm" open
   "build.rhm" open
   "a64.rhm" open
+  "x64.rhm" open
   "reloc_names.rhm" open
 
 export:
@@ -136,10 +137,11 @@ fun elf_listing(
           ~labels: sort_labels(labels.get(i, [])),
           ~data: data_ranges || [],
           ~relocations: rs,
-          ~ref: fun (r :: Relocation, inst):
+          ~ref: fun (r :: Relocation, inst, off :: Int):
                   r.symbol
                     && (match arch
                         | #'aarch64: a64_elf_ref(r, inst, reloc_symbol(r))
+                        | #'x86_64: x64_elf_ref(r, inst, off, reloc_symbol(r))
                         | ~else: #false),
           ~locate: fun (a :: Int): Location(i, a - sec.address)))
   ListingData(~format: #'elf, ~arch: arch, ~sections: sections, ~object: obj, ~demangle: demangle)

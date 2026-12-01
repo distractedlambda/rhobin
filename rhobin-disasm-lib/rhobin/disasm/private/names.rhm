@@ -92,6 +92,12 @@ class Names(l :: ListingData):
     | s :: Section: name_string(s.full_name)
     | ~else: "section" ++ to_string(index)
 
+  // The address of a location.
+  method address_of(loc :: Location) :: Int:
+    match sections.get(loc.section, #false)
+    | s :: Section: s.address + loc.offset
+    | ~else: loc.offset
+
   // The preferred label at or before a location in its section.
   method label_before(loc :: Location) :: maybe(Label):
     match labels.get(loc.section, #false)

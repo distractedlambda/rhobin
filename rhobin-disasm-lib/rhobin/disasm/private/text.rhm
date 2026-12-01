@@ -8,10 +8,12 @@
 import:
   lib("racket/base.rkt") as rkt
   rhobin/aarch64
+  rhobin/x86
   rhobin/common/list open
   "model.rhm" open
   "expr.rhm" open
   "a64.rhm" open
+  "x64.rhm" open
   "names.rhm" open
 
 export:
@@ -46,7 +48,11 @@ fun listing_text(
               l.arch, c, names, ~aliases: aliases, ~syntax: syntax, ~symbolize: symbolize)
           def comment:
             match c.target
-            | loc :: Location: " <" ++ names.location_display(loc) ++ ">"
+            | loc :: Location:
+                match c.instruction
+                | i :: x86.Instruction when !x64_branch_target(i):
+                    "\t# " ++ hex(names.address_of(loc)) ++ " <" ++ names.location_display(loc) ++ ">"
+                | ~else: " <" ++ names.location_display(loc) ++ ">"
             | ~else: ""
           out.write_string(
             address_column(c.address) ++ bytes_column(l.arch, c.instruction, raw_bytes) ++ text
@@ -68,6 +74,12 @@ fun bytes_column(arch :: Arch, i, raw_bytes :: Boolean) :: String:
   | ""
   | match i
     | a :: aarch64.Instruction: hex_padded(a.word, 8) ++ "     \t"
+    | x :: x86.Instruction: byte_list(x.bytes) ++ "\t"
+
+// Bytes as `xx xx xx`, padded to the width of ten.
+fun byte_list(b :: Bytes) :: String:
+  def s = String.append(& for List (c in b, i in 0 ..): (if i > 0 | " " | "") ++ hex_padded(c, 2))
+  if s.length() < 29 | s ++ String.make(29 - s.length(), Char" ") | s
 
 fun instruction_text(
   arch :: Arch,
@@ -85,6 +97,15 @@ fun instruction_text(
               | [r :: Ref, & _]: expr_text(r.expr, fun (s): names.text_symbol(s), names.style)
               | ~else: #false)
       a64_text(i, field, ~aliases: aliases, ~exact: #false, ~separator: "\t")
+  | i :: x86.Instruction:
+      def sym:
+        if symbolize
+        | for values(acc :~ x86.Instruction = i) (r :: Ref in c.refs):
+            acc.symbolize(
+              r.field :~ Nat,
+              x86.Symbolic(expr_text(r.expr, fun (s): names.text_symbol(s), names.style)))
+        | i
+      sym.to_string(~syntax: syntax, ~aliases: aliases, ~exact: #false)
 
 fun write_relocations(out :: Port.Output, sec :: Section, rs :: List.of(Relocation), names :: Names):
   for (r in rs):
@@ -102,6 +123,18 @@ fun write_relocations(out :: Port.Output, sec :: Section, rs :: List.of(Relocati
 
 fun write_data(out :: Port.Output, arch :: Arch, d :: Data, raw_bytes :: Boolean):
   def bstr :~ Bytes = d.bytes || Bytes.make(d.size, 0)
+  if arch == #'aarch64
+  | write_words(out, bstr, d, raw_bytes)
+  | for (k in 0 .. (d.size + 7) div 8):
+      def chunk = bstr.subbytes(8 * k, math.min(d.size, 8 * k + 8))
+      out.write_string(
+        address_column(d.address + 8 * k) ++ (if raw_bytes | byte_list(chunk) ++ "\t" | "")
+          ++ ".byte\t"
+          ++ String.append(
+            & for List (c in chunk, i in 0 ..): (if i > 0 | ", " | "") ++ "0x" ++ hex_padded(c, 2))
+          ++ "\n")
+
+fun write_words(out :: Port.Output, bstr :: Bytes, d :: Data, raw_bytes :: Boolean):
   fun loop(pos :: Nat):
     when pos < d.size
     | def n = (if pos + 4 <= d.size | 4 | 1)

@@ -24,8 +24,8 @@ fun sort_labels(ls :: List.of(Label)) :: List.of(Label):
 // The lines of a section, where `labels` are sorted by offset, `data` lists
 // the ranges (`[start, end]`) of a code section that hold data, and
 // `relocations` are sorted by offset. For a code section, `ref` gives the
-// reference (if any) for a relocation of an instruction, and `locate` the
-// location of a PC-relative target address.
+// reference (if any) for a relocation of an instruction at an offset, and
+// `locate` the location of a PC-relative target address.
 fun build_lines(
   ~arch: arch :: Arch,
   ~content: content :: maybe(Bytes),
@@ -35,7 +35,7 @@ fun build_lines(
   ~labels: labels :: List.of(Label),
   ~data: data :: List.of(List) = [],
   ~relocations: relocations :: List.of(Relocation),
-  ~ref: ref :: Function.of_arity(2) = fun (r, i): #false,
+  ~ref: ref :: Function.of_arity(3) = fun (r, i, off): #false,
   ~locate: locate :: Function.of_arity(1) = fun (a): #false,
 ) :: List.of(Line):
   // The boundaries: the ends, labels, and data ranges.
@@ -94,7 +94,7 @@ fun build_lines(
         def rs = take_relocations(off, off + n)
         def refs:
           for List (r in rs):
-            def f = ref(r, i)
+            def f = ref(r, i, off)
             skip_when !f
             f
         def ref_fields = refs.map(fun (f :: Ref): f.field)

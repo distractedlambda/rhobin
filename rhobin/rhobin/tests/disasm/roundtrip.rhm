@@ -41,10 +41,7 @@ fun differences(name :: String, aliases :: Boolean) :: List.of(String):
               place ++ ": " ++ to_string(ra) ++ " became " ++ to_string(rb)
       diff
 
-def fixtures :: List.of(String):
-  for List (name in fixture_names):
-    skip_when name.contains("x86_64")
-    name
+def fixtures :: List.of(String) = fixture_names
 
 when llvm_mc
 | check:
