@@ -37,7 +37,9 @@ class Syntax(
     out.write_string(mnemonic)
     for (op in operands, i in 0 ..):
       out.write_string(if i == 0 | "\t" | ", ")
-      write_att_operand(out, op)
+      if style == #'att
+      | write_att_operand(out, op)
+      | write_intel_operand(out, op)
     out.get_string()
 
 // Signed hexadecimal, as LLVM prints numbers: `0x10`, `-0x8`.
@@ -93,4 +95,66 @@ fun write_att_operand(out :~ Port.Output, op) :~ Void:
       // A byte of a `.byte` directive.
       out.write_string(if n < 16 | "0x0" | "0x")
       out.write_string(rkt.#{number->string}(n, 16))
+  | s :: Symbolic: out.write_string(s.text)
+
+fun write_byte(out :~ Port.Output, n :~ Int) :~ Void:
+  out.write_string(if n < 16 | "0x0" | "0x")
+  out.write_string(rkt.#{number->string}(n, 16))
+
+def ptr_names :~ Map:
+  { 8: "byte ptr ", 16: "word ptr ", 32: "dword ptr ", 48: "fword ptr ", 64: "qword ptr ",
+    80: "tbyte ptr ", 128: "xmmword ptr ", 256: "ymmword ptr ", 512: "zmmword ptr " }
+
+// Intel syntax, as LLVM prints it: `dword ptr fs:[rax + 4*rcx - 0x8]`. A
+// symbolic immediate is an `offset`, so that it isn't taken for memory.
+fun write_intel_operand(out :~ Port.Output, op) :~ Void:
+  match op
+  | r :: Register: out.write_string(r.name)
+  | i :: Immediate:
+      match i.value
+      | s :: Symbolic:
+          out.write_string("offset ")
+          out.write_string(s.text)
+      | n :: Int: out.write_string(hex(n))
+  | m :: Memory:
+      match m.size
+      | n :: Int: out.write_string(ptr_names.get(n, ""))
+      | ~else: #void
+      when m.segment
+      | out.write_string((m.segment :~ Register).name)
+        out.write_string(":")
+      out.write_string("[")
+      def mutable plus = #false
+      when m.base
+      | out.write_string((m.base :~ Register).name)
+        plus := #true
+      when m.index
+      | out.write_string(if plus | " + " | "")
+        // (Like LLVM, show a scale of 1 if there's no base.)
+        unless m.scale == 1 && m.base
+        | out.write_string(to_string(m.scale))
+          out.write_string("*")
+        out.write_string((m.index :~ Register).name)
+        plus := #true
+      match m.disp
+      | s :: Symbolic:
+          out.write_string(if plus | " + " | "")
+          out.write_string(s.text)
+      | 0 when plus: #void
+      | d :: Int:
+          cond
+          | !plus: out.write_string(hex(d))
+          | d < 0:
+              out.write_string(" - ")
+              out.write_string(hex(-d))
+          | ~else:
+              out.write_string(" + ")
+              out.write_string(hex(d))
+      out.write_string("]")
+  | r :: Relative:
+      match r.target
+      | s :: Symbolic: out.write_string(s.text)
+      | n :: Int: out.write_string(hex_unsigned(n))
+  | ind :: Indirect: write_intel_operand(out, ind.operand)
+  | n :: Int: write_byte(out, n)
   | s :: Symbolic: out.write_string(s.text)

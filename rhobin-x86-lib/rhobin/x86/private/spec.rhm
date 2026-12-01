@@ -33,6 +33,7 @@ export:
   AszSplit
   WSplit
   ModeSplit
+  LSplit
   Node
   entry
   grp
@@ -43,13 +44,19 @@ export:
   asz
   wsplit
   modes
+  vl
   node_needs_modrm
+  vector_reg_size
   resolve_size
   suffix_size
   size_v
   size_y
   size_z
   size_p
+  size_l
+  size_h
+  size_u
+  size_e
   flag_d64
   flag_f64
   flag_i64
@@ -71,6 +78,9 @@ export:
   flag_xchg_alt
   flag_mem_suffix
   flag_int3_alt
+  flag_vex_pseudo
+  flag_vl_suffix
+  flag_moffs_alt
 
 //==============================================================================
 // Operand specifiers
@@ -78,11 +88,18 @@ export:
 // Sizes are in bits, or one of these codes for sizes that depend on the
 // operand size: `v` is 16, 32, or 64; `y` is 32 or 64; `z` is 16 or 32
 // (immediates and relative offsets, which are never 64 bits); `p` is a far
-// pointer (16 bits of selector and 16, 32, or 64 of offset).
+// pointer (16 bits of selector and 16, 32, or 64 of offset). For VEX and
+// EVEX instructions, `l` is the vector length (128, 256, or 512 bits, by
+// VEX.L or EVEX.L'L), and `h`, `u`, and `e` are a half, a quarter, and an
+// eighth of it.
 def size_v = -1
 def size_y = -2
 def size_z = -3
 def size_p = -4
+def size_l = -5
+def size_h = -6
+def size_u = -7
+def size_e = -8
 
 // `kind` is a symbol:
 // - #'E, #'G: a general-purpose register or memory operand (ModRM r/m), or
@@ -92,7 +109,16 @@ def size_p = -4
 // - #'J: a relative branch target; #'O: a memory offset (`moffs`).
 // - #'Z: a general-purpose register in the opcode's low bits.
 // - #'S, #'C, #'D: segment, control, or debug register (ModRM reg).
-// - #'V, #'U: an XMM register in ModRM reg or r/m; #'W: XMM or memory.
+// - #'V, #'U: a vector register in ModRM reg or r/m; #'W: a vector register
+//   or memory; #'H: a vector register in VEX.vvvv (or EVEX.V'vvvv); #'L: a
+//   vector register in the high bits of an 8-bit immediate (`is4`). The
+//   register is an XMM, YMM, or ZMM register by its size (with XMM for
+//   sizes below 128 bits, which only memory operands have).
+// - #'B: a general-purpose register in VEX.vvvv.
+// - #'KG, #'KR, #'KH: a mask register in ModRM reg, ModRM r/m, or vvvv;
+//   #'KE: a mask register (ModRM r/m) or memory.
+// - #'VS: a memory operand with a vector index (VSIB), of `size` bits (an
+//   element's), whose index register has the size `index`.
 // - #'P, #'N: an MMX register in ModRM reg or r/m; #'Q: MMX or memory.
 // - #'STi: x87 register in r/m.
 // - #'X, #'Y: string source (`ds:rsi`) and destination (`es:rdi`).
@@ -105,7 +131,8 @@ class OpSpec(
   kind :: Symbol,
   size :: Int,
   ~signed: signed :: Boolean = #false,
-  ~reg: reg :: maybe(Register) = #false)
+  ~reg: reg :: maybe(Register) = #false,
+  ~index: index :: Int = 0)
 
 fun parse_size(s :~ String, what :~ String) :~ Int:
   match s
@@ -115,6 +142,12 @@ fun parse_size(s :~ String, what :~ String) :~ Int:
   | "q": 64
   | "t": 80
   | "x": 128
+  | "qq": 256
+  | "zz": 512
+  | "l": size_l
+  | "h": size_h
+  | "u": size_u
+  | "e": size_e
   | "v": size_v
   | "y": size_y
   | "z": size_z
@@ -142,9 +175,16 @@ fun parse_operand(s :~ String) :~ OpSpec:
       def r :~ Register = register_by_name(if s == "ST" | "st(0)" | s.downcase())
       OpSpec(#'fixed, r.size, ~reg: r)
   | ~else:
-      def k = s.substring(0, 1)
-      def rest = s.substring(1, s.length())
+      def two = s.length() >= 2 && s.substring(0, 2)
+      def k :~ String = if two && mask_kinds.has_key(two) | two | s.substring(0, 1)
+      def rest :~ String = s.substring(k.length(), s.length())
       match k
+      | ("KG" || "KR" || "KH" || "KE"): sized(mask_kinds[k], rest)
+      | "VS":
+          // The index register's size, then the element's.
+          OpSpec(
+            #'VS, parse_size(rest.substring(1, rest.length()), s),
+            ~index: parse_size(rest.substring(0, 1), s))
       | "E": sized(#'E, rest)
       | "G": sized(#'G, rest)
       | "R": sized(#'R, rest)
@@ -159,6 +199,9 @@ fun parse_operand(s :~ String) :~ OpSpec:
       | "V": sized(#'V, rest)
       | "U": sized(#'U, rest)
       | "W": sized(#'W, rest)
+      | "H": sized(#'H, rest)
+      | "L": sized(#'L, rest)
+      | "B": sized(#'B, rest)
       | "P": sized(#'P, rest)
       | "N": sized(#'N, rest)
       | "Q": sized(#'Q, rest)
@@ -167,14 +210,26 @@ fun parse_operand(s :~ String) :~ OpSpec:
       | "A": sized(#'A, rest)
       | ~else: error(~who: "x86 tables", "bad operand", error.val(~label: "operand", s))
 
-// The size, in bits, of an operand whose size depends on the operand size.
-fun resolve_size(code :~ Int, osize :~ Int) :~ Int:
+def mask_kinds :~ Map = { "KG": #'KG, "KR": #'KR, "KH": #'KH, "KE": #'KE, "VS": #'VS }
+
+// The size, in bits, of an operand whose size depends on the operand size,
+// or on the vector length `vlen` (in bits).
+fun resolve_size(code :~ Int, osize :~ Int, vlen :~ Int = 128) :~ Int:
   cond
   | code >= 0: code
   | code == size_v: osize
   | code == size_y: (if osize == 64 | 64 | 32)
   | code == size_z: (if osize == 16 | 16 | 32)
+  | code == size_l: vlen
+  | code == size_h: vlen div 2
+  | code == size_u: vlen div 4
+  | code == size_e: vlen div 8
   | ~else: osize
+
+// The size of the vector register (XMM, YMM, or ZMM) of an operand of
+// `size` bits.
+fun vector_reg_size(size :~ Int) :~ Int:
+  if size <= 128 | 128 | size
 
 //==============================================================================
 // Flags
@@ -233,6 +288,18 @@ def flag_mem_suffix = 1 bits.(<<) 19
 // Exact printing: LLVM assembles `int $3` as `int3`.
 def flag_int3_alt = 1 bits.(<<) 20
 
+// LLVM prints the `{vex}` pseudo-prefix (where an EVEX instruction has
+// the same mnemonic and operands).
+def flag_vex_pseudo = 1 bits.(<<) 21
+
+// AT&T: with a memory operand, the mnemonic has a suffix for the vector
+// length (`x`, `y`, or `z`), since the operands don't show it.
+def flag_vl_suffix = 1 bits.(<<) 22
+
+// Exact printing: outside 64-bit mode, LLVM assembles a `mov` between the
+// accumulator and an absolute address with a `moffs` form.
+def flag_moffs_alt = 1 bits.(<<) 23
+
 def flag_names :~ Map:
   { "d64": flag_d64,
     "f64": flag_f64,
@@ -254,7 +321,10 @@ def flag_names :~ Map:
     "imm1alt": flag_imm1_alt,
     "xchgalt": flag_xchg_alt,
     "memsuffix": flag_mem_suffix,
-    "int3alt": flag_int3_alt }
+    "int3alt": flag_int3_alt,
+    "vexpfx": flag_vex_pseudo,
+    "vlsuffix": flag_vl_suffix,
+    "moffsalt": flag_moffs_alt }
 
 //==============================================================================
 // Entries and selection nodes
@@ -296,12 +366,17 @@ class AszSplit(a16, a32, a64)
 class WSplit(w0, w1)
 // Selects by mode (64-bit or not).
 class ModeSplit(m64, m32)
+// Selects by vector length (VEX.L or EVEX.L'L): 128, 256, or 512 bits.
+class LSplit(l0, l1, l2)
 
 annot.macro 'Node':
   'False || Entry || Group || ModSplit || RmSplit || PfxSplit
-     || OszSplit || AszSplit || WSplit || ModeSplit'
+     || OszSplit || AszSplit || WSplit || ModeSplit || LSplit'
 
-def modrm_kinds :~ Set = { #'E, #'G, #'R, #'M, #'S, #'C, #'D, #'V, #'U, #'W, #'P, #'N, #'Q, #'STi }
+def modrm_kinds :~ Set = {
+  #'E, #'G, #'R, #'M, #'S, #'C, #'D, #'V, #'U, #'W, #'P, #'N, #'Q, #'STi,
+  #'KG, #'KR, #'KE, #'VS,
+}
 
 fun split_suffix(name :~ String) :~ values(String, maybe(Int)):
   def len = name.length()
@@ -381,6 +456,9 @@ fun wsplit(w0, w1) :~ WSplit:
 fun modes(m64, m32) :~ ModeSplit:
   ModeSplit(to_node(m64), to_node(m32))
 
+fun vl(l0, l1, l2 = #false) :~ LSplit:
+  LSplit(to_node(l0), to_node(l1), to_node(l2))
+
 fun node_needs_modrm(n :~ Node) :~ Boolean:
   match n
   | e :: Entry: e.needs_modrm
@@ -394,6 +472,7 @@ fun node_needs_modrm(n :~ Node) :~ Boolean:
   | a :: AszSplit: node_needs_modrm(a.a16) || node_needs_modrm(a.a32) || node_needs_modrm(a.a64)
   | w :: WSplit: node_needs_modrm(w.w0) || node_needs_modrm(w.w1)
   | m :: ModeSplit: node_needs_modrm(m.m64) || node_needs_modrm(m.m32)
+  | l :: LSplit: node_needs_modrm(l.l0) || node_needs_modrm(l.l1) || node_needs_modrm(l.l2)
   | ~else: #false
 
 // Whether an operand can determine a suffix: the first general-purpose

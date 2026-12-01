@@ -11,7 +11,9 @@ int64_t arith(int64_t a, int32_t b, int16_t c, int8_t d, uint64_t e) {
   int64_t r = a * b + c / (d | 1) - (int64_t)(e % 7);
   r ^= (r << 13) | ((uint64_t)r >> 7);
   r += __builtin_popcountll(e) + __builtin_ctzll(e | 1) + __builtin_clzll(e | 1);
+#ifdef __SIZEOF_INT128__
   r -= (int64_t)((__int128)a * e >> 64);
+#endif
   return r + __builtin_bswap64((uint64_t)a) + __builtin_bswap32((uint32_t)b);
 }
 

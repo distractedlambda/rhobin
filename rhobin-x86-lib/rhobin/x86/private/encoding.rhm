@@ -14,6 +14,12 @@ export:
   enc_seg_used
   enc_rex_low8
   enc_notrack
+  enc_l_used
+  enc_ignored_bits
+  vex_none
+  vex_2
+  vex_3
+  vex_evex
   map_legacy
   map_0f
   map_0f38
@@ -33,13 +39,32 @@ def enc_asize_used = 2
 def enc_seg_used = 4
 def enc_rex_low8 = 8
 def enc_notrack = 16
+// VEX.L (or EVEX.L'L) affects the instruction; the encoding has bits that
+// the instruction ignores, and that LLVM's assembler wouldn't set (such as
+// the low bits of an `is4` immediate, which names a register in its high
+// bits).
+def enc_l_used = 32
+def enc_ignored_bits = 64
+
+// The kinds of VEX prefix: none, two-byte (0xC5), three-byte (0xC4), and
+// EVEX (0x62).
+def vex_none = 0
+def vex_2 = 2
+def vex_3 = 3
+def vex_evex = 4
 
 // - `mode`: 64 or 32.
-// - `prefix_end`: the offset of the REX prefix that applies (if any), or
-//   else of the opcode; the bytes before it are legacy prefixes (and REX
-//   prefixes that don't apply, because legacy prefixes follow them).
+// - `prefix_end`: the offset of the REX or VEX prefix that applies (if
+//   any), or else of the opcode; the bytes before it are legacy prefixes
+//   (and REX prefixes that don't apply, because legacy prefixes or a VEX
+//   prefix follow them).
 // - `rex`: the REX prefix that applies, or 0; `rex_used`, the bits of REX
-//   (W = 8, R = 4, X = 2, B = 1) that affect the instruction.
+//   (W = 8, R = 4, X = 2, B = 1) that affect the instruction. With a VEX
+//   prefix, `rex` has its W, R, X, and B bits (un-inverted) in the bits of
+//   a REX prefix, with 0x40.
+// - `vex`: the kind of VEX prefix (`vex_none`, ...); `vvvv`, its register
+//   field (un-inverted); and `vector_length`, its L field (0 or 1, or with
+//   EVEX, 0-3).
 // - `opcode_offset`, `map` (`map_legacy`, ...), and `opcode`.
 // - `modrm` and `sib`: the bytes, or -1 if absent.
 // - `disp_offset`/`disp_size`: the displacement (or memory offset), or a
@@ -72,6 +97,9 @@ class Encoding(
   ~mandatory: mandatory :: Int,
   ~segment: segment :: Int,
   ~flags: flags :: Int,
+  ~vex: vex :: Int = 0,
+  ~vvvv: vvvv :: Int = 0,
+  ~vector_length: vector_length :: Int = 0,
 ):
   method has(flag :~ Int) :~ Boolean:
     (flags bits.and flag) != 0

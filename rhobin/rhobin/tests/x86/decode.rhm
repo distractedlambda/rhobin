@@ -13,14 +13,20 @@ fun hex_bytes(s :: String) :: Bytes:
     b[i] := String.to_int(digits.substring(2 * i, 2 * i + 2), ~radix: 16)
   b
 
-fun dec(s :: String, ~address: address :: Nat = 0) :: x86.Instruction:
-  x86.decode(hex_bytes(s), ~address: address)
+fun dec(s :: String, ~address: address :: Nat = 0, ~mode: mode :: Int = 64) :: x86.Instruction:
+  x86.decode(hex_bytes(s), ~address: address, ~mode: mode)
 
-fun att(s :: String, ~address: address :: Nat = 0) :: String:
-  dec(s, ~address: address).to_string()
+fun att(s :: String, ~address: address :: Nat = 0, ~mode: mode :: Int = 64) :: String:
+  dec(s, ~address: address, ~mode: mode).to_string()
 
-fun exact(s :: String) :: String:
-  dec(s).to_string(~exact: #true)
+fun intel(s :: String, ~address: address :: Nat = 0, ~mode: mode :: Int = 64) :: String:
+  dec(s, ~address: address, ~mode: mode).to_string(~syntax: #'intel)
+
+fun exact(s :: String, ~mode: mode :: Int = 64) :: String:
+  dec(s, ~mode: mode).to_string(~exact: #true)
+
+fun intel_exact(s :: String, ~mode: mode :: Int = 64) :: String:
+  dec(s, ~mode: mode).to_string(~exact: #true, ~syntax: #'intel)
 
 fun reg(name :: String) :: x86.Register:
   x86.register_by_name(name)
@@ -105,6 +111,86 @@ check att("660f3821c1") ~is "pmovsxbd\t%xmm1, %xmm0"
 check att("0f3800c1") ~is "pshufb\t%mm1, %mm0"
 
 //==============================================================================
+// VEX: AVX, AVX2, FMA, BMI, ...
+
+check att("c5fc58c1") ~is "vaddps\t%ymm1, %ymm0, %ymm0"
+check att("c4c17c58c1") ~is "vaddps\t%ymm9, %ymm0, %ymm0"
+check att("c4e27918c1") ~is "vbroadcastss\t%xmm1, %xmm0"
+check att("c4e27d900cd0") ~is "vpgatherdd\t%ymm0, (%rax,%ymm2,8), %ymm1"
+check att("c4e3714ac230") ~is "vblendvps\t%xmm3, %xmm2, %xmm1, %xmm0"
+check att("c4e2f0f7c3") ~is "bextrq\t%rcx, %rbx, %rax"
+check att("c4e3fbf0c105") ~is "rorxq\t$0x5, %rcx, %rax"
+check att("c5f877") ~is "vzeroupper"
+check att("c4e2795001") ~is "{vex} vpdpbusd\t(%rcx), %xmm0, %xmm0"
+check att("c4e17b2a00") ~is "vcvtsi2sdl\t(%rax), %xmm0, %xmm0"
+check att("c4e17d5a00") ~is "vcvtpd2psy\t(%rax), %xmm0"
+check att("c5f8c2c100") ~is "vcmpeqps\t%xmm1, %xmm0, %xmm0"
+check att("c5f8c2c11f") ~is "vcmptrue_usps\t%xmm1, %xmm0, %xmm0"
+check att("c4e2fda9c2") ~is "vfmadd213sd\t%xmm2, %xmm0, %xmm0"
+check dec("c4e2fda9c2").mnemonic ~is #'vfmadd213sd
+check dec("c4e27d900cd0").operands ~is [
+  reg("ymm1"), x86.Memory(~base: reg("rax"), ~index: reg("ymm2"), ~scale: 8, ~size: 32), reg("ymm0")]
+block:
+  def enc :: x86.Encoding = dec("c4c17c58c1").encoding
+  check enc.vex ~is 3
+  check enc.vector_length ~is 1
+  check enc.map ~is 1
+  check enc.vvvv ~is 0
+check (dec("c5f858c1").encoding :: x86.Encoding).vex ~is 2
+
+//==============================================================================
+// Intel syntax
+
+check intel("4889e5") ~is "mov\trbp, rsp"
+check intel("488b0510000000") ~is "mov\trax, qword ptr [rip + 0x10]"
+check intel("ff2425f0000000") ~is "jmp\tqword ptr [0xf0]"
+check intel("8b04a5f0ffffff") ~is "mov\teax, dword ptr [4*riz - 0x10]"
+check intel("64488b042528000000") ~is "mov\trax, qword ptr fs:[0x28]"
+check intel("a5") ~is "movsd\tdword ptr es:[rdi], dword ptr [rsi]"
+check intel("f348ab") ~is "rep stosq\tqword ptr es:[rdi], rax"
+check intel("dd1c24") ~is "fstp\tqword ptr [rsp]"
+check intel("d8c1") ~is "fadd\tst, st(1)"
+check intel("c8100001") ~is "enter\t0x10, 0x1"
+check intel("e800000000", ~address: 0x1000) ~is "call\t0x1005"
+check intel("662e0f1f840000000000") ~is "nop\tword ptr cs:[rax + rax]"
+check intel("c5fc58c1") ~is "vaddps\tymm0, ymm0, ymm1"
+check intel("c4e27d900cd0") ~is "vpgatherdd\tymm1, dword ptr [rax + 8*ymm2], ymm0"
+check intel("c4e17d5a00") ~is "vcvtpd2ps\txmm0, ymmword ptr [rax]"
+check intel("0f01f8") ~is "swapgs"
+// Unlike LLVM, show what Intel syntax would otherwise leave out (a 16-bit
+// operand size, a far jump), so that the text means the same instruction.
+check intel("669d") ~is "popfw"
+check intel("66c2ffff") ~is "data16 ret\t-0x1"
+check intel("ff28") ~is "jmp\tfword ptr [rax]"
+check intel_exact("8b4000") ~is "{disp8} mov\teax, dword ptr [rax]"
+check intel_exact("8bc8") ~is "mov.s\tecx, eax"
+check intel_exact("c4e17829c1") ~is "{vex3} vmovaps.s\txmm1, xmm0"
+// LLVM assembles Intel-syntax `push fs` with 16 bits.
+check intel_exact("0fa0") ~is ".byte\t0x0f, 0xa0"
+
+block:
+  def sym = dec("488b0500000000").symbolize(3, x86.Symbolic("foo@GOTPCREL"))
+  check sym.to_string(~syntax: #'intel) ~is "mov\trax, qword ptr [rip + foo@GOTPCREL]"
+  check dec("e800000000").symbolize(#'relative, x86.Symbolic("foo@PLT")).to_string(~syntax: #'intel) ~is (
+    "call\tfoo@PLT")
+  check dec("b800000000").symbolize(#'immediate, x86.Symbolic("sym")).to_string(~syntax: #'intel) ~is (
+    "mov\teax, offset sym")
+
+//==============================================================================
+// 32-bit mode
+
+check att("89e5", ~mode: 32) ~is "movl\t%esp, %ebp"
+check att("40", ~mode: 32) ~is "incl\t%eax"
+check att("678b4704", ~mode: 32) ~is "movl\t0x4(%bx), %eax"
+check intel("678b4704", ~mode: 32) ~is "mov\teax, dword ptr [bx + 0x4]"
+check att("c4e17858c1", ~mode: 32) ~is "vaddps\t%xmm1, %xmm0, %xmm0"
+check att("c40108", ~mode: 32) ~is "lesl\t(%ecx), %eax"
+check att("e800000000", ~address: 0x1000, ~mode: 32) ~is "calll\t0x1005"
+check att("ebfe", ~mode: 32) ~is "jmp\t0x0"
+check exact("678b4500", ~mode: 32) ~is ".byte\t0x67, 0x8b, 0x45, 0x00"
+check exact("8b4600", ~mode: 32) ~is "{disp8} movl\t(%esi), %eax"
+
+//==============================================================================
 // Exact printing
 
 check exact("8bc8") ~is "movl.s\t%eax, %ecx"
@@ -152,7 +238,8 @@ block:
   check i is_a x86.Unknown ~is #true
   check i.bytes ~is #"\x0F".snapshot()
   check i.to_string() ~is ".byte\t0x0f"
-check dec("c4e27918").size ~is 1
+check dec("c4e27918").size ~is 4
+check dec("c4e2fd19c1").size ~is 1
 check dec("8b").size ~is 1
 check x86.decode(hex_bytes("90488b05"), ~start: 1).bytes ~is hex_bytes("488b05").snapshot()
 check dec("66666666666666666666666666666690").size ~is 1
@@ -203,5 +290,4 @@ check (reg("r13d") :: x86.Register).number ~is 13
 check (reg("ah") :: x86.Register).kind ~is #'gpr_high
 check x86.register_by_name("nope") ~is #false
 
-// (Intel syntax comes later.)
-check dec("90").to_string(~syntax: #'intel) ~throws "not implemented"
+check dec("c4e27918c1").syntax(~syntax: #'intel).style ~is #'intel

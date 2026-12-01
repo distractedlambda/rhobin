@@ -115,7 +115,7 @@ fun add_x87(m :~ Array) :~ Void:
     ["fild/filds Mw", "fisttp/fisttps Mw", "fist/fists Mw", "fistp/fistps Mw",
      "fbld Mt", "fild/fildll Mq", "fbstp Mt", "fistp/fistpll Mq"],
     ["ffreep STi", #false, #false, #false, rm0("fnstsw AX"),
-     "fucomip/fucompi ST,STi", "fcomip/fcompi ST,STi", #false])
+     "fucompi ST,STi", "fcompi ST,STi", #false])
 
 //==============================================================================
 // One-byte map
@@ -153,7 +153,7 @@ def one_byte_map :~ Array:
     put(m, 0x58 + r, "pop~ Zv d64")
   put(m, 0x60, modes(#false, osz("pushaw/pushaw i64", "pushad/pushal i64", #false)))
   put(m, 0x61, modes(#false, osz("popaw/popaw i64", "popad/popal i64", #false)))
-  put(m, 0x62, modes(#false, "bound~ Gv,M i64"))
+  put(m, 0x62, modes(#false, "bound Gv,Mv i64 keeporder"))
   // LLVM prints `movslq` whatever the operand size, but only assembles it
   // with 64 bits.
   put(
@@ -175,7 +175,8 @@ def one_byte_map :~ Array:
     put(m, 0x70 + i, "j" +& c +& " Jb f64")
   put(m, 0x80, grp(& for List (name in alu): name +& "~ Eb,Ibs accalt"))
   put(m, 0x81, grp(& for List (name in alu): name +& "~ Ev,Iz imm8alt accalt"))
-  put(m, 0x82, modes(#false, grp(& for List (name in alu): name +& "~ Eb,Ibs i64")))
+  // (An alias of 0x80, which LLVM assembles instead.)
+  put(m, 0x82, modes(#false, grp(& for List (name in alu): name +& "~ Eb,Ibs i64 noexact")))
   put(m, 0x83, grp(& for List (name in alu): name +& "~ Ev,Ibs"))
   put(m, 0x84, "test~ Eb,Gb")
   put(m, 0x85, "test~ Ev,Gv")
@@ -183,10 +184,10 @@ def one_byte_map :~ Array:
   // the register first.
   put(m, 0x86, mod("xchg~ Eb,Gb", "xchg~ Gb,Eb"))
   put(m, 0x87, mod("xchg~ Ev,Gv", "xchg~ Gv,Ev xchgalt"))
-  put(m, 0x88, "mov~ Eb,Gb")
-  put(m, 0x89, "mov~ Ev,Gv")
-  put(m, 0x8A, "mov~ Gb,Eb rev")
-  put(m, 0x8B, "mov~ Gv,Ev rev")
+  put(m, 0x88, "mov~ Eb,Gb moffsalt")
+  put(m, 0x89, "mov~ Ev,Gv moffsalt")
+  put(m, 0x8A, "mov~ Gb,Eb rev moffsalt")
+  put(m, 0x8B, "mov~ Gv,Ev rev moffsalt")
   put(m, 0x8C, mod("mov~ Mw,Sw", "mov~ Rv,Sw"))
   put(m, 0x8D, "lea~ Gv,M")
   // LLVM assembles `movw %ax, %ds` without 0x66, which doesn't matter.
@@ -204,11 +205,16 @@ def one_byte_map :~ Array:
   put(m, 0x9D, osz("popfw/popfw d64", "popfd/popfl d64", "popfq/popfq d64"))
   put(m, 0x9E, "sahf")
   put(m, 0x9F, "lahf")
-  // LLVM can't assemble a 32-bit `moffs` in 64-bit mode.
-  put(m, 0xA0, modes(asz(#false, "movabs~ AL,Ob noexact", "movabs~ AL,Ob"), "mov~ AL,Ob"))
-  put(m, 0xA1, modes(asz(#false, "movabs~ eAX,Ov noexact", "movabs~ eAX,Ov"), "mov~ eAX,Ov"))
-  put(m, 0xA2, modes(asz(#false, "movabs~ Ob,AL noexact", "movabs~ Ob,AL"), "mov~ Ob,AL"))
-  put(m, 0xA3, modes(asz(#false, "movabs~ Ov,eAX noexact", "movabs~ Ov,eAX"), "mov~ Ov,eAX"))
+  // LLVM can't assemble a 32-bit `moffs` in 64-bit mode, nor a 16-bit one
+  // in 32-bit mode.
+  fun moffs(ops :~ String):
+    modes(
+      asz(#false, "movabs~ " ++ ops ++ " noexact", "movabs~ " ++ ops),
+      asz("mov~ " ++ ops ++ " noexact", "mov~ " ++ ops, #false))
+  put(m, 0xA0, moffs("AL,Ob"))
+  put(m, 0xA1, moffs("eAX,Ov"))
+  put(m, 0xA2, moffs("Ob,AL"))
+  put(m, 0xA3, moffs("Ov,eAX"))
   put(m, 0xA4, "movs~/movs~ Yb,Xb rep")
   put(m, 0xA5, "movs~/movs~ Yv,Xv rep")
   put(m, 0xA6, "cmps~/cmps~ Xb,Yb repe")
@@ -301,7 +307,10 @@ def one_byte_map :~ Array:
   put(
     m, 0xFF,
     grp(
-      "inc~ Ev", "dec~ Ev",
+      // Outside 64-bit mode, LLVM assembles these with a register as
+      // 0x40-0x4F.
+      mod("inc~ Ev", modes("inc~ Ev", "inc~ Ev noexact")),
+      mod("dec~ Ev", modes("dec~ Ev", "dec~ Ev noexact")),
       "call~ Ev f64 indirect notrack", mod("lcall~ Mp indirect", #false),
       "jmp~ Ev f64 indirect notrack", mod("ljmp~ Mp indirect", #false),
       mod("push~ Ev d64", "push~ Ev d64 noexact"), #false))
@@ -368,7 +377,7 @@ def two_byte_map :~ Array:
       mod("smsw~ Mw", "smsw~ Rv"),
       mod(#false, rm(#false, #false, #false, #false, #false, #false, "rdpkru", "wrpkru")),
       "lmsw~ Ew",
-      mod("invlpg M", rm("swapgs", "rdtscp", "monitorx", "mwaitx", "clzero", "rdpru", #false, #false))))
+      mod("invlpg Mb", rm("swapgs", "rdtscp", "monitorx", "mwaitx", "clzero", "rdpru", #false, #false))))
   put(m, 0x02, "lar~ Gv,Ew")
   put(m, 0x03, "lsl~ Gv,Ew")
   put(m, 0x05, "syscall")
@@ -381,7 +390,7 @@ def two_byte_map :~ Array:
   put(
     m, 0x0D,
     mod(
-      grp("prefetch M", "prefetchw M", "prefetchwt1 M", #false, #false, #false, #false, #false),
+      grp("prefetch Mb", "prefetchw Mb", "prefetchwt1 Mb", #false, #false, #false, #false, #false),
       #false))
   put(
     m, 0x10,
@@ -411,8 +420,8 @@ def two_byte_map :~ Array:
     m, 0x18,
     mod(
       grp(
-        "prefetchnta M", "prefetcht0 M", "prefetcht1 M", "prefetcht2 M",
-        "prefetchrst2 M", #false, "prefetchit1 M", "prefetchit0 M"),
+        "prefetchnta Mb", "prefetcht0 Mb", "prefetcht1 Mb", "prefetcht2 Mb",
+        "prefetchrst2 Mb", #false, modes("prefetchit1 Mb", #false), modes("prefetchit0 Mb", #false)),
       #false))
   put(
     m, 0x1E,
@@ -426,10 +435,10 @@ def two_byte_map :~ Array:
   put(m, 0x1F, grp("nop~ Ev", hint, hint, hint, hint, hint, hint, hint))
   // LLVM doesn't decode these with ModRM.mod other than 3 (which the
   // processor ignores).
-  put(m, 0x20, mod(#false, "mov~ Rq,Cq"))
-  put(m, 0x21, mod(#false, "mov~ Rq,Dq"))
-  put(m, 0x22, mod(#false, "mov~ Cq,Rq"))
-  put(m, 0x23, mod(#false, "mov~ Dq,Rq"))
+  put(m, 0x20, mod(#false, modes("mov~ Rq,Cq", "mov~ Rd,Cd")))
+  put(m, 0x21, mod(#false, modes("mov~ Rq,Dq", "mov~ Rd,Dd")))
+  put(m, 0x22, mod(#false, modes("mov~ Cq,Rq", "mov~ Cd,Rd")))
+  put(m, 0x23, mod(#false, modes("mov~ Dq,Rq", "mov~ Dd,Rd")))
   put(m, 0x28, pfx(~none: "movaps Vx,Wx", ~p66: "movapd Vx,Wx"))
   put(m, 0x29, pfx(~none: "movaps Wx,Vx rev", ~p66: "movapd Wx,Vx rev"))
   put(
@@ -524,13 +533,14 @@ def two_byte_map :~ Array:
   put(
     m, 0x78,
     pfx(
-      ~none: "vmread/vmreadq Eq,Gq f64",
+      ~none: modes("vmread/vmreadq Eq,Gq f64", "vmread/vmreadl Ed,Gd"),
       ~p66: mod(#false, grp("extrq Ux,Ib,Ib", & for List (i in 1 .. 8): "extrq Ux,Ib,Ib noexact")),
       ~f2: mod(#false, "insertq Vx,Ux,Ib,Ib")))
   put(
     m, 0x79,
     pfx(
-      ~none: "vmwrite/vmwriteq Gq,Eq f64", ~p66: mod(#false, "extrq Vx,Ux"),
+      ~none: modes("vmwrite/vmwriteq Gq,Eq f64", "vmwrite/vmwritel Gd,Ed"),
+      ~p66: mod(#false, "extrq Vx,Ux"),
       ~f2: mod(#false, "insertq Vx,Ux")))
   put(m, 0x7C, pfx(~p66: "haddpd Vx,Wx", ~f2: "haddps Vx,Wx"))
   put(m, 0x7D, pfx(~p66: "hsubpd Vx,Wx", ~f2: "hsubps Vx,Wx"))
@@ -561,14 +571,17 @@ def two_byte_map :~ Array:
           wsplit("fxsave M", "fxsave64 M"), wsplit("fxrstor M", "fxrstor64 M"),
           "ldmxcsr Md", "stmxcsr Md",
           wsplit("xsave M", "xsave64 M"), wsplit("xrstor M", "xrstor64 M"),
-          wsplit("xsaveopt M", "xsaveopt64 M"), "clflush M"),
+          wsplit("xsaveopt M", "xsaveopt64 M"), "clflush Mb"),
         grp(#false, #false, #false, #false, #false, fence("lfence"), fence("mfence"), fence("sfence"))),
-      ~p66: mod(grp(#false, #false, #false, #false, #false, #false, "clwb M", "clflushopt M"), #false),
+      ~p66: mod(grp(#false, #false, #false, #false, #false, #false, "clwb Mb", "clflushopt Mb"), #false),
       ~f3: mod(
         #false,
         grp(
-          wsplit("rdfsbase Rd", "rdfsbase Rq"), wsplit("rdgsbase Rd", "rdgsbase Rq"),
-          wsplit("wrfsbase Rd", "wrfsbase Rq"), wsplit("wrgsbase Rd", "wrgsbase Rq"),
+          // (fsgsbase is only in 64-bit mode.)
+          modes(wsplit("rdfsbase Rd", "rdfsbase Rq"), #false),
+          modes(wsplit("rdgsbase Rd", "rdgsbase Rq"), #false),
+          modes(wsplit("wrfsbase Rd", "wrfsbase Rq"), #false),
+          modes(wsplit("wrgsbase Rd", "wrgsbase Rq"), #false),
           #false, wsplit("incsspd Rd", "incsspq Rq"), #false, #false))))
   put(m, 0xAF, "imul~ Gv,Ev")
   put(m, 0xB0, "cmpxchg~ Eb,Gb")
@@ -617,7 +630,7 @@ def two_byte_map :~ Array:
         pfx(~none: "vmptrst Mq")),
       grp(
         #false, #false, #false, #false, #false, #false,
-        pfx(~none: "rdrand~ Rv"), pfx(~none: "rdseed~ Rv", ~f3: "rdpid Rq"))))
+        pfx(~none: "rdrand~ Rv"), pfx(~none: "rdseed~ Rv", ~f3: modes("rdpid Rq", "rdpid Rd")))))
   for (r in 0 .. 8):
     put(m, 0xC8 + r, "bswap~ Zy")
   put(m, 0xD0, pfx(~p66: "addsubpd Vx,Wx", ~f2: "addsubps Vx,Wx"))
@@ -684,9 +697,9 @@ def map_38 :~ Array:
   for ([op, name] in sse41):
     put(m, op, pfx(~p66: name ++ " Vx,Wx"))
   put(m, 0x2A, pfx(~p66: mod("movntdqa Vx,Mx", #false)))
-  put(m, 0x80, pfx(~p66: mod("invept Gq,Mx", #false)))
-  put(m, 0x81, pfx(~p66: mod("invvpid Gq,Mx", #false)))
-  put(m, 0x82, pfx(~p66: mod("invpcid Gq,Mx", #false)))
+  put(m, 0x80, pfx(~p66: mod(modes("invept Gq,Mx", "invept Gd,Mx"), #false)))
+  put(m, 0x81, pfx(~p66: mod(modes("invvpid Gq,Mx", "invvpid Gd,Mx"), #false)))
+  put(m, 0x82, pfx(~p66: mod(modes("invpcid Gq,Mx", "invpcid Gd,Mx"), #false)))
   put(m, 0xC8, pfx(~none: "sha1nexte Vx,Wx"))
   put(m, 0xC9, pfx(~none: "sha1msg1 Vx,Wx"))
   put(m, 0xCA, pfx(~none: "sha1msg2 Vx,Wx"))
@@ -728,8 +741,8 @@ def map_3a :~ Array:
   put(m, 0x42, pfx(~p66: "mpsadbw Vx,Wx,Ib"))
   put(m, 0x44, pfx(~p66: "pclmulqdq Vx,Wx,Ib"))
   // With REX.W, the explicit lengths are in rax and rdx.
-  put(m, 0x60, pfx(~p66: wsplit("pcmpestrm Vx,Wx,Ib", "pcmpestrm/pcmpestrmq Vx,Wx,Ib")))
-  put(m, 0x61, pfx(~p66: wsplit("pcmpestri Vx,Wx,Ib", "pcmpestri/pcmpestriq Vx,Wx,Ib")))
+  put(m, 0x60, pfx(~p66: wsplit("pcmpestrm Vx,Wx,Ib", "pcmpestrmq Vx,Wx,Ib")))
+  put(m, 0x61, pfx(~p66: wsplit("pcmpestri Vx,Wx,Ib", "pcmpestriq Vx,Wx,Ib")))
   put(m, 0x62, pfx(~p66: "pcmpistrm Vx,Wx,Ib"))
   put(m, 0x63, pfx(~p66: "pcmpistri Vx,Wx,Ib"))
   put(m, 0xCC, pfx(~none: "sha1rnds4 Vx,Wx,Ib"))

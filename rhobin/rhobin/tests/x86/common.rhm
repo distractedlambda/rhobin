@@ -60,41 +60,71 @@ fun label_for(i :: Nat) :: String:
 // the assembler rejected it (with its message in `errors`).
 class Assembled(codes :: List, errors :: Map)
 
-// Assembles each line (AT&T syntax, for x86-64) after its own label, and
-// returns each line's bytes. Lines that the assembler rejects are dropped
-// and the rest assembled again.
-fun assemble(lines :: List.of(String)) :: Assembled:
+// Assembles each line (in AT&T or Intel syntax, for x86-64 or, with `~mode:
+// 32`, i386) after its own label, and returns each line's bytes. Lines that
+// the assembler rejects are dropped and the rest assembled again; if it
+// rejects lines without saying which (as for some fixups that don't fit),
+// each half is assembled on its own.
+fun assemble(
+  lines :: List.of(String),
+  ~mode: mode :: Any.of(64, 32) = 64,
+  ~syntax: syntax :: Any.of(#'att, #'intel) = #'att,
+) :: Assembled:
   def exe :: Path = llvm_mc
-  recur attempt(active :: List = for List (i in 0 .. lines.length()): i,
-                errors :: Map = {},
-                tries :: Int = 0):
+  // A directive for the syntax takes the first line.
+  def header = if syntax == #'intel | ".intel_syntax noprefix\n" | ""
+  def header_lines = if syntax == #'intel | 1 | 0
+  def triple = if mode == 64 | "-triple=x86_64" | "-triple=i386"
+  // Returns a map from each line to its bytes, or else to an error.
+  fun attempt(active :: List, tries :: Int) :: Map:
     def text :~ String:
       def out = Port.Output.open_string()
+      out.write_string(header)
       for (i in active):
         out.write_string(label_for(i) ++ ":\n" ++ lines[i] ++ "\n")
       out.get_string()
-    def (ok, obj, err) = run(exe, ["-triple=x86_64", "-filetype=obj", "-o", "-"], text.utf8_bytes())
-    if ok
-    | Assembled(split_object(obj, active, lines.length()), errors)
-    | // Each line of input is a label or an instruction, so line `2k + 2`
-      // is the instruction of `active[k]`.
-      def bad:
-        for Map (line in String.split(err, "\n")):
-          skip_when !line.starts_with("<stdin>:") || !String.contains(line, ": error:")
-          def parts = String.split(line, ":")
-          def n = String.to_int(parts[1])
-          skip_when !n || n < 2
-          def k = (n - 2) div 2
-          skip_when k >= active.length()
-          values(active[k], line)
-      if bad.length() == 0 || tries > 20
-      | error(~who: "assemble", "llvm-mc failed", error.val(~label: "stderr", err))
-      | attempt(for List (i in active): skip_when bad.has_key(i); i,
-                errors ++ bad,
-                tries + 1)
+    def (ok, obj, err) = run(exe, [triple, "-filetype=obj", "-o", "-"], text.utf8_bytes())
+    cond
+    | ok:
+        for Map (i in active, code in split_object(obj, active)):
+          values(i, code)
+    | ~else:
+        // After the header, each line of input is a label or an
+        // instruction, so line `2k + 2` is the instruction of `active[k]`.
+        def bad :: Map:
+          for Map (line in String.split(err, "\n")):
+            skip_when !line.starts_with("<stdin>:") || !String.contains(line, ": error:")
+            def parts = String.split(line, ":")
+            def n0 = String.to_int(parts[1])
+            skip_when !n0
+            def n = n0 - header_lines
+            skip_when n < 2
+            def k = (n - 2) div 2
+            skip_when k >= active.length()
+            values(active[k], line)
+        cond
+        | bad.length() > 0 && tries < 20:
+            bad ++ attempt(for List (i in active): skip_when bad.has_key(i); i, tries + 1)
+        | active.length() == 1:
+            def errs = for List (l in String.split(err, "\n")): skip_when !String.contains(l, "error"); l
+            { active[0]: String.join(errs, "; ") }
+        | active.length() > 1:
+            def half = active.length() div 2
+            attempt(active.take(half), tries) ++ attempt(active.drop(half), tries)
+        | ~else:
+            error(~who: "assemble", "llvm-mc failed", error.val(~label: "stderr", err))
+  def results = attempt(for List (i in 0 .. lines.length()): i, 0)
+  Assembled(
+    for List (i in 0 .. lines.length()):
+      match results.get(i, #false)
+      | b :: Bytes: b
+      | ~else: #false,
+    for Map ((i, r) in results):
+      skip_when r is_a Bytes
+      values(i, r))
 
 // Slices the `.text` section of an object at its `i<n>` labels.
-fun split_object(obj :: Bytes, active :: List, n :: Nat) :: List:
+fun split_object(obj :: Bytes, active :: List) :: List:
   def o = elf.Object.from_bytes(obj)
   def text :: Bytes:
     for values(t = #false) (s in o.sections):
@@ -119,7 +149,7 @@ fun split_object(obj :: Bytes, active :: List, n :: Nat) :: List:
       def from = starts[k]
       def to = if k + 1 < starts.length() | starts[k + 1] | text.length()
       values(i, text.subbytes(from, to).snapshot())
-  for List (i in 0 .. n): codes.get(i, #false)
+  for List (i in active): codes[i]
 
 // Replaces relative targets with expressions relative to the instruction's
 // label, so that its text assembles to the same target wherever it is.
@@ -132,17 +162,27 @@ fun symbolize_targets(insn :: x86.Instruction, i :: Nat) :: x86.Instruction:
             match op
             | x86.Relative(n :: Int): n
             | ~else: t
-        def delta = target - insn.address
+        // (Outside 64-bit mode, targets wrap around at 32 bits.)
+        def delta0 = target - insn.address
+        def delta:
+          if (insn.encoding :: x86.Encoding).mode == 32 && delta0 >= 0x80000000
+          | delta0 - 0x100000000
+          | delta0
         insn.symbolize(#'relative,
                        x86.Symbolic(label_for(i) ++ (if delta < 0 | "-" | "+") +& math.abs(delta)))
     | ~else: insn
 
 // Whether two instructions are the same apart from their encodings: the
 // same mnemonic and operands (ignoring the sizes of immediates' fields).
+// LLVM swaps the sources of commutative VEX instructions where that makes
+// the encoding shorter, so those can be swapped too.
 fun equivalent(a :: x86.Instruction, b :: x86.Instruction) :: Boolean:
   fun norm(op):
     match op
     | x86.Immediate(v, _): x86.Immediate(v, 0)
+    // (An absolute address in ModRM is sign-extended, and a `moffs` isn't.)
+    | x86.Memory(~segment: s, ~base: #false, ~index: #false, ~disp: d :: Int, ~size: sz):
+        x86.Memory(~segment: s, ~disp: d bits.and 0xFFFFFFFF, ~size: sz)
     | ~else: op
   // `xchg`'s operands can be in either order.
   fun ops(i :: x86.Instruction) :: List:
@@ -150,4 +190,11 @@ fun equivalent(a :: x86.Instruction, b :: x86.Instruction) :: Boolean:
     if i.mnemonic == #'xchg
     | l.sort(fun (x, y): to_string(x) < to_string(y))
     | l
-  a.mnemonic == b.mnemonic && ops(a) == ops(b)
+  def a_ops = ops(a)
+  def b_ops = ops(b)
+  fun swapped(l :: List) :: List:
+    [l[0], l[2], l[1], & l.drop(3)]
+  (a.mnemonic == b.mnemonic
+     && (a_ops == b_ops
+           || (a_ops.length() >= 3 && (b.encoding :: x86.Encoding).vex == 2
+                 && swapped(a_ops) == b_ops)))
