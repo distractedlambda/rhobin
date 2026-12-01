@@ -248,6 +248,13 @@ fun run_trials(mode :: Int, style :: Symbol, insns :: List):
                 +& unknown +& " undecoded, " +& full +& " printed as .byte, "
                 +& partial +& " with a .byte prefix")
     report(failures, "exact")
+  // Each field symbolized: the same bytes, apart from the field.
+  block:
+    def failures:
+      for List (f :: List in symbolized_failures(insns, ~mode: mode, ~syntax: style)):
+        def [text, bstr, detail] = f
+        Failure("symbolized (" ++ what ++ ")", x86.decode(bstr, ~mode: mode), text, detail)
+    report(failures, "symbolized")
   // Natural mode: equivalent instructions.
   block:
     def texts:

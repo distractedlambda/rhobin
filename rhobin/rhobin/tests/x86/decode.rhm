@@ -31,6 +31,21 @@ fun intel_exact(s :: String, ~mode: mode :: Int = 64) :: String:
 fun reg(name :: String) :: x86.Register:
   x86.register_by_name(name)
 
+// The text of an instruction with a field symbolized, or `#false` if
+// `symbolize` refuses.
+fun sym(
+  s :: String,
+  which,
+  text :: String,
+  ~relocated: relocated = #false,
+  ~exact: exact = #false,
+  ~syntax: style = #'att,
+  ~mode: mode :: Int = 64,
+) :: maybe(String):
+  match dec(s, ~mode: mode).symbolize(which, x86.Symbolic(text), ~relocated: relocated)
+  | i :: x86.Instruction: i.to_string(~exact: exact, ~syntax: style)
+  | ~else: #false
+
 //==============================================================================
 // Printing, as llvm-objdump does
 
@@ -213,13 +228,10 @@ check intel_exact("c4e17829c1") ~is "{vex3} vmovaps.s\txmm1, xmm0"
 // LLVM assembles Intel-syntax `push fs` with 16 bits.
 check intel_exact("0fa0") ~is ".byte\t0x0f, 0xa0"
 
-block:
-  def sym = dec("488b0500000000").symbolize(3, x86.Symbolic("foo@GOTPCREL"))
-  check sym.to_string(~syntax: #'intel) ~is "mov\trax, qword ptr [rip + foo@GOTPCREL]"
-  check dec("e800000000").symbolize(#'relative, x86.Symbolic("foo@PLT")).to_string(~syntax: #'intel) ~is (
-    "call\tfoo@PLT")
-  check dec("b800000000").symbolize(#'immediate, x86.Symbolic("sym")).to_string(~syntax: #'intel) ~is (
-    "mov\teax, offset sym")
+check sym("488b0500000000", 3, "foo@GOTPCREL", ~syntax: #'intel) ~is (
+  "mov\trax, qword ptr [rip + foo@GOTPCREL]")
+check sym("e800000000", #'relative, "foo@PLT", ~syntax: #'intel) ~is "call\tfoo@PLT"
+check sym("b800000000", #'immediate, "sym", ~syntax: #'intel) ~is "mov\teax, offset sym"
 
 //==============================================================================
 // 32-bit mode
@@ -317,17 +329,37 @@ check dec("c8100001").fields() ~is [x86.Field(#'immediate, 1, 2), x86.Field(#'im
 check dec("48a11122334455667788").fields() ~is [x86.Field(#'displacement, 2, 8)]
 check dec("4889e5").fields() ~is []
 
-check dec("e800000000").symbolize(#'relative, x86.Symbolic("foo@PLT")).to_string() ~is "callq\tfoo@PLT"
-check dec("488b0500000000").symbolize(3, x86.Symbolic("foo@GOTPCREL")).to_string() ~is (
-  "movq\tfoo@GOTPCREL(%rip), %rax")
-check dec("c7800001000078563412").symbolize(6, x86.Symbolic("sym")).to_string() ~is (
-  "movl\t$sym, 0x100(%rax)")
-check dec("b800000000").symbolize(#'immediate, x86.Symbolic("sym")).to_string(~exact: #true) ~is (
-  "movl\t$sym, %eax")
-check dec("8b8000000000").symbolize(#'displacement, x86.Symbolic("x")).to_string(~exact: #true) ~is (
-  "movl\tx(%rax), %eax")
-check dec("8b4000").symbolize(#'displacement, x86.Symbolic("x")).to_string(~exact: #true) ~is (
-  "{disp8} movl\tx(%rax), %eax")
+check sym("e800000000", #'relative, "foo@PLT") ~is "callq\tfoo@PLT"
+check sym("488b0500000000", 3, "foo@GOTPCREL") ~is "movq\tfoo@GOTPCREL(%rip), %rax"
+check sym("c7800001000078563412", 6, "sym") ~is "movl\t$sym, 0x100(%rax)"
+check sym("b800000000", #'immediate, "sym", ~exact: #true) ~is "movl\t$sym, %eax"
+check sym("8b8000000000", #'displacement, "x", ~exact: #true) ~is "movl\tx(%rax), %eax"
+check sym("c8100001", #'immediate2, "n", ~exact: #true) ~is "enter\t$0x10, $n"
+// LLVM makes a symbolic displacement 32 bits, even with `{disp8}`, and
+// uses the general form of an ALU operation with the accumulator, which it
+// can then produce exactly.
+check sym("8b4000", #'displacement, "x") ~is #false
+check sym("62f17c4810448001", #'displacement, "x") ~is #false
+check sym("0501000000", #'immediate, "x") ~is #false
+check sym("81c001000000", #'immediate, "x", ~exact: #true) ~is "addl\t$x, %eax"
+check sym("6681c00100", #'immediate, "x", ~exact: #true) ~is "addw\t$x, %ax"
+check sym("a901000000", #'immediate, "x", ~exact: #true) ~is "testl\t$x, %eax"
+check sym("f7c001000000", #'immediate, "x", ~exact: #true) ~is ".byte\t0xf7, 0xc0, 0x01, 0x00, 0x00, 0x00"
+// It also widens an 8-bit field with a wider form when it leaves the
+// expression to a relocation, but not one that it resolves.
+check sym("6a05", #'immediate, "x", ~relocated: #true) ~is #false
+check sym("83c005", #'immediate, "x", ~relocated: #true) ~is #false
+check sym("6bc805", #'immediate, "x", ~relocated: #true) ~is #false
+check sym("6a05", #'immediate, ".Lk", ~exact: #true) ~is "pushq\t$.Lk"
+check sym("eb00", #'relative, "x", ~relocated: #true) ~is #false
+check sym("7400", #'relative, "x", ~relocated: #true) ~is #false
+check sym("eb00", #'relative, ".L1", ~exact: #true) ~is "jmp\t.L1"
+check sym("e200", #'relative, "x", ~relocated: #true, ~exact: #true) ~is "loop\tx"
+check sym("b005", #'immediate, "x", ~relocated: #true, ~exact: #true) ~is "movb\t$x, %al"
+check sym("c1e005", #'immediate, "x", ~relocated: #true, ~exact: #true) ~is "shll\t$x, %eax"
+check sym("e900000000", #'relative, "x", ~relocated: #true, ~exact: #true) ~is "{disp32} jmp\tx"
+// An `is4` register is no field.
+check dec("c4e3714ac230").fields() ~is []
 check dec("4889e5").symbolize(#'immediate, x86.Symbolic("x")) ~throws "no such field"
 
 //==============================================================================

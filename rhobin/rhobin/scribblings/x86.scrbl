@@ -856,45 +856,55 @@ relocation's addend as it is.
 The width of a field is not part of the text, so an
 assembler chooses it for a symbolic expression by its own
 rules, which do not always agree with the original
-encoding. For a 4-byte displacement, branch offset, or
-immediate, they mostly do, and the @tech{exact} text of the
-symbolized instruction reproduces the original bytes (with
-a relocation in place of the field); the exception is the
-short form of an arithmetic instruction with the
-accumulator (such as @tt{addl $sym, %eax} encoded with
-@tt{0x05}), which LLVM's assembler encodes in the general
-form (@tt{0x81}) when the immediate is symbolic. For a
-1-byte field, LLVM's assembler picks the 1-byte form only
-for an instruction that has no wider one (such as
-@tt{movb $sym, %al}, @tt{int}, or a shift count), and for a
-branch to a target that it can resolve within the section
-and that is in range; it widens a 1-byte immediate of an
-instruction that has a 4-byte form (such as @tt{pushq} or
-@tt{addl}) and the offset of a branch to an external symbol
-to 4 bytes, and it ignores @tt{{disp8}} with a symbolic
-displacement.
+encoding. LLVM's assembler makes a symbolic displacement 4
+bytes wide, ignoring @tt{{disp8}} (and with EVEX, it does
+not scale one); it encodes an arithmetic instruction with
+the accumulator and a symbolic immediate in the general form
+(@tt{0x81}) rather than in the short one (@tt{0x05} for
+@tt{addl}, and so on); and it picks the 1-byte form of an
+instruction that also has a 4-byte one (such as @tt{pushq},
+@tt{imull}, the @tt{0x83} forms of @tt{addl} and the like,
+and @tt{jmp} and the conditional jumps) only for an
+expression that it can resolve itself, and that fits (such
+as a label in range of a branch), but widens the field for
+an expression that it leaves to a relocation (such as an
+undefined symbol). Where the original field is 1 byte wide,
+on the other hand, and the instruction has no other form
+(as for @tt{movb $sym, %al}, @tt{int}, a shift count, or
+@tt{loop}), the assembler keeps it 1 byte wide, with a
+1-byte relocation.
 
-The printer does not account for these cases, so the
-@tech{exact} text of an instruction whose 1-byte
-@rhombus(#'immediate), @rhombus(#'relative), or
-@rhombus(#'displacement) field is symbolic, or whose
-accumulator form has a symbolic immediate, may assemble to
-a longer instruction; a client that needs the original
-bytes should keep such a field numeric (and express its
-relocation some other way, such as with a @tt{.reloc}
-directive). Conversely, the printer prints the general form
-of such an instruction with the accumulator and a symbolic
-immediate as @tt{.byte} in the @tech{exact} mode, although
-it is just what LLVM's assembler would produce. This is
-considered a bug, and should eventually be fixed.
+So that the @tech{exact} text of a symbolized instruction
+still reproduces the original bytes (with a relocation in
+place of the field), @rhombus(x86.Instruction.symbolize)
+refuses (producing @rhombus(#false)) to put an expression
+where LLVM's assembler would not keep the field: in a
+1-byte displacement, in the immediate of the short form of
+an arithmetic instruction with the accumulator, and, for an
+expression that is @rhombus(~relocated), in a 1-byte field
+that has a wider form. A client that gets @rhombus(#false)
+can keep the field numeric, and express its relocation some
+other way (such as with a @tt{.reloc} directive).
 
 @examples(
   ~eval: x86_eval
   ~repl:
     def push = x86.decode(#"\x6A\x05")
     push.fields()
-    push.symbolize(#'immediate, x86.Symbolic("sym")).to_string(~exact: #true)
+    push.symbolize(#'immediate, x86.Symbolic("sym"), ~relocated: #true)
+    push.symbolize(#'immediate, x86.Symbolic("k")).to_string(~exact: #true)
+    def add = x86.decode(#"\x81\xC0\x00\x00\x00\x00")
+    add.to_string(~exact: #true)
+    add.symbolize(#'immediate, x86.Symbolic("sym")).to_string(~exact: #true)
 )
+
+@margin_note{LLVM's assembler also encodes a @tt{push} of
+a symbolic immediate in Intel syntax outside 64-bit mode
+with a 16-bit operand size (as @tt{pushw}), and no Intel
+text leads it to the 32-bit form; so such an instruction
+prints as @tt{.byte} in the @tech{exact} mode, and its
+@tech{natural} text reassembles to a different
+instruction.}
 
 @doc(
   method (insn :: x86.Instruction).fields() :: List.of(x86.Field)
@@ -905,8 +915,9 @@ considered a bug, and should eventually be fixed.
   @rhombus(x86.Unknown, ~class). The immediate of an
   instruction with a relative branch target is the
   @rhombus(#'relative) field; any other immediate is an
-  @rhombus(#'immediate) field, whether it is a value, a
-  shift count, or an @tt{is4} register.
+  @rhombus(#'immediate) field, whether it is a value or a
+  shift count, except for an @tt{is4} immediate, which
+  names a register, and so is not a field at all.
 }
 
 @doc(
@@ -932,12 +943,25 @@ considered a bug, and should eventually be fixed.
   method (insn :: x86.Instruction).symbolize(
     which :: x86.FieldKind || Nat,
     sym :: x86.Symbolic,
-  ) :: x86.Instruction
+    ~relocated: relocated :: Any.to_boolean = #false,
+  ) :: maybe(x86.Instruction)
 ){
   Produces an instruction like @rhombus(insn), but with
   @rhombus(sym) in place of the value of a @tech{field},
-  which @rhombus(which) selects by kind or by offset. More
-  specifically, a @rhombus(#'displacement) replaces the
+  which @rhombus(which) selects by kind or by offset, or
+  @rhombus(#false) if LLVM's assembler would not keep the
+  field's size with an expression in it, as described above.
+  The @rhombus(relocated) argument says whether
+  @rhombus(sym) is an expression that the assembler leaves
+  to a relocation (such as an undefined symbol, or one in
+  another section), as it is for a field that a relocation
+  applies to, or one that it resolves itself (such as a
+  label at a branch's target in the same section), which is
+  assumed if @rhombus(relocated) is @rhombus(#false), and
+  which keeps a 1-byte field 1 byte wide as long as its
+  value fits.
+
+  More specifically, a @rhombus(#'displacement) replaces the
   displacement of the instruction's memory operand (but not
   that of a string instruction's implicit operand, which has
   none), an @rhombus(#'immediate) the first
@@ -958,12 +982,13 @@ considered a bug, and should eventually be fixed.
   assembler choose) is made for one that an
   @rhombus(x86.Symbolic, ~class) stands for. In the
   @tech{exact} mode, the text of the result includes
-  @rhombus(sym) unless the result prints as @tt{.byte};
-  since a symbolic value rules out the alternatives that
-  depend on a number, a symbolized instruction can print
-  exactly where @rhombus(insn) cannot (as can an @tt{addl}
-  of a small number to @tt{%ecx} in the @tt{0x81} form). See
-  above for the caveats about the widths of fields.
+  @rhombus(sym) unless the result prints as @tt{.byte}
+  (which it does only where @rhombus(insn) does, apart from
+  the Intel-syntax @tt{push} noted above); since a symbolic
+  value rules out the alternatives that depend on a number,
+  a symbolized instruction can even print exactly where
+  @rhombus(insn) cannot (as can an @tt{addl} of a small
+  number in the @tt{0x81} form).
 
   @examples(
     ~eval: x86_eval
@@ -972,6 +997,7 @@ considered a bug, and should eventually be fixed.
       store.fields()
       store.symbolize(6, x86.Symbolic("sym")).to_string()
       store.symbolize(#'displacement, x86.Symbolic("tab")).to_string()
+      x86.decode(#"\x8B\x40\x08").symbolize(#'displacement, x86.Symbolic("tab"))
   )
 }
 

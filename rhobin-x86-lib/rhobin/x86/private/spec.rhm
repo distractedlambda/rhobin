@@ -86,6 +86,8 @@ export:
   flag_evex_pseudo
   flag_vl_suffix_z
   flag_mask_required
+  flag_sym_wide
+  flag_sym_alt
 
 //==============================================================================
 // Operand specifiers
@@ -322,6 +324,16 @@ def flag_vl_suffix_z = 1 bits.(<<) 27
 // and scatters do).
 def flag_mask_required = 1 bits.(<<) 28
 
+// Symbolization: the instruction has a form with a 32-bit field in place
+// of its 8-bit one (a sign-extended immediate, or a branch offset), which
+// LLVM's assembler uses for an expression that it leaves to a relocation.
+def flag_sym_wide = 1 bits.(<<) 29
+
+// Symbolization: LLVM's assembler encodes the instruction with a symbolic
+// immediate in another form (the accumulator forms of the ALU operations,
+// whose general forms it uses instead).
+def flag_sym_alt = 1 bits.(<<) 30
+
 def flag_names :~ Map:
   { "d64": flag_d64,
     "f64": flag_f64,
@@ -351,7 +363,9 @@ def flag_names :~ Map:
     "kz": flag_zeroing,
     "evexpfx": flag_evex_pseudo,
     "vlsuffixz": flag_vl_suffix_z,
-    "kreq": flag_mask_required }
+    "kreq": flag_mask_required,
+    "symwide": flag_sym_wide,
+    "symalt": flag_sym_alt }
 
 //==============================================================================
 // Entries and selection nodes

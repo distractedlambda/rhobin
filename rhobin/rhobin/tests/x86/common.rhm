@@ -20,6 +20,7 @@ export:
   equivalent
   label_for
   symbolize_targets
+  symbolized_failures
 
 runtime_path.def fixtures: "fixtures"
 
@@ -170,6 +171,7 @@ fun symbolize_targets(insn :: x86.Instruction, i :: Nat) :: x86.Instruction:
           | delta0
         insn.symbolize(#'relative,
                        x86.Symbolic(label_for(i) ++ (if delta < 0 | "-" | "+") +& math.abs(delta)))
+          || error(~who: "symbolize_targets", "cannot symbolize", error.val(~label: "instruction", insn))
     | ~else: insn
 
 // Whether two instructions are the same apart from their encodings: the
@@ -198,3 +200,46 @@ fun equivalent(a :: x86.Instruction, b :: x86.Instruction) :: Boolean:
      && (a_ops == b_ops
            || (a_ops.length() >= 3 && (b.encoding :: x86.Encoding).vex == #'vex2
                  && swapped(a_ops) == b_ops)))
+
+// Symbolizes each field of each instruction in turn with an undefined
+// symbol, as for a relocation, and assembles the exact text, which must
+// have the original bytes outside the field. (Its relative targets in
+// other fields become labels, as with `symbolize_targets`.) The result
+// lists the failures, as `[text, original bytes, assembled bytes or
+// error]`; symbolizing must also not make an instruction print as `.byte`
+// that otherwise doesn't, except for a `push` of an immediate in Intel
+// syntax outside 64-bit mode (which LLVM assembles with 16 bits).
+fun symbolized_failures(
+  insns :: List.of(x86.Instruction),
+  ~mode: mode :: Any.of(64, 32) = 64,
+  ~syntax: style :: Any.of(#'att, #'intel) = #'att,
+) :: List:
+  def cases :: List:
+    for List:
+      each:
+        insn :: x86.Instruction: insns
+        i: 0 ..
+      skip_when insn is_a x86.Unknown
+      def plain = insn.to_string(~exact: #true, ~syntax: style)
+      each f :: x86.Field in insn.fields()
+      def base = if f.kind == #'relative | insn | symbolize_targets(insn, i)
+      def s = base.symbolize(f.offset, x86.Symbolic("sym"), ~relocated: #true)
+      skip_when !s
+      [insn, f, (s :: x86.Instruction).to_string(~exact: #true, ~syntax: style),
+       plain.starts_with(".byte")]
+  def texts = for List (c :: List in cases): c[2]
+  def result = assemble(texts, ~mode: mode, ~syntax: style)
+  fun outside(b :: Bytes, f :: x86.Field) :: Bytes:
+    (b.subbytes(0, f.offset) ++ b.subbytes(f.offset + f.size, b.length())).snapshot()
+  for List (c :: List in cases, code in result.codes, k in 0 ..):
+    def [insn :: x86.Instruction, f :: x86.Field, text :: String, plain_bytes] = c
+    def ok:
+      cond
+      | text.starts_with(".byte"):
+          plain_bytes || (style == #'intel && mode == 32 && insn.mnemonic == #'push)
+      | code is_a Bytes:
+          def b :: Bytes = code
+          b.length() == insn.bytes.length() && outside(b, f) == outside(insn.bytes, f)
+      | ~else: #false
+    skip_when ok
+    [text, insn.bytes, code || result.errors.get(k, #false)]

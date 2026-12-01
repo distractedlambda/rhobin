@@ -71,6 +71,9 @@ fun check_mode(mode :: Int):
           [text, insn.bytes, code]
         ~is []
 
+      // Each field symbolized: the same bytes, apart from the field.
+      check symbolized_failures(insns, ~mode: mode, ~syntax: style) ~is []
+
       // Natural mode: an equivalent instruction.
       def natural_texts = texts(#false)
       def natural = assemble(natural_texts, ~mode: mode, ~syntax: style)

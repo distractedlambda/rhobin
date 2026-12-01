@@ -311,14 +311,16 @@ fun default_osize(enc :~ _Encoding) :~ Int:
 
 // Intel-syntax encodings that LLVM can't be made to produce: those whose
 // operand size Intel syntax can't show (such as `push` of a 16-bit
-// immediate, and a 64-bit far call), and the 64-bit `push` and `pop` of
-// `fs` and `gs` (which LLVM assembles with 16 bits).
-fun intel_inexact(e :~ Entry, enc :~ _Encoding) :~ Boolean:
+// immediate, and a 64-bit far call), the 64-bit `push` and `pop` of `fs`
+// and `gs` (which LLVM assembles with 16 bits), and outside 64-bit mode,
+// `push` of a symbolic immediate (likewise).
+fun intel_inexact(e :~ Entry, enc :~ _Encoding, symbolic_imm :~ Boolean) :~ Boolean:
   def ops :~ Array = e.ops
   (intel_hidden_osize(e) && enc.has_bit(enc_osize_used) && !can_widen(e))
     || (e.intel == "lcall" && enc.operand_size == 64)
     || ((e.intel == "push" || e.intel == "pop")
           && ops.length() == 1 && (ops[0] :~ OpSpec).kind == #'fixed)
+    || (e.intel == "push" && enc.mode == 32 && symbolic_imm)
 
 // Whether an instruction's 0x66 prefix could be printed separately, with
 // the rest of it at the default operand size: only if the operand size
@@ -383,6 +385,20 @@ fun exact_syntax(
       match op
       | Immediate(n :: Int, _) when !v: n
       | ~else: v
+  def symbolic_imm:
+    for any (op in operands):
+      match op
+      | Immediate(_ :: Symbolic, _): #true
+      | ~else: #false
+  // (Which `symbolize` refuses to make, since LLVM always makes a symbolic
+  // displacement 32 bits.)
+  def symbolic_disp8:
+    enc.disp_size == 1
+      && for any (op in operands):
+           match op
+           | Memory(~disp: _ :: Symbolic): #true
+           | Masked(Memory(~disp: _ :: Symbolic), _, _): #true
+           | ~else: #false
   def rm_acc = mod3 && (enc.modrm bits.and 0x07) == 0 && (enc.rex bits.and 1) == 0
   def reg_acc = mod3 && (enc.modrm bits.and 0x38) == 0 && (enc.rex bits.and 4) == 0
   def ok:
@@ -391,7 +407,11 @@ fun exact_syntax(
         || (e.has(flag_imm8_alt) && imm_value && -128 <= imm_value && imm_value <= 127)
         // Nor 16-bit indirect branches.
         || (enc.mode == 64 && enc.operand_size == 16 && e.has(flag_indirect))
-        || (e.has(flag_acc_alt) && rm_acc)
+        // (LLVM uses the accumulator form of an ALU operation only for a
+        // number, and the general form for an expression.)
+        || (e.has(flag_acc_alt) && rm_acc && !(symbolic_imm && e.has(flag_imm8_alt)))
+        || (e.has(flag_sym_alt) && symbolic_imm)
+        || symbolic_disp8
         || (e.has(flag_imm1_alt) && imm_value == 1)
         || (e.has(flag_moffs_alt) && enc.mode == 32 && enc.address_size == 32 && enc.mod == 0
               && (enc.modrm bits.and 0x3F) == 5)
@@ -421,7 +441,7 @@ fun exact_syntax(
                    match op
                    | Memory(~disp: d :: Int) when enc.modrm >= 0: -128 <= d && d <= 127
                    | ~else: #false)
-        || (style == #'intel && intel_inexact(e, enc)))
+        || (style == #'intel && intel_inexact(e, enc, symbolic_imm)))
   def vex_ok:
     enc.vex_code == vex_none
       || (// VEX.W, R, X, and B are set only as needed, VEX.L only if it
@@ -453,7 +473,8 @@ fun exact_prefixes(
       match mem
       | m :: Memory when enc.modrm >= 0 && (mod == 1 || mod == 2):
           match m.disp
-          | _ :: Symbolic: mod == 1 && "{disp8}"
+          // (LLVM makes a symbolic displacement 32 bits.)
+          | _ :: Symbolic: #false
           | d :: Int:
               // (EVEX scales an 8-bit displacement.)
               def n = enc.disp_scale
