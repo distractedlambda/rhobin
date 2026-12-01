@@ -17,11 +17,13 @@ export:
   fixture_path
   load
   fixture_names
+  reloc_fixture_names
   llvm_mc
   find_tool
   run
   assemble
   code_sections
+  content_sections
 
 runtime_path.def fixtures: "fixtures"
 
@@ -47,6 +49,13 @@ def fixture_names :: List.of(String):
                     "arm64-apple-macos11"]
     each prefix in ["c-O2-", "c-O0-", "cc-O2-", "cc-O0-"]
     prefix ++ target ++ ".o"
+
+// The fixtures assembled from `relocs-*.s`, with relocations of every type
+// that the library maps to an instruction field or data directive.
+def reloc_fixture_names :: List.of(String):
+  for List (target in ["x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-apple-macos11",
+                       "arm64-apple-macos11"]):
+    "relocs-" ++ target ++ ".o"
 
 //==============================================================================
 // Tools
@@ -93,13 +102,23 @@ fun assemble(text :: String, triple :: String) :: elf.Object || macho.Object:
 // of an ARM64_RELOC_ADDEND.
 fun code_sections(obj :: elf.Object || macho.Object) :: List:
   match obj
-  | e :: elf.Object: elf_code_sections(e)
-  | m :: macho.Object: macho_code_sections(m)
+  | e :: elf.Object: elf_code_sections(e, #true)
+  | m :: macho.Object: macho_code_sections(m, #true)
 
-fun elf_code_sections(obj :: elf.Object) :: List:
+// Likewise, but for every section with contents (leaving out ELF's
+// address-significance table, whose contents are symbol indices).
+fun content_sections(obj :: elf.Object || macho.Object) :: List:
+  match obj
+  | e :: elf.Object: elf_code_sections(e, #false)
+  | m :: macho.Object: macho_code_sections(m, #false)
+
+fun elf_code_sections(obj :: elf.Object, code_only :: Boolean) :: List:
   def secs = obj.sections
   for List (s in secs, i in 0 ..):
-    skip_when !(s is_a elf.RawSection && (s :~ elf.RawSection).flags.contains(#'execinstr))
+    skip_when !(s is_a elf.RawSection
+                  && (if code_only
+                      | (s :~ elf.RawSection).flags.contains(#'execinstr)
+                      | (s :~ elf.RawSection).type != #'llvm_addrsig))
     def sec :~ elf.RawSection = s
     def relocs:
       for values(acc :: List = []) (rs in secs):
@@ -119,12 +138,13 @@ fun elf_code_sections(obj :: elf.Object) :: List:
         | ~else: acc
     [sec.name, sec.content, relocs.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0])]
 
-fun macho_code_sections(obj :: macho.Object) :: List:
+fun macho_code_sections(obj :: macho.Object, code_only :: Boolean) :: List:
   def secs = obj.sections
   def syms = obj.symbols
   for List (s in secs):
     skip_when !(s is_a macho.ContentSection
-                  && (s.attributes.contains(#'pure_instructions)
+                  && (!code_only
+                        || s.attributes.contains(#'pure_instructions)
                         || s.attributes.contains(#'some_instructions)))
     def sec :~ macho.ContentSection = s
     def relocs:

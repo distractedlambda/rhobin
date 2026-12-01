@@ -74,7 +74,9 @@ fun a64_target(i :: aarch64.Instruction) :: maybe(Int):
 // ELF relocations: for each type that an instruction's field can carry, the
 // specifier that makes LLVM's assembler choose that type, and the kind of
 // instruction it applies to. A type whose specifier is `#false` is the one
-// an expression without a specifier gives.
+// an expression without a specifier gives. (LLVM has no specifiers for the
+// TLSGD and TLSLD page relocations, nor for an `adr` of a TLS descriptor;
+// those get a `.reloc`.)
 
 fun ldst_rows(prefix :: String, suffix :: String, spec :: String) :: List:
   for List (size in [8, 16, 32, 64, 128]):
@@ -112,10 +114,6 @@ def elf_rows :: List:
    ["R_AARCH64_LD64_GOT_LO12_NC", "got_lo12", #'ldst8],
    ["R_AARCH64_LD64_GOTPAGE_LO15", "gotpage_lo15", #'ldst8],
    ["R_AARCH64_GOT_LD_PREL19", "got", #'literal],
-   ["R_AARCH64_TLSGD_ADR_PAGE21", "tlsgd", #'adrp],
-   ["R_AARCH64_TLSGD_ADD_LO12_NC", "tlsgd_lo12", #'add],
-   ["R_AARCH64_TLSLD_ADR_PAGE21", "tlsld", #'adrp],
-   ["R_AARCH64_TLSLD_ADD_LO12_NC", "tlsld_lo12", #'add],
    ["R_AARCH64_TLSLD_MOVW_DTPREL_G2", "dtprel_g2", #'mov],
    ["R_AARCH64_TLSLD_MOVW_DTPREL_G1", "dtprel_g1", #'mov],
    ["R_AARCH64_TLSLD_MOVW_DTPREL_G1_NC", "dtprel_g1_nc", #'mov],
@@ -142,7 +140,6 @@ def elf_rows :: List:
    & ldst_rows("R_AARCH64_TLSLE_LDST", "_TPREL_LO12", "tprel_lo12"),
    & ldst_rows("R_AARCH64_TLSLE_LDST", "_TPREL_LO12_NC", "tprel_lo12_nc"),
    ["R_AARCH64_TLSDESC_LD_PREL19", "tlsdesc", #'literal],
-   ["R_AARCH64_TLSDESC_ADR_PREL21", "tlsdesc", #'adr],
    ["R_AARCH64_TLSDESC_ADR_PAGE21", "tlsdesc", #'adrp],
    ["R_AARCH64_TLSDESC_LD64_LO12", "tlsdesc_lo12", #'ldst8],
    ["R_AARCH64_TLSDESC_ADD_LO12", "tlsdesc_lo12", #'add]]

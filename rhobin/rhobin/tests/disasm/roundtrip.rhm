@@ -1,10 +1,10 @@
 #lang rhombus/static
 
-// Round trips of compiled objects through assembly: disassembling each
-// fixture and assembling the listing's assembly with `llvm-mc` gives an
-// object with the same code sections, byte for byte, and the same
-// relocations (by offset, type, symbol name, and addend), with aliases on
-// and off. Skipped without `llvm-mc`.
+// Round trips of objects through assembly: disassembling each fixture and
+// assembling the listing's assembly with `llvm-mc` gives an object with the
+// same code sections, byte for byte, and the same relocations (by offset,
+// type, symbol name, and addend), with aliases on and off; and likewise for
+// its other sections with contents. Skipped without `llvm-mc`.
 
 import:
   rhobin/disasm
@@ -12,12 +12,12 @@ import:
 
 // Descriptions of the ways in which the round trip of a fixture differs
 // from the original.
-fun differences(name :: String, aliases :: Boolean) :: List.of(String):
+fun differences(name :: String, aliases :: Boolean, sections :: Function.of_arity(1)) :: List.of(String):
   def obj = load(name)
   def l = disasm.disassemble(obj)
   def obj2 = assemble(l.to_assembly(~aliases: aliases), l.triple)
-  def a = code_sections(obj)
-  def b = code_sections(obj2)
+  def a :: List = sections(obj)
+  def b :: List = sections(obj2)
   def what = name ++ (if aliases | "" | " (no aliases)")
   if a.length() != b.length()
   | [what ++ ": " ++ to_string(a.length()) ++ " code sections, not " ++ to_string(b.length())]
@@ -41,13 +41,21 @@ fun differences(name :: String, aliases :: Boolean) :: List.of(String):
               place ++ ": " ++ to_string(ra) ++ " became " ++ to_string(rb)
       diff
 
-def fixtures :: List.of(String) = fixture_names
+def fixtures :: List.of(String) = fixture_names ++ reloc_fixture_names
 
 when llvm_mc
 | check:
     for List:
       each name: fixtures
       each aliases: [#true, #false]
-      each d: differences(name, aliases)
+      each d: differences(name, aliases, code_sections)
+      d
+    ~is []
+
+when llvm_mc
+| check:
+    for List:
+      each name: fixtures
+      each d: differences(name, #true, content_sections)
       d
     ~is []

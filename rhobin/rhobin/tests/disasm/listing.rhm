@@ -118,6 +118,21 @@ check:
     problem
   ~is []
 
+// In the relocation fixtures, only the relocations without a specifier in
+// LLVM's assembler (which reassemble with `.reloc`) aren't references.
+check:
+  for List:
+    each name: reloc_fixture_names
+    each s :: disasm.Section: listing(name).sections
+    each line: s.lines
+    skip_when !(line is_a disasm.Code)
+    def c :~ disasm.Code = line
+    each r :: disasm.Relocation: c.relocations
+    skip_when (for any (ref :: disasm.Ref in c.refs): ref.relocation == r)
+    r.type_name
+  ~is ["R_X86_64_TLSDESC_CALL", "R_AARCH64_TLSDESC_CALL", "R_AARCH64_TLSGD_ADR_PAGE21",
+       "R_AARCH64_TLSLD_ADD_LO12_NC"]
+
 // Relocated fields print as symbolic operands: position-independent code
 // (and Mach-O) at -O2, ...
 check:
