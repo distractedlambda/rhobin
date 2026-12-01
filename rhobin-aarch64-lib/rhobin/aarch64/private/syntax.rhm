@@ -128,6 +128,7 @@ fun alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Synta
       | ~else: #false
   | #'orr:
       match operands
+      | [rd :: VReg, rn :: VReg, rm] when rn == rm: syn("mov", [rd, rn])
       | [rd, rn, Imm(v, _)] when is_zr(rn) && !move_wide_preferred(v, if is_x(rd) | 64 | 32):
           syn("mov", [rd, Imm(v)])
       | [rd, rn, rm :: Reg] when is_zr(rn): syn("mov", [rd, rm])
@@ -159,6 +160,23 @@ fun alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Synta
   | #'extr:
       match operands
       | [rd, rn, rm, lsb] when rn == rm: syn("ror", [rd, rn, lsb])
+      | ~else: #false
+  // Advanced SIMD
+  | #'not: syn("mvn", operands)
+  | #'ins: syn("mov", operands)
+  | #'umov:
+      match operands
+      | [rd, e :: VElem] when e.size == #'s || e.size == #'d: syn("mov", operands)
+      | ~else: #false
+  | #'dup:
+      match operands
+      | [_ :: Reg, _ :: VElem]: syn("mov", operands)
+      | ~else: #false
+  | #'sshll || #'ushll || #'sshll2 || #'ushll2:
+      match operands
+      | [rd, rn, Imm(0, _)]:
+          def s = to_string(opcode)
+          syn((if s[0] == Char"s" | "sxtl" | "uxtl") ++ s.substring(5 ..), [rd, rn])
       | ~else: #false
   // Data processing (register)
   | #'sbc:

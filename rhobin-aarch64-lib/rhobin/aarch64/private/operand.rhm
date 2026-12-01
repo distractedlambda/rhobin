@@ -17,6 +17,7 @@ export:
   ElemSize
   VReg
   VElem
+  VSegment
   VList
   VListElem
   Imm
@@ -134,11 +135,25 @@ class VReg(number :: Int.in(0, 31), size :: ElemSize, lanes :: PosInt):
   override method to_string() :: String:
     "v" ++ str(number) ++ "." ++ str(lanes) ++ elem_string(size)
 
-// An element of a vector register, such as `v1.d[1]`.
-class VElem(number :: Int.in(0, 31), size :: ElemSize, index :: Nat):
+// An element of a vector register, such as `v1.d[1]`, or a group of
+// `lanes` elements, such as `v2.4b[1]` (of dot products).
+class VElem(
+  number :: Int.in(0, 31),
+  size :: ElemSize,
+  index :: Nat,
+  lanes :: maybe(PosInt) = #false,
+):
   implements Operand
   override method to_string() :: String:
-    "v" ++ str(number) ++ "." ++ elem_string(size) ++ "[" ++ str(index) ++ "]"
+    "v" ++ str(number) ++ "." ++ (if lanes | str(lanes) | "") ++ elem_string(size)
+      ++ "[" ++ str(index) ++ "]"
+
+// A segment of a vector register, as the indices of a table lookup
+// (`luti2` and `luti4`), such as `v2[1]`.
+class VSegment(number :: Int.in(0, 31), index :: Nat):
+  implements Operand
+  override method to_string() :: String:
+    "v" ++ str(number) ++ "[" ++ str(index) ++ "]"
 
 // A list of consecutive (modulo 32) vector registers, such as
 // `{v0.16b, v1.16b}`.

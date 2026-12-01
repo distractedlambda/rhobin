@@ -12,6 +12,7 @@ import:
   "decode_branch.rhm" open
   "decode_ldst.rhm" open
   "decode_fp.rhm" open
+  "decode_simd.rhm" open
 
 export:
   decode_word
@@ -25,7 +26,7 @@ fun decode_word(w :~ Int, a :~ Int) :~ Instruction:
     | 0b0111 || 0b1111:
         if bit(w, 28) == 1 && bit(w, 30) == 0
         | decode_fp(w, a)
-        | #false
+        | decode_simd(w, a)
     | 0b0100 || 0b0110 || 0b1100 || 0b1110: decode_ldst(w, a)
     | 0b0000:
         if fld(w, 16, 16) == 0

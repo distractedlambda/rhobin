@@ -33,13 +33,11 @@ fun code(name :: String) :: List.of(aarch64.Instruction):
     each i: aarch64.decode_bytes(raw.content, ~address: raw.address)
     i
 
-// AdvSIMD data processing (and SVE and SME) are left to a later version of
-// the decoder.
+// SVE and SME are left to a later version of the decoder.
 fun is_unimplemented(w :: Int) :: Boolean:
   match bits.field(w, 25, 29)
   | 0: w bits.(?) 31
   | 2: #true
-  | 7 || 15: !(w bits.(?) 28) || (w bits.(?) 30)
   | ~else: #false
 
 check:

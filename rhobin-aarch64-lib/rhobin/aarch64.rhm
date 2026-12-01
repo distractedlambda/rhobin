@@ -22,6 +22,7 @@ export:
   ElemSize
   VReg
   VElem
+  VSegment
   VList
   VListElem
   Imm

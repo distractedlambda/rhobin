@@ -10,6 +10,7 @@ import:
 
 export:
   decode_fp
+  fp_imm
 
 // The size (as for `fpr`) of a `ptype`, or `#false` for the reserved 10.
 fun ptype_size(ptype :~ Int) :~ maybe(Int):

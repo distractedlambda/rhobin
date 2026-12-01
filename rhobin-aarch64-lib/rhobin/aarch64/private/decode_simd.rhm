@@ -1,0 +1,1146 @@
+#lang rhombus/static
+
+// Decoding Advanced SIMD data processing, vector and scalar (op0 = x111,
+// other than scalar floating point), and the cryptographic extensions. Each
+// function gives an instruction, or `#false` for an unallocated encoding.
+
+import:
+  "operand.rhm" open
+  "instruction.rhm" open
+  "common.rhm" open
+  "decode_fp.rhm" open
+
+export:
+  decode_simd
+
+//==============================================================================
+// Operands
+
+// Vector registers by arrangement code, which is an element size (0-3)
+// times 2 plus Q, as in most encodings: 8b, 16b, 4h, 8h, 2s, 4s, 1d, 2d.
+// They're shared rather than allocated per instruction.
+
+def code_sizes :: Array = Array(#'b, #'b, #'h, #'h, #'s, #'s, #'d, #'d)
+def code_lanes :: Array = Array(8, 16, 4, 8, 2, 4, 1, 2)
+
+def vregs :: Array:
+  for Array:
+    each code: 0 .. 8
+    each n: 0 .. 32
+    VReg(n, code_sizes[code], code_lanes[code])
+
+fun V(code :~ Int, n :~ Int) :~ VReg:
+  vregs[(code bits.(<<) 5) bits.or n]
+
+def elem_sizes :: Array = Array(#'b, #'h, #'s, #'d, #'q)
+
+// A vector of 2 or 4 halfwords (by Q), the sources of widening FP16
+// operations.
+fun H2(q :~ Int, n :~ Int) :~ VReg:
+  VReg(n, #'h, 2 bits.(<<) q)
+
+// The same names with a `2` suffix, for the forms that operate on the upper
+// halves of vectors.
+fun with2(names :~ Array) :~ Array:
+  for Array (s in names):
+    s && Symbol.from_string(to_string(s) ++ "2")
+
+// The opcode by Q of a name pair: the name or its `2` form.
+fun q2(q :~ Int, names :~ Array, names2 :~ Array, k :~ Int) :~ Symbol:
+  if q == 1 | names2[k] | names[k]
+
+//==============================================================================
+// Elements of indexed operands, whose register and index fields depend on
+// the element size: H:L:M with a 4-bit register for halfwords, H:L with a
+// 5-bit register for words, and H (with L zero) for doublewords.
+
+fun idx_hlm(w :~ Int) :~ Int:
+  (bit(w, 11) bits.(<<) 2) bits.or (bit(w, 21) bits.(<<) 1) bits.or bit(w, 20)
+
+fun idx_hl(w :~ Int) :~ Int:
+  (bit(w, 11) bits.(<<) 1) bits.or bit(w, 21)
+
+fun elem_h(w :~ Int) :~ VElem:
+  VElem(fld(w, 16, 4), #'h, idx_hlm(w))
+
+fun elem_s(w :~ Int) :~ VElem:
+  VElem(fld(w, 16, 5), #'s, idx_hl(w))
+
+fun elem_d(w :~ Int) :~ VElem:
+  VElem(fld(w, 16, 5), #'d, bit(w, 11))
+
+// A byte with a 4-bit index (H:L:M:bit 19) and a 3-bit register.
+fun elem_b(w :~ Int) :~ VElem:
+  VElem(fld(w, 16, 3), #'b, (idx_hlm(w) bits.(<<) 1) bits.or bit(w, 19))
+
+// An element of the integer size 1 (halfwords) or 2 (words).
+fun elem_int(w :~ Int, size :~ Int) :~ VElem:
+  if size == 1 | elem_h(w) | elem_s(w)
+
+//==============================================================================
+// The top level
+
+fun decode_simd(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  cond
+  | bit(w, 31) == 1:
+      if fld(w, 24, 8) == 0xCE | decode_crypto(w, a) | #false
+  | bit(w, 28) == 1: decode_scalar(w, a)
+  | ~else: decode_vector(w, a)
+
+fun decode_vector(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  cond
+  | bit(w, 24) == 1:
+      cond
+      | bit(w, 10) == 0: decode_elem(w, a)
+      | bit(w, 23) == 1: #false
+      | fld(w, 19, 4) == 0: decode_modimm(w, a)
+      | ~else: decode_shift(w, a, #false)
+  | bit(w, 21) == 1:
+      match fld(w, 10, 2)
+      | 0: decode_3diff(w, a, #false)
+      | 2:
+          match fld(w, 17, 4)
+          | 0b0000: decode_2misc(w, a, #false)
+          | 0b1000: decode_across(w, a)
+          | 0b0100: decode_aes(w, a)
+          | 0b1100: (if bit(w, 22) == 1 | decode_2misc16(w, a, #false) | #false)
+          | ~else: #false
+      | ~else: decode_3same(w, a, #false)
+  | bit(w, 10) == 1:
+      cond
+      | bit(w, 15) == 1: decode_3ext(w, a, #false)
+      | fld(w, 21, 3) == 0: decode_copy(w, a)
+      | bit(w, 22) == 1 && fld(w, 14, 2) == 0: decode_3same16(w, a, #false)
+      | ~else: #false
+  | bit(w, 15) == 1: #false
+  | bit(w, 29) == 1: decode_ext(w, a)
+  | bit(w, 11) == 0: decode_tbl(w, a)
+  | ~else: decode_perm(w, a)
+
+fun decode_scalar(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  cond
+  | bit(w, 24) == 1:
+      cond
+      | bit(w, 10) == 0: decode_elem_scalar(w, a)
+      | bit(w, 23) == 1 || fld(w, 19, 4) == 0: #false
+      | ~else: decode_shift(w, a, #true)
+  | bit(w, 21) == 1:
+      match fld(w, 10, 2)
+      | 0: decode_3diff(w, a, #true)
+      | 2:
+          match fld(w, 17, 4)
+          | 0b0000: decode_2misc(w, a, #true)
+          | 0b1000: decode_pairwise(w, a)
+          | 0b0100: decode_sha2(w, a)
+          | 0b1100: (if bit(w, 22) == 1 | decode_2misc16(w, a, #true) | #false)
+          | ~else: #false
+      | ~else: decode_3same(w, a, #true)
+  | bit(w, 10) == 1:
+      cond
+      | bit(w, 15) == 1: decode_3ext(w, a, #true)
+      | fld(w, 21, 3) == 0: decode_dup_scalar(w, a)
+      | bit(w, 22) == 1 && fld(w, 14, 2) == 0: decode_3same16(w, a, #true)
+      | ~else: #false
+  | bit(w, 15) == 0 && bit(w, 11) == 0: decode_sha3(w, a)
+  | ~else: #false
+
+//==============================================================================
+// Size rules of integer operations
+
+def r_all = 0     // any size, but not 1d
+def r_no64 = 1    // bytes, halfwords, and words
+def r_hs = 2      // halfwords and words
+def r_b = 3       // bytes
+def r_d = 4       // doublewords
+def r_any = 5     // any size
+def r_none = 6
+
+fun size_ok(rule :~ Int, size :~ Int, q :~ Int) :~ Boolean:
+  match rule
+  | 0: size < 3 || q == 1
+  | 1: size < 3
+  | 2: size == 1 || size == 2
+  | 3: size == 0
+  | 4: size == 3
+  | 5: #true
+  | ~else: #false
+
+//==============================================================================
+// Three registers of the same type
+
+// By U and opcode (bits 15-11), below the floating-point opcodes (24 each).
+def int3_names :: Array:
+  Array(
+    #'shadd, #'sqadd, #'srhadd, #false, #'shsub, #'sqsub, #'cmgt, #'cmge,
+    #'sshl, #'sqshl, #'srshl, #'sqrshl, #'smax, #'smin, #'sabd, #'saba,
+    #'add, #'cmtst, #'mla, #'mul, #'smaxp, #'sminp, #'sqdmulh, #'addp,
+    #'uhadd, #'uqadd, #'urhadd, #false, #'uhsub, #'uqsub, #'cmhi, #'cmhs,
+    #'ushl, #'uqshl, #'urshl, #'uqrshl, #'umax, #'umin, #'uabd, #'uaba,
+    #'sub, #'cmeq, #'mls, #'pmul, #'umaxp, #'uminp, #'sqrdmulh, #false)
+
+def int3_rules :: Array:
+  Array(
+    1, 0, 1, 6, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 2, 0,
+    1, 0, 1, 6, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 3, 1, 1, 2, 6)
+
+def int3_scalar_rules :: Array:
+  Array(
+    6, 5, 6, 6, 6, 5, 4, 4, 4, 5, 4, 5, 6, 6, 6, 6, 4, 4, 6, 6, 6, 6, 2, 6,
+    6, 5, 6, 6, 6, 5, 4, 4, 4, 5, 4, 5, 6, 6, 6, 6, 4, 4, 6, 6, 6, 6, 2, 6)
+
+def logic_names :: Array:
+  Array(#'and, #'bic, #'orr, #'orn, #'eor, #'bsl, #'bit, #'bif)
+
+// The floating-point operations by U, a (bit 23), and the low 3 bits of the
+// opcode (which are the whole opcode of the FP16 forms).
+def fp3_names :: Array:
+  Array(
+    #'fmaxnm, #'fmla, #'fadd, #'fmulx, #'fcmeq, #'fmlal, #'fmax, #'frecps,
+    #'fminnm, #'fmls, #'fsub, #'famax, #false, #'fmlsl, #'fmin, #'frsqrts,
+    #'fmaxnmp, #'fmlal2, #'faddp, #'fmul, #'fcmge, #'facge, #'fmaxp, #'fdiv,
+    #'fminnmp, #'fmlsl2, #'fabd, #'famin, #'fcmgt, #'facgt, #'fminp, #'fscale)
+
+def fmlal_names :: Set = Set{#'fmlal, #'fmlsl, #'fmlal2, #'fmlsl2}
+
+def scalar_fp3 :: Set:
+  Set{#'fmulx, #'fcmeq, #'frecps, #'frsqrts, #'fcmge, #'facge, #'fabd, #'fcmgt, #'facgt}
+
+fun decode_3same(w :~ Int, a :~ Int, scalar :~ Boolean) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def q = bit(w, 30)
+  def size = fld(w, 22, 2)
+  def opc = fld(w, 11, 5)
+  def d = rd(w)
+  def n = rn(w)
+  def m = rm(w)
+  cond
+  | opc >= 24:
+      def sz = bit(w, 22)
+      def key = (u bits.(<<) 4) bits.or (bit(w, 23) bits.(<<) 3) bits.or (opc bits.and 7)
+      match fp3_names[key]
+      | name :: Symbol:
+          cond
+          | scalar:
+              if name in scalar_fp3
+              | mk(w, a, name, [fpr(2 + sz, d), fpr(2 + sz, n), fpr(2 + sz, m)])
+              | #false
+          | name in fmlal_names:
+              if sz == 0
+              | mk(w, a, name, [V(4 + q, d), H2(q, n), H2(q, m)])
+              | #false
+          | sz == 1 && q == 0: #false
+          | ~else:
+              def code = 4 + (sz bits.(<<) 1) + q
+              mk(w, a, name, [V(code, d), V(code, n), V(code, m)])
+      | ~else: #false
+  | opc == 3:
+      if scalar
+      | #false
+      | mk(w, a, logic_names[(u bits.(<<) 2) bits.or size], [V(q, d), V(q, n), V(q, m)])
+  | ~else:
+      def k = u * 24 + opc
+      cond
+      | scalar:
+          if size_ok(int3_scalar_rules[k], size, q)
+          | mk(w, a, int3_names[k], [fpr(size, d), fpr(size, n), fpr(size, m)])
+          | #false
+      | size_ok(int3_rules[k], size, q):
+          def code = (size bits.(<<) 1) + q
+          mk(w, a, int3_names[k], [V(code, d), V(code, n), V(code, m)])
+      | ~else: #false
+
+fun decode_3same16(w :~ Int, a :~ Int, scalar :~ Boolean) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def q = bit(w, 30)
+  def key = (u bits.(<<) 4) bits.or (bit(w, 23) bits.(<<) 3) bits.or fld(w, 11, 3)
+  match fp3_names[key]
+  | name :: Symbol when !(name in fmlal_names):
+      cond
+      | scalar:
+          if name in scalar_fp3
+          | mk(w, a, name, [H(rd(w)), H(rn(w)), H(rm(w))])
+          | #false
+      | ~else: mk(w, a, name, [V(2 + q, rd(w)), V(2 + q, rn(w)), V(2 + q, rm(w))])
+  | ~else: #false
+
+//==============================================================================
+// Three registers of different types
+
+def diff_names :: Array:
+  Array(
+    #'saddl, #'saddw, #'ssubl, #'ssubw, #'addhn, #'sabal, #'subhn, #'sabdl,
+    #'smlal, #'sqdmlal, #'smlsl, #'sqdmlsl, #'smull, #'sqdmull, #'pmull, #false,
+    #'uaddl, #'uaddw, #'usubl, #'usubw, #'raddhn, #'uabal, #'rsubhn, #'uabdl,
+    #'umlal, #false, #'umlsl, #false, #'umull, #false, #false, #false)
+
+def diff_names2 :: Array = with2(diff_names)
+
+fun decode_3diff(w :~ Int, a :~ Int, scalar :~ Boolean) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def q = bit(w, 30)
+  def size = fld(w, 22, 2)
+  def opc = fld(w, 12, 4)
+  def d = rd(w)
+  def n = rn(w)
+  def m = rm(w)
+  def k = (u bits.(<<) 4) bits.or opc
+  def sqd = u == 0 && (opc == 9 || opc == 11 || opc == 13)
+  cond
+  | scalar:
+      if sqd && (size == 1 || size == 2)
+      | mk(w, a, diff_names[k], [fpr(size + 1, d), fpr(size, n), fpr(size, m)])
+      | #false
+  | !diff_names[k]: #false
+  | opc == 14:
+      def opcode = q2(q, diff_names, diff_names2, k)
+      match size
+      | 0: mk(w, a, opcode, [V(3, d), V(q, n), V(q, m)])
+      | 3: mk(w, a, opcode, [VReg(d, #'q, 1), V(6 + q, n), V(6 + q, m)])
+      | ~else: #false
+  | size == 3 || (sqd && size == 0): #false
+  | ~else:
+      def opcode = q2(q, diff_names, diff_names2, k)
+      def narrow = (size bits.(<<) 1) + q
+      def wide = (size bits.(<<) 1) + 3
+      match opc
+      | 1 || 3: mk(w, a, opcode, [V(wide, d), V(wide, n), V(narrow, m)])
+      | 4 || 6: mk(w, a, opcode, [V(narrow, d), V(wide, n), V(wide, m)])
+      | ~else: mk(w, a, opcode, [V(wide, d), V(narrow, n), V(narrow, m)])
+
+//==============================================================================
+// Two-register miscellaneous
+
+// Integer operations by U and opcode (bits 16-12), with their kinds:
+//  0: same arrangement (not 1d), or any scalar size;
+//  1: bytes, halfwords, or words;
+//  2: bytes;
+//  3: pairwise long;
+//  4: comparison with zero (not 1d), or doubleword scalar;
+//  5: same arrangement (not 1d), or doubleword scalar;
+//  6: narrowing, also scalar;
+//  7: `shll`;
+//  8: bytes or halfwords;
+//  9: `not` or `rbit` (by size);
+//  10: narrowing, vector only.
+def misc_names :: Array:
+  Array(
+    #'rev64, #'rev16, #'saddlp, #'suqadd, #'cls, #'cnt, #'sadalp, #'sqabs,
+    #'cmgt, #'cmeq, #'cmlt, #'abs, #false, #false, #false, #false,
+    #false, #false, #'xtn, #false, #'sqxtn, #false, #false, #false,
+    #false, #false, #false, #false, #false, #false, #false, #false,
+    #'rev32, #false, #'uaddlp, #'usqadd, #'clz, #'not, #'uadalp, #'sqneg,
+    #'cmge, #'cmle, #false, #'neg, #false, #false, #false, #false,
+    #false, #false, #'sqxtun, #'shll, #'uqxtn, #false, #false, #false,
+    #false, #false, #false, #false, #false, #false, #false, #false)
+
+def misc_names2 :: Array = with2(misc_names)
+
+def misc_kinds :: Array:
+  Array(
+    1, 2, 3, 0, 1, 2, 3, 0, 4, 4, 4, 5, -1, -1, -1, -1,
+    -1, -1, 10, -1, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    8, -1, 3, 0, 1, 9, 3, 0, 4, 4, -1, 5, -1, -1, -1, -1,
+    -1, -1, 6, 7, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1)
+
+// Floating-point operations by U, a (bit 23), and opcode, with their kinds:
+//  0: vector or scalar;
+//  1: vector only;
+//  2: scalar only;
+//  3: vector of words only (and no FP16 form);
+//  4: vector only, without an FP16 form;
+//  5: comparison with zero, vector or scalar.
+def fp_misc_names :: Array:
+  def t = Array.make(128, #false)
+  fun put(u, fa, opc, name, kind):
+    t[(u bits.(<<) 6) bits.or (fa bits.(<<) 5) bits.or opc] := [name, kind]
+  put(0, 0, 24, #'frintn, 1)
+  put(0, 0, 25, #'frintm, 1)
+  put(0, 0, 26, #'fcvtns, 0)
+  put(0, 0, 27, #'fcvtms, 0)
+  put(0, 0, 28, #'fcvtas, 0)
+  put(0, 0, 29, #'scvtf, 0)
+  put(0, 0, 30, #'frint32z, 4)
+  put(0, 0, 31, #'frint64z, 4)
+  put(0, 1, 12, #'fcmgt, 5)
+  put(0, 1, 13, #'fcmeq, 5)
+  put(0, 1, 14, #'fcmlt, 5)
+  put(0, 1, 15, #'fabs, 1)
+  put(0, 1, 24, #'frintp, 1)
+  put(0, 1, 25, #'frintz, 1)
+  put(0, 1, 26, #'fcvtps, 0)
+  put(0, 1, 27, #'fcvtzs, 0)
+  put(0, 1, 28, #'urecpe, 3)
+  put(0, 1, 29, #'frecpe, 0)
+  put(0, 1, 31, #'frecpx, 2)
+  put(1, 0, 24, #'frinta, 1)
+  put(1, 0, 25, #'frintx, 1)
+  put(1, 0, 26, #'fcvtnu, 0)
+  put(1, 0, 27, #'fcvtmu, 0)
+  put(1, 0, 28, #'fcvtau, 0)
+  put(1, 0, 29, #'ucvtf, 0)
+  put(1, 0, 30, #'frint32x, 4)
+  put(1, 0, 31, #'frint64x, 4)
+  put(1, 1, 12, #'fcmge, 5)
+  put(1, 1, 13, #'fcmle, 5)
+  put(1, 1, 15, #'fneg, 1)
+  put(1, 1, 25, #'frinti, 1)
+  put(1, 1, 26, #'fcvtpu, 0)
+  put(1, 1, 27, #'fcvtzu, 0)
+  put(1, 1, 28, #'ursqrte, 3)
+  put(1, 1, 29, #'frsqrte, 0)
+  put(1, 1, 31, #'fsqrt, 1)
+  t
+
+def fp8_cvtl_names :: Array = Array(#'f1cvtl, #'f2cvtl, #'bf1cvtl, #'bf2cvtl)
+def fp8_cvtl_names2 :: Array = with2(fp8_cvtl_names)
+
+fun decode_2misc(w :~ Int, a :~ Int, scalar :~ Boolean) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def q = bit(w, 30)
+  def size = fld(w, 22, 2)
+  def opc = fld(w, 12, 5)
+  def d = rd(w)
+  def n = rn(w)
+  def fa = bit(w, 23)
+  def sz = bit(w, 22)
+  match fp_misc_names[(u bits.(<<) 6) bits.or (fa bits.(<<) 5) bits.or opc]
+  | [name :: Symbol, kind :: Int]:
+      cond
+      | scalar:
+          cond
+          | kind == 0 || kind == 2: mk(w, a, name, [fpr(2 + sz, d), fpr(2 + sz, n)])
+          | kind == 5: mk(w, a, name, [fpr(2 + sz, d), fpr(2 + sz, n), FImm(0.0)])
+          | ~else: #false
+      | kind == 2 || (kind == 3 && sz == 1) || (sz == 1 && q == 0): #false
+      | ~else:
+          def code = 4 + (sz bits.(<<) 1) + q
+          if kind == 5
+          | mk(w, a, name, [V(code, d), V(code, n), FImm(0.0)])
+          | mk(w, a, name, [V(code, d), V(code, n)])
+  | ~else:
+      cond
+      | opc == 22 || opc == 23: decode_fcvt_misc(w, a, scalar, u, q, fa, sz, opc)
+      | ~else:
+          def k = (u bits.(<<) 5) bits.or opc
+          def kind = misc_kinds[k]
+          if scalar
+          | match kind
+            | 0: mk(w, a, misc_names[k], [fpr(size, d), fpr(size, n)])
+            | 4: (if size == 3 | mk(w, a, misc_names[k], [D(d), D(n), dimm(0)]) | #false)
+            | 5: (if size == 3 | mk(w, a, misc_names[k], [D(d), D(n)]) | #false)
+            | 6:
+                if size < 3
+                | mk(w, a, misc_names[k], [fpr(size, d), fpr(size + 1, n)])
+                | #false
+            | ~else: #false
+          | def code = (size bits.(<<) 1) + q
+            match kind
+            | 0 || 5:
+                if size < 3 || q == 1
+                | mk(w, a, misc_names[k], [V(code, d), V(code, n)])
+                | #false
+            | 1: (if size < 3 | mk(w, a, misc_names[k], [V(code, d), V(code, n)]) | #false)
+            | 2: (if size == 0 | mk(w, a, misc_names[k], [V(code, d), V(code, n)]) | #false)
+            | 3: (if size < 3 | mk(w, a, misc_names[k], [V(code + 2, d), V(code, n)]) | #false)
+            | 4:
+                if size < 3 || q == 1
+                | mk(w, a, misc_names[k], [V(code, d), V(code, n), dimm(0)])
+                | #false
+            | 6 || 10:
+                if size < 3
+                | mk(w, a, q2(q, misc_names, misc_names2, k), [V(code, d), V((size bits.(<<) 1) + 3, n)])
+                | #false
+            | 7:
+                if size < 3
+                | mk(
+                    w, a, q2(q, misc_names, misc_names2, k),
+                    [V((size bits.(<<) 1) + 3, d), V(code, n), dimm(8 bits.(<<) size)])
+                | #false
+            | 8: (if size < 2 | mk(w, a, misc_names[k], [V(code, d), V(code, n)]) | #false)
+            | 9:
+                match size
+                | 0: mk(w, a, #'not, [V(q, d), V(q, n)])
+                | 1: mk(w, a, #'rbit, [V(q, d), V(q, n)])
+                | ~else: #false
+            | ~else: #false
+
+// The conversions between precisions: `fcvtn`, `fcvtl`, `fcvtxn`, `bfcvtn`,
+// and the FP8 conversions to halfwords (`f1cvtl`, ...).
+fun decode_fcvt_misc(
+  w :~ Int,
+  a :~ Int,
+  scalar :~ Boolean,
+  u :~ Int,
+  q :~ Int,
+  fa :~ Int,
+  sz :~ Int,
+  opc :~ Int,
+) :~ maybe(Instruction):
+  def d = rd(w)
+  def n = rn(w)
+  def opcode = fun (name :~ Symbol, name2 :~ Symbol): (if q == 1 | name2 | name)
+  cond
+  | scalar:
+      if u == 1 && opc == 22 && fa == 0 && sz == 1
+      | mk(w, a, #'fcvtxn, [S(d), D(n)])
+      | #false
+  | u == 0 && opc == 22:
+      cond
+      | fa == 0: mk(w, a, opcode(#'fcvtn, #'fcvtn2), [V(2 + 2 * sz + q, d), V(5 + 2 * sz, n)])
+      | sz == 0: mk(w, a, opcode(#'bfcvtn, #'bfcvtn2), [V(2 + q, d), V(5, n)])
+      | ~else: #false
+  | u == 0:
+      if fa == 0
+      | mk(w, a, opcode(#'fcvtl, #'fcvtl2), [V(5 + 2 * sz, d), V(2 + 2 * sz + q, n)])
+      | #false
+  | opc == 22:
+      if fa == 0 && sz == 1
+      | mk(w, a, opcode(#'fcvtxn, #'fcvtxn2), [V(4 + q, d), V(7, n)])
+      | #false
+  | ~else:
+      def k = (fa bits.(<<) 1) bits.or sz
+      mk(w, a, q2(q, fp8_cvtl_names, fp8_cvtl_names2, k), [V(3, d), V(q, n)])
+
+// Two-register miscellaneous (FP16), which has the floating-point
+// operations of the other form for halfwords.
+fun decode_2misc16(w :~ Int, a :~ Int, scalar :~ Boolean) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def q = bit(w, 30)
+  def opc = fld(w, 12, 5)
+  def d = rd(w)
+  def n = rn(w)
+  match fp_misc_names[(u bits.(<<) 6) bits.or (bit(w, 23) bits.(<<) 5) bits.or opc]
+  | [name :: Symbol, kind :: Int]:
+      cond
+      | scalar:
+          cond
+          | kind == 0 || kind == 2: mk(w, a, name, [H(d), H(n)])
+          | kind == 5: mk(w, a, name, [H(d), H(n), FImm(0.0)])
+          | ~else: #false
+      | kind == 0 || kind == 1: mk(w, a, name, [V(2 + q, d), V(2 + q, n)])
+      | kind == 5: mk(w, a, name, [V(2 + q, d), V(2 + q, n), FImm(0.0)])
+      | ~else: #false
+  | ~else: #false
+
+//==============================================================================
+// Across lanes, and scalar pairwise
+
+fun decode_across(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def q = bit(w, 30)
+  def size = fld(w, 22, 2)
+  def opc = fld(w, 12, 5)
+  def d = rd(w)
+  def n = rn(w)
+  cond
+  | opc == 12 || opc == 15:
+      def fa = bit(w, 23)
+      def name:
+        if opc == 12
+        | (if fa == 0 | #'fmaxnmv | #'fminnmv)
+        | (if fa == 0 | #'fmaxv | #'fminv)
+      cond
+      | bit(w, 22) == 1: #false
+      | u == 0: mk(w, a, name, [H(d), V(2 + q, n)])
+      | q == 1: mk(w, a, name, [S(d), V(5, n)])
+      | ~else: #false
+  | size == 3 || (size == 2 && q == 0): #false
+  | ~else:
+      def code = (size bits.(<<) 1) + q
+      match opc
+      | 3: mk(w, a, if u == 0 | #'saddlv | #'uaddlv, [fpr(size + 1, d), V(code, n)])
+      | 10: mk(w, a, if u == 0 | #'smaxv | #'umaxv, [fpr(size, d), V(code, n)])
+      | 26: mk(w, a, if u == 0 | #'sminv | #'uminv, [fpr(size, d), V(code, n)])
+      | 27: (if u == 0 | mk(w, a, #'addv, [fpr(size, d), V(code, n)]) | #false)
+      | ~else: #false
+
+fun decode_pairwise(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def opc = fld(w, 12, 5)
+  def fa = bit(w, 23)
+  def sz = bit(w, 22)
+  def d = rd(w)
+  def n = rn(w)
+  def name:
+    match opc
+    | 12: (if fa == 0 | #'fmaxnmp | #'fminnmp)
+    | 13: (if fa == 0 | #'faddp | #false)
+    | 15: (if fa == 0 | #'fmaxp | #'fminp)
+    | ~else: #false
+  cond
+  | opc == 27:
+      if u == 0 && fld(w, 22, 2) == 3
+      | mk(w, a, #'addp, [D(d), V(7, n)])
+      | #false
+  | !name: #false
+  | u == 0:
+      if sz == 0 | mk(w, a, name, [H(d), H2(0, n)]) | #false
+  | ~else: mk(w, a, name, [fpr(2 + sz, d), V(4 + 3 * sz, n)])
+
+//==============================================================================
+// Copy
+
+// The element size of `imm5` (its lowest set bit), and the index (the bits
+// above it), or `#false`.
+fun imm5_size(imm5 :~ Int) :~ Int:
+  cond
+  | bit(imm5, 0) == 1: 0
+  | bit(imm5, 1) == 1: 1
+  | bit(imm5, 2) == 1: 2
+  | bit(imm5, 3) == 1: 3
+  | ~else: 4
+
+fun decode_copy(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def q = bit(w, 30)
+  def imm5 = fld(w, 16, 5)
+  def imm4 = fld(w, 11, 4)
+  def size = imm5_size(imm5)
+  def index = imm5 bits.(>>) (size + 1)
+  def d = rd(w)
+  def n = rn(w)
+  cond
+  | size == 4: #false
+  | bit(w, 29) == 1:
+      // INS (element), whose `imm4` bits below the element size are ignored
+      if q == 1
+      | mk_nc(
+          w, a, #'ins,
+          [VElem(d, elem_sizes[size], index), VElem(n, elem_sizes[size], imm4 bits.(>>) size)],
+          (imm4 bits.and ((1 bits.(<<) size) - 1)) == 0)
+      | #false
+  | ~else:
+      match imm4
+      | 0:
+          if size == 3 && q == 0
+          | #false
+          | mk(w, a, #'dup, [V((size bits.(<<) 1) + q, d), VElem(n, elem_sizes[size], index)])
+      | 1:
+          cond
+          | size == 3 && q == 0: #false
+          | ~else:
+              // (The index bits of `imm5` are ignored.)
+              mk_nc(
+                w, a, #'dup, [V((size bits.(<<) 1) + q, d), (if size == 3 | X(n) | W(n))],
+                index == 0)
+      | 3:
+          if q == 1
+          | mk(w, a, #'ins, [VElem(d, elem_sizes[size], index), (if size == 3 | X(n) | W(n))])
+          | #false
+      | 5:
+          if size < 2 + q
+          | mk(w, a, #'smov, [gpr(q, d), VElem(n, elem_sizes[size], index)])
+          | #false
+      | 7:
+          if (q == 0 && size < 3) || (q == 1 && size == 3)
+          | mk(w, a, #'umov, [gpr(q, d), VElem(n, elem_sizes[size], index)])
+          | #false
+      | ~else: #false
+
+fun decode_dup_scalar(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def imm5 = fld(w, 16, 5)
+  def size = imm5_size(imm5)
+  cond
+  | size == 4 || bit(w, 29) == 1 || fld(w, 11, 4) != 0: #false
+  | ~else:
+      mk(w, a, #'dup, [fpr(size, rd(w)), VElem(rn(w), elem_sizes[size], imm5 bits.(>>) (size + 1))])
+
+//==============================================================================
+// Modified immediate
+
+// The 64-bit immediate of `movi` whose bytes are each all ones or all zeros
+// (by the bits of `imm8`).
+fun byte_mask(imm8 :~ Int) :~ Int:
+  for values(v = 0) (i in 0 .. 8):
+    if bit(imm8, i) == 1 | v bits.or (0xFF bits.(<<) (8 * i)) | v
+
+fun decode_modimm(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def q = bit(w, 30)
+  def op = bit(w, 29)
+  def cmode = fld(w, 12, 4)
+  def imm8 = (fld(w, 16, 3) bits.(<<) 5) bits.or fld(w, 5, 5)
+  def d = rd(w)
+  def value = dimm(imm8)
+  fun shifted(name :~ Symbol, code :~ Int, amount :~ Int) :~ Instruction:
+    mk(w, a, name, if amount == 0 | [V(code, d), value] | [V(code, d), value, lsl(amount)])
+  cond
+  | bit(w, 11) == 1:
+      if cmode == 15 && op == 0
+      | mk(w, a, #'fmov, [V(2 + q, d), FImm(fp_imm(imm8))])
+      | #false
+  | cmode < 8:
+      def amount = (cmode bits.(>>) 1) * 8
+      def name:
+        if bit(cmode, 0) == 0
+        | (if op == 0 | #'movi | #'mvni)
+        | (if op == 0 | #'orr | #'bic)
+      shifted(name, 4 + q, amount)
+  | cmode < 12:
+      def amount = bit(cmode, 1) * 8
+      def name:
+        if bit(cmode, 0) == 0
+        | (if op == 0 | #'movi | #'mvni)
+        | (if op == 0 | #'orr | #'bic)
+      shifted(name, 2 + q, amount)
+  | cmode < 14:
+      mk(
+        w, a, if op == 0 | #'movi | #'mvni,
+        [V(4 + q, d), value, Shift(#'msl, if bit(cmode, 0) == 0 | 8 | 16)])
+  | cmode == 14:
+      cond
+      | op == 0: mk(w, a, #'movi, [V(q, d), value])
+      | q == 0: mk(w, a, #'movi, [D(d), imm(byte_mask(imm8))])
+      | ~else: mk(w, a, #'movi, [V(7, d), imm(byte_mask(imm8))])
+  | op == 0: mk(w, a, #'fmov, [V(4 + q, d), FImm(fp_imm(imm8))])
+  | q == 1: mk(w, a, #'fmov, [V(7, d), FImm(fp_imm(imm8))])
+  | ~else: #false
+
+//==============================================================================
+// Shift by immediate
+
+// By U and opcode, with their kinds: 1, a right shift; 2, a left shift;
+// 3, a narrowing right shift; 4, a widening left shift; 5, a conversion
+// to or from fixed point.
+def shift_names :: Array:
+  def t = Array.make(64, #false)
+  fun put(u, opc, name, kind):
+    t[(u bits.(<<) 5) bits.or opc] := [name, kind]
+  put(0, 0, #'sshr, 1)
+  put(0, 2, #'ssra, 1)
+  put(0, 4, #'srshr, 1)
+  put(0, 6, #'srsra, 1)
+  put(0, 10, #'shl, 2)
+  put(0, 14, #'sqshl, 2)
+  put(0, 16, #'shrn, 3)
+  put(0, 17, #'rshrn, 3)
+  put(0, 18, #'sqshrn, 3)
+  put(0, 19, #'sqrshrn, 3)
+  put(0, 20, #'sshll, 4)
+  put(0, 28, #'scvtf, 5)
+  put(0, 31, #'fcvtzs, 5)
+  put(1, 0, #'ushr, 1)
+  put(1, 2, #'usra, 1)
+  put(1, 4, #'urshr, 1)
+  put(1, 6, #'ursra, 1)
+  put(1, 8, #'sri, 1)
+  put(1, 10, #'sli, 2)
+  put(1, 12, #'sqshlu, 2)
+  put(1, 14, #'uqshl, 2)
+  put(1, 16, #'sqshrun, 3)
+  put(1, 17, #'sqrshrun, 3)
+  put(1, 18, #'uqshrn, 3)
+  put(1, 19, #'uqrshrn, 3)
+  put(1, 20, #'ushll, 4)
+  put(1, 28, #'ucvtf, 5)
+  put(1, 31, #'fcvtzu, 5)
+  t
+
+def two_names :: Map:
+  for Map (s in [#'shrn, #'rshrn, #'sqshrn, #'sqrshrn, #'sshll, #'sqshrun, #'sqrshrun,
+                 #'uqshrn, #'uqrshrn, #'ushll]):
+    values(s, Symbol.from_string(to_string(s) ++ "2"))
+
+// The left shifts of any scalar size (the others are doublewords only).
+def any_size_shifts :: Set = Set{#'sqshl, #'uqshl, #'sqshlu}
+
+fun decode_shift(w :~ Int, a :~ Int, scalar :~ Boolean) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def q = bit(w, 30)
+  def immh = fld(w, 19, 4)
+  def immhb = fld(w, 16, 7)
+  def es = bits.length(immh) - 1
+  def esize = 8 bits.(<<) es
+  def d = rd(w)
+  def n = rn(w)
+  match shift_names[(u bits.(<<) 5) bits.or fld(w, 11, 5)]
+  | [name :: Symbol, kind :: Int]:
+      def code = (es bits.(<<) 1) + q
+      def right = dimm(2 * esize - immhb)
+      def left = dimm(immhb - esize)
+      match kind
+      | 1 || 2:
+          def amount = if kind == 1 | right | left
+          cond
+          | scalar:
+              cond
+              | es == 3 || name in any_size_shifts:
+                  mk(w, a, name, [fpr(es, d), fpr(es, n), amount])
+              | ~else: #false
+          | es == 3 && q == 0: #false
+          | ~else: mk(w, a, name, [V(code, d), V(code, n), amount])
+      | 3:
+          cond
+          | es == 3: #false
+          | scalar:
+              if name == #'shrn || name == #'rshrn
+              | #false
+              | mk(w, a, name, [fpr(es, d), fpr(es + 1, n), right])
+          | ~else:
+              mk(w, a, if q == 1 | two_names[name] | name, [V(code, d), V((es bits.(<<) 1) + 3, n), right])
+      | 4:
+          cond
+          | es == 3 || scalar: #false
+          | ~else:
+              mk(w, a, if q == 1 | two_names[name] | name, [V((es bits.(<<) 1) + 3, d), V(code, n), left])
+      | ~else:
+          cond
+          | es == 0: #false
+          | scalar: mk(w, a, name, [fpr(es, d), fpr(es, n), right])
+          | es == 3 && q == 0: #false
+          | ~else: mk(w, a, name, [V(code, d), V(code, n), right])
+  | ~else: #false
+
+//==============================================================================
+// By element
+
+def long_elem_names :: Array:
+  // By U and opcode (bits 15-12)
+  Array(
+    #false, #false, #'smlal, #'sqdmlal, #false, #false, #'smlsl, #'sqdmlsl,
+    #false, #false, #'smull, #'sqdmull, #false, #false, #false, #false,
+    #false, #false, #'umlal, #false, #false, #false, #'umlsl, #false,
+    #false, #false, #'umull, #false, #false, #false, #false, #false)
+
+def long_elem_names2 :: Array = with2(long_elem_names)
+
+def same_elem_names :: Array:
+  Array(
+    #false, #false, #false, #false, #false, #false, #false, #false,
+    #'mul, #false, #false, #false, #'sqdmulh, #'sqrdmulh, #false, #false,
+    #'mla, #false, #false, #false, #'mls, #false, #false, #false,
+    #false, #false, #false, #false, #false, #'sqrdmlah, #false, #'sqrdmlsh)
+
+def fp_elem_names :: Array:
+  Array(
+    #false, #'fmla, #false, #false, #false, #'fmls, #false, #false,
+    #false, #'fmul, #false, #false, #false, #false, #false, #false,
+    #false, #false, #false, #false, #false, #false, #false, #false,
+    #false, #'fmulx, #false, #false, #false, #false, #false, #false)
+
+// An FP multiply by element: halfwords (size 0), words (2), or doublewords
+// (3, with L zero).
+fun fp_elem(w :~ Int, a :~ Int, name :~ Symbol, size :~ Int, q :~ Int, scalar :~ Boolean) :~ maybe(Instruction):
+  def d = rd(w)
+  def n = rn(w)
+  match size
+  | 0:
+      if scalar
+      | mk(w, a, name, [H(d), H(n), elem_h(w)])
+      | mk(w, a, name, [V(2 + q, d), V(2 + q, n), elem_h(w)])
+  | 2:
+      if scalar
+      | mk(w, a, name, [S(d), S(n), elem_s(w)])
+      | mk(w, a, name, [V(4 + q, d), V(4 + q, n), elem_s(w)])
+  | 3:
+      cond
+      | bit(w, 21) == 1: #false
+      | scalar: mk(w, a, name, [D(d), D(n), elem_d(w)])
+      | q == 1: mk(w, a, name, [V(7, d), V(7, n), elem_d(w)])
+      | ~else: #false
+  | ~else: #false
+
+// A dot product's group of `lanes` elements of `size`, with an H:L index
+// and a 5-bit register.
+fun elem_group(w :~ Int, size :~ Symbol, lanes :~ Int) :~ VElem:
+  VElem(fld(w, 16, 5), size, idx_hl(w), lanes)
+
+fun decode_elem(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def q = bit(w, 30)
+  def size = fld(w, 22, 2)
+  def opc = fld(w, 12, 4)
+  def k = (u bits.(<<) 4) bits.or opc
+  def d = rd(w)
+  def n = rn(w)
+  cond
+  | fp_elem_names[k]:
+      cond
+      | k == 9 && size == 1:
+          mk(w, a, #'fdot, [V(4 + q, d), V(2 + q, n), elem_group(w, #'h, 2)])
+      | ~else: fp_elem(w, a, fp_elem_names[k], size, q, #false)
+  | long_elem_names[k]:
+      if size == 1 || size == 2
+      | mk(
+          w, a, q2(q, long_elem_names, long_elem_names2, k),
+          [V((size bits.(<<) 1) + 3, d), V((size bits.(<<) 1) + q, n), elem_int(w, size)])
+      | #false
+  | same_elem_names[k]:
+      if size == 1 || size == 2
+      | def code = (size bits.(<<) 1) + q
+        mk(w, a, same_elem_names[k], [V(code, d), V(code, n), elem_int(w, size)])
+      | #false
+  | ~else:
+      match k
+      | 0:
+          match size
+          | 0: mk(w, a, #'fdot, [V(4 + q, d), V(q, n), elem_group(w, #'b, 4)])
+          | 1:
+              mk(
+                w, a, #'fdot,
+                [V(2 + q, d), V(q, n), VElem(fld(w, 16, 4), #'b, idx_hlm(w), 2)])
+          | 2: mk(w, a, #'fmlal, [V(4 + q, d), H2(q, n), elem_h(w)])
+          | ~else: mk(w, a, if q == 0 | #'fmlalb | #'fmlalt, [V(3, d), V(1, n), elem_b(w)])
+      | 4:
+          if size == 2 | mk(w, a, #'fmlsl, [V(4 + q, d), H2(q, n), elem_h(w)]) | #false
+      | 14:
+          if size == 2 | mk(w, a, #'sdot, [V(4 + q, d), V(q, n), elem_group(w, #'b, 4)]) | #false
+      | 15:
+          match size
+          | 0: mk(w, a, #'sudot, [V(4 + q, d), V(q, n), elem_group(w, #'b, 4)])
+          | 1: mk(w, a, #'bfdot, [V(4 + q, d), V(2 + q, n), elem_group(w, #'h, 2)])
+          | 2: mk(w, a, #'usdot, [V(4 + q, d), V(q, n), elem_group(w, #'b, 4)])
+          | ~else: mk(w, a, if q == 0 | #'bfmlalb | #'bfmlalt, [V(5, d), V(3, n), elem_h(w)])
+      | 17 || 19 || 21 || 23:
+          // FCMLA, with a rotation in bits 14-13
+          def rot = dimm(fld(w, 13, 2) * 90)
+          def m = fld(w, 16, 5)
+          match size
+          | 1:
+              cond
+              | q == 1: mk(w, a, #'fcmla, [V(3, d), V(3, n), VElem(m, #'h, idx_hl(w)), rot])
+              | bit(w, 11) == 0: mk(w, a, #'fcmla, [V(2, d), V(2, n), VElem(m, #'h, bit(w, 21)), rot])
+              | ~else: #false
+          | 2:
+              if q == 1 && bit(w, 21) == 0
+              | mk(w, a, #'fcmla, [V(5, d), V(5, n), VElem(m, #'s, bit(w, 11)), rot])
+              | #false
+          | ~else: #false
+      | 24:
+          match size
+          | 0 || 1:
+              def name:
+                if size == 0
+                | (if q == 0 | #'fmlallbb | #'fmlalltb)
+                | (if q == 0 | #'fmlallbt | #'fmlalltt)
+              mk(w, a, name, [V(5, d), V(1, n), elem_b(w)])
+          | 2: mk(w, a, #'fmlal2, [V(4 + q, d), H2(q, n), elem_h(w)])
+          | ~else: #false
+      | 28:
+          if size == 2 | mk(w, a, #'fmlsl2, [V(4 + q, d), H2(q, n), elem_h(w)]) | #false
+      | 30:
+          if size == 2 | mk(w, a, #'udot, [V(4 + q, d), V(q, n), elem_group(w, #'b, 4)]) | #false
+      | ~else: #false
+
+fun decode_elem_scalar(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def size = fld(w, 22, 2)
+  def opc = fld(w, 12, 4)
+  def k = (u bits.(<<) 4) bits.or opc
+  def d = rd(w)
+  def n = rn(w)
+  cond
+  | fp_elem_names[k]: fp_elem(w, a, fp_elem_names[k], size, 1, #true)
+  | size != 1 && size != 2: #false
+  | u == 0 && (opc == 3 || opc == 7 || opc == 11):
+      mk(w, a, long_elem_names[k], [fpr(size + 1, d), fpr(size, n), elem_int(w, size)])
+  | k == 12 || k == 13 || k == 29 || k == 31:
+      mk(w, a, same_elem_names[k], [fpr(size, d), fpr(size, n), elem_int(w, size)])
+  | ~else: #false
+
+//==============================================================================
+// Three-register extension
+
+fun decode_3ext(w :~ Int, a :~ Int, scalar :~ Boolean) :~ maybe(Instruction):
+  def u = bit(w, 29)
+  def q = bit(w, 30)
+  def size = fld(w, 22, 2)
+  def opc = fld(w, 11, 4)
+  def d = rd(w)
+  def n = rn(w)
+  def m = rm(w)
+  fun op3(name :~ Symbol, cd :~ Int, cn :~ Int) :~ Instruction:
+    mk(w, a, name, [V(cd, d), V(cn, n), V(cn, m)])
+  cond
+  | scalar:
+      if u == 1 && opc < 2 && (size == 1 || size == 2)
+      | mk(
+          w, a, if opc == 0 | #'sqrdmlah | #'sqrdmlsh,
+          [fpr(size, d), fpr(size, n), fpr(size, m)])
+      | #false
+  | u == 0:
+      match opc
+      | 2: (if size == 2 | op3(#'sdot, 4 + q, q) | #false)
+      | 3: (if size == 2 | op3(#'usdot, 4 + q, q) | #false)
+      | 4: (if size == 2 && q == 1 | op3(#'smmla, 5, 1) | #false)
+      | 5: (if size == 2 && q == 1 | op3(#'usmmla, 5, 1) | #false)
+      | 8:
+          match size
+          | 0: op3(if q == 0 | #'fmlallbb | #'fmlalltb, 5, 1)
+          | 1: op3(if q == 0 | #'fmlallbt | #'fmlalltt, 5, 1)
+          | ~else: #false
+      | 13:
+          cond
+          | q == 0: #false
+          | size == 1: op3(#'fmmla, 5, 3)
+          | size == 3: op3(#'fmmla, 3, 3)
+          | ~else: #false
+      | 14:
+          match size
+          | 0: op3(if q == 0 | #'fcvtn | #'fcvtn2, q, 5)
+          | 1: op3(#'fcvtn, q, 2 + q)
+          | ~else: #false
+      | 15:
+          match size
+          | 0: op3(#'fdot, 4 + q, q)
+          | 1: op3(#'fdot, 2 + q, q)
+          | 2: op3(#'fdot, 4 + q, 2 + q)
+          | ~else: op3(if q == 0 | #'fmlalb | #'fmlalt, 3, 1)
+      | ~else: #false
+  | ~else:
+      match opc
+      | 0 || 1:
+          if size == 1 || size == 2
+          | def code = (size bits.(<<) 1) + q
+            op3(if opc == 0 | #'sqrdmlah | #'sqrdmlsh, code, code)
+          | #false
+      | 2: (if size == 2 | op3(#'udot, 4 + q, q) | #false)
+      | 4: (if size == 2 && q == 1 | op3(#'ummla, 5, 1) | #false)
+      | 8 || 9 || 10 || 11 || 12 || 14:
+          cond
+          | size == 0 || (size == 3 && q == 0): #false
+          | ~else:
+              def code = (size bits.(<<) 1) + q
+              if opc < 12
+              | mk(w, a, #'fcmla, [V(code, d), V(code, n), V(code, m), dimm(fld(w, 11, 2) * 90)])
+              | mk(
+                  w, a, #'fcadd,
+                  [V(code, d), V(code, n), V(code, m), dimm(if bit(w, 12) == 0 | 90 | 270)])
+      | 13:
+          cond
+          | q == 0: #false
+          | size == 0: op3(#'fmmla, 3, 1)
+          | size == 1: op3(#'bfmmla, 5, 3)
+          | size == 2: op3(#'fmmla, 5, 1)
+          | ~else: #false
+      | 15:
+          match size
+          | 1: op3(#'bfdot, 4 + q, 2 + q)
+          | 3: op3(if q == 0 | #'bfmlalb | #'bfmlalt, 5, 3)
+          | ~else: #false
+      | ~else: #false
+
+//==============================================================================
+// Permute, extract, and table lookup
+
+def perm_names :: Array:
+  Array(#false, #'uzp1, #'trn1, #'zip1, #false, #'uzp2, #'trn2, #'zip2)
+
+fun decode_perm(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def q = bit(w, 30)
+  def size = fld(w, 22, 2)
+  match perm_names[fld(w, 12, 3)]
+  | name :: Symbol when size < 3 || q == 1:
+      def code = (size bits.(<<) 1) + q
+      mk(w, a, name, [V(code, rd(w)), V(code, rn(w)), V(code, rm(w))])
+  | ~else: #false
+
+fun decode_ext(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def q = bit(w, 30)
+  def imm4 = fld(w, 11, 4)
+  if fld(w, 22, 2) == 0 && (q == 1 || imm4 < 8)
+  | mk(w, a, #'ext, [V(q, rd(w)), V(q, rn(w)), V(q, rm(w)), dimm(imm4)])
+  | #false
+
+fun decode_tbl(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def q = bit(w, 30)
+  def d = rd(w)
+  def n = rn(w)
+  def m = rm(w)
+  match fld(w, 22, 2)
+  | 0:
+      mk(
+        w, a, if bit(w, 12) == 0 | #'tbl | #'tbx,
+        [V(q, d), VList(n, fld(w, 13, 2) + 1, #'b, 16), V(q, m)])
+  | op2:
+      // Lookup tables (LUTI2 and LUTI4)
+      cond
+      | q == 0: #false
+      | op2 == 2:
+          if bit(w, 12) == 1
+          | mk(w, a, #'luti2, [V(1, d), VList(n, 1, #'b, 16), VSegment(m, fld(w, 13, 2))])
+          | #false
+      | op2 == 3:
+          mk(w, a, #'luti2, [V(3, d), VList(n, 1, #'h, 8), VSegment(m, fld(w, 12, 3))])
+      | bit(w, 12) == 1:
+          mk(w, a, #'luti4, [V(3, d), VList(n, 2, #'h, 8), VSegment(m, fld(w, 13, 2))])
+      | bit(w, 13) == 1:
+          mk(w, a, #'luti4, [V(1, d), VList(n, 1, #'b, 16), VSegment(m, bit(w, 14))])
+      | ~else: #false
+
+//==============================================================================
+// Cryptography
+
+fun decode_aes(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def name:
+    match fld(w, 12, 5)
+    | 4: #'aese
+    | 5: #'aesd
+    | 6: #'aesmc
+    | 7: #'aesimc
+    | ~else: #false
+  if name && fld(w, 22, 2) == 0 && fld(w, 29, 2) == 2
+  | mk(w, a, name, [V(1, rd(w)), V(1, rn(w))])
+  | #false
+
+def sha3_names :: Array:
+  Array(#'sha1c, #'sha1p, #'sha1m, #'sha1su0, #'sha256h, #'sha256h2, #'sha256su1, #false)
+
+fun decode_sha3(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def opc = fld(w, 12, 3)
+  def d = rd(w)
+  def n = rn(w)
+  def m = rm(w)
+  cond
+  | fld(w, 24, 8) != 0x5E || fld(w, 22, 2) != 0 || opc == 7: #false
+  | opc < 3: mk(w, a, sha3_names[opc], [Q(d), S(n), V(5, m)])
+  | opc == 4 || opc == 5: mk(w, a, sha3_names[opc], [Q(d), Q(n), V(5, m)])
+  | ~else: mk(w, a, sha3_names[opc], [V(5, d), V(5, n), V(5, m)])
+
+fun decode_sha2(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def d = rd(w)
+  def n = rn(w)
+  cond
+  | fld(w, 24, 8) != 0x5E || fld(w, 22, 2) != 0: #false
+  | ~else:
+      match fld(w, 12, 5)
+      | 0: mk(w, a, #'sha1h, [S(d), S(n)])
+      | 1: mk(w, a, #'sha1su1, [V(5, d), V(5, n)])
+      | 2: mk(w, a, #'sha256su0, [V(5, d), V(5, n)])
+      | ~else: #false
+
+def sm3tt_names :: Array = Array(#'sm3tt1a, #'sm3tt1b, #'sm3tt2a, #'sm3tt2b)
+
+def sha512_names :: Array:
+  Array(#'sha512h, #'sha512h2, #'sha512su1, #'rax1, #'sm3partw1, #'sm3partw2, #'sm4ekey, #false)
+
+fun decode_crypto(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def d = rd(w)
+  def n = rn(w)
+  def m = rm(w)
+  match fld(w, 21, 3)
+  | 0 || 1:
+      if bit(w, 15) == 0
+      | mk(w, a, if bit(w, 21) == 0 | #'eor3 | #'bcax, [V(1, d), V(1, n), V(1, m), V(1, ra(w))])
+      | #false
+  | 2:
+      cond
+      | bit(w, 15) == 0: mk(w, a, #'sm3ss1, [V(5, d), V(5, n), V(5, m), V(5, ra(w))])
+      | bit(w, 14) == 0:
+          mk(w, a, sm3tt_names[fld(w, 10, 2)], [V(5, d), V(5, n), VElem(m, #'s, fld(w, 12, 2))])
+      | ~else: #false
+  | 3:
+      def k = (bit(w, 14) bits.(<<) 2) bits.or fld(w, 10, 2)
+      cond
+      | bit(w, 15) == 0 || fld(w, 12, 2) != 0 || k == 7: #false
+      | k < 2: mk(w, a, sha512_names[k], [Q(d), Q(n), V(7, m)])
+      | k < 4: mk(w, a, sha512_names[k], [V(7, d), V(7, n), V(7, m)])
+      | ~else: mk(w, a, sha512_names[k], [V(5, d), V(5, n), V(5, m)])
+  | 4: mk(w, a, #'xar, [V(7, d), V(7, n), V(7, m), dimm(fld(w, 10, 6))])
+  | 6:
+      cond
+      | fld(w, 12, 9) != 0b000001000: #false
+      | ~else:
+          match fld(w, 10, 2)
+          | 0: mk(w, a, #'sha512su0, [V(7, d), V(7, n)])
+          | 1: mk(w, a, #'sm4e, [V(5, d), V(5, n)])
+          | ~else: #false
+  | ~else: #false
