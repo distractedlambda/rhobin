@@ -106,11 +106,15 @@ fun instruction_text(
       def sym:
         if symbolize
         | for values(acc :~ x86.Instruction = i) (r :: Ref in c.refs):
+            // (A field that can't show the reference keeps its value,
+            // with a relocation line after it.)
             acc.symbolize(
               r.field :~ Nat,
-              x86.Symbolic(expr_text(r.expr, fun (s): names.text_symbol(s), names.style)))
+              x86.Symbolic(expr_text(r.expr, fun (s): names.text_symbol(s), names.style)),
+              ~relocated: #true)
+              || acc
         | i
-      sym.to_string(~syntax: syntax, ~aliases: aliases, ~exact: #false)
+      sym.to_string(~syntax: syntax, ~aliases: aliases, ~exact: #false, ~separator: "\t")
 
 fun write_relocations(
   out :: Port.Output,

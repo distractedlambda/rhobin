@@ -435,12 +435,16 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     | i :: x86.Instruction:
         def with_refs:
           for values(acc :~ x86.Instruction = i) (r :: Ref in refs):
-            acc.symbolize(r.field :~ Nat, x86.Symbolic(expr(r.expr)))
+            // A field that can't keep its size with a symbol (see
+            // `x86.Instruction.symbolize`) keeps its value, and its
+            // relocation is then a `.reloc` (see `code_lines`).
+            acc.symbolize(r.field :~ Nat, x86.Symbolic(expr(r.expr)), ~relocated: #true)
+              || acc
         // A branch target without a relocation needs a label (where a
         // RIP-relative displacement can stay a number).
         def with_target :~ x86.Instruction:
           match target_text(s, c, refs)
-          | t :: String: with_refs.symbolize(#'relative, x86.Symbolic(t))
+          | t :: String: with_refs.symbolize(#'relative, x86.Symbolic(t)) || with_refs
           | ~else: with_refs
         // LLVM's parser of Intel syntax rejects a difference of symbols in
         // an operand (as in the references of 32-bit Mach-O code to its PIC
@@ -451,9 +455,17 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
                   r.expr.minus is_a Bytes || r.expr.minus is_a Location)
         if difference
         | ".att_syntax\n\t"
-            ++ with_target.to_string(~syntax: #'att, ~aliases: aliases, ~exact: #true)
+            ++ with_target.to_string(
+              ~syntax: #'att,
+              ~aliases: aliases,
+              ~exact: #true,
+              ~separator: "\t")
             ++ "\n\t.intel_syntax noprefix"
-        | with_target.to_string(~syntax: syntax, ~aliases: aliases, ~exact: #true)
+        | with_target.to_string(
+            ~syntax: syntax,
+            ~aliases: aliases,
+            ~exact: #true,
+            ~separator: "\t")
 
   // A target without a relocation: a symbol there, a label, if one can be
   // placed there, or, in raw code, an offset from the nearest symbol before
