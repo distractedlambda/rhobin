@@ -126,6 +126,10 @@ fun read_int(bstr :~ Bytes, pos :~ Int, end :~ Int, n :~ Int, signed :~ Boolean)
       rkt.#{integer-bytes->integer}(bstr, signed, #false, pos, pos + n)
   | ~else: 0
 
+// The byte at `i`, or 0 past `end`.
+fun byte_at(bstr :~ Bytes, end :~ Int, i :~ Int) :~ Int:
+  if i < end | bstr[i] | 0
+
 fun unknown(bstr :~ Bytes, start :~ Int, size :~ Int, address :~ Int) :~ Instruction:
   Unknown(address, immutable_subbytes(bstr, start, start + size))
 
@@ -211,8 +215,6 @@ fun decode_after_prefixes(
   mode :~ Int,
   p :~ Prefixes,
 ) :~ Instruction:
-  fun byte_at(i :~ Int) :~ Int:
-    if i < end | bstr[i] | 0
   def long_mode = mode == 64
   def opcode_offset = p.opcode_offset
   def b0 = bstr[opcode_offset]
@@ -220,7 +222,7 @@ fun decode_after_prefixes(
   // byte would be a ModRM byte with mod = 3, which `les` and `lds` can't
   // have.
   // Likewise for 0x62, which is EVEX, or else `bound`.
-  def vex_ok = long_mode || byte_at(opcode_offset + 1) >= 0xC0
+  def vex_ok = long_mode || byte_at(bstr, end, opcode_offset + 1) >= 0xC0
   cond
   | (b0 == 0xC4 || b0 == 0xC5) && vex_ok: decode_vex(bstr, start, end, address, mode, p)
   | b0 == 0x62 && vex_ok: decode_evex(bstr, start, end, address, mode, p)
@@ -234,8 +236,6 @@ fun decode_legacy(
   mode :~ Int,
   p :~ Prefixes,
 ) :~ Instruction:
-  fun byte_at(i :~ Int) :~ Int:
-    if i < end | bstr[i] | 0
   def long_mode = mode == 64
   def opcode_offset = p.opcode_offset
   def seg = p.seg
@@ -254,9 +254,9 @@ fun decode_legacy(
   def b0 = bstr[opcode_offset]
   def (map :~ Int, opcode :~ Int, after_opcode :~ Int):
     if b0 == 0x0F
-    | match byte_at(opcode_offset + 1)
-      | 0x38: values(map_0f38, byte_at(opcode_offset + 2), opcode_offset + 3)
-      | 0x3A: values(map_0f3a, byte_at(opcode_offset + 2), opcode_offset + 3)
+    | match byte_at(bstr, end, opcode_offset + 1)
+      | 0x38: values(map_0f38, byte_at(bstr, end, opcode_offset + 2), opcode_offset + 3)
+      | 0x3A: values(map_0f3a, byte_at(bstr, end, opcode_offset + 2), opcode_offset + 3)
       | b1: values(map_0f, b1, opcode_offset + 2)
     | values(map_legacy, b0, opcode_offset + 1)
   def node:
@@ -278,88 +278,20 @@ fun decode_legacy(
           | 0: one_byte_modrm[opcode]
           | 1: two_byte_modrm[opcode]
           | ~else: #true)
-  def modrm :~ Int = if needs_modrm | byte_at(after_opcode) | -1
+  def modrm :~ Int = if needs_modrm | byte_at(bstr, end, after_opcode) | -1
   def after_modrm = if needs_modrm | after_opcode + 1 | after_opcode
   def mod = if modrm < 0 | -1 | modrm bits.(>>) 6
   def reg = if modrm < 0 | 0 | (modrm bits.(>>) 3) bits.and 7
   def rm = if modrm < 0 | 0 | modrm bits.and 7
 
   // Selects the entry, noting what selected it.
-  def mutable mandatory :~ Int = 0
-  def mutable via_osz = #false
-  def mutable via_asz = #false
-  def mutable via_w = #false
-  fun tentative_osize(o64) :~ Int:
-    cond
-    | rex_w: 64
-    | has66: 16
-    | long_mode && (match o64
-                    | e :: Entry: e.has(flag_d64) || e.has(flag_f64)
-                    | ~else: #false):
-        64
-    | ~else: 32
-  def found:
-    recur walk(n = node):
-      match n
-      | e :: Entry: e
-      | g :: Group: walk(g.nodes[reg])
-      | s :: ModSplit: walk(if mod == 3 | s.reg | s.mem)
-      | s :: RmSplit: walk(s.nodes[rm])
-      | s :: PfxSplit:
-          // The last of 0xF2 and 0xF3 selects a form, or failing that,
-          // 0x66 does. Like LLVM, a prefix that selects no form, or a form
-          // that's invalid with this ModRM, selects the form without a
-          // prefix (and 0x66 is then an operand-size prefix).
-          def saved_osz = via_osz
-          def saved_asz = via_asz
-          def saved_w = via_w
-          def by_rep:
-            match rep
-            | 0xF3: s.pf3
-            | 0xF2: s.pf2
-            | ~else: #false
-          def chosen:
-            cond
-            | by_rep:
-                mandatory := rep
-                walk(by_rep)
-            | rep == 0 && has66 && s.p66:
-                mandatory := 0x66
-                walk(s.p66)
-            | ~else: #false
-          if chosen
-          | chosen
-          | mandatory := 0
-            via_osz := saved_osz
-            via_asz := saved_asz
-            via_w := saved_w
-            walk(s.none)
-      | s :: OszSplit:
-          via_osz := #true
-          walk(
-            match tentative_osize(s.o64)
-            | 16: s.o16
-            | 32: s.o32
-            | 64: s.o64)
-      | s :: AszSplit:
-          via_asz := #true
-          walk(
-            match asize
-            | 16: s.a16
-            | 32: s.a32
-            | 64: s.a64)
-      | s :: WSplit:
-          via_w := #true
-          walk(if rex_w | s.w1 | s.w0)
-      | s :: ModeSplit:
-          walk(if long_mode | s.m64 | s.m32)
-      | ~else: #false
-
+  def (found, mandatory :~ Int, via :~ Int):
+    select_legacy(node, 0, math.max(modrm, 0), p.rep, has66, rex_w, long_mode, asize)
   match found
   | e :: Entry:
       decode_operands(
         bstr, start, end, address, mode, p, #false, map, opcode, modrm, after_modrm, e, mandatory,
-        via_osz, via_asz, via_w, #false)
+        via)
   | ~else:
       if after_modrm > end
       | unknown(bstr, start, end - start, address)
@@ -367,6 +299,116 @@ fun decode_legacy(
 
 // Decodes an instruction with a VEX prefix (0xC4 or 0xC5) at
 // `p.opcode_offset`.
+// What selected an entry, besides the opcode and ModRM: the operand size,
+// the address size, REX.W (or VEX.W), or VEX.L.
+def via_osz = 1
+def via_asz = 2
+def via_w = 4
+def via_l = 8
+
+// Selects the entry of a node of a legacy map, giving it (or `#false`),
+// the mandatory prefix that selected it (or 0), and what else selected it
+// (`via_osz`, ...), given what selected it so far (`via`). (Prefix splits
+// don't nest.)
+fun select_legacy(
+  n,
+  via :~ Int,
+  modrm :~ Int,
+  rep :~ Int,
+  has66 :~ Boolean,
+  rex_w :~ Boolean,
+  long_mode :~ Boolean,
+  asize :~ Int,
+) :~ values(Any, Int, Int):
+  // (Not a local function, which would be allocated on every call.)
+  match n
+  | e :: Entry: values(e, 0, via)
+  | g :: Group:
+      select_legacy(
+        g.nodes[(modrm bits.(>>) 3) bits.and 7], via, modrm, rep, has66, rex_w, long_mode, asize)
+  | s :: ModSplit:
+      select_legacy(
+        if (modrm bits.(>>) 6) == 3 | s.reg | s.mem, via, modrm, rep, has66, rex_w, long_mode,
+        asize)
+  | s :: RmSplit:
+      select_legacy(s.nodes[modrm bits.and 7], via, modrm, rep, has66, rex_w, long_mode, asize)
+  | s :: PfxSplit:
+      // The last of 0xF2 and 0xF3 selects a form, or failing that, 0x66
+      // does. Like LLVM, a prefix that selects no form, or a form that's
+      // invalid with this ModRM, selects the form without a prefix (and
+      // 0x66 is then an operand-size prefix).
+      def (prefix, by_prefix):
+        match rep
+        | 0xF3 when s.pf3: values(0xF3, s.pf3)
+        | 0xF2 when s.pf2: values(0xF2, s.pf2)
+        | 0 when has66 && s.p66: values(0x66, s.p66)
+        | ~else: values(0, #false)
+      def (chosen, _, chosen_via :~ Int):
+        if by_prefix
+        | select_legacy(by_prefix, via, modrm, rep, has66, rex_w, long_mode, asize)
+        | values(#false, 0, via)
+      if chosen
+      | values(chosen, prefix, chosen_via)
+      | select_legacy(s.none, via, modrm, rep, has66, rex_w, long_mode, asize)
+  | s :: OszSplit:
+      def osize:
+        cond
+        | rex_w: 64
+        | has66: 16
+        | long_mode && (match s.o64
+                        | e :: Entry: e.has(flag_d64) || e.has(flag_f64)
+                        | ~else: #false):
+            64
+        | ~else: 32
+      select_legacy(
+        match osize
+        | 16: s.o16
+        | 32: s.o32
+        | 64: s.o64,
+        via bits.or via_osz, modrm, rep, has66, rex_w, long_mode, asize)
+  | s :: AszSplit:
+      select_legacy(
+        match asize
+        | 16: s.a16
+        | 32: s.a32
+        | 64: s.a64,
+        via bits.or via_asz, modrm, rep, has66, rex_w, long_mode, asize)
+  | s :: WSplit:
+      select_legacy(
+        if rex_w | s.w1 | s.w0, via bits.or via_w, modrm, rep, has66, rex_w, long_mode, asize)
+  | s :: ModeSplit:
+      select_legacy(
+        if long_mode | s.m64 | s.m32, via, modrm, rep, has66, rex_w, long_mode, asize)
+  | ~else: values(#false, 0, via)
+
+// Selects the entry of a node of a VEX or EVEX map, giving it (or
+// `#false`) and what selected it besides the opcode and ModRM (`via_w` and
+// `via_l`). `l` is the vector length (0-2).
+fun select_vex(
+  n,
+  via :~ Int,
+  modrm :~ Int,
+  w :~ Boolean,
+  l :~ Int,
+  long_mode :~ Boolean,
+) :~ values(Any, Int):
+  match n
+  | e :: Entry: values(e, via)
+  | g :: Group: select_vex(g.nodes[(modrm bits.(>>) 3) bits.and 7], via, modrm, w, l, long_mode)
+  | s :: ModSplit:
+      select_vex(if (modrm bits.(>>) 6) == 3 | s.reg | s.mem, via, modrm, w, l, long_mode)
+  | s :: RmSplit: select_vex(s.nodes[modrm bits.and 7], via, modrm, w, l, long_mode)
+  | s :: WSplit: select_vex(if w | s.w1 | s.w0, via bits.or via_w, modrm, w, l, long_mode)
+  | s :: LSplit:
+      select_vex(
+        match l
+        | 0: s.l0
+        | 1: s.l1
+        | ~else: s.l2,
+        via bits.or via_l, modrm, w, l, long_mode)
+  | s :: ModeSplit: select_vex(if long_mode | s.m64 | s.m32, via, modrm, w, l, long_mode)
+  | ~else: values(#false, via)
+
 fun decode_vex(
   bstr :~ Bytes,
   start :~ Int,
@@ -375,13 +417,11 @@ fun decode_vex(
   mode :~ Int,
   p :~ Prefixes,
 ) :~ Instruction:
-  fun byte_at(i :~ Int) :~ Int:
-    if i < end | bstr[i] | 0
   def long_mode = mode == 64
   def off = p.opcode_offset
   def three = bstr[off] == 0xC4
-  def b1 = byte_at(off + 1)
-  def b2 = if three | byte_at(off + 2) | b1
+  def b1 = byte_at(bstr, end, off + 1)
+  def b2 = if three | byte_at(bstr, end, off + 2) | b1
   // R, X, and B are inverted, as are the bits of vvvv. Outside 64-bit
   // mode, R and X are always 1 (inverted: 0), B is ignored, and so is the
   // top bit of vvvv.
@@ -397,7 +437,7 @@ fun decode_vex(
   def pp = b2 bits.and 3
   def mmmmm = if three | b1 bits.and 0x1F | 1
   def opcode_offset = off + (if three | 3 | 2)
-  def opcode = byte_at(opcode_offset)
+  def opcode = byte_at(bstr, end, opcode_offset)
   def rex:
     0x40 bits.or (if w | 8 | 0) bits.or (if r | 4 | 0) bits.or (if x | 2 | 0) bits.or (if b | 1 | 0)
   // Like LLVM, a `lock` prefix before VEX decodes on its own.
@@ -406,29 +446,9 @@ fun decode_vex(
     !locked && mmmmm >= 1 && mmmmm <= 3 && (vex_maps[(mmmmm - 1) * 4 + pp] :~ Array)[opcode]
   def needs_modrm = node && node_needs_modrm(node)
   def after_opcode = opcode_offset + 1
-  def modrm :~ Int = if needs_modrm | byte_at(after_opcode) | -1
+  def modrm :~ Int = if needs_modrm | byte_at(bstr, end, after_opcode) | -1
   def after_modrm = if needs_modrm | after_opcode + 1 | after_opcode
-  def mod = if modrm < 0 | -1 | modrm bits.(>>) 6
-  def reg = if modrm < 0 | 0 | (modrm bits.(>>) 3) bits.and 7
-  def rm = if modrm < 0 | 0 | modrm bits.and 7
-  def mutable via_w = #false
-  def mutable via_l = #false
-  def found:
-    recur walk(n = node):
-      match n
-      | e :: Entry: e
-      | g :: Group: walk(g.nodes[reg])
-      | s :: ModSplit: walk(if mod == 3 | s.reg | s.mem)
-      | s :: RmSplit: walk(s.nodes[rm])
-      | s :: WSplit:
-          via_w := #true
-          walk(if w | s.w1 | s.w0)
-      | s :: LSplit:
-          via_l := #true
-          walk(if l == 0 | s.l0 | s.l1)
-      | s :: ModeSplit:
-          walk(if long_mode | s.m64 | s.m32)
-      | ~else: #false
+  def (found, via :~ Int) = select_vex(node, 0, math.max(modrm, 0), w, l, long_mode)
   match found
   | e :: Entry:
       def p2 = Prefixes(opcode_offset, p.seg, p.has66, p.has67, p.rep, rex)
@@ -436,7 +456,7 @@ fun decode_vex(
         bstr, start, end, address, mode, p2, VexInfo(
           if three | vex_3 | vex_2, off - start, vvvv, vvvv_raw, l, pp_prefixes[pp], b_ignored,
           #false),
-        mmmmm, opcode, modrm, after_modrm, e, pp_prefixes[pp], #false, #false, via_w, via_l)
+        mmmmm, opcode, modrm, after_modrm, e, pp_prefixes[pp], via)
   | ~else:
       if after_modrm > end && !locked
       | unknown(bstr, start, end - start, address)
@@ -451,13 +471,11 @@ fun decode_evex(
   mode :~ Int,
   p :~ Prefixes,
 ) :~ Instruction:
-  fun byte_at(i :~ Int) :~ Int:
-    if i < end | bstr[i] | 0
   def long_mode = mode == 64
   def off = p.opcode_offset
-  def p0 = byte_at(off + 1)
-  def p1 = byte_at(off + 2)
-  def p2 = byte_at(off + 3)
+  def p0 = byte_at(bstr, end, off + 1)
+  def p1 = byte_at(bstr, end, off + 2)
+  def p2 = byte_at(bstr, end, off + 3)
   // As with VEX, R, X, B, R', vvvv, and V' are inverted; outside 64-bit
   // mode, R and X are 1 (inverted: 0), and B, R', V', and the top bit of
   // vvvv don't count.
@@ -476,8 +494,8 @@ fun decode_evex(
   def aaa = p2 bits.and 7
   def mmm = p0 bits.and 0x0F
   def opcode_offset = off + 4
-  def opcode = byte_at(opcode_offset)
-  def modrm = byte_at(opcode_offset + 1)
+  def opcode = byte_at(bstr, end, opcode_offset)
+  def modrm = byte_at(bstr, end, opcode_offset + 1)
   def mod = modrm bits.(>>) 6
   def reg = (modrm bits.(>>) 3) bits.and 7
   def rm = modrm bits.and 7
@@ -493,29 +511,9 @@ fun decode_evex(
   def node:
     !locked && mmm >= 1 && mmm <= 6 && mmm != 4 && (p1 bits.and 0x04) != 0
       && (evex_maps[(mmm - 1) * 4 + pp] :~ Array)[opcode]
-  def mutable via_w = #false
-  def mutable via_l = #false
   // With rounding, the vector length is 512 bits.
   def l = if rounding || ll == 3 | 2 | ll
-  def found:
-    recur walk(n = node):
-      match n
-      | e :: Entry: e
-      | g :: Group: walk(g.nodes[reg])
-      | s :: ModSplit: walk(if mod == 3 | s.reg | s.mem)
-      | s :: RmSplit: walk(s.nodes[rm])
-      | s :: WSplit:
-          via_w := #true
-          walk(if w | s.w1 | s.w0)
-      | s :: LSplit:
-          via_l := #true
-          walk(match l
-               | 0: s.l0
-               | 1: s.l1
-               | ~else: s.l2)
-      | s :: ModeSplit:
-          walk(if long_mode | s.m64 | s.m32)
-      | ~else: #false
+  def (found, via :~ Int) = select_vex(node, 0, modrm, w, l, long_mode)
   def entry:
     match found
     | e0 :: Entry:
@@ -539,8 +537,8 @@ fun decode_evex(
       decode_operands(
         bstr, start, end, address, mode, p2_,
         VexInfo(vex_evex, off - start, vvvv, vvvv_raw, l, pp_prefixes[pp], ignored, evex),
-        mmm, opcode, modrm, opcode_offset + 2, e, pp_prefixes[pp], #false, #false, via_w,
-        via_l || rounding)
+        mmm, opcode, modrm, opcode_offset + 2, e, pp_prefixes[pp],
+        if rounding | via bits.or via_l | via)
   | ~else:
       if opcode_offset + 2 > end && !locked
       | unknown(bstr, start, end - start, address)
@@ -560,10 +558,7 @@ fun decode_operands(
   after_modrm :~ Int,
   e :~ Entry,
   mandatory :~ Int,
-  via_osz :~ Boolean,
-  via_asz :~ Boolean,
-  via_w :~ Boolean,
-  via_l :~ Boolean,
+  via :~ Int,
 ) :~ Instruction:
   def long_mode = mode == 64
   def seg = p.seg
@@ -602,263 +597,156 @@ fun decode_operands(
     | opsize_prefix: 16
     | ~else: 32
 
-  def mutable pos :~ Int = after_modrm
-  def mutable rex_used :~ Int = 0
-  def mutable flags :~ Int = 0
-  def mutable invalid = #false
-  def mutable sib :~ Int = -1
-  def mutable disp_offset :~ Int = 0
-  def mutable disp_size :~ Int = 0
-  def mutable imm_offset :~ Int = 0
-  def mutable imm_size :~ Int = 0
-  def mutable imm2_offset :~ Int = 0
-  def mutable imm2_size :~ Int = 0
-  def mutable uses_osize = via_osz || e.suffix_osize
-  def mutable uses_asize = via_asz
-  def mutable uses_vvvv = #false
-  def mutable uses_r2 = #false
-  def mutable uses_v2 = #false
-  def mutable disp_scale :~ Int = 1
-  def mutable uses_l = via_l
-
-  // The memory operand of ModRM, if any: its base, index, scale, and
-  // displacement, which come right after ModRM.
-  def mutable mem_base = #false
-  def mutable mem_index = #false
-  def mutable mem_scale :~ Int = 1
-  def mutable mem_disp :~ Int = 0
-  fun read_disp(n :~ Int):
-    disp_offset := pos
-    disp_size := n
-    mem_disp := read_int(bstr, pos, end, n, #true)
-    pos := pos + n
+  def by_osize = (via bits.and via_osz) != 0
+  def by_w = (via bits.and via_w) != 0
+  def st = OpState(
+    after_modrm, 0, 0, #false, -1, 0, 0, 0, 0, 0, 0, by_osize || e.suffix_osize,
+    (via bits.and via_asz) != 0, #false, #false, #false, (via bits.and via_l) != 0, 1, #false,
+    #false, 1, 0)
   when mod >= 0 && mod != 3
-  | cond
-    | asize == 16:
-        // 16-bit addressing (only outside 64-bit mode).
-        def bases = [[3, 6], [3, 7], [5, 6], [5, 7], [6, #false], [7, #false], [5, #false], [3, #false]]
-        def [b, i] = bases[rm]
-        uses_asize := #true
-        if mod == 0 && rm == 6
-        | read_disp(2)
-        | mem_base := gpr(16, b)
-          mem_index := i && gpr(16, i)
-          when mod > 0 | read_disp(if mod == 1 | 1 | 2)
-    | ~else:
-        def mutable no_base = #false
-        if rm == 4
-        | def s = read_int(bstr, pos, end, 1, #false)
-          sib := s
-          pos := pos + 1
-          rex_used := rex_used bits.or 2
-          def index = ((s bits.(>>) 3) bits.and 7) + rex_x
-          def b = s bits.and 7
-          mem_scale := 1 bits.(<<) (s bits.(>>) 6)
-          if b == 5 && mod == 0
-          | no_base := #true
-          | mem_base := gpr(asize, b + rex_b)
-            rex_used := rex_used bits.or 1
-          if index == 4
-          | // No index; like LLVM, show `%riz` where the SIB byte would
-            // otherwise be implied away.
-            when mem_scale != 1 || (no_base && !long_mode) || (!no_base && b != 4)
-            | mem_index := (if asize == 64 | riz | eiz)
-          | mem_index := gpr(asize, index)
-        | cond
-          | rm == 5 && mod == 0 && long_mode:
-              mem_base := (if asize == 64 | rip | eip)
-          | rm == 5 && mod == 0:
-              no_base := #true
-          | ~else:
-              mem_base := gpr(asize, rm + rex_b)
-              rex_used := rex_used bits.or 1
-        when mem_base || mem_index
-        | uses_asize := #true
-        cond
-        | mod == 1: read_disp(1)
-        | mod == 2 || no_base || mem_base === rip || mem_base === eip: read_disp(4)
-        | ~else: #void
+  | modrm_memory(st, bstr, end, mod, rm, asize, rex_x, rex_b, long_mode)
 
   def seg_reg = seg != 0 && segment_of_prefix(seg)
   def notrack = seg == 0x3E && e.has(flag_notrack)
   def mem_seg = !notrack && seg_reg
-  fun memory(size :~ Int) :~ Memory:
-    when mem_seg | flags := flags bits.or enc_seg_used
-    if ev
-    | // EVEX scales an 8-bit displacement by the size of the memory
-      // operand, or of its element with a broadcast.
-      def elem = if broadcast | e.bcast | size
-      disp_scale := math.max((if e.disp8 > 0 | e.disp8 | elem) div 8, 1)
-      Memory(
-        ~segment: mem_seg, ~base: mem_base, ~index: mem_index, ~scale: mem_scale,
-        ~disp: if disp_size == 1 | mem_disp * disp_scale | mem_disp,
-        ~size: if elem == 0 | #false | elem,
-        ~broadcast: broadcast && size div e.bcast)
-    | Memory(
-        ~segment: mem_seg, ~base: mem_base, ~index: mem_index, ~scale: mem_scale, ~disp: mem_disp,
-        ~size: if size == 0 | #false | size)
-  fun gp(size :~ Int, n :~ Int) :~ Register:
-    when size == 8 && has_rex && n >= 4 && n < 8
-    | flags := flags bits.or enc_rex_low8
-    // (Such as with VEX.W, which outside 64-bit mode doesn't make the
-    // operand size 64 bits.)
-    when size == 64 && !long_mode | invalid := #true
-    if size == 8 | gpr8(n, has_rex) | gpr(size, n)
-  fun imm(n :~ Int, signed :~ Boolean) :~ Int:
-    def v = read_int(bstr, pos, end, n, signed)
-    if imm_size == 0
-    | imm_offset := pos
-      imm_size := n
-    | imm2_offset := pos
-      imm2_size := n
-    pos := pos + n
-    v
-
-  fun vec(size :~ Int, n :~ Int) :~ Register:
-    match vector_reg_size(size)
-    | 128: xmm_reg(n)
-    | 256: ymm_reg(n)
-    | ~else: zmm_reg(n)
-  fun mask(n :~ Int) :~ Register:
-    when n >= 8 | invalid := #true
-    mask_reg(n bits.and 7)
 
   def ops :~ Array = e.ops
   def operands :~ List:
     for List (spec :~ OpSpec in ops):
       def code = spec.size
-      when sized_by_osize(code) | uses_osize := #true
-      when code <= size_l | uses_l := #true
+      when sized_by_osize(code) | st.uses_osize := #true
+      when code <= size_l | st.uses_l := #true
       def size = resolve_size(code, osize, vlen)
       match spec.kind
       | #'E:
           if mod == 3
-          | rex_used := rex_used bits.or 1
-            gp(size, rm + rex_b)
-          | memory(size)
+          | st.rex_used := st.rex_used bits.or 1
+            gp(st, size, rm + rex_b, has_rex, long_mode)
+          | memory(st, size, e, ev, broadcast, mem_seg)
       | #'G:
-          rex_used := rex_used bits.or 4
-          gp(size, reg + rex_r)
+          st.rex_used := st.rex_used bits.or 4
+          gp(st, size, reg + rex_r, has_rex, long_mode)
       | #'R:
-          rex_used := rex_used bits.or 1
-          gp(size, rm + rex_b)
+          st.rex_used := st.rex_used bits.or 1
+          gp(st, size, rm + rex_b, has_rex, long_mode)
       | #'M:
-          when mod == 3 | invalid := #true
+          when mod == 3 | st.invalid := #true
           // (A far pointer's size isn't shown.)
-          memory(if code == size_p | 0 | size)
+          memory(st, if code == size_p | 0 | size, e, ev, broadcast, mem_seg)
       | #'I:
           // Immediates are sign-extended, except for 8-bit ones that the
           // instruction doesn't sign-extend (such as shift counts), and the
           // 16-bit ones of `ret` and `enter`, which are zero-extended.
           match code
-          | 8: Immediate(imm(1, spec.signed), 1)
-          | 16: Immediate(imm(2, #false), 2)
+          | 8: Immediate(imm(st, bstr, end, 1, spec.signed), 1)
+          | 16: Immediate(imm(st, bstr, end, 2, #false), 2)
           | ~else:
               def n = (if code == size_v | osize | size) div 8
-              Immediate(imm(n, #true), n)
+              Immediate(imm(st, bstr, end, n, #true), n)
       | #'one: Immediate(1, 0)
       | #'J:
           def n = (if code == 8 | 1 | (if osize == 16 | 2 | 4))
-          def rel = imm(n, #true)
+          def rel = imm(st, bstr, end, n, #true)
           // (Like LLVM, a 16-bit target isn't truncated to 16 bits.)
-          def mask = if long_mode | 0xFFFFFFFFFFFFFFFF | 0xFFFFFFFF
-          Relative((address + (pos - start) + rel) bits.and mask)
+          def wrap = if long_mode | 0xFFFFFFFFFFFFFFFF | 0xFFFFFFFF
+          Relative((address + (st.pos - start) + rel) bits.and wrap)
       | #'O:
           def n = asize div 8
-          disp_offset := pos
-          disp_size := n
+          def pos = st.pos
+          st.disp_offset := pos
+          st.disp_size := n
           def v = read_int(bstr, pos, end, n, n == 8)
-          pos := pos + n
-          when mem_seg | flags := flags bits.or enc_seg_used
+          st.pos := pos + n
+          when mem_seg | st.flags := st.flags bits.or enc_seg_used
           Memory(~segment: mem_seg, ~disp: v, ~size: size)
       | #'Z:
-          rex_used := rex_used bits.or 1
-          gp(size, (opcode bits.and 7) + rex_b)
+          st.rex_used := st.rex_used bits.or 1
+          gp(st, size, (opcode bits.and 7) + rex_b, has_rex, long_mode)
       | #'S:
           match segment_reg(reg)
           | r :: Register: r
           | ~else:
-              invalid := #true
+              st.invalid := #true
               segment_reg(0)
       | #'C:
-          rex_used := rex_used bits.or 4
+          st.rex_used := st.rex_used bits.or 4
           control_reg(reg + rex_r)
       | #'D:
-          rex_used := rex_used bits.or 4
+          st.rex_used := st.rex_used bits.or 4
           debug_reg(reg + rex_r)
       | #'V:
-          rex_used := rex_used bits.or 4
-          uses_r2 := #true
+          st.rex_used := st.rex_used bits.or 4
+          st.uses_r2 := #true
           vec(size, reg + rex_r + r2)
       | #'U:
-          when mod != 3 | invalid := #true
+          when mod != 3 | st.invalid := #true
           // (With EVEX, X is the top bit of the register.)
-          rex_used := rex_used bits.or (if ev | 3 | 1)
+          st.rex_used := st.rex_used bits.or (if ev | 3 | 1)
           vec(size, rm + rex_b + x16)
       | #'W:
           if mod == 3
-          | rex_used := rex_used bits.or (if ev | 3 | 1)
+          | st.rex_used := st.rex_used bits.or (if ev | 3 | 1)
             vec(size, rm + rex_b + x16)
-          | memory(size)
+          | memory(st, size, e, ev, broadcast, mem_seg)
       | #'H:
-          uses_vvvv := #true
-          uses_v2 := #true
+          st.uses_vvvv := #true
+          st.uses_v2 := #true
           vec(size, vvvv + v2)
       | #'B:
-          uses_vvvv := #true
+          st.uses_vvvv := #true
           gpr(size, vvvv)
       | #'L:
           // The register is in the immediate's high bits (only three of
           // them outside 64-bit mode).
-          def v = read_int(bstr, pos, end, 1, #false)
+          def v = read_int(bstr, st.pos, end, 1, #false)
           when (v bits.and (if long_mode | 0x0F | 0x8F)) != 0
-          | flags := flags bits.or enc_ignored_bits
-          pos := pos + 1
+          | st.flags := st.flags bits.or enc_ignored_bits
+          st.pos := st.pos + 1
           vec(size, if long_mode | v bits.(>>) 4 | (v bits.(>>) 4) bits.and 7)
       | #'KG:
-          rex_used := rex_used bits.or 4
-          mask(reg + rex_r)
+          st.rex_used := st.rex_used bits.or 4
+          mask(st, reg + rex_r)
       | #'KR:
-          when mod != 3 | invalid := #true
-          rex_used := rex_used bits.or (if ev | 3 | 1)
-          mask(rm + rex_b + x16)
+          when mod != 3 | st.invalid := #true
+          st.rex_used := st.rex_used bits.or (if ev | 3 | 1)
+          mask(st, rm + rex_b + x16)
       | #'KH:
-          uses_vvvv := #true
-          uses_v2 := #true
-          mask(vvvv + v2)
+          st.uses_vvvv := #true
+          st.uses_v2 := #true
+          mask(st, vvvv + v2)
       | #'KE:
           if mod == 3
-          | rex_used := rex_used bits.or 1
-            mask(rm + rex_b)
-          | memory(size)
+          | st.rex_used := st.rex_used bits.or 1
+            mask(st, rm + rex_b)
+          | memory(st, size, e, ev, broadcast, mem_seg)
       | #'VS:
           // A SIB byte whose index is a vector register (and which always
           // has one).
-          if mod == 3 || sib < 0
-          | invalid := #true
+          if mod == 3 || st.sib < 0
+          | st.invalid := #true
             Immediate(0, 0)
           | def isize = resolve_size(spec.index, osize, vlen)
             // (With EVEX, V' is the top bit of the index.)
-            uses_v2 := #true
-            mem_index := vec(isize, ((sib bits.(>>) 3) bits.and 7) + rex_x + v2)
-            memory(size)
+            st.uses_v2 := #true
+            st.mem_index := vec(isize, ((st.sib bits.(>>) 3) bits.and 7) + rex_x + v2)
+            memory(st, size, e, ev, broadcast, mem_seg)
       | #'P: mmx_reg(reg)
       | #'N:
-          when mod != 3 | invalid := #true
+          when mod != 3 | st.invalid := #true
           mmx_reg(rm)
       | #'Q:
-          if mod == 3 | mmx_reg(rm) | memory(size)
+          if mod == 3 | mmx_reg(rm) | memory(st, size, e, ev, broadcast, mem_seg)
       | #'STi: x87_reg(rm)
       | #'fixed: spec.reg
       | #'acc: gpr(size, 0)
       | #'X:
           // LLVM's assembler drops `%ds:`, the default, from string sources.
-          uses_asize := #true
+          st.uses_asize := #true
           def src_seg = seg != 0x3E && mem_seg
-          when src_seg | flags := flags bits.or enc_seg_used
+          when src_seg | st.flags := st.flags bits.or enc_seg_used
           Memory(~segment: src_seg, ~base: gpr(asize, 6), ~size: size)
       | #'Y:
-          uses_asize := #true
+          st.uses_asize := #true
           Memory(~segment: segment_reg(0), ~base: gpr(asize, 7), ~size: size)
       | #'RC:
           match (ev :~ EvexInfo).ll
@@ -869,54 +757,55 @@ fun decode_operands(
       | #'SAE: Rounding(#'sae)
       | ~else:
           // Far pointers (`A`), which only exist outside 64-bit mode.
-          invalid := #true
+          st.invalid := #true
           Immediate(0, 0)
 
   // Like LLVM, reject a VEX prefix whose vvvv names a register that the
   // instruction doesn't use.
-  when vvvv_raw != 0 && !uses_vvvv | invalid := #true
+  when vvvv_raw != 0 && !st.uses_vvvv | st.invalid := #true
   when vvvv_raw != vvvv || (vex && (vex :~ VexInfo).ignored)
-  | flags := flags bits.or enc_ignored_bits
+  | st.flags := st.flags bits.or enc_ignored_bits
   // Likewise V', and R' unless it extends a vector register.
-  when v2 != 0 && !uses_v2 | invalid := #true
-  when r2 != 0 && !uses_r2 | flags := flags bits.or enc_ignored_bits
+  when v2 != 0 && !st.uses_v2 | st.invalid := #true
+  when r2 != 0 && !st.uses_r2 | st.flags := st.flags bits.or enc_ignored_bits
   // (Zeroing without a mask does nothing, and LLVM can't assemble it.)
   when ev && (ev :~ EvexInfo).z && (ev :~ EvexInfo).aaa == 0
-  | flags := flags bits.or enc_ignored_bits
+  | st.flags := st.flags bits.or enc_ignored_bits
   // EVEX applies a mask (and zeroing) to the first operand.
   def operands2 :~ List:
     match ev
     | ev :: EvexInfo when ev.aaa != 0 || ev.z:
         [Masked(operands[0], mask_reg(ev.aaa), ev.z), & operands.rest]
     | ~else: operands
+  def pos = st.pos
   cond
   | pos > end: unknown(bstr, start, end - start, address)
-  | invalid || pos - start > 15: unknown(bstr, start, 1, address)
+  | st.invalid || pos - start > 15: unknown(bstr, start, 1, address)
   | ~else:
-      when opsize_prefix && uses_osize && osize == 16
-      | flags := flags bits.or enc_osize_used
-      when has67 && uses_asize
-      | flags := flags bits.or enc_asize_used
+      when opsize_prefix && st.uses_osize && osize == 16
+      | st.flags := st.flags bits.or enc_osize_used
+      when has67 && st.uses_asize
+      | st.flags := st.flags bits.or enc_asize_used
       when notrack
-      | flags := flags bits.or enc_notrack
+      | st.flags := st.flags bits.or enc_notrack
       // (With EVEX.b and a register operand, L'L matters only as a
       // rounding mode, which `{sae}` lacks.)
       def l_used:
         match ev
         | ev :: EvexInfo when ev.rounding:
             for any (spec :~ OpSpec in ops): spec.kind == #'RC
-        | ~else: uses_l
+        | ~else: st.uses_l
       when l_used
-      | flags := flags bits.or enc_l_used
+      | st.flags := st.flags bits.or enc_l_used
       // REX.W matters if it sets a 64-bit operand size that the
       // instruction would otherwise not have, or selects the instruction.
       def w_sized:
-        via_osz || via_w || e.suffix_osize
+        by_osize || by_w || e.suffix_osize
           || for any (spec :~ OpSpec in ops):
                spec.size == size_v || spec.size == size_y || spec.size == size_p
       when ((osize == 64 && w_sized && !e.has(flag_d64) && !e.has(flag_f64) && !e.has(flag_w_ignored))
-              || (via_w && rex_w))
-      | rex_used := rex_used bits.or 8
+              || (by_w && rex_w))
+      | st.rex_used := st.rex_used bits.or 8
       def mnemonic:
         def ms :~ Array = e.mnemonics
         if ms.length() == 1
@@ -940,25 +829,189 @@ fun decode_operands(
            | rex != 0: opcode_offset - 1 - start
            | ~else: opcode_offset - start),
           rex,
-          rex_used,
+          st.rex_used,
           opcode_offset - start,
           map,
           opcode,
           modrm,
-          sib,
-          if disp_size == 0 | 0 | disp_offset - start,
-          disp_size,
-          if imm_size == 0 | 0 | imm_offset - start,
-          imm_size,
-          if imm2_size == 0 | 0 | imm2_offset - start,
-          imm2_size,
+          st.sib,
+          if st.disp_size == 0 | 0 | st.disp_offset - start,
+          st.disp_size,
+          if st.imm_size == 0 | 0 | st.imm_offset - start,
+          st.imm_size,
+          if st.imm2_size == 0 | 0 | st.imm2_offset - start,
+          st.imm2_size,
           osize,
           asize,
           mandatory,
           seg,
-          flags,
+          st.flags,
           if vex | (vex :~ VexInfo).kind | vex_none,
           vvvv + v2,
           if vex | (vex :~ VexInfo).l | 0,
           if ev | (ev :~ EvexInfo).payload | 0,
-          disp_scale))
+          st.disp_scale))
+
+// What decoding an instruction's operands finds out, besides the operands:
+// the position after the fields read so far; the REX bits that the
+// instruction uses (as `rex_used` in `Encoding`) and the `enc_` flags;
+// whether the encoding is invalid; the SIB byte (or -1), and the offsets
+// and sizes of the fields; which prefix fields the instruction uses; the
+// factor by which EVEX scales an 8-bit displacement; and the parts of the
+// memory operand of ModRM, if any. (One object, rather than mutable local
+// variables that helper functions share, which would each need a box.)
+class OpState(
+  mutable pos :~ Int,
+  mutable rex_used :~ Int,
+  mutable flags :~ Int,
+  mutable invalid :~ Boolean,
+  mutable sib :~ Int,
+  mutable disp_offset :~ Int,
+  mutable disp_size :~ Int,
+  mutable imm_offset :~ Int,
+  mutable imm_size :~ Int,
+  mutable imm2_offset :~ Int,
+  mutable imm2_size :~ Int,
+  mutable uses_osize :~ Boolean,
+  mutable uses_asize :~ Boolean,
+  mutable uses_vvvv :~ Boolean,
+  mutable uses_r2 :~ Boolean,
+  mutable uses_v2 :~ Boolean,
+  mutable uses_l :~ Boolean,
+  mutable disp_scale :~ Int,
+  mutable mem_base :~ maybe(Register),
+  mutable mem_index :~ maybe(Register),
+  mutable mem_scale :~ Int,
+  mutable mem_disp :~ Int,
+)
+
+fun read_disp(st :~ OpState, bstr :~ Bytes, end :~ Int, n :~ Int) :~ Void:
+  def pos = st.pos
+  st.disp_offset := pos
+  st.disp_size := n
+  st.mem_disp := read_int(bstr, pos, end, n, #true)
+  st.pos := pos + n
+
+// The bases and indexes of 16-bit addressing, by ModRM.rm.
+def bases16 :~ Array:
+  Array([3, 6], [3, 7], [5, 6], [5, 7], [6, #false], [7, #false], [5, #false], [3, #false])
+
+// Reads the memory operand of a ModRM byte (whose mod isn't 3): its SIB
+// byte and displacement, which come right after ModRM.
+fun modrm_memory(
+  st :~ OpState,
+  bstr :~ Bytes,
+  end :~ Int,
+  mod :~ Int,
+  rm :~ Int,
+  asize :~ Int,
+  rex_x :~ Int,
+  rex_b :~ Int,
+  long_mode :~ Boolean,
+) :~ Void:
+  cond
+  | asize == 16:
+      // 16-bit addressing (only outside 64-bit mode).
+      def [b, i] = bases16[rm]
+      st.uses_asize := #true
+      if mod == 0 && rm == 6
+      | read_disp(st, bstr, end, 2)
+      | st.mem_base := gpr(16, b)
+        st.mem_index := i && gpr(16, i)
+        when mod > 0 | read_disp(st, bstr, end, if mod == 1 | 1 | 2)
+  | ~else:
+      def no_base:
+        if rm == 4
+        | def pos = st.pos
+          def s = read_int(bstr, pos, end, 1, #false)
+          st.sib := s
+          st.pos := pos + 1
+          st.rex_used := st.rex_used bits.or 2
+          def index = ((s bits.(>>) 3) bits.and 7) + rex_x
+          def b = s bits.and 7
+          def scale = 1 bits.(<<) (s bits.(>>) 6)
+          st.mem_scale := scale
+          def no_base = b == 5 && mod == 0
+          unless no_base
+          | st.mem_base := gpr(asize, b + rex_b)
+            st.rex_used := st.rex_used bits.or 1
+          if index == 4
+          | // No index; like LLVM, show `%riz` where the SIB byte would
+            // otherwise be implied away.
+            when scale != 1 || (no_base && !long_mode) || (!no_base && b != 4)
+            | st.mem_index := (if asize == 64 | riz | eiz)
+          | st.mem_index := gpr(asize, index)
+          no_base
+        | cond
+          | rm == 5 && mod == 0 && long_mode:
+              st.mem_base := (if asize == 64 | rip | eip)
+              #false
+          | rm == 5 && mod == 0:
+              #true
+          | ~else:
+              st.mem_base := gpr(asize, rm + rex_b)
+              st.rex_used := st.rex_used bits.or 1
+              #false
+      def base = st.mem_base
+      when base || st.mem_index
+      | st.uses_asize := #true
+      cond
+      | mod == 1: read_disp(st, bstr, end, 1)
+      | mod == 2 || no_base || base === rip || base === eip: read_disp(st, bstr, end, 4)
+      | ~else: #void
+
+// The memory operand of ModRM, as an operand of `size` bits.
+fun memory(
+  st :~ OpState,
+  size :~ Int,
+  e :~ Entry,
+  ev :~ maybe(EvexInfo),
+  broadcast :~ Boolean,
+  mem_seg :~ maybe(Register),
+) :~ Memory:
+  when mem_seg | st.flags := st.flags bits.or enc_seg_used
+  if ev
+  | // EVEX scales an 8-bit displacement by the size of the memory
+    // operand, or of its element with a broadcast.
+    def elem = if broadcast | e.bcast | size
+    def scale = math.max((if e.disp8 > 0 | e.disp8 | elem) div 8, 1)
+    st.disp_scale := scale
+    Memory(
+      ~segment: mem_seg, ~base: st.mem_base, ~index: st.mem_index, ~scale: st.mem_scale,
+      ~disp: if st.disp_size == 1 | st.mem_disp * scale | st.mem_disp,
+      ~size: if elem == 0 | #false | elem,
+      ~broadcast: broadcast && size div e.bcast)
+  | Memory(
+      ~segment: mem_seg, ~base: st.mem_base, ~index: st.mem_index, ~scale: st.mem_scale,
+      ~disp: st.mem_disp, ~size: if size == 0 | #false | size)
+
+// A general-purpose register of `size` bits, numbered `n`.
+fun gp(st :~ OpState, size :~ Int, n :~ Int, has_rex :~ Boolean, long_mode :~ Boolean) :~ Register:
+  when size == 8 && has_rex && n >= 4 && n < 8
+  | st.flags := st.flags bits.or enc_rex_low8
+  // (Such as with VEX.W, which outside 64-bit mode doesn't make the
+  // operand size 64 bits.)
+  when size == 64 && !long_mode | st.invalid := #true
+  if size == 8 | gpr8(n, has_rex) | gpr(size, n)
+
+// Reads an immediate of `n` bytes, the first or second.
+fun imm(st :~ OpState, bstr :~ Bytes, end :~ Int, n :~ Int, signed :~ Boolean) :~ Int:
+  def pos = st.pos
+  def v = read_int(bstr, pos, end, n, signed)
+  if st.imm_size == 0
+  | st.imm_offset := pos
+    st.imm_size := n
+  | st.imm2_offset := pos
+    st.imm2_size := n
+  st.pos := pos + n
+  v
+
+fun vec(size :~ Int, n :~ Int) :~ Register:
+  match vector_reg_size(size)
+  | 128: xmm_reg(n)
+  | 256: ymm_reg(n)
+  | ~else: zmm_reg(n)
+
+fun mask(st :~ OpState, n :~ Int) :~ Register:
+  when n >= 8 | st.invalid := #true
+  mask_reg(n bits.and 7)
