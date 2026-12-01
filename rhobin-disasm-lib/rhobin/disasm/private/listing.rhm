@@ -15,12 +15,13 @@ export:
 class Listing():
   extends ListingData
 
-  // The listing in the style of `llvm-objdump -d -r`: with the relocations
-  // of each line (if `relocations`), preferred aliases (if `aliases`), the
-  // given x86 syntax, raw bytes (if `raw_bytes`), and expressions in place of
-  // relocated fields (if `symbolize`). Names are demangled.
+  // The listing in the style of `llvm-objdump -d`: with the relocations of
+  // each line (if `relocations`, as with `-r`), preferred aliases (if
+  // `aliases`), the given x86 syntax, raw bytes (if `raw_bytes`), and
+  // expressions in place of relocated fields (if `symbolize`). Names are
+  // demangled.
   method to_string(
-    ~relocations: relocations :: Any.to_boolean = #true,
+    ~relocations: relocations :: Any.to_boolean = #false,
     ~aliases: aliases :: Any.to_boolean = #true,
     ~syntax: syntax :: Any.of(#'att, #'intel) = #'att,
     ~raw_bytes: raw_bytes :: Any.to_boolean = #true,

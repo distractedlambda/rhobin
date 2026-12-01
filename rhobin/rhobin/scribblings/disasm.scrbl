@@ -55,7 +55,7 @@ instructions. A listing is plain, immutable data, which a
 client can inspect as it likes; in addition, a listing can
 be rendered in two ways:
 @itemlist(
-  @item{as text in the style of @tt{llvm-objdump -d -r}, for
+  @item{as text in the style of @tt{llvm-objdump -d}, for
   people to read (@rhombus(disasm.Listing.to_string)); and},
 
   @item{as GNU assembly that LLVM's assembler turns back
@@ -127,7 +127,7 @@ assembly presents as a label.
               elf.Relocation(~offset: 8, ~type: 282, ~symbol: 2)])])
   ~repl:
     def listing = disasm.disassemble(obj)
-    print(listing.to_string())
+    print(listing.to_string(~relocations: #true))
     print(listing.to_assembly())
 )
 
@@ -225,7 +225,7 @@ assembly presents as a label.
     print(disasm.disassemble(obj).to_string())
     print(
       disasm.disassemble(obj, ~sections: [".text.startup"])
-        .to_string(~relocations: #false))
+        .to_string(~relocations: #true))
   )
 }
 
@@ -429,7 +429,8 @@ instance), by copying its bytes with @rhombusmodname(ffi):
 @section(~tag: "disasm-text"){Text}
 
 The text of a listing resembles the output of
-@tt{llvm-objdump -d -r}, and shows only the listing's
+@tt{llvm-objdump -d} (or @tt{llvm-objdump -d -r}, with
+relocations), and shows only the listing's
 @tech{code sections}. Each begins with a
 @tt{Disassembly of section @italic{name}:} line, and then
 presents the section's @tech{lines} in order:
@@ -458,10 +459,11 @@ presents the section's @tech{lines} in order:
   a line of @tt{.byte} for each eight bytes (or fewer, at
   the end) for x86.},
 
-  @item{A relocation is a line after the instruction or data
-  that it applies to, which gives its address, its type, and
-  its symbol (or @tt{*ABS*} without one) and addend, as in
-  @tt{R_AARCH64_CALL26 helper+0x8}.})
+  @item{A relocation, if relocations are shown, is a line
+  after the instruction or data that it applies to, which
+  gives its address, its type, and its symbol (or @tt{*ABS*}
+  without one) and addend, as in @tt{R_AARCH64_CALL26
+  helper+0x8}.})
 
 Where several labels share a location, the comments that
 name it use the one that is most likely the name of
@@ -476,7 +478,7 @@ Mach-O object, it names the location's label instead.
 
 @doc(
   method (listing :: disasm.Listing).to_string(
-    ~relocations: relocations :: Any.to_boolean = #true,
+    ~relocations: relocations :: Any.to_boolean = #false,
     ~aliases: aliases :: Any.to_boolean = #true,
     ~syntax: syntax :: Any.of(#'att, #'intel) = #'att,
     ~raw_bytes: raw_bytes :: Any.to_boolean = #true,
@@ -488,9 +490,12 @@ Mach-O object, it names the location's label instead.
   @tech{demangler} gives them.
 
   If @rhombus(relocations) is true, each line is followed by
-  the lines of its relocations; unlike @tt{llvm-objdump}
-  (and the @seclink("disasm-command-line"){command line}),
-  this is the default. The @rhombus(aliases) and
+  the lines of its relocations, as with @tt{llvm-objdump
+  -r} (and @tt{-r} on the
+  @seclink("disasm-command-line"){command line}); by
+  default, they are left out, since the expressions in
+  relocated fields usually say as much. The
+  @rhombus(aliases) and
   @rhombus(syntax) are passed on to the instruction-set
   library (as by @rhombus(aarch64.Instruction.to_string) and
   @rhombus(x86.Instruction.to_string)), so that
@@ -511,8 +516,8 @@ Mach-O object, it names the location's label instead.
   @examples(
     ~eval: disasm_eval
     ~repl:
-      print(listing.to_string(~symbolize: #false))
-      print(listing.to_string(~relocations: #false, ~raw_bytes: #false))
+      print(listing.to_string(~symbolize: #false, ~relocations: #true))
+      print(listing.to_string(~raw_bytes: #false))
   )
 }
 

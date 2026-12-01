@@ -232,7 +232,7 @@ def object_benchmarks :: List.of(Benchmark):
           | #'text:
               fun ():
                 for (l :~ disasm.Listing in listings):
-                  l.to_string()
+                  l.to_string(~relocations: #true)
           | #'assembly:
               fun ():
                 for (l :~ disasm.Listing in listings):
