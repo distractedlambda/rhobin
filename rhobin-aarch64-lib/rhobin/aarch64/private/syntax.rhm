@@ -108,7 +108,7 @@ fun no_shift(op) :: Boolean:
 // Aliases
 
 fun alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Syntax):
-  (opcode in sve_alias_opcodes && sve_alias_syntax(opcode, operands))
+  (is_sve_alias_opcode(opcode) && sve_alias_syntax(opcode, operands))
     || base_alias_syntax(opcode, operands, word)
 
 fun base_alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Syntax):
@@ -290,24 +290,23 @@ fun base_alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(
           syn("rprfm", [name, Reg(#'x, m), MemOffset(base)])
       | ~else: #false
   | ~else:
-      if opcode in lse_stores
-      | match operands
-        | [rs, rt, mem] when is_zr(rt):
-            syn("st" ++ (to_string(opcode).substring(2 ..)), [rs, mem])
-        | ~else: #false
-      | #false
+      // (Checking the operands first, since they rarely match.)
+      match operands
+      | [rs, rt, mem] when is_zr(rt) && opcode in lse_stores:
+          syn("st" ++ (to_string(opcode).substring(2 ..)), [rs, mem])
+      | ~else: #false
 
 // The atomic operations without acquire semantics, which have aliases that
 // discard the loaded value (`stadd` for `ldadd` with `xzr` or `wzr`, ...,
 // and `sttadd` for the unprivileged `ldtadd`).
-def lse_stores :: Set:
+def lse_stores :: Set.by(===):
   def lse:
-    for Set:
+    for Set.by(===):
       each op: ["add", "clr", "eor", "set", "smax", "smin", "umax", "umin"]
       each suffix: ["", "l", "b", "lb", "h", "lh"]
       Symbol.from_string("ld" ++ op ++ suffix)
   def lsui:
-    for Set:
+    for Set.by(===):
       each op: ["add", "clr", "set"]
       each suffix: ["", "l"]
       Symbol.from_string("ldt" ++ op ++ suffix)

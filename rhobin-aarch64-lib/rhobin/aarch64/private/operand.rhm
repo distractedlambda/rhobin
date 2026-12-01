@@ -67,18 +67,73 @@ export:
 interface Operand:
   abstract method to_string() :: String
 
+// Text is built from strings computed in advance where possible (since
+// printing is a large part of disassembling), and otherwise with
+// `number->string` rather than the slower generic `to_string`.
+
+def small_count = 256
+
+// Appends strings, giving an immutable string. (Rhombus's `++` appends two
+// at a time, and `String.append` is slower than this for a few, so this is
+// for three or more.)
+def cat = rkt.#{string-append-immutable}
+
+// `n` in decimal.
+fun dec(n :~ Int) :~ String:
+  if n >= 0 && n < small_count
+  | small_decimals[n]
+  | "" ++ rkt.#{number->string}(n)
+
+def small_decimals :~ Array:
+  for Array (i in 0 .. small_count):
+    to_string(i)
+
 // `n` in hexadecimal with a `0x` prefix, after a sign if negative.
-fun hex(n :: Int) :: String:
-  if n < 0
-  | "-0x" ++ rkt.#{number->string}(-n, 16)
-  | "0x" ++ rkt.#{number->string}(n, 16)
+fun hex(n :~ Int) :~ String:
+  cond
+  | n >= 0 && n < small_count: small_hexes[n]
+  | n < 0: "-0x" ++ rkt.#{number->string}(-n, 16)
+  | ~else: "0x" ++ rkt.#{number->string}(n, 16)
 
-// `to_string`, which the `to_string` methods below hide.
-fun str(v) :: String:
-  to_string(v)
+def small_hexes :~ Array:
+  for Array (i in 0 .. small_count):
+    "0x" ++ rkt.#{number->string}(i, 16)
 
-fun imm_string(n :: Int) :: String:
-  "#" ++ hex(n)
+// `n` as an immediate in hexadecimal, such as `#0x10`.
+fun imm_string(n :~ Int) :~ String:
+  if n >= 0 && n < small_count
+  | small_imms[n]
+  | "#" ++ hex(n)
+
+def small_imms :~ Array:
+  for Array (i in 0 .. small_count):
+    "#0x" ++ rkt.#{number->string}(i, 16)
+
+// The name of a symbol (which `to_string` gives quickly), for the
+// `to_string` methods below, which hide `to_string`.
+fun symbol_string(s :~ Symbol) :~ String:
+  to_string(s)
+
+// The names of the 32 registers with `prefix`.
+fun reg_names(prefix :~ String) :~ Array:
+  for Array (i in 0 .. 32):
+    prefix ++ to_string(i)
+
+def x_names :~ Array = reg_names("x").set_in_copy(31, "xzr")
+def w_names :~ Array = reg_names("w").set_in_copy(31, "wzr")
+def b_names :~ Array = reg_names("b")
+def h_names :~ Array = reg_names("h")
+def s_names :~ Array = reg_names("s")
+def d_names :~ Array = reg_names("d")
+def q_names :~ Array = reg_names("q")
+def v_names :~ Array = reg_names("v")
+def z_names :~ Array = reg_names("z")
+def p_names :~ Array = reg_names("p")
+def pn_names :~ Array = reg_names("pn")
+
+// The `n`th name of `names`.
+fun reg_name(names :~ Array, n :~ Int) :~ String:
+  names[n]
 
 //==============================================================================
 // Registers. A general-purpose register is `#'x` or `#'w` (where number 31
@@ -122,15 +177,15 @@ class Reg(kind :: RegKind, number :: Int.in(0, 31)):
 
   override method to_string() :: String:
     match kind
-    | #'x: (if number == 31 | "xzr" | "x" ++ str(number))
-    | #'w: (if number == 31 | "wzr" | "w" ++ str(number))
+    | #'x: x_names[number]
+    | #'w: w_names[number]
     | #'sp: "sp"
     | #'wsp: "wsp"
-    | #'b: "b" ++ str(number)
-    | #'h: "h" ++ str(number)
-    | #'s: "s" ++ str(number)
-    | #'d: "d" ++ str(number)
-    | #'q: "q" ++ str(number)
+    | #'b: b_names[number]
+    | #'h: h_names[number]
+    | #'s: s_names[number]
+    | #'d: d_names[number]
+    | #'q: q_names[number]
 
 // The size of a vector element.
 enum ElemSize
@@ -140,7 +195,7 @@ enum ElemSize
 | d
 | q
 
-fun elem_string(size :: ElemSize) :: String:
+fun elem_string(size :~ ElemSize) :~ String:
   match size
   | #'b: "b"
   | #'h: "h"
@@ -148,12 +203,44 @@ fun elem_string(size :: ElemSize) :: String:
   | #'d: "d"
   | #'q: "q"
 
+// An element size after a `.`, such as `.s`.
+fun dot_elem_string(size :~ ElemSize) :~ String:
+  match size
+  | #'b: ".b"
+  | #'h: ".h"
+  | #'s: ".s"
+  | #'d: ".d"
+  | #'q: ".q"
+
+// An arrangement after a `.`, such as `.16b`.
+fun arrangement_string(lanes :~ Int, size :~ ElemSize) :~ String:
+  match size
+  | #'b: (match lanes | 8: ".8b" | 16: ".16b" | ~else: "." ++ dec(lanes) ++ "b")
+  | #'h: (match lanes | 4: ".4h" | 8: ".8h" | ~else: "." ++ dec(lanes) ++ "h")
+  | #'s: (match lanes | 2: ".2s" | 4: ".4s" | ~else: "." ++ dec(lanes) ++ "s")
+  | #'d: (match lanes | 1: ".1d" | 2: ".2d" | ~else: "." ++ dec(lanes) ++ "d")
+  | #'q: (match lanes | 1: ".1q" | ~else: "." ++ dec(lanes) ++ "q")
+
+// The text of `count` registers in braces, the `i`th of which `name(i)`
+// gives.
+fun list_string(count :~ Int, name :~ Function.of_arity(1)) :~ String:
+  match count
+  | 0: "{}"
+  | 1: cat("{", name(0), "}")
+  | 2: cat("{", name(0), ", ", name(1), "}")
+  | 3: cat("{", name(0), ", ", name(1), ", ", name(2), "}")
+  | ~else:
+      def items:
+        for values(s :~ String = name(0)) (i in 1 .. count):
+          cat(s, ", ", name(i))
+      cat("{", items, "}")
+
 // A vector register with an arrangement, such as `v0.16b` (`lanes` = 16,
 // `size` = `#'b`).
 class VReg(number :: Int.in(0, 31), size :: ElemSize, lanes :: PosInt):
   implements Operand
   override method to_string() :: String:
-    "v" ++ str(number) ++ "." ++ str(lanes) ++ elem_string(size)
+    reg_name(v_names, number) ++ arrangement_string(lanes, size)
 
 // An element of a vector register, such as `v1.d[1]`, or a group of
 // `lanes` elements, such as `v2.4b[1]` (of dot products).
@@ -165,38 +252,34 @@ class VElem(
 ):
   implements Operand
   override method to_string() :: String:
-    "v" ++ str(number) ++ "." ++ (if lanes | str(lanes) | "") ++ elem_string(size)
-      ++ "[" ++ str(index) ++ "]"
+    cat(
+      reg_name(v_names, number),
+      if lanes | arrangement_string(lanes, size) | dot_elem_string(size),
+      "[", dec(index), "]")
 
 // A segment of a vector register, as the indices of a table lookup
 // (`luti2` and `luti4`), such as `v2[1]`.
 class VSegment(number :: Int.in(0, 31), index :: Nat):
   implements Operand
   override method to_string() :: String:
-    "v" ++ str(number) ++ "[" ++ str(index) ++ "]"
+    cat(reg_name(v_names, number), "[", dec(index), "]")
 
 // A list of consecutive (modulo 32) vector registers, such as
 // `{v0.16b, v1.16b}`.
 class VList(first :: Int.in(0, 31), count :: Int.in(1, 4), size :: ElemSize, lanes :: PosInt):
   implements Operand
   override method to_string() :: String:
-    def suffix = "." ++ str(lanes) ++ elem_string(size)
-    "{"
-      ++ String.append(
-        & for List (i in 0 .. count):
-          (if i == 0 | "" | ", ") ++ "v" ++ str((first + i) mod 32) ++ suffix)
-      ++ "}"
+    def suffix = arrangement_string(lanes, size)
+    list_string(count, fun (i :~ Int): reg_name(v_names, (first + i) mod 32) ++ suffix)
 
 // An element of each register of a list, such as `{v0.s, v1.s}[1]`.
 class VListElem(first :: Int.in(0, 31), count :: Int.in(1, 4), size :: ElemSize, index :: Nat):
   implements Operand
   override method to_string() :: String:
-    def suffix = "." ++ elem_string(size)
-    "{"
-      ++ String.append(
-        & for List (i in 0 .. count):
-          (if i == 0 | "" | ", ") ++ "v" ++ str((first + i) mod 32) ++ suffix)
-      ++ "}[" ++ str(index) ++ "]"
+    def suffix = dot_elem_string(size)
+    cat(
+      list_string(count, fun (i :~ Int): reg_name(v_names, (first + i) mod 32) ++ suffix),
+      "[", dec(index), "]")
 
 //==============================================================================
 // Immediates. An `Imm` prints in hexadecimal unless `decimal` (as LLVM prints
@@ -206,7 +289,7 @@ class Imm(value :: Int, decimal :: Boolean = #false):
   implements Operand
   override method to_string() :: String:
     if decimal
-    | "#" ++ str(value)
+    | "#" ++ dec(value)
     | imm_string(value)
 
 // A floating-point immediate, as of `fmov` (or the zero of `fcmp`), which
@@ -230,7 +313,10 @@ enum ShiftKind
 class Shift(kind :: ShiftKind, amount :: Nat):
   implements Operand
   override method to_string() :: String:
-    str(kind) ++ " #" ++ str(amount)
+    (shift_names[kind] :~ String) ++ dec(amount)
+
+def shift_names :~ Map:
+  {#'lsl: "lsl #", #'lsr: "lsr #", #'asr: "asr #", #'ror: "ror #", #'msl: "msl #"}
 
 enum ExtendKind
 | uxtb
@@ -251,8 +337,8 @@ class Extend(kind :: ExtendKind, amount :: maybe(Nat) = #false):
   implements Operand
   override method to_string() :: String:
     match amount
-    | n :: Nat: str(kind) ++ " #" ++ str(n)
-    | ~else: str(kind)
+    | n :: Nat: cat(symbol_string(kind), " #", dec(n))
+    | ~else: symbol_string(kind)
 
 // A condition code (0 through 15), named as LLVM does (`hs` and `lo`
 // rather than `cs` and `cc`).
@@ -291,22 +377,22 @@ class Symbolic(text :: String):
 //==============================================================================
 // Scalable vectors and predicates (SVE and SME).
 
-fun maybe_elem_string(size :: maybe(ElemSize)) :: String:
-  if size | "." ++ elem_string(size) | ""
+fun maybe_elem_string(size :~ maybe(ElemSize)) :~ String:
+  if size | dot_elem_string(size) | ""
 
 // A scalable vector register, such as `z0.s`, or `z0` without an element
 // size.
 class ZReg(number :: Int.in(0, 31), size :: maybe(ElemSize) = #false):
   implements Operand
   override method to_string() :: String:
-    "z" ++ str(number) ++ maybe_elem_string(size)
+    reg_name(z_names, number) ++ maybe_elem_string(size)
 
 // An element (or a 128-bit segment) of a scalable vector register, such as
 // `z1.s[2]`.
 class ZElem(number :: Int.in(0, 31), size :: maybe(ElemSize), index :: Nat):
   implements Operand
   override method to_string() :: String:
-    "z" ++ str(number) ++ maybe_elem_string(size) ++ "[" ++ str(index) ++ "]"
+    cat(reg_name(z_names, number), maybe_elem_string(size), "[", dec(index), "]")
 
 // How a governing predicate treats inactive elements: zeroing (`/z`) or
 // merging (`/m`).
@@ -314,7 +400,7 @@ enum PredQualifier
 | z
 | m
 
-fun qualifier_string(q :: maybe(PredQualifier)) :: String:
+fun qualifier_string(q :~ maybe(PredQualifier)) :~ String:
   match q
   | #'z: "/z"
   | #'m: "/m"
@@ -329,7 +415,7 @@ class PReg(
 ):
   implements Operand
   override method to_string() :: String:
-    "p" ++ str(number) ++ maybe_elem_string(size) ++ qualifier_string(qualifier)
+    cat(reg_name(p_names, number), maybe_elem_string(size), qualifier_string(qualifier))
 
 // A predicate-as-counter register, such as `pn8.b` or `pn9/z`.
 class PNReg(
@@ -339,7 +425,7 @@ class PNReg(
 ):
   implements Operand
   override method to_string() :: String:
-    "pn" ++ str(number) ++ maybe_elem_string(size) ++ qualifier_string(qualifier)
+    cat(reg_name(pn_names, number), maybe_elem_string(size), qualifier_string(qualifier))
 
 // A list of scalable vector registers, such as `{z0.s, z1.s}`, which are
 // consecutive (modulo 32), or `stride` apart (`{z0.s, z8.s}`).
@@ -352,42 +438,34 @@ class ZList(
   implements Operand
   override method to_string() :: String:
     def suffix = maybe_elem_string(size)
-    "{"
-      ++ String.append(
-        & for List (i in 0 .. count):
-          (if i == 0 | "" | ", ") ++ "z" ++ str((first + i * stride) mod 32) ++ suffix)
-      ++ "}"
+    list_string(count, fun (i :~ Int): reg_name(z_names, (first + i * stride) mod 32) ++ suffix)
 
 // A list of consecutive predicate registers, such as `{p0.b, p1.b}`.
 class PList(first :: Int.in(0, 15), count :: Int.in(1, 4), size :: maybe(ElemSize)):
   implements Operand
   override method to_string() :: String:
     def suffix = maybe_elem_string(size)
-    "{"
-      ++ String.append(
-        & for List (i in 0 .. count):
-          (if i == 0 | "" | ", ") ++ "p" ++ str((first + i) mod 16) ++ suffix)
-      ++ "}"
+    list_string(count, fun (i :~ Int): reg_name(p_names, (first + i) mod 16) ++ suffix)
 
 // An element of a predicate selected by a register and an offset, such as
 // `p2.s[w12, 1]` (of `psel`).
 class PElem(reg :: PReg || PNReg, index :: Reg, offset :: Nat):
   implements Operand
   override method to_string() :: String:
-    (reg :~ Operand).to_string() ++ "[" ++ index.to_string() ++ ", " ++ str(offset) ++ "]"
+    cat((reg :~ Operand).to_string(), "[", index.to_string(), ", ", dec(offset), "]")
 
 // An operand with an index, such as `pn8[1]` (of `pext`) or `zt0[1]`, or
 // with `mul_vl`, an index in vector lengths, such as `zt0[2, mul vl]`.
 class Indexed(base :: Operand, index :: Nat, ~mul_vl: mul_vl :: Boolean = #false):
   implements Operand
   override method to_string() :: String:
-    base.to_string() ++ "[" ++ str(index) ++ (if mul_vl | ", mul vl]" | "]")
+    cat(base.to_string(), "[", dec(index), if mul_vl | ", mul vl]" | "]")
 
 // The SME lookup-table register, `zt0`.
 class ZTReg(number :: Int.in(0, 0) = 0):
   implements Operand
   override method to_string() :: String:
-    "zt" ++ str(number)
+    "zt0"
 
 // The direction of a slice of a ZA tile: horizontal or vertical.
 enum TileDirection
@@ -404,8 +482,11 @@ class ZA(
 ):
   implements Operand
   override method to_string() :: String:
-    "za" ++ (if tile | str(tile) | "") ++ (if direction | str(direction) | "")
-      ++ maybe_elem_string(size)
+    cat(
+      "za",
+      if tile | dec(tile) | "",
+      match direction | #'h: "h" | #'v: "v" | ~else: "",
+      maybe_elem_string(size))
 
 // Slices of ZA selected by a register and an offset (or the `count`
 // consecutive offsets from `offset`), in vector groups of `vg`, such as
@@ -419,9 +500,11 @@ class ZASlice(
 ):
   implements Operand
   override method to_string() :: String:
-    array.to_string() ++ "[" ++ index.to_string() ++ ", " ++ str(offset)
-      ++ (if count > 1 | ":" ++ str(offset + count - 1) | "")
-      ++ (if vg | ", vgx" ++ str(vg) | "") ++ "]"
+    cat(
+      array.to_string(), "[", index.to_string(), ", ", dec(offset),
+      if count > 1 | ":" ++ dec(offset + count - 1) | "",
+      if vg | ", vgx" ++ dec(vg) | "",
+      "]")
 
 // The 64-bit tiles of ZA that a mask selects (as of `zero`), which print as
 // tiles of one size, the widest that makes up the mask: `{za}`, `{za0.h}`,
@@ -441,17 +524,17 @@ class TileList(mask :: Int.in(0, 255)):
                 [t, i]
             def covered = for values(m = 0) ([t :~ Int, _] in picked): m bits.or t
             covered == mask
-              && for List ([_, i] in picked): "za" ++ str(i) ++ "." ++ size
+              && for List ([_, i] in picked): "za" ++ dec(i) ++ "." ++ size
           pick([0x55, 0xAA], "h")
             || pick([0x11, 0x22, 0x44, 0x88], "s")
             || pick([0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80], "d")
-    "{" ++ String.append(& for List (p in parts, i in 0 ..): (if i == 0 | "" | ", ") ++ p) ++ "}"
+    list_string(parts.length(), fun (i): parts[i])
 
 // An operand in braces, such as `{za0h.b[w12, 0]}` or `{zt0}`.
 class Braced(operand :: Operand):
   implements Operand
   override method to_string() :: String:
-    "{" ++ operand.to_string() ++ "}"
+    cat("{", operand.to_string(), "}")
 
 // A predicate constraint (of `ptrue`, `cntd`, ...), which prints by name if it
 // has one (such as `vl8` or `all`), and otherwise as an immediate.
@@ -459,7 +542,7 @@ class Pattern(code :: Int.in(0, 31)):
   implements Operand
   override method to_string() :: String:
     match pattern_names[code]
-    | "": "#" ++ str(code)
+    | "": "#" ++ dec(code)
     | name: name
 
 def pattern_names :: Array:
@@ -473,7 +556,7 @@ def pattern_names :: Array:
 class Mul(factor :: PosInt):
   implements Operand
   override method to_string() :: String:
-    "mul #" ++ str(factor)
+    "mul #" ++ dec(factor)
 
 // The operation of an SVE prefetch (`prfb`, ...), which prints by name if it
 // has one (such as `pldl1keep`), and otherwise as an immediate.
@@ -481,7 +564,7 @@ class SVEPrefetch(op :: Int.in(0, 15)):
   implements Operand
   override method to_string() :: String:
     match sve_prefetch_names[op]
-    | "": "#" ++ str(op)
+    | "": "#" ++ dec(op)
     | name: name
 
 def sve_prefetch_names :: Array:
@@ -498,23 +581,23 @@ class MemOffset(base :: Reg || ZReg, offset :: Int || Symbolic = 0):
   implements Operand
   override method to_string() :: String:
     match offset
-    | 0: "[" ++ (base :~ Operand).to_string() ++ "]"
-    | n :: Int: "[" ++ (base :~ Operand).to_string() ++ ", " ++ imm_string(n) ++ "]"
-    | s :: Symbolic: "[" ++ (base :~ Operand).to_string() ++ ", " ++ s.text ++ "]"
+    | 0: cat("[", (base :~ Operand).to_string(), "]")
+    | n :: Int: cat("[", (base :~ Operand).to_string(), ", ", imm_string(n), "]")
+    | s :: Symbolic: cat("[", (base :~ Operand).to_string(), ", ", s.text, "]")
 
 // `[base, #offset]!`.
 class MemPreIndex(base :: Reg, offset :: Int):
   implements Operand
   override method to_string() :: String:
-    "[" ++ base.to_string() ++ ", " ++ imm_string(offset) ++ "]!"
+    cat("[", base.to_string(), ", ", imm_string(offset), "]!")
 
 // `[base], #offset` or `[base], xM`.
 class MemPostIndex(base :: Reg, offset :: Int || Reg):
   implements Operand
   override method to_string() :: String:
     match offset
-    | n :: Int: "[" ++ base.to_string() ++ "], " ++ imm_string(n)
-    | r :: Reg: "[" ++ base.to_string() ++ "], " ++ r.to_string()
+    | n :: Int: cat("[", base.to_string(), "], ", imm_string(n))
+    | r :: Reg: cat("[", base.to_string(), "], ", r.to_string())
 
 // `[base, index]`, `[base, index, lsl #3]`, `[base, index, sxtw]`, ...,
 // where SVE's base or index can be a `ZReg` (`[x0, z1.d, lsl #3]`).
@@ -527,9 +610,10 @@ class MemIndex(
   override method to_string() :: String:
     match modifier
     | m :: Operand:
-        "[" ++ (base :~ Operand).to_string() ++ ", " ++ (index :~ Operand).to_string() ++ ", "
-          ++ m.to_string() ++ "]"
-    | ~else: "[" ++ (base :~ Operand).to_string() ++ ", " ++ (index :~ Operand).to_string() ++ "]"
+        cat(
+          "[", (base :~ Operand).to_string(), ", ", (index :~ Operand).to_string(), ", ",
+          m.to_string(), "]")
+    | ~else: cat("[", (base :~ Operand).to_string(), ", ", (index :~ Operand).to_string(), "]")
 
 // `[base, #offset, mul vl]`, an offset in multiples of the vector (or
 // predicate) length, or `[base]` for a zero offset.
@@ -537,8 +621,8 @@ class MemVL(base :: Reg, offset :: Int):
   implements Operand
   override method to_string() :: String:
     if offset == 0
-    | "[" ++ base.to_string() ++ "]"
-    | "[" ++ base.to_string() ++ ", #" ++ str(offset) ++ ", mul vl]"
+    | cat("[", base.to_string(), "]")
+    | cat("[", base.to_string(), ", #", dec(offset), ", mul vl]")
 
 //==============================================================================
 // System operands.
@@ -564,20 +648,19 @@ class SysReg(
 
   override method to_string() :: String:
     name
-      || ("s" ++ str(op0) ++ "_" ++ str(op1) ++ "_c" ++ str(crn)
-            ++ "_c" ++ str(crm) ++ "_" ++ str(op2))
+      || cat("s", dec(op0), "_", dec(op1), "_c", dec(crn), "_c", dec(crm), "_", dec(op2))
 
 // A PSTATE field of `msr` (immediate), such as `#'daifset`.
 class PState(field :: Symbol):
   implements Operand
   override method to_string() :: String:
-    str(field)
+    symbol_string(field)
 
 // An operand of `sys` and `sysl`, such as `c7`.
 class CReg(number :: Int.in(0, 15)):
   implements Operand
   override method to_string() :: String:
-    "c" ++ str(number)
+    "c" ++ dec(number)
 
 // The option of a barrier (`dmb`, `dsb`, or `isb`), which prints by name if
 // it has one (such as `ish`), and otherwise as an immediate. With `nxs`, it's
@@ -622,9 +705,16 @@ class Writeback(operand :: Reg || MemOffset):
 // alias.
 class Syntax(mnemonic :: String, operands :: List.of(Operand) = []):
   method to_string(~separator: separator :: String = " ") :: String:
-    let out = Port.Output.open_string()
-    out.write_string(mnemonic)
-    for (op :~ Operand in operands, i in 0 ..):
-      out.write_string(if i == 0 | separator | ", ")
-      out.write_string(op.to_string())
-    out.get_string()
+    // (Appending all the pieces at once, for the common numbers of
+    // operands, since each append copies.)
+    fun str(op) :~ String:
+      (op :~ Operand).to_string()
+    match operands
+    | []: mnemonic
+    | [a]: cat(mnemonic, separator, str(a))
+    | [a, b]: cat(mnemonic, separator, str(a), ", ", str(b))
+    | [a, b, c]: cat(mnemonic, separator, str(a), ", ", str(b), ", ", str(c))
+    | [a, b, c, d]: cat(mnemonic, separator, str(a), ", ", str(b), ", ", str(c), ", ", str(d))
+    | [a, & rest]:
+        for values(s :~ String = cat(mnemonic, separator, str(a))) (op in rest):
+          cat(s, ", ", str(op))

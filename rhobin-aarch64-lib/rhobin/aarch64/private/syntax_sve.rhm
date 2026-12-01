@@ -11,20 +11,32 @@ import:
   "operand.rhm" open
 
 export:
-  sve_alias_opcodes
+  is_sve_alias_opcode
   sve_alias_syntax
 
-def count_opcodes :: Set:
-  for Set:
-    each op: ["cnt", "inc", "dec", "sqinc", "sqdec", "uqinc", "uqdec"]
-    each size: ["b", "h", "w", "d"]
-    Symbol.from_string(op ++ size)
+// (These are `match`es rather than sets, since `match` on symbols is faster
+// than a lookup, and every instruction to print is checked.)
 
-def sve_alias_opcodes :: Set:
-  Set{
-    #'orr, #'orrs, #'and, #'ands, #'eor, #'eors, #'sel, #'dup, #'dupm, #'cpy, #'fcpy,
-    #'fdup, #'ptrue, #'ptrues,
-  } ++ count_opcodes
+// The element counts and the increments and decrements by them.
+fun is_count_opcode(opcode :: Symbol) :: Boolean:
+  match opcode
+  | #'cntb || #'cnth || #'cntw || #'cntd
+      || #'incb || #'inch || #'incw || #'incd
+      || #'decb || #'dech || #'decw || #'decd
+      || #'sqincb || #'sqinch || #'sqincw || #'sqincd
+      || #'sqdecb || #'sqdech || #'sqdecw || #'sqdecd
+      || #'uqincb || #'uqinch || #'uqincw || #'uqincd
+      || #'uqdecb || #'uqdech || #'uqdecw || #'uqdecd:
+      #true
+  | ~else: #false
+
+// Whether `sve_alias_syntax` has rules for an opcode.
+fun is_sve_alias_opcode(opcode :: Symbol) :: Boolean:
+  match opcode
+  | #'orr || #'orrs || #'and || #'ands || #'eor || #'eors || #'sel || #'dup || #'dupm
+      || #'cpy || #'fcpy || #'fdup || #'ptrue || #'ptrues:
+      #true
+  | ~else: is_count_opcode(opcode)
 
 fun syn(mnemonic :: String, operands :: List) :: Syntax:
   Syntax(mnemonic, operands)
@@ -85,7 +97,7 @@ fun shrink(operands :: List) :: maybe(List):
 
 fun sve_alias_syntax(opcode :: Symbol, operands :: List) :: maybe(Syntax):
   cond
-  | opcode in count_opcodes:
+  | is_count_opcode(opcode):
       def n = operands.length()
       cond
       | n < 2 || operands[n - 1] != Mul(1): #false
