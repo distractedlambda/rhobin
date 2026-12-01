@@ -831,14 +831,24 @@ The base of an address is a 64-bit general-purpose register
   @rhombus(0)).
 
   The @rhombus(aarch64.SysReg.encoding) property packs the
-  fields into the 15-bit number that bits 19 through 5 of
-  @tt{mrs} and @tt{msr} hold (from the low bit of
-  @rhombus(op0) in the most significant bit to @rhombus(op2)
-  in the least), which identifies a register only when
-  @rhombus(op0) is @rhombus(2) or @rhombus(3) (and is
-  negative otherwise); the @rhombus(aarch64.SysReg.name)
-  property is the register's name for the direction of
-  access, or @rhombus(#false) if it has none.
+  fields into the 16-bit number @tt{op0:op1:CRn:CRm:op2}
+  (from @rhombus(op0) in the two most significant bits to
+  @rhombus(op2) in the three least), which is how the Arm
+  Architecture Reference Manual numbers system registers,
+  and which bits 20 through 5 of @tt{mrs} and @tt{msr} hold;
+  the @rhombus(aarch64.SysReg.name) property is the
+  register's name for the direction of access, or
+  @rhombus(#false) if it has none.
+
+  @examples(
+    ~eval: aarch64_eval
+    ~repl:
+      def mrs = aarch64.decode(0xD53BD040)
+      mrs.to_string()
+      def reg :: aarch64.SysReg = mrs.operands[1]
+      reg.encoding
+      reg.name
+  )
 
   The names come from a table of common registers, which is
   far from complete; any register without a name, however,

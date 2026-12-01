@@ -309,6 +309,17 @@ check:
   aarch64.decode(0x910003e0).to_string(~separator: "\t")
   ~is "mov\tx0, sp"
 
+// A system register's encoding is the 16-bit `op0:op1:CRn:CRm:op2` (bits
+// 20 through 5 of `mrs` and `msr`), even for an `op0` of 0 or 1.
+check:
+  def tpidr = aarch64.decode(0xd53bd040).operands[1]
+  def generic = aarch64.SysReg(1, 2, 3, 4, 5)
+  [tpidr, (tpidr :~ aarch64.SysReg).encoding, (tpidr :~ aarch64.SysReg).name,
+   generic.encoding, generic.name, generic.to_string()]
+  ~is [
+    aarch64.SysReg(3, 3, 13, 0, 2), 0xde82, "tpidr_el0",
+    0x51a5, #false, "s1_2_c3_c4_5"]
+
 //==============================================================================
 // Symbolization
 

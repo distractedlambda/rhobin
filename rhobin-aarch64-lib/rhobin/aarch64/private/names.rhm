@@ -6,7 +6,7 @@
 // LLVM knows; the others print in a generic form.
 
 export:
-  sysreg_key
+  sysreg_encoding
   sysreg_name
   prefetch_name
   hint_name
@@ -14,8 +14,8 @@ export:
   SysAlias
 
 //==============================================================================
-// System registers, by encoding (op0 - 2, op1, CRn, CRm, op2, as 1, 3, 4, 4,
-// and 3 bits). `#'ro` registers have names only for `mrs`, and `#'wo` ones
+// System registers, by encoding (op0, op1, CRn, CRm, op2, as 2, 3, 4, 4, and
+// 3 bits). `#'ro` registers have names only for `mrs`, and `#'wo` ones
 // only for `msr`, since LLVM rejects a name in the wrong direction.
 
 def sysreg_rows :: List:
@@ -185,8 +185,8 @@ def sysreg_rows :: List:
   ["fpmr", #'rw, 3, 3, 4, 4, 2],
   ]
 
-fun sysreg_key(op0 :: Int, op1 :: Int, crn :: Int, crm :: Int, op2 :: Int) :: Int:
-  def hi = ((op0 - 2) bits.(<<) 14) bits.or (op1 bits.(<<) 11) bits.or (crn bits.(<<) 7)
+fun sysreg_encoding(op0 :: Int, op1 :: Int, crn :: Int, crm :: Int, op2 :: Int) :: Int:
+  def hi = (op0 bits.(<<) 14) bits.or (op1 bits.(<<) 11) bits.or (crn bits.(<<) 7)
   hi bits.or (crm bits.(<<) 3) bits.or op2
 
 def sysreg_names :: Pair:
@@ -195,7 +195,7 @@ def sysreg_names :: Pair:
   for (row in sysreg_rows):
     match row
     | [name, access, op0, op1, crn, crm, op2]:
-        def key = sysreg_key(op0, op1, crn, crm, op2)
+        def key = sysreg_encoding(op0, op1, crn, crm, op2)
         unless access == #'wo | readable[key] := name
         unless access == #'ro | writable[key] := name
   Pair(readable.snapshot(), writable.snapshot())

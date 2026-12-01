@@ -630,7 +630,8 @@ class MemVL(base :: Reg, offset :: Int):
 // A system register of `mrs` and `msr` (and of `mrrs` and `msrr`), which
 // prints by name if it has one for the direction of access, and otherwise in
 // the generic form, such as `s3_0_c15_c2_0`. (An `op0` of 0 or 1 is
-// unallocated, but LLVM decodes it, so it's kept.)
+// unallocated, but LLVM decodes it, so it's kept.) Its `encoding` is the
+// 16-bit `op0:op1:CRn:CRm:op2`, as the Arm ARM numbers registers.
 class SysReg(
   op0 :: Int.in(0, 3),
   op1 :: Int.in(0, 7),
@@ -641,10 +642,10 @@ class SysReg(
 ):
   implements Operand
   property encoding :: Int:
-    sysreg_key(op0, op1, crn, crm, op2)
+    sysreg_encoding(op0, op1, crn, crm, op2)
 
   property name :: maybe(String):
-    op0 >= 2 && sysreg_name(encoding, write)
+    sysreg_name(encoding, write)
 
   override method to_string() :: String:
     name
