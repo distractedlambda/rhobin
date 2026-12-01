@@ -10,3 +10,8 @@ $CC -march=armv8-a atomics.c -o atomics-v8.0.o
 $CC -march=armv8.1-a atomics.c -o atomics-v8.1.o
 $CC -march=armv8.5-a+memtag+rcpc -mbranch-protection=standard general.c -o general-v8.5.o
 $CC -march=armv8.5-a+rcpc -mbranch-protection=standard atomics.c -o atomics-v8.5.o
+$CC vector.c -o vector.o
+$CC -march=armv8.2-a+dotprod+fp16 vector.c -o vector-v8.2.o
+$CC -march=armv9-a+sve2 vector.c -o vector-sve2.o
+$CC -march=armv8-a+crypto neon.c -o neon.o
+$CC -march=armv8.6-a+fp16+fp16fml+sha3+sm4+crypto neon-v8.6.c -o neon-v8.6.o
