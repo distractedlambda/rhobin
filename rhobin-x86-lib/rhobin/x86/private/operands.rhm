@@ -62,7 +62,7 @@ class Memory(
 // An EVEX instruction's operand (its destination) with a mask register
 // (k0, which means no mask, only with zeroing) and whether it zeroes
 // (`{z}`) rather than merges.
-class Masked(operand, mask :: Register, zeroing :: Boolean)
+class Masked(operand :: Register || Memory, mask :: Register, zeroing :: Boolean)
 
 enum RoundingMode
 | rn_sae

@@ -1280,7 +1280,7 @@ without a SIB byte.
 
 @doc(
   class x86.Masked(
-    operand,
+    operand :: x86.Register || x86.Memory,
     mask :: x86.Register,
     zeroing :: Boolean,
   )

@@ -770,12 +770,6 @@ fun decode_operands(
   // (Zeroing without a mask does nothing, and LLVM can't assemble it.)
   when ev && (ev :~ EvexInfo).z && (ev :~ EvexInfo).aaa == 0
   | st.flags := st.flags bits.or enc_ignored_bits
-  // EVEX applies a mask (and zeroing) to the first operand.
-  def operands2 :~ List:
-    match ev
-    | ev :: EvexInfo when ev.aaa != 0 || ev.z:
-        [Masked(operands[0], mask_reg(ev.aaa), ev.z), & operands.rest]
-    | ~else: operands
   def pos = st.pos
   cond
   | pos > end: unknown(bstr, start, end - start, address)
@@ -814,6 +808,12 @@ fun decode_operands(
              | 16: 1
              | 32: 2
              | ~else: 3]
+      // EVEX applies a mask (and zeroing) to the first operand.
+      def operands2 :~ List:
+        match ev
+        | ev :: EvexInfo when ev.aaa != 0 || ev.z:
+            [Masked(operands[0], mask_reg(ev.aaa), ev.z), & operands.rest]
+        | ~else: operands
       def opcode_offset = p.opcode_offset
       _Instruction(
         address,
