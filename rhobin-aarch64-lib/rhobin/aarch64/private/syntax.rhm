@@ -80,7 +80,7 @@ fun is_always(c :: Cond) :: Boolean:
   c.code >= 14
 
 // The Arm ARM's MoveWidePreferred: whether `movz` or `movn` can encode
-// `value` (a `width`-bit bitpat), so that `orr` isn't `mov`.
+// `value` (a `width`-bit pattern), so that `orr` isn't `mov`.
 fun move_wide_preferred(value :: Int, width :: Int) :: Boolean:
   def mask = (1 bits.(<<) width) - 1
   def inv = (bits.not value) bits.and mask
