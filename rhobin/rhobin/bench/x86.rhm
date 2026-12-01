@@ -1,0 +1,125 @@
+#lang rhombus/static
+
+// Benchmarks for `rhobin/x86`: decoding x86 code and printing it (as syntax
+// objects, and as text in AT&T syntax, in Intel syntax, and in AT&T syntax
+// exactly), over the code of the compiler-output fixtures in the tests,
+// grouped by the instructions they use, and over pseudo-random bytes in
+// 64-bit and 32-bit mode. Run directly with
+//   racket rhobin/rhobin/bench/x86.rhm --help
+
+import:
+  rhobin/elf
+  rhobin/x86
+  "harness.rhm" open
+  "../tests/x86/common.rhm" as common
+
+export:
+  benchmarks
+
+//==============================================================================
+// Inputs, built on first use, so that benchmarks that `--filter` leaves out
+// don't pay for their setup.
+
+fun memo(make :: Function.of_arity(0)) :: Function.of_arity(0):
+  def mutable ready = #false
+  def mutable value = #false
+  fun ():
+    unless ready
+    | value := make()
+      ready := #true
+    value
+
+// A deterministic stream of pseudo-random numbers (a linear congruential
+// generator), so that the random bytes don't depend on a seeded library.
+class Rng(mutable state :: Nat):
+  method next(limit :: PosInt) :: Nat:
+    state := (state * 6364136223846793005 + 1442695040888963407) mod (1 bits.(<<) 64)
+    (state bits.(>>) 33) mod limit
+
+//------------------------------------------------------------------------------
+// Compiler output: the contents of the code sections of fixture objects, one
+// after another. (Each section ends with a whole instruction, so the
+// concatenation decodes as the sections do.)
+
+fun fixture_code(names :: List.of(String)) :: Bytes:
+  def out = Port.Output.open_bytes()
+  for:
+    each name: names
+    each s: elf.Object.from_bytes(common.fixture_bytes(name)).sections
+    skip_when !(s is_a elf.RawSection)
+    def raw :~ elf.RawSection = s
+    skip_when !(#'execinstr in raw.flags)
+    out.write_bytes(raw.content)
+  out.get_bytes()
+
+//------------------------------------------------------------------------------
+// Random bytes: `count` of them, uniformly random.
+
+fun random_code(seed :: Nat, count :: Nat) :: Bytes:
+  def rng = Rng(seed)
+  def bstr = Bytes.make(count, 0)
+  for (i in 0 .. count):
+    bstr[i] := rng.next(256)
+  bstr
+
+//==============================================================================
+// Each input yields a decoding benchmark and printing benchmarks, which
+// print instructions decoded beforehand.
+
+class Input(name :: String, mode :: Any.of(64, 32), get :: Function.of_arity(0))
+
+def inputs :: List.of(Input):
+  [Input(
+     "fixture-general", 64,
+     memo(
+       fun ():
+         fixture_code(["general-O0.o", "general-O2.o", "x87-O0.o", "x87-O2.o"]))),
+   Input("fixture-sse", 64, memo(fun (): fixture_code(["sse-O0.o", "sse-O2.o"]))),
+   Input("fixture-avx2", 64, memo(fun (): fixture_code(["avx2-O0.o", "avx2-O2.o"]))),
+   Input("fixture-avx512", 64, memo(fun (): fixture_code(["avx512-O2.o"]))),
+   Input(
+     "fixture-i386", 32,
+     memo(
+       fun ():
+         fixture_code(
+           ["general-i386-O0.o", "general-i386-O2.o", "x87-i386-O0.o",
+            "x87-i386-O2.o", "avx2-i386-O2.o"]))),
+   Input("random-64-64k", 64, memo(fun (): random_code(1, 65536))),
+   Input("random-32-64k", 32, memo(fun (): random_code(2, 65536)))]
+
+def ops = [#'decode, #'syntax, #'#{print-att}, #'#{print-intel}, #'#{print-exact}]
+
+def benchmarks :: List.of(Benchmark):
+  for List:
+    each input: inputs
+    each op: ops
+    Benchmark(
+      "x86/" +& op +& "/" +& input.name,
+      fun ():
+        def bstr :: Bytes = input.get()
+        def mode = input.mode
+        def insns :: List.of(x86.Instruction) = x86.decode_all(bstr, ~mode: mode)
+        Workload(
+          match op
+          | #'decode:
+              fun (): x86.decode_all(bstr, ~mode: mode)
+          | #'syntax:
+              fun ():
+                for (i :~ x86.Instruction in insns):
+                  i.syntax()
+          | #'#{print-att}:
+              fun ():
+                for (i :~ x86.Instruction in insns):
+                  i.to_string()
+          | #'#{print-intel}:
+              fun ():
+                for (i :~ x86.Instruction in insns):
+                  i.to_string(~syntax: #'intel)
+          | #'#{print-exact}:
+              fun ():
+                for (i :~ x86.Instruction in insns):
+                  i.to_string(~exact: #true),
+          ~bytes: bstr.length()))
+
+module main:
+  run_main(benchmarks)
