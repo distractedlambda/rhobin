@@ -49,104 +49,108 @@ fun sym(
 //==============================================================================
 // Printing, as llvm-objdump does
 
-check att("4889e5") ~is "movq\t%rsp, %rbp"
-check att("55") ~is "pushq\t%rbp"
-check att("4155") ~is "pushq\t%r13"
+check att("4889e5") ~is "movq %rsp, %rbp"
+check dec("4889e5").to_string(~separator: "\t") ~is "movq\t%rsp, %rbp"
+check dec("f0480fb10a").to_string(~separator: "\t") ~is "lock cmpxchgq\t%rcx, (%rdx)"
+check dec("4889e5").syntax().to_string(~separator: "\t") ~is "movq\t%rsp, %rbp"
+check dec("0f04").to_string(~separator: "\t") ~is ".byte\t0x0f"
+check att("55") ~is "pushq %rbp"
+check att("4155") ~is "pushq %r13"
 check att("c3") ~is "retq"
-check att("83c0ff") ~is "addl\t$-0x1, %eax"
-check att("b8ffffffff") ~is "movl\t$0xffffffff, %eax"
-check att("48c7c0ffffffff") ~is "movq\t$-0x1, %rax"
-check att("48b8efcdab8967452301") ~is "movabsq\t$0x123456789abcdef, %rax"
-check att("04eb") ~is "addb\t$-0x15, %al"
-check att("c1e005") ~is "shll\t$0x5, %eax"
-check att("d1e0") ~is "shll\t%eax"
-check att("d3e8") ~is "shrl\t%cl, %eax"
-check att("0fb6c0") ~is "movzbl\t%al, %eax"
-check att("4863c7") ~is "movslq\t%edi, %rax"
+check att("83c0ff") ~is "addl $-0x1, %eax"
+check att("b8ffffffff") ~is "movl $0xffffffff, %eax"
+check att("48c7c0ffffffff") ~is "movq $-0x1, %rax"
+check att("48b8efcdab8967452301") ~is "movabsq $0x123456789abcdef, %rax"
+check att("04eb") ~is "addb $-0x15, %al"
+check att("c1e005") ~is "shll $0x5, %eax"
+check att("d1e0") ~is "shll %eax"
+check att("d3e8") ~is "shrl %cl, %eax"
+check att("0fb6c0") ~is "movzbl %al, %eax"
+check att("4863c7") ~is "movslq %edi, %rax"
 check att("4898") ~is "cltq"
 check att("99") ~is "cltd"
-check att("0f44c1") ~is "cmovel\t%ecx, %eax"
-check att("0f94c0") ~is "sete\t%al"
-check att("40b6ff") ~is "movb\t$-0x1, %sil"
-check att("86c4") ~is "xchgb\t%ah, %al"
-check att("f3a5") ~is "rep movsl\t(%rsi), %es:(%rdi)"
-check att("f348ab") ~is "rep stosq\t%rax, %es:(%rdi)"
-check att("f0480fb10a") ~is "lock cmpxchgq\t%rcx, (%rdx)"
-check att("64488b042528000000") ~is "movq\t%fs:0x28, %rax"
-check att("8b442408") ~is "movl\t0x8(%rsp), %eax"
-check att("8b04a5f0ffffff") ~is "movl\t-0x10(,%riz,4), %eax"
-check att("8b0420") ~is "movl\t(%rax,%riz), %eax"
-check att("418b0424") ~is "movl\t(%r12), %eax"
-check att("678b4004") ~is "movl\t0x4(%eax), %eax"
-check att("488d0d10000000") ~is "leaq\t0x10(%rip), %rcx"
-check att("e800000000", ~address: 0x1000) ~is "callq\t0x1005"
-check att("ebfe", ~address: 0x20) ~is "jmp\t0x20"
-check att("0f8410000000") ~is "je\t0x16"
-check att("ffd0") ~is "callq\t*%rax"
-check att("ff2425f0000000") ~is "jmpq\t*0xf0"
-check att("3effe0") ~is "notrack jmpq\t*%rax"
-check att("c8100001") ~is "enter\t$0x10, $0x1"
+check att("0f44c1") ~is "cmovel %ecx, %eax"
+check att("0f94c0") ~is "sete %al"
+check att("40b6ff") ~is "movb $-0x1, %sil"
+check att("86c4") ~is "xchgb %ah, %al"
+check att("f3a5") ~is "rep movsl (%rsi), %es:(%rdi)"
+check att("f348ab") ~is "rep stosq %rax, %es:(%rdi)"
+check att("f0480fb10a") ~is "lock cmpxchgq %rcx, (%rdx)"
+check att("64488b042528000000") ~is "movq %fs:0x28, %rax"
+check att("8b442408") ~is "movl 0x8(%rsp), %eax"
+check att("8b04a5f0ffffff") ~is "movl -0x10(,%riz,4), %eax"
+check att("8b0420") ~is "movl (%rax,%riz), %eax"
+check att("418b0424") ~is "movl (%r12), %eax"
+check att("678b4004") ~is "movl 0x4(%eax), %eax"
+check att("488d0d10000000") ~is "leaq 0x10(%rip), %rcx"
+check att("e800000000", ~address: 0x1000) ~is "callq 0x1005"
+check att("ebfe", ~address: 0x20) ~is "jmp 0x20"
+check att("0f8410000000") ~is "je 0x16"
+check att("ffd0") ~is "callq *%rax"
+check att("ff2425f0000000") ~is "jmpq *0xf0"
+check att("3effe0") ~is "notrack jmpq *%rax"
+check att("c8100001") ~is "enter $0x10, $0x1"
 // Zero-extended immediates are unsigned.
-check att("c2ffff") ~is "retq\t$0xffff"
-check att("c8ffffff") ~is "enter\t$0xffff, $0xff"
-check att("c6f8ff") ~is "xabort\t$0xff"
+check att("c2ffff") ~is "retq $0xffff"
+check att("c8ffffff") ~is "enter $0xffff, $0xff"
+check att("c6f8ff") ~is "xabort $0xff"
 check dec("c8ffffff").operands ~is [x86.Immediate(0xffff, 2), x86.Immediate(0xff, 1)]
 check att("f30f1efa") ~is "endbr64"
-check att("0f1f440000") ~is "nopl\t(%rax,%rax)"
-check att("662e0f1f840000000000") ~is "nopw\t%cs:(%rax,%rax)"
+check att("0f1f440000") ~is "nopl (%rax,%rax)"
+check att("662e0f1f840000000000") ~is "nopw %cs:(%rax,%rax)"
 check att("f390") ~is "pause"
-check att("4190") ~is "xchgl\t%r8d, %eax"
+check att("4190") ~is "xchgl %r8d, %eax"
 check att("0f05") ~is "syscall"
 check att("0f01d0") ~is "xgetbv"
-check att("0f20d8") ~is "movq\t%cr3, %rax"
-check att("8cd8") ~is "movl\t%ds, %eax"
+check att("0f20d8") ~is "movq %cr3, %rax"
+check att("8cd8") ~is "movl %ds, %eax"
 check att("0fa2") ~is "cpuid"
 
 // x87, with AT&T's reversed `fsub`/`fdiv` when the result is in st(i).
 check att("d9e8") ~is "fld1"
-check att("dbe9") ~is "fucomi\t%st(1), %st"
-check att("dec9") ~is "fmulp\t%st, %st(1)"
-check att("dce9") ~is "fsubr\t%st, %st(1)"
-check att("dee1") ~is "fsubp\t%st, %st(1)"
-check att("db6c2408") ~is "fldt\t0x8(%rsp)"
-check att("dd1c24") ~is "fstpl\t(%rsp)"
-check att("df2c24") ~is "fildll\t(%rsp)"
-check att("d9c9") ~is "fxch\t%st(1)"
+check att("dbe9") ~is "fucomi %st(1), %st"
+check att("dec9") ~is "fmulp %st, %st(1)"
+check att("dce9") ~is "fsubr %st, %st(1)"
+check att("dee1") ~is "fsubp %st, %st(1)"
+check att("db6c2408") ~is "fldt 0x8(%rsp)"
+check att("dd1c24") ~is "fstpl (%rsp)"
+check att("df2c24") ~is "fildll (%rsp)"
+check att("d9c9") ~is "fxch %st(1)"
 
 // SSE through SSE4.2.
-check att("0f28c8") ~is "movaps\t%xmm0, %xmm1"
-check att("f20f1003") ~is "movsd\t(%rbx), %xmm0"
-check att("66480f6ec0") ~is "movq\t%rax, %xmm0"
-check att("f30f2ac0") ~is "cvtsi2ss\t%eax, %xmm0"
-check att("f30f2a00") ~is "cvtsi2ssl\t(%rax), %xmm0"
-check att("0fc2c100") ~is "cmpeqps\t%xmm1, %xmm0"
-check att("0fc2c108") ~is "cmpps\t$0x8, %xmm1, %xmm0"
-check dec("0fc2c100").to_string(~aliases: #false) ~is "cmpps\t$0x0, %xmm1, %xmm0"
-check att("660f3a0fc108") ~is "palignr\t$0x8, %xmm1, %xmm0"
-check att("660f3810c1") ~is "pblendvb\t%xmm0, %xmm1, %xmm0"
-check att("660f3a63c10c") ~is "pcmpistri\t$0xc, %xmm1, %xmm0"
-check att("f20f38f1c1") ~is "crc32l\t%ecx, %eax"
-check att("f3480fb8c1") ~is "popcntq\t%rcx, %rax"
-check att("660f3821c1") ~is "pmovsxbd\t%xmm1, %xmm0"
-check att("0f3800c1") ~is "pshufb\t%mm1, %mm0"
+check att("0f28c8") ~is "movaps %xmm0, %xmm1"
+check att("f20f1003") ~is "movsd (%rbx), %xmm0"
+check att("66480f6ec0") ~is "movq %rax, %xmm0"
+check att("f30f2ac0") ~is "cvtsi2ss %eax, %xmm0"
+check att("f30f2a00") ~is "cvtsi2ssl (%rax), %xmm0"
+check att("0fc2c100") ~is "cmpeqps %xmm1, %xmm0"
+check att("0fc2c108") ~is "cmpps $0x8, %xmm1, %xmm0"
+check dec("0fc2c100").to_string(~aliases: #false) ~is "cmpps $0x0, %xmm1, %xmm0"
+check att("660f3a0fc108") ~is "palignr $0x8, %xmm1, %xmm0"
+check att("660f3810c1") ~is "pblendvb %xmm0, %xmm1, %xmm0"
+check att("660f3a63c10c") ~is "pcmpistri $0xc, %xmm1, %xmm0"
+check att("f20f38f1c1") ~is "crc32l %ecx, %eax"
+check att("f3480fb8c1") ~is "popcntq %rcx, %rax"
+check att("660f3821c1") ~is "pmovsxbd %xmm1, %xmm0"
+check att("0f3800c1") ~is "pshufb %mm1, %mm0"
 
 //==============================================================================
 // VEX: AVX, AVX2, FMA, BMI, ...
 
-check att("c5fc58c1") ~is "vaddps\t%ymm1, %ymm0, %ymm0"
-check att("c4c17c58c1") ~is "vaddps\t%ymm9, %ymm0, %ymm0"
-check att("c4e27918c1") ~is "vbroadcastss\t%xmm1, %xmm0"
-check att("c4e27d900cd0") ~is "vpgatherdd\t%ymm0, (%rax,%ymm2,8), %ymm1"
-check att("c4e3714ac230") ~is "vblendvps\t%xmm3, %xmm2, %xmm1, %xmm0"
-check att("c4e2f0f7c3") ~is "bextrq\t%rcx, %rbx, %rax"
-check att("c4e3fbf0c105") ~is "rorxq\t$0x5, %rcx, %rax"
+check att("c5fc58c1") ~is "vaddps %ymm1, %ymm0, %ymm0"
+check att("c4c17c58c1") ~is "vaddps %ymm9, %ymm0, %ymm0"
+check att("c4e27918c1") ~is "vbroadcastss %xmm1, %xmm0"
+check att("c4e27d900cd0") ~is "vpgatherdd %ymm0, (%rax,%ymm2,8), %ymm1"
+check att("c4e3714ac230") ~is "vblendvps %xmm3, %xmm2, %xmm1, %xmm0"
+check att("c4e2f0f7c3") ~is "bextrq %rcx, %rbx, %rax"
+check att("c4e3fbf0c105") ~is "rorxq $0x5, %rcx, %rax"
 check att("c5f877") ~is "vzeroupper"
-check att("c4e2795001") ~is "{vex} vpdpbusd\t(%rcx), %xmm0, %xmm0"
-check att("c4e17b2a00") ~is "vcvtsi2sdl\t(%rax), %xmm0, %xmm0"
-check att("c4e17d5a00") ~is "vcvtpd2psy\t(%rax), %xmm0"
-check att("c5f8c2c100") ~is "vcmpeqps\t%xmm1, %xmm0, %xmm0"
-check att("c5f8c2c11f") ~is "vcmptrue_usps\t%xmm1, %xmm0, %xmm0"
-check att("c4e2fda9c2") ~is "vfmadd213sd\t%xmm2, %xmm0, %xmm0"
+check att("c4e2795001") ~is "{vex} vpdpbusd (%rcx), %xmm0, %xmm0"
+check att("c4e17b2a00") ~is "vcvtsi2sdl (%rax), %xmm0, %xmm0"
+check att("c4e17d5a00") ~is "vcvtpd2psy (%rax), %xmm0"
+check att("c5f8c2c100") ~is "vcmpeqps %xmm1, %xmm0, %xmm0"
+check att("c5f8c2c11f") ~is "vcmptrue_usps %xmm1, %xmm0, %xmm0"
+check att("c4e2fda9c2") ~is "vfmadd213sd %xmm2, %xmm0, %xmm0"
 check dec("c4e2fda9c2").mnemonic ~is #'vfmadd213sd
 check dec("c4e27d900cd0").operands ~is [
   reg("ymm1"), x86.Memory(~base: reg("rax"), ~index: reg("ymm2"), ~scale: 8, ~size: 32), reg("ymm0")]
@@ -170,21 +174,21 @@ check (dec("62f1740058c2").encoding :: x86.Encoding).vvvv ~is 17
 //==============================================================================
 // EVEX: AVX-512
 
-check att("62f17c4858c2") ~is "vaddps\t%zmm2, %zmm0, %zmm0"
-check att("62f17cc958c2") ~is "vaddps\t%zmm2, %zmm0, %zmm0 {%k1} {z}"
-check att("62f17c18580a") ~is "vaddps\t(%rdx){1to4}, %xmm0, %xmm1"
-check att("62f17c5858c2") ~is "vaddps\t{ru-sae}, %zmm2, %zmm0, %zmm0"
-check att("62e1fd48104c2401") ~is "vmovupd\t0x40(%rsp), %zmm17"
-check att("62f27d49904cc801") ~is "vpgatherdd\t0x4(%rax,%zmm1,8), %zmm1 {%k1}"
-check att("62f37d48194c240201") ~is "vextractf32x4\t$0x1, %zmm1, 0x20(%rsp)"
-check intel("62f17cc958c2") ~is "vaddps\tzmm0 {k1} {z}, zmm0, zmm2"
-check intel("62f17c18580a") ~is "vaddps\txmm1, xmm0, dword ptr [rdx]{1to4}"
-check intel("62f17c5858c2") ~is "vaddps\tzmm0, zmm0, zmm2, {ru-sae}"
-check intel("62f27d49904cc801") ~is "vpgatherdd\tzmm1 {k1}, dword ptr [rax + 8*zmm1 + 0x4]"
+check att("62f17c4858c2") ~is "vaddps %zmm2, %zmm0, %zmm0"
+check att("62f17cc958c2") ~is "vaddps %zmm2, %zmm0, %zmm0 {%k1} {z}"
+check att("62f17c18580a") ~is "vaddps (%rdx){1to4}, %xmm0, %xmm1"
+check att("62f17c5858c2") ~is "vaddps {ru-sae}, %zmm2, %zmm0, %zmm0"
+check att("62e1fd48104c2401") ~is "vmovupd 0x40(%rsp), %zmm17"
+check att("62f27d49904cc801") ~is "vpgatherdd 0x4(%rax,%zmm1,8), %zmm1 {%k1}"
+check att("62f37d48194c240201") ~is "vextractf32x4 $0x1, %zmm1, 0x20(%rsp)"
+check intel("62f17cc958c2") ~is "vaddps zmm0 {k1} {z}, zmm0, zmm2"
+check intel("62f17c18580a") ~is "vaddps xmm1, xmm0, dword ptr [rdx]{1to4}"
+check intel("62f17c5858c2") ~is "vaddps zmm0, zmm0, zmm2, {ru-sae}"
+check intel("62f27d49904cc801") ~is "vpgatherdd zmm1 {k1}, dword ptr [rax + 8*zmm1 + 0x4]"
 // LLVM would assemble these with VEX, or with a 32-bit displacement.
-check exact("62f17c0858c2") ~is "{evex} vaddps\t%xmm2, %xmm0, %xmm0"
-check exact("62f17c4810448001") ~is "{evex} vmovups\t0x40(%rax,%rax,4), %zmm0"
-check exact("62f17c4810840000000000") ~is "{disp32} {evex} vmovups\t(%rax,%rax), %zmm0"
+check exact("62f17c0858c2") ~is "{evex} vaddps %xmm2, %xmm0, %xmm0"
+check exact("62f17c4810448001") ~is "{evex} vmovups 0x40(%rax,%rax,4), %zmm0"
+check exact("62f17c4810840000000000") ~is "{disp32} {evex} vmovups (%rax,%rax), %zmm0"
 check dec("62f17cc958c2").operands ~is [
   x86.Masked(reg("zmm0"), reg("k1"), #true), reg("zmm0"), reg("zmm2")]
 check dec("62f17c18580a").operands ~is [
@@ -201,72 +205,72 @@ block:
 //==============================================================================
 // Intel syntax
 
-check intel("4889e5") ~is "mov\trbp, rsp"
-check intel("488b0510000000") ~is "mov\trax, qword ptr [rip + 0x10]"
-check intel("ff2425f0000000") ~is "jmp\tqword ptr [0xf0]"
-check intel("8b04a5f0ffffff") ~is "mov\teax, dword ptr [4*riz - 0x10]"
-check intel("64488b042528000000") ~is "mov\trax, qword ptr fs:[0x28]"
-check intel("a5") ~is "movsd\tdword ptr es:[rdi], dword ptr [rsi]"
-check intel("f348ab") ~is "rep stosq\tqword ptr es:[rdi], rax"
-check intel("dd1c24") ~is "fstp\tqword ptr [rsp]"
-check intel("d8c1") ~is "fadd\tst, st(1)"
-check intel("c8100001") ~is "enter\t0x10, 0x1"
-check intel("e800000000", ~address: 0x1000) ~is "call\t0x1005"
-check intel("662e0f1f840000000000") ~is "nop\tword ptr cs:[rax + rax]"
-check intel("c5fc58c1") ~is "vaddps\tymm0, ymm0, ymm1"
-check intel("c4e27d900cd0") ~is "vpgatherdd\tymm1, dword ptr [rax + 8*ymm2], ymm0"
-check intel("c4e17d5a00") ~is "vcvtpd2ps\txmm0, ymmword ptr [rax]"
+check intel("4889e5") ~is "mov rbp, rsp"
+check intel("488b0510000000") ~is "mov rax, qword ptr [rip + 0x10]"
+check intel("ff2425f0000000") ~is "jmp qword ptr [0xf0]"
+check intel("8b04a5f0ffffff") ~is "mov eax, dword ptr [4*riz - 0x10]"
+check intel("64488b042528000000") ~is "mov rax, qword ptr fs:[0x28]"
+check intel("a5") ~is "movsd dword ptr es:[rdi], dword ptr [rsi]"
+check intel("f348ab") ~is "rep stosq qword ptr es:[rdi], rax"
+check intel("dd1c24") ~is "fstp qword ptr [rsp]"
+check intel("d8c1") ~is "fadd st, st(1)"
+check intel("c8100001") ~is "enter 0x10, 0x1"
+check intel("e800000000", ~address: 0x1000) ~is "call 0x1005"
+check intel("662e0f1f840000000000") ~is "nop word ptr cs:[rax + rax]"
+check intel("c5fc58c1") ~is "vaddps ymm0, ymm0, ymm1"
+check intel("c4e27d900cd0") ~is "vpgatherdd ymm1, dword ptr [rax + 8*ymm2], ymm0"
+check intel("c4e17d5a00") ~is "vcvtpd2ps xmm0, ymmword ptr [rax]"
 check intel("0f01f8") ~is "swapgs"
 // Unlike LLVM, show what Intel syntax would otherwise leave out (a 16-bit
 // operand size, a far jump), so that the text means the same instruction.
 check intel("669d") ~is "popfw"
-check intel("66c2ffff") ~is "data16 ret\t0xffff"
-check intel("ff28") ~is "jmp\tfword ptr [rax]"
-check intel_exact("8b4000") ~is "{disp8} mov\teax, dword ptr [rax]"
-check intel_exact("8bc8") ~is "mov.s\tecx, eax"
-check intel_exact("c4e17829c1") ~is "{vex3} vmovaps.s\txmm1, xmm0"
+check intel("66c2ffff") ~is "data16 ret 0xffff"
+check intel("ff28") ~is "jmp fword ptr [rax]"
+check intel_exact("8b4000") ~is "{disp8} mov eax, dword ptr [rax]"
+check intel_exact("8bc8") ~is "mov.s ecx, eax"
+check intel_exact("c4e17829c1") ~is "{vex3} vmovaps.s xmm1, xmm0"
 // LLVM assembles Intel-syntax `push fs` with 16 bits.
-check intel_exact("0fa0") ~is ".byte\t0x0f, 0xa0"
+check intel_exact("0fa0") ~is ".byte 0x0f, 0xa0"
 
 check sym("488b0500000000", 3, "foo@GOTPCREL", ~syntax: #'intel) ~is (
-  "mov\trax, qword ptr [rip + foo@GOTPCREL]")
-check sym("e800000000", #'relative, "foo@PLT", ~syntax: #'intel) ~is "call\tfoo@PLT"
-check sym("b800000000", #'immediate, "sym", ~syntax: #'intel) ~is "mov\teax, offset sym"
+  "mov rax, qword ptr [rip + foo@GOTPCREL]")
+check sym("e800000000", #'relative, "foo@PLT", ~syntax: #'intel) ~is "call foo@PLT"
+check sym("b800000000", #'immediate, "sym", ~syntax: #'intel) ~is "mov eax, offset sym"
 
 //==============================================================================
 // 32-bit mode
 
-check att("89e5", ~mode: 32) ~is "movl\t%esp, %ebp"
-check att("40", ~mode: 32) ~is "incl\t%eax"
-check att("678b4704", ~mode: 32) ~is "movl\t0x4(%bx), %eax"
-check intel("678b4704", ~mode: 32) ~is "mov\teax, dword ptr [bx + 0x4]"
-check att("c4e17858c1", ~mode: 32) ~is "vaddps\t%xmm1, %xmm0, %xmm0"
-check att("c40108", ~mode: 32) ~is "lesl\t(%ecx), %eax"
-check att("e800000000", ~address: 0x1000, ~mode: 32) ~is "calll\t0x1005"
-check att("ebfe", ~mode: 32) ~is "jmp\t0x0"
-check exact("678b4500", ~mode: 32) ~is ".byte\t0x67, 0x8b, 0x45, 0x00"
-check exact("8b4600", ~mode: 32) ~is "{disp8} movl\t(%esi), %eax"
+check att("89e5", ~mode: 32) ~is "movl %esp, %ebp"
+check att("40", ~mode: 32) ~is "incl %eax"
+check att("678b4704", ~mode: 32) ~is "movl 0x4(%bx), %eax"
+check intel("678b4704", ~mode: 32) ~is "mov eax, dword ptr [bx + 0x4]"
+check att("c4e17858c1", ~mode: 32) ~is "vaddps %xmm1, %xmm0, %xmm0"
+check att("c40108", ~mode: 32) ~is "lesl (%ecx), %eax"
+check att("e800000000", ~address: 0x1000, ~mode: 32) ~is "calll 0x1005"
+check att("ebfe", ~mode: 32) ~is "jmp 0x0"
+check exact("678b4500", ~mode: 32) ~is ".byte 0x67, 0x8b, 0x45, 0x00"
+check exact("8b4600", ~mode: 32) ~is "{disp8} movl (%esi), %eax"
 
 //==============================================================================
 // Exact printing
 
-check exact("8bc8") ~is "movl.s\t%eax, %ecx"
-check exact("8b4000") ~is "{disp8} movl\t(%rax), %eax"
-check exact("8b8000000000") ~is "{disp32} movl\t(%rax), %eax"
-check exact("4001c0") ~is "{rex} addl\t%eax, %eax"
-check exact("2e01c0") ~is "cs addl\t%eax, %eax"
-check exact("6601c0") ~is "addw\t%ax, %ax"
-check exact("666601c0") ~is "data16 addw\t%ax, %ax"
-check exact("f0660100") ~is "lock; addw\t%ax, (%rax)"
-check exact("66f00100") ~is "lock addw\t%ax, (%rax)"
-check exact("4483c001") ~is ".byte 0x44; addl\t$0x1, %eax"
-check exact("4800c0") ~is "rex64 addb\t%al, %al"
-check exact("e900000000") ~is "{disp32} jmp\t0x5"
-check exact("66662e0f1f840000000000") ~is "data16 data16 {disp32} nopl\t%cs:(%rax,%rax)"
+check exact("8bc8") ~is "movl.s %eax, %ecx"
+check exact("8b4000") ~is "{disp8} movl (%rax), %eax"
+check exact("8b8000000000") ~is "{disp32} movl (%rax), %eax"
+check exact("4001c0") ~is "{rex} addl %eax, %eax"
+check exact("2e01c0") ~is "cs addl %eax, %eax"
+check exact("6601c0") ~is "addw %ax, %ax"
+check exact("666601c0") ~is "data16 addw %ax, %ax"
+check exact("f0660100") ~is "lock; addw %ax, (%rax)"
+check exact("66f00100") ~is "lock addw %ax, (%rax)"
+check exact("4483c001") ~is ".byte 0x44; addl $0x1, %eax"
+check exact("4800c0") ~is "rex64 addb %al, %al"
+check exact("e900000000") ~is "{disp32} jmp 0x5"
+check exact("66662e0f1f840000000000") ~is "data16 data16 {disp32} nopl %cs:(%rax,%rax)"
 // What LLVM can't produce: the reversed form of `add`, and `add` of a
 // small immediate with a 32-bit field.
-check exact("03c8") ~is ".byte\t0x03, 0xc8"
-check exact("81c001000000") ~is ".byte\t0x81, 0xc0, 0x01, 0x00, 0x00, 0x00"
+check exact("03c8") ~is ".byte 0x03, 0xc8"
+check exact("81c001000000") ~is ".byte 0x81, 0xc0, 0x01, 0x00, 0x00, 0x00"
 
 //==============================================================================
 // The model
@@ -295,7 +299,7 @@ block:
   def i = dec("0f04")
   check i is_a x86.Unknown ~is #true
   check i.bytes ~is #"\x0F".snapshot()
-  check i.to_string() ~is ".byte\t0x0f"
+  check i.to_string() ~is ".byte 0x0f"
 check dec("c4e27918").size ~is 4
 check dec("c4e2fd19c1").size ~is 1
 check dec("8b").size ~is 1
@@ -315,7 +319,7 @@ block:
   def all = x86.decode_all(hex_bytes("554889e5e800000000c3"), ~address: 0x400)
   check (for List (i :: x86.Instruction in all): i.address) ~is [0x400, 0x401, 0x404, 0x409]
   check (for List (i :: x86.Instruction in all): i.to_string()) ~is [
-    "pushq\t%rbp", "movq\t%rsp, %rbp", "callq\t0x409", "retq"]
+    "pushq %rbp", "movq %rsp, %rbp", "callq 0x409", "retq"]
 
 //==============================================================================
 // Fields and symbolization
@@ -329,35 +333,35 @@ check dec("c8100001").fields() ~is [x86.Field(#'immediate, 1, 2), x86.Field(#'im
 check dec("48a11122334455667788").fields() ~is [x86.Field(#'displacement, 2, 8)]
 check dec("4889e5").fields() ~is []
 
-check sym("e800000000", #'relative, "foo@PLT") ~is "callq\tfoo@PLT"
-check sym("488b0500000000", 3, "foo@GOTPCREL") ~is "movq\tfoo@GOTPCREL(%rip), %rax"
-check sym("c7800001000078563412", 6, "sym") ~is "movl\t$sym, 0x100(%rax)"
-check sym("b800000000", #'immediate, "sym", ~exact: #true) ~is "movl\t$sym, %eax"
-check sym("8b8000000000", #'displacement, "x", ~exact: #true) ~is "movl\tx(%rax), %eax"
-check sym("c8100001", #'immediate2, "n", ~exact: #true) ~is "enter\t$0x10, $n"
+check sym("e800000000", #'relative, "foo@PLT") ~is "callq foo@PLT"
+check sym("488b0500000000", 3, "foo@GOTPCREL") ~is "movq foo@GOTPCREL(%rip), %rax"
+check sym("c7800001000078563412", 6, "sym") ~is "movl $sym, 0x100(%rax)"
+check sym("b800000000", #'immediate, "sym", ~exact: #true) ~is "movl $sym, %eax"
+check sym("8b8000000000", #'displacement, "x", ~exact: #true) ~is "movl x(%rax), %eax"
+check sym("c8100001", #'immediate2, "n", ~exact: #true) ~is "enter $0x10, $n"
 // LLVM makes a symbolic displacement 32 bits, even with `{disp8}`, and
 // uses the general form of an ALU operation with the accumulator, which it
 // can then produce exactly.
 check sym("8b4000", #'displacement, "x") ~is #false
 check sym("62f17c4810448001", #'displacement, "x") ~is #false
 check sym("0501000000", #'immediate, "x") ~is #false
-check sym("81c001000000", #'immediate, "x", ~exact: #true) ~is "addl\t$x, %eax"
-check sym("6681c00100", #'immediate, "x", ~exact: #true) ~is "addw\t$x, %ax"
-check sym("a901000000", #'immediate, "x", ~exact: #true) ~is "testl\t$x, %eax"
-check sym("f7c001000000", #'immediate, "x", ~exact: #true) ~is ".byte\t0xf7, 0xc0, 0x01, 0x00, 0x00, 0x00"
+check sym("81c001000000", #'immediate, "x", ~exact: #true) ~is "addl $x, %eax"
+check sym("6681c00100", #'immediate, "x", ~exact: #true) ~is "addw $x, %ax"
+check sym("a901000000", #'immediate, "x", ~exact: #true) ~is "testl $x, %eax"
+check sym("f7c001000000", #'immediate, "x", ~exact: #true) ~is ".byte 0xf7, 0xc0, 0x01, 0x00, 0x00, 0x00"
 // It also widens an 8-bit field with a wider form when it leaves the
 // expression to a relocation, but not one that it resolves.
 check sym("6a05", #'immediate, "x", ~relocated: #true) ~is #false
 check sym("83c005", #'immediate, "x", ~relocated: #true) ~is #false
 check sym("6bc805", #'immediate, "x", ~relocated: #true) ~is #false
-check sym("6a05", #'immediate, ".Lk", ~exact: #true) ~is "pushq\t$.Lk"
+check sym("6a05", #'immediate, ".Lk", ~exact: #true) ~is "pushq $.Lk"
 check sym("eb00", #'relative, "x", ~relocated: #true) ~is #false
 check sym("7400", #'relative, "x", ~relocated: #true) ~is #false
-check sym("eb00", #'relative, ".L1", ~exact: #true) ~is "jmp\t.L1"
-check sym("e200", #'relative, "x", ~relocated: #true, ~exact: #true) ~is "loop\tx"
-check sym("b005", #'immediate, "x", ~relocated: #true, ~exact: #true) ~is "movb\t$x, %al"
-check sym("c1e005", #'immediate, "x", ~relocated: #true, ~exact: #true) ~is "shll\t$x, %eax"
-check sym("e900000000", #'relative, "x", ~relocated: #true, ~exact: #true) ~is "{disp32} jmp\tx"
+check sym("eb00", #'relative, ".L1", ~exact: #true) ~is "jmp .L1"
+check sym("e200", #'relative, "x", ~relocated: #true, ~exact: #true) ~is "loop x"
+check sym("b005", #'immediate, "x", ~relocated: #true, ~exact: #true) ~is "movb $x, %al"
+check sym("c1e005", #'immediate, "x", ~relocated: #true, ~exact: #true) ~is "shll $x, %eax"
+check sym("e900000000", #'relative, "x", ~relocated: #true, ~exact: #true) ~is "{disp32} jmp x"
 // An `is4` register is no field.
 check dec("c4e3714ac230").fields() ~is []
 check dec("4889e5").symbolize(#'immediate, x86.Symbolic("x")) ~throws "no such field"

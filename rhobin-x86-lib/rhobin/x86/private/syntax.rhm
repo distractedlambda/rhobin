@@ -34,14 +34,16 @@ class Syntax(
   ~mnemonic: mnemonic :: String,
   ~operands: operands :: List = [],
 ):
-  method to_string() :~ String:
+  // The text: the prefixes, each followed by a space, the mnemonic, and
+  // the operands after `separator`, separated by commas.
+  method to_string(~separator: separator :: String = " ") :~ String:
     def out = Port.Output.open_string()
     for (p in prefixes):
       out.write_string(p)
       out.write_string(" ")
     out.write_string(mnemonic)
     for (op in operands, i in 0 ..):
-      out.write_string(if i == 0 | "\t" | ", ")
+      out.write_string(if i == 0 | separator | ", ")
       if style == #'att
       | write_att_operand(out, op)
       | write_intel_operand(out, op)

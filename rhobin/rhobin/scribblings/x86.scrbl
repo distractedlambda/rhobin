@@ -673,8 +673,8 @@ a label (such as @tt{.L1+5}), using
 @doc(
   method (insn :: x86.Instruction).syntax(
     ~syntax: style :: Any.of(#'att, #'intel) = #'att,
-    ~aliases: aliases :: Boolean = #true,
-    ~exact: exact :: Boolean = #false,
+    ~aliases: aliases :: Any.to_boolean = #true,
+    ~exact: exact :: Any.to_boolean = #false,
   ) :: x86.Syntax
 ){
   Produces the syntax to print for @rhombus(insn), in AT&T
@@ -711,14 +711,15 @@ a label (such as @tt{.L1+5}), using
 @doc(
   method (insn :: x86.Instruction).to_string(
     ~syntax: style :: Any.of(#'att, #'intel) = #'att,
-    ~aliases: aliases :: Boolean = #true,
-    ~exact: exact :: Boolean = #false,
+    ~aliases: aliases :: Any.to_boolean = #true,
+    ~exact: exact :: Any.to_boolean = #false,
+    ~separator: separator :: String = " ",
   ) :: String
 ){
   Equivalent to:
   @rhombusblock(
     insn.syntax(~syntax: style, ~aliases: aliases, ~exact: exact)
-      .to_string()
+      .to_string(~separator: separator)
   )
 }
 
@@ -729,7 +730,9 @@ a label (such as @tt{.L1+5}), using
     ~mnemonic: mnemonic :: String,
     ~operands: operands :: List = [],
   )
-  method (syn :: x86.Syntax).to_string() :: String
+  method (syn :: x86.Syntax).to_string(
+    ~separator: separator :: String = " ",
+  ) :: String
 ){
   The syntax of an instruction, in AT&T or Intel syntax (as
   given by @rhombus(style)): the @rhombus(prefixes) to print
@@ -755,10 +758,11 @@ a label (such as @tt{.L1+5}), using
 
   The @rhombus(x86.Syntax.to_string) method produces the
   text of the syntax: the @rhombus(prefixes), each followed
-  by a space; then the @rhombus(mnemonic); and then a tab
-  and the text of the @rhombus(operands), separated by
-  commas, if there are any. This is the layout of
-  @tt{llvm-objdump}.
+  by a space; then the @rhombus(mnemonic); and then the
+  @rhombus(separator) and the text of the
+  @rhombus(operands), separated by commas, if there are any.
+  With a tab as the @rhombus(separator), this is the layout
+  of @tt{llvm-objdump}.
 
   @examples(
     ~eval: x86_eval
@@ -768,6 +772,7 @@ a label (such as @tt{.L1+5}), using
       syn.mnemonic
       syn.operands
       syn.to_string()
+      syn.to_string(~separator: "\t")
   )
 }
 
