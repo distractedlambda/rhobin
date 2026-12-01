@@ -174,11 +174,15 @@ class Imm(value :: Int, decimal :: Boolean = #false):
     | "#" ++ str(value)
     | imm_string(value)
 
-// A floating-point immediate, as of `fmov` (or the zero of `fcmp`).
+// A floating-point immediate, as of `fmov` (or the zero of `fcmp`), which
+// prints with eight decimal places (as LLVM prints it, and enough for any
+// value that `fmov` can encode) except for zero.
 class FImm(value :: Flonum):
   implements Operand
   override method to_string() :: String:
-    "#" ++ rkt.#{number->string}(value)
+    if value == 0.0
+    | "#0.0"
+    | "#" ++ rkt.#{real->decimal-string}(value, 8)
 
 enum ShiftKind
 | lsl

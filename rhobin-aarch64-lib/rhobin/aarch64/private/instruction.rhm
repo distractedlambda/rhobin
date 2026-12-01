@@ -35,8 +35,9 @@ class Instruction(
   property size :: Int:
     4
 
-  property bytes :: Bytes:
-    rkt.#{integer->integer-bytes}(word, 4, #false, #false)
+  // The little-endian encoding.
+  property bytes :: ImmutableBytes:
+    (rkt.#{integer->integer-bytes}(word, 4, #false, #false) :~ Bytes).snapshot()
 
   // The syntax to print: with the preferred alias (if `aliases`) or the
   // architectural mnemonic otherwise, and `.inst` if the instruction can't be

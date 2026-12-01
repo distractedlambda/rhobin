@@ -1,0 +1,289 @@
+#lang rhombus/static
+
+// The printed syntax of instructions: preferred aliases (with `~aliases` on)
+// and architectural mnemonics (with it off), `~exact`, symbolic operands,
+// and the decoding API.
+
+import:
+  rhobin/aarch64
+
+// Words (from `llvm-mc -show-encoding`), and their text with aliases on and
+// off.
+def cases :: List:
+  [
+    [0x910003e0, "mov x0, sp", "add x0, sp, #0x0"],
+    [0x9100003f, "mov sp, x1", "add sp, x1, #0x0"],
+    [0x910003e0, "mov x0, sp", "add x0, sp, #0x0"],
+    [0x91000020, "add x0, x1, #0x0", "add x0, x1, #0x0"],
+    [0xf100103f, "cmp x1, #0x4", "subs xzr, x1, #0x4"],
+    [0x3140045f, "cmn w2, #0x1, lsl #12", "adds wzr, w2, #0x1, lsl #12"],
+    [0xeb020c3f, "cmp x1, x2, lsl #3", "subs xzr, x1, x2, lsl #3"],
+    [0xab24487f, "cmn x3, w4, uxtw #2", "adds xzr, x3, w4, uxtw #2"],
+    [0xeb2163ff, "cmp sp, x1", "subs xzr, sp, x1"],
+    [0xcb0103e0, "neg x0, x1", "sub x0, xzr, x1"],
+    [0x6b810be0, "negs w0, w1, asr #2", "subs w0, wzr, w1, asr #2"],
+    [0xda0103e0, "ngc x0, x1", "sbc x0, xzr, x1"],
+    [0x7a0103e0, "ngcs w0, w1", "sbcs w0, wzr, w1"],
+    [0x2a0103e0, "mov w0, w1", "orr w0, wzr, w1"],
+    [0xd2824680, "mov x0, #0x1234", "movz x0, #0x1234"],
+    [0xd2a24680, "mov x0, #0x12340000", "movz x0, #0x1234, lsl #16"],
+    [0xd2a00000, "movz x0, #0x0, lsl #16", "movz x0, #0x0, lsl #16"],
+    [0x92800000, "mov x0, #-0x1", "movn x0, #0x0"],
+    [0x12800000, "mov w0, #-0x1", "movn w0, #0x0"],
+    [0x129fffe0, "movn w0, #0xffff", "movn w0, #0xffff"],
+    [0x92ffffe0, "mov x0, #0xffffffffffff", "movn x0, #0xffff, lsl #48"],
+    [0xb200f3e0, "mov x0, #0x5555555555555555", "orr x0, xzr, #0x5555555555555555"],
+    [0xb2403fe0, "orr x0, xzr, #0xffff", "orr x0, xzr, #0xffff"],
+    [0xaa2103e0, "mvn x0, x1", "orn x0, xzr, x1"],
+    [0x2a2113e0, "mvn w0, w1, lsl #4", "orn w0, wzr, w1, lsl #4"],
+    [0xf2401c1f, "tst x0, #0xff", "ands xzr, x0, #0xff"],
+    [0x6ac10c1f, "tst w0, w1, ror #3", "ands wzr, w0, w1, ror #3"],
+    [0xd37df020, "lsl x0, x1, #3", "ubfm x0, x1, #61, #60"],
+    [0x53057c20, "lsr w0, w1, #5", "ubfm w0, w1, #5, #31"],
+    [0x937ffc20, "asr x0, x1, #63", "sbfm x0, x1, #63, #63"],
+    [0x93c11c20, "ror x0, x1, #7", "extr x0, x1, x1, #7"],
+    [0xd3442c20, "ubfx x0, x1, #4, #8", "ubfm x0, x1, #4, #11"],
+    [0x13017820, "sbfx w0, w1, #1, #30", "sbfm w0, w1, #1, #30"],
+    [0xd37c1c20, "ubfiz x0, x1, #4, #8", "ubfm x0, x1, #60, #7"],
+    [0x937e7820, "sbfiz x0, x1, #2, #31", "sbfm x0, x1, #62, #30"],
+    [0xb3783c20, "bfi x0, x1, #8, #16", "bfm x0, x1, #56, #15"],
+    [0x33031820, "bfxil w0, w1, #3, #4", "bfm w0, w1, #3, #6"],
+    [0x53001c20, "uxtb w0, w1", "ubfm w0, w1, #0, #7"],
+    [0x53003c20, "uxth w0, w1", "ubfm w0, w1, #0, #15"],
+    [0x93401c20, "sxtb x0, w1", "sbfm x0, x1, #0, #7"],
+    [0x13003c20, "sxth w0, w1", "sbfm w0, w1, #0, #15"],
+    [0x93407c20, "sxtw x0, w1", "sbfm x0, x1, #0, #31"],
+    [0x9ac22020, "lsl x0, x1, x2", "lslv x0, x1, x2"],
+    [0x1ac22420, "lsr w0, w1, w2", "lsrv w0, w1, w2"],
+    [0x9ac22820, "asr x0, x1, x2", "asrv x0, x1, x2"],
+    [0x1ac22c20, "ror w0, w1, w2", "rorv w0, w1, w2"],
+    [0x9b027c20, "mul x0, x1, x2", "madd x0, x1, x2, xzr"],
+    [0x1b02fc20, "mneg w0, w1, w2", "msub w0, w1, w2, wzr"],
+    [0x9b227c20, "smull x0, w1, w2", "smaddl x0, w1, w2, xzr"],
+    [0x9ba27c20, "umull x0, w1, w2", "umaddl x0, w1, w2, xzr"],
+    [0x9b22fc20, "smnegl x0, w1, w2", "smsubl x0, w1, w2, xzr"],
+    [0x9ba2fc20, "umnegl x0, w1, w2", "umsubl x0, w1, w2, xzr"],
+    [0x1a9f17e0, "cset w0, eq", "csinc w0, wzr, wzr, ne"],
+    [0xda9fa3e0, "csetm x0, lt", "csinv x0, xzr, xzr, ge"],
+    [0x9a810420, "cinc x0, x1, ne", "csinc x0, x1, x1, eq"],
+    [0x5a819020, "cinv w0, w1, hi", "csinv w0, w1, w1, ls"],
+    [0xda81b420, "cneg x0, x1, ge", "csneg x0, x1, x1, lt"],
+    [0x9a82e420, "csinc x0, x1, x2, al", "csinc x0, x1, x2, al"],
+    [0xd65f03c0, "ret", "ret x30"],
+    [0xd65f0020, "ret x1", "ret x1"],
+    [0xd503201f, "nop", "hint #0x0"],
+    [0xd503203f, "yield", "hint #0x1"],
+    [0xd503207f, "wfi", "hint #0x3"],
+    [0xd503209f, "sev", "hint #0x4"],
+    [0xd503245f, "bti c", "hint #0x22"],
+    [0xd50324df, "bti jc", "hint #0x26"],
+    [0xd503233f, "paciasp", "hint #0x19"],
+    [0xd50323bf, "autiasp", "hint #0x1d"],
+    [0xd50320ff, "xpaclri", "hint #0x7"],
+    [0xd503229f, "csdb", "hint #0x14"],
+    [0xd503221f, "esb", "hint #0x10"],
+    [0xd503223f, "psb csync", "hint #0x11"],
+    [0xd503213f, "hint #0x9", "hint #0x9"],
+    [0xd5033fdf, "isb", "isb sy"],
+    [0xd50333df, "isb osh", "isb osh"],
+    [0xd5033bbf, "dmb ish", "dmb ish"],
+    [0xd5033f9f, "dsb sy", "dsb sy"],
+    [0xd5033a3f, "dsb ishnxs", "dsb ishnxs"],
+    [0xd503309f, "ssbb", "dsb #0x0"],
+    [0xd503349f, "pssbb", "dsb #0x4"],
+    [0xd5033f5f, "clrex", "clrex #0xf"],
+    [0xd503335f, "clrex #0x3", "clrex #0x3"],
+    [0xd508751f, "ic iallu", "sys #0, c7, c5, #0, xzr"],
+    [0xd50b7520, "ic ivau, x0", "sys #3, c7, c5, #1, x0"],
+    [0xd50b7e21, "dc civac, x1", "sys #3, c7, c14, #1, x1"],
+    [0xd50b7422, "dc zva, x2", "sys #3, c7, c4, #1, x2"],
+    [0xd5087803, "at s1e1r, x3", "sys #0, c7, c8, #0, x3"],
+    [0xd508831f, "tlbi vmalle1is", "sys #0, c8, c3, #0, xzr"],
+    [0xd5088724, "tlbi vae1, x4", "sys #0, c8, c7, #1, x4"],
+    [0xd5088305, "sys #0, c8, c3, #0, x5", "sys #0, c8, c3, #0, x5"],
+    [0xd53bd040, "mrs x0, tpidr_el0", "mrs x0, tpidr_el0"],
+    [0xd51bd041, "msr tpidr_el0, x1", "msr tpidr_el0, x1"],
+    [0xd538f200, "mrs x0, s3_0_c15_c2_0", "mrs x0, s3_0_c15_c2_0"],
+    [0xd50342df, "msr daifset, #0x2", "msr daifset, #0x2"],
+    [0xd50041bf, "msr spsel, #0x1", "msr spsel, #0x1"],
+    [0xd503477f, "smstart", "msr svcrsmza, #0x1"],
+    [0xd503427f, "smstop sm", "msr svcrsm, #0x0"],
+    [0xb820003f, "stadd w0, [x1]", "ldadd w0, wzr, [x1]"],
+    [0xf860003f, "staddl x0, [x1]", "ldaddl x0, xzr, [x1]"],
+    [0x3820103f, "stclrb w0, [x1]", "ldclrb w0, wzr, [x1]"],
+    [0xb8a0003f, "ldadda w0, wzr, [x1]", "ldadda w0, wzr, [x1]"],
+    [0xf9400020, "ldr x0, [x1]", "ldr x0, [x1]"],
+    [0xf9400420, "ldr x0, [x1, #0x8]", "ldr x0, [x1, #0x8]"],
+    [0xf8626820, "ldr x0, [x1, x2]", "ldr x0, [x1, x2]"],
+    [0xf8627820, "ldr x0, [x1, x2, lsl #3]", "ldr x0, [x1, x2, lsl #3]"],
+    [0x38627820, "ldrb w0, [x1, x2, lsl #0]", "ldrb w0, [x1, x2, lsl #0]"],
+    [0xb862c820, "ldr w0, [x1, w2, sxtw]", "ldr w0, [x1, w2, sxtw]"],
+    [0xb8625820, "ldr w0, [x1, w2, uxtw #2]", "ldr w0, [x1, w2, uxtw #2]"],
+    [0xa9ff07e0, "ldp x0, x1, [sp, #-0x10]!", "ldp x0, x1, [sp, #-0x10]!"],
+    [0xa8c107e0, "ldp x0, x1, [sp], #0x10", "ldp x0, x1, [sp], #0x10"],
+    [0xf9800000, "prfm pldl1keep, [x0]", "prfm pldl1keep, [x0]"],
+    [0xf980001f, "prfm #0x1f, [x0]", "prfm #0x1f, [x0]"],
+    [0x19010440, "cpyfp [x0]!, [x1]!, x2!", "cpyfp [x0]!, [x1]!, x2!"],
+    [0x19c20420, "setp [x0]!, x1!, x2", "setp [x0]!, x1!, x2"],
+    [0x1e6e1000, "fmov d0, #1.00000000", "fmov d0, #1.00000000"],
+    [0x1e202008, "fcmp s0, #0.0", "fcmp s0, #0.0"],
+    [0x9eae0020, "fmov x0, v1.d[1]", "fmov x0, v1.d[1]"],
+    [0x4cdfa000, "ld1 {v0.16b, v1.16b}, [x0], #0x20", "ld1 {v0.16b, v1.16b}, [x0], #0x20"],
+    [0x0dc29000, "ld1 {v0.s}[1], [x0], x2", "ld1 {v0.s}[1], [x0], x2"],
+    [0x4d60e420, "ld4r {v0.8h, v1.8h, v2.8h, v3.8h}, [x1]", "ld4r {v0.8h, v1.8h, v2.8h, v3.8h}, [x1]"],
+    [0x8b2163e0, "add x0, sp, x1", "add x0, sp, x1"],
+    [0x0b214be0, "add w0, wsp, w1, lsl #2", "add w0, wsp, w1, lsl #2"],
+    [0x8b22c020, "add x0, x1, w2, sxtw", "add x0, x1, w2, sxtw"],
+  ]
+
+check:
+  for List (c in cases):
+    def [w :: Int, with_aliases, without] = c
+    def i = aarch64.decode(w)
+    skip_when i.to_string() == with_aliases && i.to_string(~aliases: #false) == without
+    [w, i.to_string(), i.to_string(~aliases: #false)]
+  ~is []
+
+//==============================================================================
+// Exactness
+
+// `ldxr` with nonzero bits where `Rs` should be all ones: the text assembles
+// to the canonical word, so exact printing needs `.inst`.
+check:
+  def i = aarch64.decode(0xc8407c20)
+  [i.opcode, i.quirk, i.to_string(), i.to_string(~exact: #true)]
+  ~is [#'ldxr, #'noncanonical, "ldxr x0, [x1]", ".inst 0xc8407c20"]
+
+// A logical immediate with an `immr` beyond its element size.
+check:
+  def i = aarch64.decode(0x522d326f)
+  [i.quirk, i.to_string(), i.to_string(~exact: #true)]
+  ~is [#'noncanonical, "eor w15, w19, #0xfff80000", ".inst 0x522d326f"]
+
+// An `ldp` that loads a register twice, which LLVM won't assemble.
+check:
+  def i = aarch64.decode(0xa9400020)
+  [i.opcode, i.quirk, i.to_string()]
+  ~is [#'ldp, #'unpredictable, ".inst 0xa9400020"]
+
+// An unallocated word.
+check:
+  def i = aarch64.decode(0x00010000)
+  [i is_a aarch64.Unknown, i.opcode, i.to_string(), i.syntax().mnemonic]
+  ~is [#true, #'unknown, ".inst 0x00010000", ".inst"]
+
+//==============================================================================
+// Operands and the decoding API
+
+check:
+  def i = aarch64.decode(0x8b22c020)
+  i.operands
+  ~is [
+    aarch64.Reg(#'x, 0), aarch64.Reg(#'x, 1), aarch64.Reg(#'w, 2),
+    aarch64.Extend(#'sxtw)]
+
+check:
+  aarch64.decode(0xf9400420).operands
+  ~is [aarch64.Reg(#'x, 0), aarch64.MemOffset(aarch64.Reg(#'x, 1), 8)]
+
+// PC-relative targets are absolute addresses.
+check:
+  def b = aarch64.decode(0x17ffffff, ~address: 0x1000)
+  def adrp = aarch64.decode(0xb0000000, ~address: 0x1234)
+  [b.operands, b.to_string(), adrp.operands, adrp.to_string()]
+  ~is [
+    [aarch64.Target(0xffc)], "b 0xffc",
+    [aarch64.Reg(#'x, 0), aarch64.Target(0x2000)], "adrp x0, 0x2000"]
+
+check:
+  def bstr = #"\x1f\x20\x03\xd5\xc0\x03\x5f\xd6\x00\x00"
+  for List (i in aarch64.decode_bytes(bstr, ~address: 0x40)):
+    [i.address, i.to_string(), i.bytes]
+  ~is [[0x40, "nop", #"\x1f\x20\x03\xd5"], [0x44, "ret", #"\xc0\x03\x5f\xd6"]]
+
+check:
+  aarch64.decode(0x9a82e420).syntax(~aliases: #false)
+  ~is aarch64.Syntax(
+    "csinc", [aarch64.Reg(#'x, 0), aarch64.Reg(#'x, 1), aarch64.Reg(#'x, 2), aarch64.Cond(14)])
+
+check:
+  aarch64.decode(0x910003e0).to_string(~separator: "\t")
+  ~is "mov\tx0, sp"
+
+//==============================================================================
+// Symbolization
+
+fun symbolized(w :: Int, text :: String, ~aliases: aliases = #true) :: maybe(String):
+  match aarch64.decode(w).symbolize(aarch64.Symbolic(text))
+  | i :: aarch64.Instruction: i.to_string(~aliases: aliases)
+  | ~else: #false
+
+check:
+  [
+    symbolized(0x94000000, "foo"),
+    symbolized(0x14000000, "foo+8"),
+    symbolized(0x54000000, ".Ltmp1"),
+    symbolized(0xb4000001, "foo"),
+    symbolized(0x36180000, "foo"),
+    symbolized(0x90000000, "foo"),
+    symbolized(0x90000000, "_foo@PAGE"),
+    symbolized(0x10000000, "foo"),
+    symbolized(0x58000001, "foo"),
+    symbolized(0x18000001, "foo"),
+    symbolized(0xd8000000, "foo"),
+  ]
+  ~is [
+    "bl foo",
+    "b foo+8",
+    "b.eq .Ltmp1",
+    "cbz x1, foo",
+    "tbz w0, #3, foo",
+    "adrp x0, foo",
+    "adrp x0, _foo@PAGE",
+    "adr x0, foo",
+    "ldr x1, foo",
+    "ldr w1, foo",
+    "prfm pldl1keep, foo",
+  ]
+
+// The immediate of `add` (no `mov` alias, even with `sp`, but keeping a
+// shift, after which LLVM wants a `#`), the offset of an unsigned-offset
+// load or store, and the immediate of a move (without its shift).
+check:
+  [
+    symbolized(0x91000000, ":lo12:foo"),
+    symbolized(0x910003e0, ":lo12:foo"),
+    symbolized(0x910003e0, ":lo12:foo", ~aliases: #false),
+    symbolized(0x91400000, "#:tprel_hi12:foo"),
+    symbolized(0xf1000000, "foo"),
+    symbolized(0xf9400001, ":got_lo12:foo"),
+    symbolized(0xf9400001, "_foo@GOTPAGEOFF"),
+    symbolized(0x3d800000, ":lo12:foo"),
+    symbolized(0xd2a00000, "#:abs_g1:foo"),
+    symbolized(0xf2800000, "#:abs_g0_nc:foo"),
+    symbolized(0x92800000, "#:abs_g0_s:foo"),
+  ]
+  ~is [
+    "add x0, x0, :lo12:foo",
+    "add x0, sp, :lo12:foo",
+    "add x0, sp, :lo12:foo",
+    "add x0, x0, #:tprel_hi12:foo, lsl #12",
+    "subs x0, x0, foo",
+    "ldr x1, [x0, :got_lo12:foo]",
+    "ldr x1, [x0, _foo@GOTPAGEOFF]",
+    "str q0, [x0, :lo12:foo]",
+    "movz x0, #:abs_g1:foo",
+    "movk x0, #:abs_g0_nc:foo",
+    "movn x0, #:abs_g0_s:foo",
+  ]
+
+// Instructions without a relocatable value.
+check:
+  [
+    symbolized(0x9b027c20, "foo"),
+    symbolized(0xf8626820, "foo"),
+    symbolized(0xa9ff07e0, "foo"),
+    symbolized(0xd65f03c0, "foo"),
+    symbolized(0x00010000, "foo"),
+  ]
+  ~is [#false, #false, #false, #false, #false]
