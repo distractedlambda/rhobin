@@ -266,28 +266,31 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
   // whose relocations LLVM's assembler would make against the same symbol.
   method kept_refs(c :: Code) :: List.of(Ref):
     for List (r :: Ref in c.refs):
-      skip_when !keeps_symbol(r.relocation)
+      skip_when !keeps_symbol(r.relocation, r.expr.specifier)
       r
 
   // Whether LLVM's assembler makes a relocation against the symbol that an
-  // expression names, rather than against its section. An ELF object from
-  // another assembler (such as GNU's) can have relocations against local
-  // symbols that LLVM's would make against their sections, and those need
-  // `.reloc`. LLVM keeps the symbol for GOT and TLS relocations, for
-  // symbols of indirect functions and in TLS sections, and with an addend
-  // in mergeable sections.
-  method keeps_symbol(r :: maybe(Relocation)) :: Boolean:
+  // expression names (with the specifier `spec`), rather than against the
+  // symbol's section. An ELF object can have relocations against local
+  // symbols that LLVM's assembler would make against their sections (as
+  // GNU's assembler leaves many), and those need `.reloc`. This mirrors
+  // `ELFObjectWriter::useSectionSymbol` in LLVM 23: it keeps the symbol of
+  // an indirect function, or one in a TLS section, or one in a mergeable
+  // section with a nonzero addend (or with any addend for R_386_GOTOFF),
+  // and for the specifiers that its target writers keep the symbol for
+  // (`needsRelocateWithSymbol`): GOT, PLT, and GOTPCREL for x86, and those
+  // of GOT and TLS offsets (but not TLS descriptors) for AArch64.
+  method keeps_symbol(r :: maybe(Relocation), spec :: maybe(String)) :: Boolean:
     match r
     | rel :: Relocation when format == #'elf && !rel.section:
         match elf_local_symbols.get(rel.symbol, #false)
         | sym :: elf.Symbol:
-            def sec :~ elf.Section = elf_object().sections[sym.section]
-            def n = rel.type_name
-            sym.type == #'gnu_ifunc || sym.type == #'tls || sec.flags.contains(#'tls)
-              || (sec.flags.contains(#'merge) && rel.addend != 0)
-              || (n.contains("GOT") && !n.contains("GOTOFF")) || n.contains("TLS")
-              || n.contains("TPREL") || n.contains("DTPREL") || n.contains("TPOFF")
-              || n.contains("DTPOFF")
+            def flags = (elf_object().sections[sym.section] :~ elf.Section).flags
+            sym.type == #'gnu_ifunc
+              || flags.contains(#'tls)
+              || (flags.contains(#'merge)
+                    && (rel.addend != 0 || rel.type_name == "R_386_GOTOFF"))
+              || relocates_with_symbol(l.arch, spec)
         | ~else: #true
     | ~else: #true
 
@@ -517,8 +520,13 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           | ~else: #false
         // RELA relocations leave zeros in place; REL ones, the addend.
         def zero = is_rel || (for all (b in data_bytes(d, off, size)): b == 0)
+        fun specifier(spec :: List) :: maybe(String):
+          match spec
+          | [s]: s
+          | ~else: #false
         match natural
-        | [dir :: String, pcrel, n, & spec] when n == size && zero && keeps_symbol(rel):
+        | [dir :: String, pcrel, n, & spec] when (n == size && zero
+                                                    && keeps_symbol(rel, specifier(spec))):
             def sym:
               match rel.section
               | i :: Nat: Location(i, 0)
@@ -528,7 +536,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
                 Expr(
                   ~symbol: sym,
                   ~addend: rel.addend,
-                  ~specifier: (match spec | [s]: s | ~else: #false),
+                  ~specifier: specifier(spec),
                   ~minus: pcrel && #'here))
         | ~else: raw_with_reloc(s, d, rel, off, size)
     | #'macho: macho_data_reloc(s, d, rel, off, size)
@@ -831,6 +839,20 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
 
 //==============================================================================
 // Helpers
+
+// Whether LLVM's ELF writer for an architecture always makes a relocation
+// with a specifier against the symbol that it names.
+fun relocates_with_symbol(arch :: Arch, spec :: maybe(String)) :: Boolean:
+  match spec
+  | s :: String:
+      match arch
+      | #'aarch64:
+          // Those whose kind of location has the bit of S_GOT: GOT, GOT
+          // offsets, and TLS offsets.
+          s.starts_with("got") || s.starts_with("dtprel") || s.starts_with("tprel")
+            || s == "plt"
+      | ~else: s == "GOT" || s == "PLT" || s == "GOTPCREL"
+  | ~else: #false
 
 // `+ 0x10` or `- 0x10`.
 fun signed_term(n :: Int) :: String:

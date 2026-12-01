@@ -3,9 +3,10 @@
 # clang for ELF x86-64, AArch64, and i386 and for Mach-O x86-64 and arm64,
 # at -O2 (ELF: position-independent) and -O0 (ELF: not
 # position-independent); vector.c compiled at -O2 with AVX2 and AVX-512
-# for x86 and with SVE2 for AArch64; and the relocs-*.s assembled by
-# llvm-mc. The tests check properties that survive regeneration, not exact
-# bytes.
+# for x86 and with SVE2 for AArch64; and the relocs-*.s and locals-*.s
+# assembled by llvm-mc (the latter keeping relocations against local
+# symbols, as GNU's assembler does). The tests check properties that
+# survive regeneration, not exact bytes.
 set -e
 cd "$(dirname "$0")"
 for target in x86_64-linux-gnu aarch64-linux-gnu i386-linux-gnu x86_64-apple-macos11 arm64-apple-macos11; do
@@ -30,3 +31,7 @@ $V --target=x86_64-apple-macos11 -march=x86-64-v4 -mprefer-vector-width=512 \
   -o vec-avx512-x86_64-apple-macos11.o
 $V --target=aarch64-linux-gnu -fPIC -march=armv9-a+sve2 -o vec-sve2-aarch64-linux-gnu.o
 $V --target=arm64-apple-macos11 -o vec-arm64-apple-macos11.o
+for target in x86_64-linux-gnu i386-linux-gnu aarch64-linux-gnu; do
+  llvm-mc -triple=$target -filetype=obj -reloc-section-sym=internal "locals-$target.s" \
+    -o "locals-$target.o"
+done

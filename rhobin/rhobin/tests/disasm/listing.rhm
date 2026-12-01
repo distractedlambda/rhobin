@@ -251,6 +251,41 @@ check:
     | t.contains("_PLT32\text_fn") || t.contains("_PC32\text_fn")
   ~is #true
 
+// Relocations against named local symbols keep their symbolic operands in
+// assembly where LLVM's assembler would keep the symbols (for a GOT or PLT
+// specifier, or an addend in a mergeable section), and are otherwise
+// reproduced with `.reloc`, since LLVM's assembler would make them against
+// the symbols' sections instead.
+check:
+  for List:
+    each [name, part]: [["locals-x86_64-linux-gnu.o", "\tcallq\tlocal_fn@PLT\n"],
+                        ["locals-x86_64-linux-gnu.o", "\tmovq\tlocal_var@GOTPCREL(%rip), %rax\n"],
+                        ["locals-x86_64-linux-gnu.o", "\tleaq\tlocal_str+0x2(%rip), %rax\n"],
+                        ["locals-x86_64-linux-gnu.o", "\t.reloc .+0x3, R_X86_64_PC32, local_var-0x4\n"],
+                        ["locals-x86_64-linux-gnu.o", "\t.reloc ., R_X86_64_64, local_str\n"],
+                        ["locals-x86_64-linux-gnu.o", "\t.quad local_str+0x1\n"],
+                        ["locals-i386-linux-gnu.o", "\tcalll\tlocal_fn@PLT\n"],
+                        ["locals-i386-linux-gnu.o", "\tmovl\tlocal_cst@GOTOFF(%ebx), %eax\n"],
+                        ["locals-i386-linux-gnu.o", "\tmovl\tlocal_var@GOT(%ebx), %eax\n"],
+                        ["locals-i386-linux-gnu.o", "\t.reloc .+0x2, R_386_GOTOFF, local_var\n"],
+                        ["locals-aarch64-linux-gnu.o", "\tadrp x0, :got:local_var\n"],
+                        ["locals-aarch64-linux-gnu.o", "\tadd x2, x2, :lo12:local_str+0x3\n"],
+                        ["locals-aarch64-linux-gnu.o", "\t.reloc ., R_AARCH64_CALL26, local_fn\n"],
+                        ["locals-aarch64-linux-gnu.o", "\t.reloc ., R_AARCH64_ADR_PREL_PG_HI21, local_str\n"]]
+    skip_when listing(name).to_assembly().contains(part)
+    [name, part]
+  ~is []
+
+// Clang's i386 objects refer to constants in mergeable sections with
+// R_386_GOTOFF against their local symbols, which LLVM's assembler keeps.
+check:
+  for List:
+    each name: ["c-O2-i386-linux-gnu.o", "cc-O2-i386-linux-gnu.o", "vec-avx512-i386-linux-gnu.o"]
+    each line: listing(name).to_assembly().split("\n")
+    skip_when !line.contains("R_386_GOTOFF")
+    [name, line]
+  ~is []
+
 //==============================================================================
 // Demangling
 

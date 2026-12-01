@@ -48,7 +48,8 @@ fun differences(
               place ++ ": " ++ to_string(ra) ++ " became " ++ to_string(rb)
       diff
 
-def fixtures :: List.of(String) = fixture_names ++ vector_fixture_names ++ reloc_fixture_names
+def fixtures :: List.of(String):
+  fixture_names ++ vector_fixture_names ++ reloc_fixture_names ++ locals_fixture_names
 
 fun is_x86(name :: String) :: Boolean:
   name.contains("x86_64") || name.contains("i386")

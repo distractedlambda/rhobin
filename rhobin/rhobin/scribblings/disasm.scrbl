@@ -586,14 +586,43 @@ because its type has none (such as
 @tt{R_AARCH64_TLSDESC_CALL}, which merely marks a call) or
 because its instruction can be printed exactly only as
 bytes, is reproduced with a @tt{.reloc} directive in an ELF
-object. So is a relocation against a local symbol that
-LLVM's assembler would instead make against the symbol's
-section (which objects from other assemblers, such as
-GNU's, can have), since an expression would not reproduce
-it; similarly, the relocations of an
+object; similarly, the relocations of an
 @tt{.llvm.call-graph-profile} section are reproduced with
 @tt{.reloc} directives, rather than as @tt{.cg_profile}
 directives.
+
+A relocation against a named local symbol (rather than
+against a section symbol) also needs care, since LLVM's
+assembler makes most relocations against a local symbol
+against the symbol's section instead, with the symbol's
+offset added to the addend; so an expression that names
+the symbol would not reproduce the relocation. LLVM's
+assembler keeps the symbol only in particular cases, which
+the assembly therefore mirrors: when the symbol is an
+indirect function (@tt{STT_GNU_IFUNC}), when it is in a TLS
+section, when it is in a mergeable section
+(@tt{SHF_MERGE}) and the addend is not zero (or the type is
+@tt{R_386_GOTOFF}, whatever the addend), and when the
+expression's specifier is one whose relocations need a
+symbol: @tt{GOT}, @tt{PLT}, or @tt{GOTPCREL} for x86, and
+those of the GOT and of TLS offsets (such as
+@tt{:got_lo12:} and @tt{:tprel_lo12:}) for AArch64. In
+those cases, the relocated field has its expression as
+usual; in all others, the relocation is reproduced with a
+@tt{.reloc} directive, and the field with the value in
+place. Clang's objects have only the former kind of
+relocation against local symbols (such as the
+@tt{R_386_GOTOFF} references to constants in 32-bit
+position-independent code), since LLVM made them; objects
+from GNU's assembler, which keeps local symbols in many
+more relocations (such as those of calls to static
+functions in other sections), have both kinds.
+
+@margin_note{LLVM's assembler can be told to keep local
+symbols in relocations, with @tt{llvm-mc
+-reloc-section-sym=internal}, but the assembly does not
+assume that option, and is meant for the assembler's
+defaults.}
 
 Names are never demangled in assembly, since assembly must
 name the symbols that the object actually defines and

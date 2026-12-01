@@ -19,6 +19,7 @@ export:
   fixture_names
   vector_fixture_names
   reloc_fixture_names
+  locals_fixture_names
   llvm_mc
   find_tool
   run
@@ -64,6 +65,12 @@ def reloc_fixture_names :: List.of(String):
   for List (target in ["x86_64-linux-gnu", "aarch64-linux-gnu", "i386-linux-gnu",
                        "x86_64-apple-macos11", "arm64-apple-macos11"]):
     "relocs-" ++ target ++ ".o"
+
+// The fixtures assembled from `locals-*.s`, with relocations against named
+// local symbols, as GNU's assembler leaves them.
+def locals_fixture_names :: List.of(String):
+  for List (target in ["x86_64-linux-gnu", "i386-linux-gnu", "aarch64-linux-gnu"]):
+    "locals-" ++ target ++ ".o"
 
 //==============================================================================
 // Tools
