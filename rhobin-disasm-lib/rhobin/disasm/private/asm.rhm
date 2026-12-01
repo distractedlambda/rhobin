@@ -164,6 +164,8 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
             for (r :: Relocation in d.relocations):
               data_reloc(s, d, r, r.offset, math.min(r.size, d.offset + d.size - r.offset))
         | ~else: #void
+    when syntax == #'intel && l.arch != #'aarch64
+    | directive(".intel_syntax noprefix")
     match format
     | #'elf: elf_prologue()
     | #'macho: macho_prologue()
@@ -271,8 +273,9 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
             def n = rel.type_name
             sym.type == #'gnu_ifunc || sym.type == #'tls || sec.flags.contains(#'tls)
               || (sec.flags.contains(#'merge) && rel.addend != 0)
-              || (n.contains("GOT") && !n.contains("GOTOFF")) || n.contains("TLS") || n.contains("TPREL")
-              || n.contains("DTPREL") || n.contains("TPOFF") || n.contains("DTPOFF")
+              || (n.contains("GOT") && !n.contains("GOTOFF")) || n.contains("TLS")
+              || n.contains("TPREL") || n.contains("DTPREL") || n.contains("TPOFF")
+              || n.contains("DTPOFF")
         | ~else: #true
     | ~else: #true
 
@@ -306,7 +309,11 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
   // target (x86) that isn't an expression of a reference: a label, or
   // `#'inst` for an `adrp`, which can't be reassembled without a
   // relocation.
-  method target_text(s :: Section, c :: Code, refs :: List.of(Ref)) :: maybe(String || Any.of(#'inst)):
+  method target_text(
+    s :: Section,
+    c :: Code,
+    refs :: List.of(Ref),
+  ) :: maybe(String || Any.of(#'inst)):
     match c.instruction
     | i :: aarch64.Instruction:
         match [refs, a64_target(i)]
@@ -421,7 +428,13 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     bytes_items(items, s, d, last, end)
     items.snapshot()
 
-  method bytes_items(items :: MutableList, s :: Section, d :: Data, start :: Int, end :: Int) :: Void:
+  method bytes_items(
+    items :: MutableList,
+    s :: Section,
+    d :: Data,
+    start :: Int,
+    end :: Int,
+  ) :: Void:
     when end > start
     | match d.bytes
       | bstr :: Bytes:
@@ -442,7 +455,13 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     | bstr :: Bytes: bstr.subbytes(off - d.offset, off - d.offset + size)
     | ~else: Bytes.make(size, 0)
 
-  method raw_with_reloc(s :: Section, d :: Data, rel :: Relocation, off :: Int, size :: Int) :: String:
+  method raw_with_reloc(
+    s :: Section,
+    d :: Data,
+    rel :: Relocation,
+    off :: Int,
+    size :: Int,
+  ) :: String:
     def bstr = data_bytes(d, off, size)
     def bytes:
       ".byte "
@@ -478,7 +497,13 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     | #'macho: macho_data_reloc(s, d, rel, off, size)
     | ~else: raw_with_reloc(s, d, rel, off, size)
 
-  method macho_data_reloc(s :: Section, d :: Data, rel :: Relocation, off :: Int, size :: Int) :: String:
+  method macho_data_reloc(
+    s :: Section,
+    d :: Data,
+    rel :: Relocation,
+    off :: Int,
+    size :: Int,
+  ) :: String:
     def obj :~ macho.Object = l.object
     def secs = obj.sections
     def dir = if size == 8 | ".quad " | ".long "
@@ -716,7 +741,9 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     directive(
       ".section " ++ name_string(sec.segment) ++ "," ++ name_string(sec.name)
         ++ (if type != "regular" || attrs != [] | "," ++ type | "")
-        ++ (if attrs != [] | "," ++ String.append(& for List (a in attrs, i in 0 ..): (if i > 0 | "+" | "") ++ a) | "")
+        ++ (if attrs != []
+            | "," ++ String.append(& for List (a in attrs, i in 0 ..): (if i > 0 | "+" | "") ++ a)
+            | "")
         ++ stub)
     when sec.alignment > 1
     | directive(".p2align " ++ to_string(log2(sec.alignment)))
@@ -784,7 +811,9 @@ fun string_literal(b :: Bytes) :: String:
         out.write_string("\\")
         out.write_char(Char.from_int(c))
     | c >= 0x20 && c < 0x7F: out.write_char(Char.from_int(c))
-    | ~else: out.write_string("\\" ++ String.append(& for List (k in [6, 3, 0]): to_string((c bits.(>>) k) bits.and 7)))
+    | ~else:
+        out.write_string(
+          "\\" ++ String.append(& for List (k in [6, 3, 0]): to_string((c bits.(>>) k) bits.and 7)))
   out.write_string("\"")
   out.get_string()
 

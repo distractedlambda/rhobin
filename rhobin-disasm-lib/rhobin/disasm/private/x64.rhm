@@ -112,7 +112,10 @@ fun x64_elf_ref(
       // A PC-relative expression is relative to the end of the instruction,
       // and the relocation to the field.
       def addend = if pcrel | r.addend + (i.size - k) | r.addend
-      Ref(~field: k, ~expr: Expr(~symbol: symbol, ~addend: addend, ~specifier: spec), ~relocation: r)
+      Ref(
+        ~field: k,
+        ~expr: Expr(~symbol: symbol, ~addend: addend, ~specifier: spec),
+        ~relocation: r)
   | ~else: #false
 
 //==============================================================================

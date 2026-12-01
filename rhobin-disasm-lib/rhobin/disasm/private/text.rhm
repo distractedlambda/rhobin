@@ -53,7 +53,8 @@ fun listing_text(
             | loc :: Location:
                 match c.instruction
                 | i :: x86.Instruction when !x64_branch_target(i):
-                    "\t# " ++ hex(names.address_of(loc)) ++ " <" ++ names.location_display(loc) ++ ">"
+                    "\t# " ++ hex(names.address_of(loc)) ++ " <" ++ names.location_display(loc)
+                      ++ ">"
                 | ~else: " <" ++ names.location_display(loc) ++ ">"
             | ~else: ""
           out.write_string(
@@ -109,7 +110,13 @@ fun instruction_text(
         | i
       sym.to_string(~syntax: syntax, ~aliases: aliases, ~exact: #false)
 
-fun write_relocations(out :: Port.Output, sec :: Section, rs :: List.of(Relocation), names :: Names, width :: Nat):
+fun write_relocations(
+  out :: Port.Output,
+  sec :: Section,
+  rs :: List.of(Relocation),
+  names :: Names,
+  width :: Nat,
+):
   for (r in rs):
     def sym:
       match r.symbol

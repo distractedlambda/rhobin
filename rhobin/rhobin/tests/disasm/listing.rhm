@@ -31,8 +31,15 @@ fun has_instruction(t :: String, part :: String) :: Boolean:
   for any (line in instruction_lines(t)):
     line.contains(part)
 
-def macho_fixtures :: List.of(String) = for List (n in fixture_names): skip_when !n.contains("apple"); n
-def elf_fixtures :: List.of(String) = for List (n in fixture_names): skip_when n.contains("apple"); n
+def macho_fixtures :: List.of(String):
+  for List (n in fixture_names):
+    skip_when !n.contains("apple")
+    n
+
+def elf_fixtures :: List.of(String):
+  for List (n in fixture_names):
+    skip_when n.contains("apple")
+    n
 
 //==============================================================================
 // Labels
@@ -299,7 +306,8 @@ when llvm_mc
                           ["c-O2-x86_64-linux-gnu.o", #'x86_64],
                           ["cc-O0-x86_64-linux-gnu.o", #'x86_64]]
       def code = text_bytes(name)
-      def l = disasm.disassemble_bytes(code, ~arch: arch, ~address: 0x400000, ~symbols: {"f": 0x400010})
+      def l:
+        disasm.disassemble_bytes(code, ~arch: arch, ~address: 0x400000, ~symbols: {"f": 0x400010})
       def obj :~ elf.Object = assemble(l.to_assembly(), l.triple ++ "-linux-gnu")
       def [text :: elf.RawSection, _, ...]:
         for List (s in obj.sections):
@@ -326,7 +334,8 @@ when llvm_objdump
     for List:
       each name: elf_fixtures
       def (ok, out, err) = run(llvm_objdump :~ Path, ["-d", to_string(fixture_path(name))], #"")
-      def theirs = mnemonics(rkt.#{string->immutable-string}(rkt.#{bytes->string/utf-8}(out, Char"?")))
+      def theirs:
+        mnemonics(rkt.#{string->immutable-string}(rkt.#{bytes->string/utf-8}(out, Char"?")))
       def ours = mnemonics(text(name))
       skip_when theirs == ours
       def diffs:

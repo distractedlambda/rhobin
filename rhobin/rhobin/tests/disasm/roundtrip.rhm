@@ -12,7 +12,11 @@ import:
 
 // Descriptions of the ways in which the round trip of a fixture differs
 // from the original.
-fun differences(name :: String, aliases :: Boolean, sections :: Function.of_arity(1)) :: List.of(String):
+fun differences(
+  name :: String,
+  aliases :: Boolean,
+  sections :: Function.of_arity(1),
+) :: List.of(String):
   def obj = load(name)
   def l = disasm.disassemble(obj)
   def obj2 = assemble(l.to_assembly(~aliases: aliases), l.triple)

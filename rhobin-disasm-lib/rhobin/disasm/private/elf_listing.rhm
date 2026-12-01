@@ -96,7 +96,10 @@ fun elf_listing(
     match sym.section
     | i :: Nat when i < secs.length():
         def sec :~ elf.Section = secs[i]
-        def off = if sec.address > 0 && sym.value >= sec.address | sym.value - sec.address | sym.value
+        def off:
+          if sec.address > 0 && sym.value >= sec.address
+          | sym.value - sec.address
+          | sym.value
         cond
         | sym.type == #'section || sym.type == #'file: #void
         | is_mapping_symbol(sym.name):

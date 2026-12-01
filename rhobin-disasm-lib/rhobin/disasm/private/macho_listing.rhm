@@ -292,7 +292,8 @@ fun data_in_code_ranges(obj :: macho.Object, secs :: Array) :: Map:
         fun place(off :: Int) :: Boolean:
           for any (s in secs, i in 0 ..):
             match s
-            | c :: macho.ContentSection when c.address <= off && off < c.address + c.content.length():
+            | c :: macho.ContentSection when (c.address <= off
+                                                && off < c.address + c.content.length()):
                 def rel = off - c.address
                 ranges[i] := (ranges.get(i, []) :~ List).add([rel, rel + len])
                 #true

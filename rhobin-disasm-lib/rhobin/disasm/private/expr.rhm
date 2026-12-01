@@ -63,7 +63,10 @@ fun is_plain_name(s :: String, is_register :: Function.of_arity(1)) :: Boolean:
 
 // A name for assembly: as it is if that parses as a symbol, and quoted
 // otherwise.
-fun quote_name(name :: Bytes, ~is_register: is_register :: Function.of_arity(1) = fun (s): #false) :: String:
+fun quote_name(
+  name :: Bytes,
+  ~is_register: is_register :: Function.of_arity(1) = fun (s): #false,
+) :: String:
   def s = name_string(name)
   if is_plain_name(s, is_register)
   | s
