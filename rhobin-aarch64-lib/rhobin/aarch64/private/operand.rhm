@@ -527,7 +527,8 @@ class MemIndex(
   override method to_string() :: String:
     match modifier
     | m :: Operand:
-        "[" ++ (base :~ Operand).to_string() ++ ", " ++ (index :~ Operand).to_string() ++ ", " ++ m.to_string() ++ "]"
+        "[" ++ (base :~ Operand).to_string() ++ ", " ++ (index :~ Operand).to_string() ++ ", "
+          ++ m.to_string() ++ "]"
     | ~else: "[" ++ (base :~ Operand).to_string() ++ ", " ++ (index :~ Operand).to_string() ++ "]"
 
 // `[base, #offset, mul vl]`, an offset in multiples of the vector (or

@@ -520,7 +520,8 @@ fun table_decode(table :~ Table, w :~ Int, a :~ Int) :~ maybe(Instruction):
                   match r.bitmask
                   | sp :: Spec:
                       def v = field(w, sp.segs)
-                      mk_nc(w, a, r.opcode, ops, bitmask_canonical(fld(v, 12, 1), fld(v, 0, 6), fld(v, 6, 6)))
+                      def ok = bitmask_canonical(fld(v, 12, 1), fld(v, 0, 6), fld(v, 6, 6))
+                      mk_nc(w, a, r.opcode, ops, ok)
                   | ~else: mk(w, a, r.opcode, ops)
               | ~else:
                   match eval_spec(specs[i], w, ss)
