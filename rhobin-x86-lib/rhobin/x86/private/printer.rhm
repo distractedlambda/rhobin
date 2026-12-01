@@ -99,6 +99,13 @@ fun ends_with(l :~ List, suffix :~ List) :~ Boolean:
   def k = suffix.length()
   k <= n && (for all (i in 0 .. k): l[n - k + i] == suffix[i])
 
+// Applies `f` to a memory operand, which may be masked.
+fun map_memory(op, f :~ Function) :~ Any:
+  match op
+  | m :: Memory: f(m)
+  | Masked(m :: Memory, k, z): Masked(f(m), k, z)
+  | ~else: op
+
 // LLVM shows a 16- or 32-bit immediate as unsigned if it's as wide as the
 // operand size of an instruction that has forms for other operand sizes.
 fun unsigned_imm(e :~ Entry, spec :~ OpSpec, i :~ Immediate, osize :~ Int) :~ Boolean:
@@ -116,11 +123,13 @@ fun att_operands(e :~ Entry, operands :~ List, osize :~ Int, keep_segment :~ Boo
     for List (op in operands, spec :~ OpSpec in specs):
       def op2:
         match op
-        | m :: Memory when !keep_segment && m.segment && spec.kind != #'Y:
-            Memory(~base: m.base, ~index: m.index, ~scale: m.scale, ~disp: m.disp, ~size: m.size)
         | i :: Immediate when unsigned_imm(e, spec, i, osize):
             Immediate((i.value :~ Int) + (1 bits.(<<) osize), i.size)
-        | ~else: op
+        | ~else:
+            map_memory(op, fun (m :~ Memory):
+                             if !keep_segment && m.segment && spec.kind != #'Y
+                             | m.with_segment(#false)
+                             | m)
       skip_when spec.kind == #'one
       match op2
       | _ :: (Register || Memory) when e.has(flag_indirect): Indirect(op2)
@@ -137,13 +146,11 @@ fun intel_operands(e :~ Entry, operands :~ List, osize :~ Int, keep_segment :~ B
   for List (op in operands, spec :~ OpSpec in specs):
     skip_when spec.kind == #'one
     match op
-    | m :: Memory:
-        def strip = !keep_segment && m.segment && spec.kind != #'Y
-        if strip || far32
-        | Memory(
-            ~segment: !strip && m.segment, ~base: m.base, ~index: m.index, ~scale: m.scale,
-            ~disp: m.disp, ~size: if far32 | 48 | m.size)
-        | m
+    | _ :: (Memory || Masked):
+        map_memory(op, fun (m :~ Memory):
+                         def strip = !keep_segment && m.segment && spec.kind != #'Y
+                         def m2 = if strip | m.with_segment(#false) | m
+                         if far32 | m2.with_size(48) | m2)
     | i :: Immediate when unsigned_imm(e, spec, i, osize):
         Immediate((i.value :~ Int) + (1 bits.(<<) osize), i.size)
     // LLVM shows the implicit top of the x87 stack as `st`.
@@ -207,17 +214,31 @@ fun att_mnemonic(
         e.att ++ suffix_char(suffix_size(e, n, osize))
     | ~else: e.att
   def base:
-    if e.has(flag_vl_suffix) && (for any (op in operands): op is_a Memory)
+    // (Not with a broadcast, which shows the size, nor with 512 bits
+    // unless the other operands are mask registers.)
+    def plain_mem:
+      for any (op in operands):
+        match op
+        | m :: Memory: !m.broadcast
+        | Masked(m :: Memory, _, _): !m.broadcast
+        | ~else: #false
+    if (e.has(flag_vl_suffix) || e.has(flag_vl_suffix_z)) && plain_mem
     | base0 ++ (match enc.vector_length
                 | 0: "x"
                 | 1: "y"
-                | ~else: "z")
+                | _ when e.has(flag_vl_suffix_z): "z"
+                | ~else: "")
     | base0
   cmp_alias(e.intel, base, operands, aliases)
 
 // A predicate alias (`cmpeqps` for `cmpps $0`), if it applies, and whether
 // it drops the immediate.
-fun cmp_alias(intel :~ String, base :~ String, operands :~ List, aliases :~ Boolean) :~ values(String, Boolean):
+fun cmp_alias(
+  intel :~ String,
+  base :~ String,
+  operands :~ List,
+  aliases :~ Boolean,
+) :~ values(String, Boolean):
   def (prefix, limit):
     cond
     | !aliases: values(#false, 0)
@@ -273,9 +294,7 @@ fun core(
         | r :: Register when spec.size == size_v && r.kind == #'gpr: gpr(osize, r.number)
         | r :: Register when spec.size == size_z && r.kind == #'gpr: gpr(32, r.number)
         | m :: Memory when spec.size == size_v || spec.size == size_z:
-            Memory(
-              ~segment: m.segment, ~base: m.base, ~index: m.index, ~scale: m.scale, ~disp: m.disp,
-              ~size: if spec.size == size_z | 32 | osize)
+            m.with_size(if spec.size == size_z | 32 | osize)
         | ~else: op
     | operands
   if style == #'att
@@ -341,6 +360,7 @@ fun natural_syntax(
     [& (if addr32 | [separate_prefix(0x67, enc.mode)] | []),
      & (if data16 | ["data16"] | []),
      & (if e.has(flag_vex_pseudo) | ["{vex}"] | []),
+     & (if e.has(flag_evex_pseudo) | ["{evex}"] | []),
      & (if lock | ["lock"] | []),
      & (if enc.has(enc_notrack) | ["notrack"] | []),
      & (match rep
@@ -388,6 +408,8 @@ fun exact_syntax(
         // With 16-bit addressing, LLVM ignores `{disp8}` and `{disp32}`, and
         // can't be told to use 16 bits for an absolute address.
         || (enc.address_size == 16 && enc.mod == 0 && (enc.modrm bits.and 7) == 6)
+        // (Nor does LLVM scale EVEX's 8-bit displacements there.)
+        || (enc.address_size == 16 && enc.mod == 1 && enc.disp_scale > 1)
         || (enc.address_size == 16 && enc.mod == 1 && (enc.modrm bits.and 7) != 6
               && for any (op in operands):
                    match op
@@ -425,6 +447,7 @@ fun exact_prefixes(
       for values(m = #false) (op in operands):
         match op
         | mm :: Memory when !m && mm.base: mm
+        | Masked(mm :: Memory, _, _) when !m && mm.base: mm
         | ~else: m
     def disp_hint:
       match mem
@@ -432,9 +455,11 @@ fun exact_prefixes(
           match m.disp
           | _ :: Symbolic: mod == 1 && "{disp8}"
           | d :: Int:
+              // (EVEX scales an 8-bit displacement.)
+              def n = enc.disp_scale
               if mod == 1
               | d == 0 && !is_low_byte_base(m.base) && enc.address_size != 16 && "{disp8}"
-              | -128 <= d && d <= 127 && "{disp32}"
+              | d == (d div n) * n && -128 <= d div n && d div n <= 127 && "{disp32}"
       | ~else: #false
     // LLVM uses a two-byte VEX prefix where it can, and swaps the
     // operands of some instructions to make that possible, unless told
@@ -444,7 +469,9 @@ fun exact_prefixes(
     [& (if disp_hint | [disp_hint] | []),
      & (if e.has(flag_short_alt) | ["{disp32}"] | []),
      & (if vex3 | ["{vex3}"] | []),
-     & (if e.has(flag_vex_pseudo) && !vex3 | ["{vex}"] | [])]
+     & (if e.has(flag_vex_pseudo) && !vex3 | ["{vex}"] | []),
+     // (LLVM would use VEX where it can.)
+     & (if enc.vex == vex_evex | ["{evex}"] | [])]
 
   // The REX prefix: LLVM emits one if the instruction needs one of its bits
   // or uses spl, bpl, sil, or dil; `{rex}` forces one otherwise.

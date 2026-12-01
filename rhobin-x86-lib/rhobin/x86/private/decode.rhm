@@ -19,6 +19,7 @@ import:
   "spec.rhm" open
   "tables.rhm" open
   "vex_tables.rhm" open
+  "evex_tables.rhm" open
   "encoding.rhm" open
   "instruction.rhm" open
 
@@ -128,6 +129,21 @@ class Prefixes(
   rep :~ Int,
   rex :~ Int)
 
+// The rest of an EVEX prefix: R' and V' (16 or 0, as register bits), X as
+// the top bit of a vector register in ModRM.rm (16 or 0), aaa, z, b, L'L
+// (raw), whether the instruction rounds (EVEX.b with a register operand,
+// so that L'L is the rounding mode), and the raw payload bytes.
+class EvexInfo(
+  r2 :~ Int,
+  v2 :~ Int,
+  x16 :~ Int,
+  aaa :~ Int,
+  z :~ Boolean,
+  b :~ Boolean,
+  ll :~ Int,
+  rounding :~ Boolean,
+  payload :~ Int)
+
 // A VEX prefix: its kind (`vex_2` or `vex_3`), its offset, its (un-inverted)
 // vvvv field, its L field, and its pp field as the prefix it stands for (0,
 // 0x66, 0xF3, or 0xF2).
@@ -142,7 +158,9 @@ class VexInfo(
   vvvv_raw :~ Int,
   l :~ Int,
   pp :~ Int,
-  ignored :~ Boolean)
+  ignored :~ Boolean,
+  evex :~ maybe(EvexInfo))
+
 
 def pp_prefixes = [0, 0x66, 0xF3, 0xF2]
 
@@ -189,9 +207,12 @@ fun decode_after_prefixes(
   // Outside 64-bit mode, 0xC4 and 0xC5 are VEX prefixes only if the next
   // byte would be a ModRM byte with mod = 3, which `les` and `lds` can't
   // have.
-  if (b0 == 0xC4 || b0 == 0xC5) && (long_mode || byte_at(opcode_offset + 1) >= 0xC0)
-  | decode_vex(bstr, start, end, address, mode, p)
-  | decode_legacy(bstr, start, end, address, mode, p)
+  // Likewise for 0x62, which is EVEX, or else `bound`.
+  def vex_ok = long_mode || byte_at(opcode_offset + 1) >= 0xC0
+  cond
+  | (b0 == 0xC4 || b0 == 0xC5) && vex_ok: decode_vex(bstr, start, end, address, mode, p)
+  | b0 == 0x62 && vex_ok: decode_evex(bstr, start, end, address, mode, p)
+  | ~else: decode_legacy(bstr, start, end, address, mode, p)
 
 fun decode_legacy(
   bstr :~ Bytes,
@@ -228,9 +249,8 @@ fun decode_legacy(
     | values(map_legacy, b0, opcode_offset + 1)
   def node:
     cond
-    // EVEX (0x62) isn't decoded yet, and 0xD5 is REX2 (APX), which isn't
-    // either.
-    | map == map_legacy && long_mode && (opcode == 0x62 || opcode == 0xD5):
+    // 0xD5 is REX2 (APX), which isn't decoded yet.
+    | map == map_legacy && long_mode && opcode == 0xD5:
         #false
     | map == map_legacy && opcode == 0x90 && rex_b != 0:
         xchg_rax_entry
@@ -370,7 +390,8 @@ fun decode_vex(
     0x40 bits.or (if w | 8 | 0) bits.or (if r | 4 | 0) bits.or (if x | 2 | 0) bits.or (if b | 1 | 0)
   // Like LLVM, a `lock` prefix before VEX decodes on its own.
   def locked = for any (i in start .. off): bstr[i] == 0xF0
-  def node = !locked && mmmmm >= 1 && mmmmm <= 3 && (vex_maps[(mmmmm - 1) * 4 + pp] :~ Array)[opcode]
+  def node:
+    !locked && mmmmm >= 1 && mmmmm <= 3 && (vex_maps[(mmmmm - 1) * 4 + pp] :~ Array)[opcode]
   def needs_modrm = node && node_needs_modrm(node)
   def after_opcode = opcode_offset + 1
   def modrm :~ Int = if needs_modrm | byte_at(after_opcode) | -1
@@ -400,10 +421,116 @@ fun decode_vex(
   | e :: Entry:
       def p2 = Prefixes(opcode_offset, p.seg, p.has66, p.has67, p.rep, rex)
       decode_operands(
-        bstr, start, end, address, mode, p2, VexInfo(if three | vex_3 | vex_2, off - start, vvvv, vvvv_raw, l, pp_prefixes[pp], b_ignored),
+        bstr, start, end, address, mode, p2, VexInfo(
+          if three | vex_3 | vex_2, off - start, vvvv, vvvv_raw, l, pp_prefixes[pp], b_ignored,
+          #false),
         mmmmm, opcode, modrm, after_modrm, e, pp_prefixes[pp], #false, #false, via_w, via_l)
   | ~else:
       if after_modrm > end && !locked
+      | unknown(bstr, start, end - start, address)
+      | unknown(bstr, start, 1, address)
+
+// Decodes an instruction with an EVEX prefix (0x62) at `p.opcode_offset`.
+fun decode_evex(
+  bstr :~ Bytes,
+  start :~ Int,
+  end :~ Int,
+  address :~ Int,
+  mode :~ Int,
+  p :~ Prefixes,
+) :~ Instruction:
+  fun byte_at(i :~ Int) :~ Int:
+    if i < end | bstr[i] | 0
+  def long_mode = mode == 64
+  def off = p.opcode_offset
+  def p0 = byte_at(off + 1)
+  def p1 = byte_at(off + 2)
+  def p2 = byte_at(off + 3)
+  // As with VEX, R, X, B, R', vvvv, and V' are inverted; outside 64-bit
+  // mode, R and X are 1 (inverted: 0), and B, R', V', and the top bit of
+  // vvvv don't count.
+  def r = (p0 bits.and 0x80) == 0
+  def x = (p0 bits.and 0x40) == 0
+  def b = long_mode && (p0 bits.and 0x20) == 0
+  def r2 = long_mode && (p0 bits.and 0x10) == 0
+  def w = (p1 bits.and 0x80) != 0
+  def vvvv_raw = ((p1 bits.(>>) 3) bits.and 0xF) bits.xor 0xF
+  def vvvv = if long_mode | vvvv_raw | vvvv_raw bits.and 7
+  def pp = p1 bits.and 3
+  def z = (p2 bits.and 0x80) != 0
+  def ll = (p2 bits.(>>) 5) bits.and 3
+  def bb = (p2 bits.and 0x10) != 0
+  def v2 = long_mode && (p2 bits.and 0x08) == 0
+  def aaa = p2 bits.and 7
+  def mmm = p0 bits.and 0x0F
+  def opcode_offset = off + 4
+  def opcode = byte_at(opcode_offset)
+  def modrm = byte_at(opcode_offset + 1)
+  def mod = modrm bits.(>>) 6
+  def reg = (modrm bits.(>>) 3) bits.and 7
+  def rm = modrm bits.and 7
+  def rounding = bb && mod == 3
+  // (Like LLVM, take L'L = 3 for 512 bits, though processors don't.)
+  def ignored:
+    (!long_mode && ((p0 bits.and 0x30) != 0x30 || (p2 bits.and 0x08) == 0))
+      || (ll == 3 && !rounding)
+  def rex:
+    0x40 bits.or (if w | 8 | 0) bits.or (if r | 4 | 0) bits.or (if x | 2 | 0) bits.or (if b | 1 | 0)
+  def locked = for any (i in start .. off): bstr[i] == 0xF0
+  // (Bit 2 of P1 is always 1, and bit 3 of P0 is 0, in AVX-512.)
+  def node:
+    !locked && mmm >= 1 && mmm <= 6 && mmm != 4 && (p1 bits.and 0x04) != 0
+      && (evex_maps[(mmm - 1) * 4 + pp] :~ Array)[opcode]
+  def mutable via_w = #false
+  def mutable via_l = #false
+  // With rounding, the vector length is 512 bits.
+  def l = if rounding || ll == 3 | 2 | ll
+  def found:
+    recur walk(n = node):
+      match n
+      | e :: Entry: e
+      | g :: Group: walk(g.nodes[reg])
+      | s :: ModSplit: walk(if mod == 3 | s.reg | s.mem)
+      | s :: RmSplit: walk(s.nodes[rm])
+      | s :: WSplit:
+          via_w := #true
+          walk(if w | s.w1 | s.w0)
+      | s :: LSplit:
+          via_l := #true
+          walk(match l
+               | 0: s.l0
+               | 1: s.l1
+               | ~else: s.l2)
+      | s :: ModeSplit:
+          walk(if long_mode | s.m64 | s.m32)
+      | ~else: #false
+  def entry:
+    match found
+    | e0 :: Entry:
+        match (if rounding | e0.rounding | e0)
+        | e :: Entry:
+            cond
+            | bb && !rounding && e.bcast == 0: #false
+            | aaa != 0 && !e.has(flag_mask): #false
+            | aaa == 0 && e.has(flag_mask_required): #false
+            | z && !e.has(flag_zeroing): #false
+            | ~else: e
+        | ~else: #false
+    | ~else: #false
+  match entry
+  | e :: Entry:
+      def p2_ = Prefixes(opcode_offset, p.seg, p.has66, p.has67, p.rep, rex)
+      def evex:
+        EvexInfo(
+          if r2 | 16 | 0, if v2 | 16 | 0, if x && long_mode | 16 | 0, aaa, z, bb, ll, rounding,
+          (p0 bits.(<<) 16) bits.or (p1 bits.(<<) 8) bits.or p2)
+      decode_operands(
+        bstr, start, end, address, mode, p2_,
+        VexInfo(vex_evex, off - start, vvvv, vvvv_raw, l, pp_prefixes[pp], ignored, evex),
+        mmm, opcode, modrm, opcode_offset + 2, e, pp_prefixes[pp], #false, #false, via_w,
+        via_l || rounding)
+  | ~else:
+      if opcode_offset + 2 > end && !locked
       | unknown(bstr, start, end - start, address)
       | unknown(bstr, start, 1, address)
 
@@ -442,6 +569,11 @@ fun decode_operands(
   def opsize_prefix = !vex && p.has66 && mandatory != 0x66
   def vvvv = if vex | (vex :~ VexInfo).vvvv | 0
   def vvvv_raw = if vex | (vex :~ VexInfo).vvvv_raw | 0
+  def ev :~ maybe(EvexInfo) = vex && (vex :~ VexInfo).evex
+  def r2 = if ev | (ev :~ EvexInfo).r2 | 0
+  def v2 = if ev | (ev :~ EvexInfo).v2 | 0
+  def x16 = if ev | (ev :~ EvexInfo).x16 | 0
+  def broadcast = ev && (ev :~ EvexInfo).b && !(ev :~ EvexInfo).rounding
   def vlen = if vex | 128 bits.(<<) (vex :~ VexInfo).l | 128
   def osize :~ Int:
     cond
@@ -472,6 +604,9 @@ fun decode_operands(
   def mutable uses_osize = via_osz || e.suffix_osize
   def mutable uses_asize = via_asz
   def mutable uses_vvvv = #false
+  def mutable uses_r2 = #false
+  def mutable uses_v2 = #false
+  def mutable disp_scale :~ Int = 1
   def mutable uses_l = via_l
 
   // The memory operand of ModRM, if any: its base, index, scale, and
@@ -537,9 +672,19 @@ fun decode_operands(
   def mem_seg = !notrack && seg_reg
   fun memory(size :~ Int) :~ Memory:
     when mem_seg | flags := flags bits.or enc_seg_used
-    Memory(
-      ~segment: mem_seg, ~base: mem_base, ~index: mem_index, ~scale: mem_scale, ~disp: mem_disp,
-      ~size: if size == 0 | #false | size)
+    if ev
+    | // EVEX scales an 8-bit displacement by the size of the memory
+      // operand, or of its element with a broadcast.
+      def elem = if broadcast | e.bcast | size
+      disp_scale := math.max((if e.disp8 > 0 | e.disp8 | elem) div 8, 1)
+      Memory(
+        ~segment: mem_seg, ~base: mem_base, ~index: mem_index, ~scale: mem_scale,
+        ~disp: if disp_size == 1 | mem_disp * disp_scale | mem_disp,
+        ~size: if elem == 0 | #false | elem,
+        ~broadcast: broadcast && size div e.bcast)
+    | Memory(
+        ~segment: mem_seg, ~base: mem_base, ~index: mem_index, ~scale: mem_scale, ~disp: mem_disp,
+        ~size: if size == 0 | #false | size)
   fun gp(size :~ Int, n :~ Int) :~ Register:
     when size == 8 && has_rex && n >= 4 && n < 8
     | flags := flags bits.or enc_rex_low8
@@ -630,19 +775,22 @@ fun decode_operands(
           debug_reg(reg + rex_r)
       | #'V:
           rex_used := rex_used bits.or 4
-          vec(size, reg + rex_r)
+          uses_r2 := #true
+          vec(size, reg + rex_r + r2)
       | #'U:
           when mod != 3 | invalid := #true
-          rex_used := rex_used bits.or 1
-          vec(size, rm + rex_b)
+          // (With EVEX, X is the top bit of the register.)
+          rex_used := rex_used bits.or (if ev | 3 | 1)
+          vec(size, rm + rex_b + x16)
       | #'W:
           if mod == 3
-          | rex_used := rex_used bits.or 1
-            vec(size, rm + rex_b)
+          | rex_used := rex_used bits.or (if ev | 3 | 1)
+            vec(size, rm + rex_b + x16)
           | memory(size)
       | #'H:
           uses_vvvv := #true
-          vec(size, vvvv)
+          uses_v2 := #true
+          vec(size, vvvv + v2)
       | #'B:
           uses_vvvv := #true
           gpr(size, vvvv)
@@ -659,11 +807,12 @@ fun decode_operands(
           mask(reg + rex_r)
       | #'KR:
           when mod != 3 | invalid := #true
-          rex_used := rex_used bits.or 1
-          mask(rm + rex_b)
+          rex_used := rex_used bits.or (if ev | 3 | 1)
+          mask(rm + rex_b + x16)
       | #'KH:
           uses_vvvv := #true
-          mask(vvvv)
+          uses_v2 := #true
+          mask(vvvv + v2)
       | #'KE:
           if mod == 3
           | rex_used := rex_used bits.or 1
@@ -676,7 +825,9 @@ fun decode_operands(
           | invalid := #true
             Immediate(0, 0)
           | def isize = resolve_size(spec.index, osize, vlen)
-            mem_index := vec(isize, ((sib bits.(>>) 3) bits.and 7) + rex_x)
+            // (With EVEX, V' is the top bit of the index.)
+            uses_v2 := #true
+            mem_index := vec(isize, ((sib bits.(>>) 3) bits.and 7) + rex_x + v2)
             memory(size)
       | #'P: mmx_reg(reg)
       | #'N:
@@ -696,6 +847,13 @@ fun decode_operands(
       | #'Y:
           uses_asize := #true
           Memory(~segment: segment_reg(0), ~base: gpr(asize, 7), ~size: size)
+      | #'RC:
+          match (ev :~ EvexInfo).ll
+          | 0: Rounding(#'rn_sae)
+          | 1: Rounding(#'rd_sae)
+          | 2: Rounding(#'ru_sae)
+          | ~else: Rounding(#'rz_sae)
+      | #'SAE: Rounding(#'sae)
       | ~else:
           // Far pointers (`A`), which only exist outside 64-bit mode.
           invalid := #true
@@ -706,6 +864,18 @@ fun decode_operands(
   when vvvv_raw != 0 && !uses_vvvv | invalid := #true
   when vvvv_raw != vvvv || (vex && (vex :~ VexInfo).ignored)
   | flags := flags bits.or enc_ignored_bits
+  // Likewise V', and R' unless it extends a vector register.
+  when v2 != 0 && !uses_v2 | invalid := #true
+  when r2 != 0 && !uses_r2 | flags := flags bits.or enc_ignored_bits
+  // (Zeroing without a mask does nothing, and LLVM can't assemble it.)
+  when ev && (ev :~ EvexInfo).z && (ev :~ EvexInfo).aaa == 0
+  | flags := flags bits.or enc_ignored_bits
+  // EVEX applies a mask (and zeroing) to the first operand.
+  def operands2 :~ List:
+    match ev
+    | ev :: EvexInfo when ev.aaa != 0 || ev.z:
+        [Masked(operands[0], mask_reg(ev.aaa), ev.z), & operands.rest]
+    | ~else: operands
   cond
   | pos > end: unknown(bstr, start, end - start, address)
   | invalid || pos - start > 15: unknown(bstr, start, 1, address)
@@ -716,7 +886,14 @@ fun decode_operands(
       | flags := flags bits.or enc_asize_used
       when notrack
       | flags := flags bits.or enc_notrack
-      when uses_l
+      // (With EVEX.b and a register operand, L'L matters only as a
+      // rounding mode, which `{sae}` lacks.)
+      def l_used:
+        match ev
+        | ev :: EvexInfo when ev.rounding:
+            for any (spec :~ OpSpec in ops): spec.kind == #'RC
+        | ~else: uses_l
+      when l_used
       | flags := flags bits.or enc_l_used
       // REX.W matters if it sets a 64-bit operand size that the
       // instruction would otherwise not have, or selects the instruction.
@@ -741,7 +918,7 @@ fun decode_operands(
         address,
         immutable_subbytes(bstr, start, pos),
         mnemonic,
-        operands,
+        operands2,
         Encoding(
           ~entry: e,
           ~mode: mode,
@@ -769,4 +946,6 @@ fun decode_operands(
           ~flags: flags,
           ~vex: if vex | (vex :~ VexInfo).kind | vex_none,
           ~vvvv: vvvv,
-          ~vector_length: if vex | (vex :~ VexInfo).l | 0))
+          ~vector_length: if vex | (vex :~ VexInfo).l | 0,
+          ~evex: if ev | (ev :~ EvexInfo).payload | 0,
+          ~disp_scale: disp_scale))

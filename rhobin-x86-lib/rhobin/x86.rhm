@@ -31,6 +31,9 @@ export:
   Symbolic
   Immediate
   Memory
+  Masked
+  Rounding
+  RoundingMode
   Relative
   Operand
   Field

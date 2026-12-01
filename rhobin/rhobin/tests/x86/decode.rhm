@@ -139,6 +139,37 @@ block:
 check (dec("c5f858c1").encoding :: x86.Encoding).vex ~is 2
 
 //==============================================================================
+// EVEX: AVX-512
+
+check att("62f17c4858c2") ~is "vaddps\t%zmm2, %zmm0, %zmm0"
+check att("62f17cc958c2") ~is "vaddps\t%zmm2, %zmm0, %zmm0 {%k1} {z}"
+check att("62f17c18580a") ~is "vaddps\t(%rdx){1to4}, %xmm0, %xmm1"
+check att("62f17c5858c2") ~is "vaddps\t{ru-sae}, %zmm2, %zmm0, %zmm0"
+check att("62e1fd48104c2401") ~is "vmovupd\t0x40(%rsp), %zmm17"
+check att("62f27d49904cc801") ~is "vpgatherdd\t0x4(%rax,%zmm1,8), %zmm1 {%k1}"
+check att("62f37d48194c240201") ~is "vextractf32x4\t$0x1, %zmm1, 0x20(%rsp)"
+check intel("62f17cc958c2") ~is "vaddps\tzmm0 {k1} {z}, zmm0, zmm2"
+check intel("62f17c18580a") ~is "vaddps\txmm1, xmm0, dword ptr [rdx]{1to4}"
+check intel("62f17c5858c2") ~is "vaddps\tzmm0, zmm0, zmm2, {ru-sae}"
+check intel("62f27d49904cc801") ~is "vpgatherdd\tzmm1 {k1}, dword ptr [rax + 8*zmm1 + 0x4]"
+// LLVM would assemble these with VEX, or with a 32-bit displacement.
+check exact("62f17c0858c2") ~is "{evex} vaddps\t%xmm2, %xmm0, %xmm0"
+check exact("62f17c4810448001") ~is "{evex} vmovups\t0x40(%rax,%rax,4), %zmm0"
+check exact("62f17c4810840000000000") ~is "{disp32} {evex} vmovups\t(%rax,%rax), %zmm0"
+check dec("62f17cc958c2").operands ~is [
+  x86.Masked(reg("zmm0"), reg("k1"), #true), reg("zmm0"), reg("zmm2")]
+check dec("62f17c18580a").operands ~is [
+  reg("xmm1"), reg("xmm0"), x86.Memory(~base: reg("rdx"), ~size: 32, ~broadcast: 4)]
+check dec("62f17c5858c2").operands.last ~is x86.Rounding(#'ru_sae)
+check dec("62e1fd48104c2401").operands[1] ~is x86.Memory(~base: reg("rsp"), ~disp: 0x40, ~size: 512)
+block:
+  def enc :: x86.Encoding = dec("62e1fd48104c2401").encoding
+  check enc.vex ~is 4
+  check enc.vector_length ~is 2
+  check enc.disp_scale ~is 64
+  check dec("62e1fd48104c2401").fields() ~is [x86.Field(#'displacement, 7, 1)]
+
+//==============================================================================
 // Intel syntax
 
 check intel("4889e5") ~is "mov\trbp, rsp"

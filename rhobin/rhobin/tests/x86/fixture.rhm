@@ -14,7 +14,7 @@ import:
 def fixtures = [
   ["sse-O0.o", 64], ["sse-O2.o", 64], ["x87-O0.o", 64], ["x87-O2.o", 64],
   ["general-O0.o", 64], ["general-O2.o", 64], ["avx2-O0.o", 64], ["avx2-O2.o", 64],
-  // ["avx512-O2.o", 64],
+  ["avx512-O2.o", 64],
   ["x87-i386-O0.o", 32], ["x87-i386-O2.o", 32], ["general-i386-O0.o", 32],
   ["general-i386-O2.o", 32], ["avx2-i386-O2.o", 32]]
 

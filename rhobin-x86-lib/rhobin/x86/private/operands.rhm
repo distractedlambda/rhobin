@@ -10,6 +10,9 @@ export:
   Symbolic
   Immediate
   Memory
+  Masked
+  Rounding
+  RoundingMode
   Relative
   Operand
   Field
@@ -30,7 +33,10 @@ class Immediate(value :: Int || Symbolic, size :: Int)
 // the end of the instruction), or `#false`. `index` is a general-purpose
 // register, `riz` or `eiz` (a SIB byte with no index, but which isn't implied
 // by the other fields), or `#false`. `size` is the size of the access in
-// bits, or `#false` if it has none (as for `lea`) or isn't fixed.
+// bits, or `#false` if it has none (as for `lea`) or isn't fixed. The index
+// can also be a vector register (VSIB, for gathers and scatters). With an
+// EVEX broadcast, `size` is that of the element, and `broadcast` is the
+// number of elements (as in `{1to16}`).
 class Memory(
   ~segment: segment :: maybe(Register) = #false,
   ~base: base :: maybe(Register) = #false,
@@ -38,12 +44,41 @@ class Memory(
   ~scale: scale :: Int.in(1, 8) = 1,
   ~disp: disp :: Int || Symbolic = 0,
   ~size: size :: maybe(Int) = #false,
-)
+  ~broadcast: broadcast :: maybe(Int) = #false,
+):
+  method with_segment(seg :: maybe(Register)) :: Memory:
+    Memory(
+      ~segment: seg, ~base: base, ~index: index, ~scale: scale, ~disp: disp, ~size: size,
+      ~broadcast: broadcast)
+  method with_disp(d :: Int || Symbolic) :: Memory:
+    Memory(
+      ~segment: segment, ~base: base, ~index: index, ~scale: scale, ~disp: d, ~size: size,
+      ~broadcast: broadcast)
+  method with_size(sz :: maybe(Int)) :: Memory:
+    Memory(
+      ~segment: segment, ~base: base, ~index: index, ~scale: scale, ~disp: disp, ~size: sz,
+      ~broadcast: broadcast)
+
+// An EVEX instruction's operand (its destination) with a mask register
+// (k0, which means no mask, only with zeroing) and whether it zeroes
+// (`{z}`) rather than merges.
+class Masked(operand, mask :: Register, zeroing :: Boolean)
+
+enum RoundingMode
+| rn_sae
+| rd_sae
+| ru_sae
+| rz_sae
+| sae
+
+// An EVEX instruction's static rounding mode (`{rn-sae}`, ...), or
+// suppression of exceptions alone (`{sae}`).
+class Rounding(mode :: RoundingMode)
 
 // The target of a relative branch, as an absolute address.
 class Relative(target :: Int || Symbolic)
 
-annot.macro 'Operand': 'Register || Immediate || Memory || Relative'
+annot.macro 'Operand': 'Register || Immediate || Memory || Masked || Rounding || Relative'
 
 enum FieldKind
 | displacement

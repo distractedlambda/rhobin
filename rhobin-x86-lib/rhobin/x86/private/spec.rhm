@@ -81,6 +81,11 @@ export:
   flag_vex_pseudo
   flag_vl_suffix
   flag_moffs_alt
+  flag_mask
+  flag_zeroing
+  flag_evex_pseudo
+  flag_vl_suffix_z
+  flag_mask_required
 
 //==============================================================================
 // Operand specifiers
@@ -119,6 +124,8 @@ def size_e = -8
 //   #'KE: a mask register (ModRM r/m) or memory.
 // - #'VS: a memory operand with a vector index (VSIB), of `size` bits (an
 //   element's), whose index register has the size `index`.
+// - #'RC, #'SAE: an EVEX rounding mode, or suppression of exceptions (see
+//   `Entry`).
 // - #'P, #'N: an MMX register in ModRM reg or r/m; #'Q: MMX or memory.
 // - #'STi: x87 register in r/m.
 // - #'X, #'Y: string source (`ds:rsi`) and destination (`es:rdi`).
@@ -169,6 +176,8 @@ fun parse_operand(s :~ String) :~ OpSpec:
   | "Iz": OpSpec(#'I, size_z, ~signed: #true)
   | "Iv": OpSpec(#'I, size_v)
   | "STi": OpSpec(#'STi, 80)
+  | "RC": OpSpec(#'RC, 0)
+  | "SAE": OpSpec(#'SAE, 0)
   | "eAX": OpSpec(#'acc, size_v)
   | "eAXz": OpSpec(#'acc, size_z)
   | ("ST" || "XMM0" || "AL" || "CL" || "AX" || "DX" || "ES" || "CS" || "SS" || "DS" || "FS" || "GS"):
@@ -300,6 +309,19 @@ def flag_vl_suffix = 1 bits.(<<) 22
 // accumulator and an absolute address with a `moffs` form.
 def flag_moffs_alt = 1 bits.(<<) 23
 
+// EVEX: the instruction takes a mask register (EVEX.aaa), and can zero
+// rather than merge (EVEX.z); LLVM prints the `{evex}` pseudo-prefix.
+def flag_mask = 1 bits.(<<) 24
+def flag_zeroing = 1 bits.(<<) 25
+def flag_evex_pseudo = 1 bits.(<<) 26
+
+// AT&T: like `vlsuffix`, but with a `z` suffix for 512 bits too.
+def flag_vl_suffix_z = 1 bits.(<<) 27
+
+// EVEX: the instruction requires a mask register other than k0 (as gathers
+// and scatters do).
+def flag_mask_required = 1 bits.(<<) 28
+
 def flag_names :~ Map:
   { "d64": flag_d64,
     "f64": flag_f64,
@@ -324,7 +346,12 @@ def flag_names :~ Map:
     "int3alt": flag_int3_alt,
     "vexpfx": flag_vex_pseudo,
     "vlsuffix": flag_vl_suffix,
-    "moffsalt": flag_moffs_alt }
+    "moffsalt": flag_moffs_alt,
+    "k": flag_mask,
+    "kz": flag_zeroing,
+    "evexpfx": flag_evex_pseudo,
+    "vlsuffixz": flag_vl_suffix_z,
+    "kreq": flag_mask_required }
 
 //==============================================================================
 // Entries and selection nodes
@@ -337,6 +364,14 @@ def flag_names :~ Map:
 // Likewise, `intel` is the Intel mnemonic, and `intel_suffix_op` says where
 // its suffix (`b`, `w`, `d`, or `q`) comes from, for string instructions;
 // `mnemonics` are their symbols, unsuffixed, or with each suffix in order.
+//
+// For EVEX, `bcast` is the size in bits of the element that a memory
+// operand can broadcast (written `b2`, `b4`, or `b8`, in bytes), or 0; and
+// `rounding` is the entry to use for a register form with EVEX.b, whose
+// operands include its rounding mode (written `RC` among the operands, or
+// `SAE` for suppressing exceptions alone), or `#false`; and `disp8` is the
+// size in bits that scales an 8-bit displacement (written `e1`, `e2`,
+// `e4`, or `e8`, in bytes) if it isn't the memory operand's, or 0.
 class Entry(
   mnemonics :: Array,
   intel :: String,
@@ -347,6 +382,9 @@ class Entry(
   flags :: Int,
   needs_modrm :: Boolean,
   suffix_osize :: Boolean,
+  bcast :: Int,
+  rounding :: maybe(Entry),
+  disp8 :: Int,
 ):
   method has(flag :~ Int) :~ Boolean:
     (flags bits.and flag) != 0
@@ -409,10 +447,49 @@ fun entry(spec :: String) :: Entry:
           for Array (s in String.split(op_str, ",")): parse_operand(s),
           more)
     | ~else: values(Array(), rest)
+  def bcast:
+    for values(b = 0) (f in flag_tokens):
+      match f
+      | "b2": 16
+      | "b4": 32
+      | "b8": 64
+      | ~else: b
+  def disp8:
+    for values(d = 0) (f in flag_tokens):
+      match f
+      | "e1": 8
+      | "e2": 16
+      | "e4": 32
+      | "e8": 64
+      | ~else: d
   def flags:
-    for values(acc = 0) (f in flag_tokens):
+    for values(acc = 0) (f :~ String in flag_tokens):
+      skip_when (f == "b2" || f == "b4" || f == "b8"
+                   || f == "e1" || f == "e2" || f == "e4" || f == "e8")
       acc bits.or (flag_names.get(f, #false)
                      || error(~who: "x86 tables", "bad flag", error.val(~label: "entry", spec)))
+  def rc_index:
+    for values(i = #false) (op :~ OpSpec in ops, j in 0 ..):
+      if op.kind == #'RC || op.kind == #'SAE | j | i
+  def main_ops:
+    if rc_index
+    | for Array (op :~ OpSpec in ops): skip_when op.kind == #'RC || op.kind == #'SAE; op
+    | ops
+  def rounding:
+    rc_index && make_entry(intel, intel_suffix_op, att, suffix_op, ops, flags, bcast, #false, disp8)
+  make_entry(intel, intel_suffix_op, att, suffix_op, main_ops, flags, bcast, rounding, disp8)
+
+fun make_entry(
+  intel :~ String,
+  intel_suffix_op,
+  att :~ String,
+  suffix_op,
+  ops :~ Array,
+  flags :~ Int,
+  bcast :~ Int,
+  rounding,
+  disp8 :~ Int,
+) :~ Entry:
   Entry(
     if intel_suffix_op
     | for Array (sfx in ["b", "w", "d", "q"]): Symbol.from_string(intel +& sfx)
@@ -424,7 +501,10 @@ fun entry(spec :: String) :: Entry:
     ops,
     flags,
     for any (op :~ OpSpec in ops): modrm_kinds.contains(op.kind),
-    (suffix_op == 0 || intel_suffix_op == 0) && !(for any (op :~ OpSpec in ops): suffix_candidate(op)))
+    (suffix_op == 0 || intel_suffix_op == 0) && !(for any (op :~ OpSpec in ops): suffix_candidate(op)),
+    bcast,
+    rounding,
+    disp8)
 
 // Node constructors, which accept entries' notation in place of entries.
 fun to_node(n) :~ Node:

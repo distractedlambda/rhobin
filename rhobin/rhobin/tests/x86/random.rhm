@@ -24,6 +24,7 @@ import:
   rhobin/x86
   rhobin/x86/private/tables
   rhobin/x86/private/vex_tables
+  rhobin/x86/private/evex_tables
   "common.rhm" open
 
 def seed_limit = 1 bits.(<<) 31
@@ -78,6 +79,12 @@ def vex_ops :: List:
   for List:
     each i in 0 .. 12
     each op in defined(vex_tables.vex_maps[i])
+    [i div 4 + 1, i mod 4, op]
+
+def evex_ops :: List:
+  for List:
+    each i in 0 .. 24
+    each op in defined(evex_tables.evex_maps[i])
     [i div 4 + 1, i mod 4, op]
 
 // A displacement or immediate byte string, favoring small values.
@@ -161,6 +168,30 @@ fun biased_vex(mode :: Int) :: Bytes:
   out.write_bytes(field_bytes(8))
   out.get_bytes()
 
+// An EVEX instruction, with random fields, but favoring the vector lengths
+// that exist and fewer extended registers.
+fun biased_evex(mode :: Int) :: Bytes:
+  def out = Port.Output.open_bytes()
+  when chance(0.2) | prefixes(out, #false)
+  def [map, pp, op] = pick(evex_ops)
+  fun bit(p :: Real) :: Int:
+    if chance(p) | 1 | 0
+  // (Inverted: R, X, B, R', vvvv, and V'. Outside 64-bit mode, all but R
+  // and X are 1, and those have to be.)
+  def long = mode == 64
+  def rxbr = if long | (bit(0.7) bits.(<<) 3) bits.or rnd.random(8) | 0xF
+  def vvvv = if long | rnd.random(16) | 8 + rnd.random(8)
+  def v2 = if long | bit(0.8) | 1
+  write_byte(out, 0x62)
+  write_byte(out, (rxbr bits.(<<) 4) bits.or map)
+  write_byte(out, (bit(0.4) bits.(<<) 7) bits.or (vvvv bits.(<<) 3) bits.or 4 bits.or pp)
+  def aaa = if chance(0.5) | rnd.random(8) | 0
+  def z_ll_b = (bit(0.2) bits.(<<) 7) bits.or (rnd.random(3) bits.(<<) 5) bits.or (bit(0.2) bits.(<<) 4)
+  write_byte(out, z_ll_b bits.or (v2 bits.(<<) 3) bits.or aaa)
+  write_byte(out, op)
+  operand_bytes(out)
+  out.get_bytes()
+
 //==============================================================================
 // Trials
 
@@ -172,7 +203,8 @@ fun make_trials(mode :: Int, n :: Nat) :: List:
     def bstr:
       match i mod 8
       | (0 || 4): random_bytes(15)
-      | (1 || 5): biased_vex(mode)
+      | 1: biased_vex(mode)
+      | 5: biased_evex(mode)
       | ~else: biased(mode)
     x86.decode(bstr, ~address: base_address, ~mode: mode)
 

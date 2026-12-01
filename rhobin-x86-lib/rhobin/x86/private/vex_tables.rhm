@@ -192,8 +192,12 @@ block:
   // Shifts by an immediate, in groups.
   fun shift_grp(names :~ List) :~ ModSplit:
     mod(#false, grp(& for List (n in names): n && (n :~ String) ++ " Hl,Ul,Ib"))
-  put(1, p_66, 0x71, shift_grp([#false, #false, "vpsrlw", #false, "vpsraw", #false, "vpsllw", #false]))
-  put(1, p_66, 0x72, shift_grp([#false, #false, "vpsrld", #false, "vpsrad", #false, "vpslld", #false]))
+  put(
+    1, p_66, 0x71,
+    shift_grp([#false, #false, "vpsrlw", #false, "vpsraw", #false, "vpsllw", #false]))
+  put(
+    1, p_66, 0x72,
+    shift_grp([#false, #false, "vpsrld", #false, "vpsrad", #false, "vpslld", #false]))
   put(
     1, p_66, 0x73,
     shift_grp([#false, #false, "vpsrlq", "vpsrldq", #false, #false, "vpsllq", "vpslldq"]))
@@ -214,7 +218,8 @@ block:
   for ([op, name :~ String] in int_ops):
     put(2, p_66, op, name ++ " Vl,Hl,Wl")
   // The extensions, with their sources' sizes.
-  def movx = [[0, "bw", "h"], [1, "bd", "u"], [2, "bq", "e"], [3, "wd", "h"], [4, "wq", "u"], [5, "dq", "h"]]
+  def movx = [
+    [0, "bw", "h"], [1, "bd", "u"], [2, "bq", "e"], [3, "wd", "h"], [4, "wq", "u"], [5, "dq", "h"]]
   for ([i, suffix :~ String, size :~ String] in movx):
     put(2, p_66, 0x20 + i, "vpmovsx" ++ suffix ++ " Vl,W" ++ size)
     put(2, p_66, 0x30 + i, "vpmovzx" ++ suffix ++ " Vl,W" ++ size)
@@ -285,11 +290,14 @@ block:
      [0xB1, #false, w0(mem("vbcstnesh2ps Vl,Mw")), w0(mem("vbcstnebf162ps Vl,Mw")), #false],
      // BMI1 and BMI2.
      [0xF2, l0("andn~ Gy,By,Ey"), #false, #false, #false],
-     [0xF3, l0(grp(#false, "blsr~ By,Ey", "blsmsk~ By,Ey", "blsi~ By,Ey", #false, #false, #false, #false)),
+     [0xF3,
+      l0(
+        grp(#false, "blsr~ By,Ey", "blsmsk~ By,Ey", "blsi~ By,Ey", #false, #false, #false, #false)),
       #false, #false, #false],
      [0xF5, l0("bzhi~ Gy,Ey,By"), #false, l0("pext~ Gy,By,Ey"), l0("pdep~ Gy,By,Ey")],
      [0xF6, #false, #false, #false, l0("mulx~ Gy,By,Ey")],
-     [0xF7, l0("bextr~ Gy,Ey,By"), l0("shlx~ Gy,Ey,By"), l0("sarx~ Gy,Ey,By"), l0("shrx~ Gy,Ey,By")]])
+     [0xF7,
+      l0("bextr~ Gy,Ey,By"), l0("shlx~ Gy,Ey,By"), l0("sarx~ Gy,Ey,By"), l0("shrx~ Gy,Ey,By")]])
   // FMA: for each order (132, 213, 231), packed and scalar forms of each
   // operation, single-precision with VEX.W = 0 and double with 1.
   def fma_ops = [
@@ -344,10 +352,14 @@ block:
      [0x20, #false, l0(mod("vpinsrb Vx,Hx,Mb,Ib", "vpinsrb Vx,Hx,Rd,Ib")), #false, #false],
      [0x21, #false, l0("vinsertps Vx,Hx,Wd,Ib"), #false, #false],
      [0x22, #false, l0(wsplit("vpinsrd Vx,Hx,Ed,Ib", "vpinsrq Vx,Hx,Eq,Ib")), #false, #false],
-     [0x30, #false, l0(mod(#false, wsplit("kshiftrb KG,KR,Ib", "kshiftrw KG,KR,Ib"))), #false, #false],
-     [0x31, #false, l0(mod(#false, wsplit("kshiftrd KG,KR,Ib", "kshiftrq KG,KR,Ib"))), #false, #false],
-     [0x32, #false, l0(mod(#false, wsplit("kshiftlb KG,KR,Ib", "kshiftlw KG,KR,Ib"))), #false, #false],
-     [0x33, #false, l0(mod(#false, wsplit("kshiftld KG,KR,Ib", "kshiftlq KG,KR,Ib"))), #false, #false],
+     [0x30, #false, l0(mod(#false, wsplit("kshiftrb KG,KR,Ib", "kshiftrw KG,KR,Ib"))),
+      #false, #false],
+     [0x31, #false, l0(mod(#false, wsplit("kshiftrd KG,KR,Ib", "kshiftrq KG,KR,Ib"))),
+      #false, #false],
+     [0x32, #false, l0(mod(#false, wsplit("kshiftlb KG,KR,Ib", "kshiftlw KG,KR,Ib"))),
+      #false, #false],
+     [0x33, #false, l0(mod(#false, wsplit("kshiftld KG,KR,Ib", "kshiftlq KG,KR,Ib"))),
+      #false, #false],
      [0x38, #false, l1(w0("vinserti128 Vl,Hl,Wx,Ib")), #false, #false],
      [0x39, #false, l1(w0("vextracti128 Wx,Vl,Ib")), #false, #false],
      [0x40, #false, "vdpps Vl,Hl,Wl,Ib", #false, #false],

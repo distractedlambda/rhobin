@@ -65,8 +65,9 @@ class Instruction(
             match op
             | m :: Memory when kind == #'displacement && (specs[i] :~ OpSpec).kind != #'X
                                  && (specs[i] :~ OpSpec).kind != #'Y:
-                Memory(~segment: m.segment, ~base: m.base, ~index: m.index, ~scale: m.scale,
-                       ~disp: sym, ~size: m.size)
+                m.with_disp(sym)
+            | Masked(m :: Memory, k, z) when kind == #'displacement:
+                Masked(m.with_disp(sym), k, z)
             | i :: Immediate when kind == #'immediate || kind == #'immediate2:
                 seen_imm := seen_imm + 1
                 if (kind == #'immediate && seen_imm == 1) || (kind == #'immediate2 && seen_imm == 2)
@@ -86,6 +87,8 @@ class Instruction(
     for values(t = #false) (op in operands):
       match op
       | Memory(~base: b, ~disp: d :: Int) when b === rip:
+          (address + size + d) bits.and 0xFFFFFFFFFFFFFFFF
+      | Masked(Memory(~base: b, ~disp: d :: Int), _, _) when b === rip:
           (address + size + d) bits.and 0xFFFFFFFFFFFFFFFF
       | ~else: t
 

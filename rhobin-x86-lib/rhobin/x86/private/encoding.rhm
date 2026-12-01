@@ -64,7 +64,10 @@ def vex_evex = 4
 //   a REX prefix, with 0x40.
 // - `vex`: the kind of VEX prefix (`vex_none`, ...); `vvvv`, its register
 //   field (un-inverted); and `vector_length`, its L field (0 or 1, or with
-//   EVEX, 0-3).
+//   EVEX, 0-2, or 2 if EVEX.L'L is a rounding mode).
+// - `evex`: EVEX's payload bytes (P0, P1, P2, from the most significant),
+//   or 0; `disp_scale`, the factor (N) that scales an EVEX instruction's
+//   8-bit displacement.
 // - `opcode_offset`, `map` (`map_legacy`, ...), and `opcode`.
 // - `modrm` and `sib`: the bytes, or -1 if absent.
 // - `disp_offset`/`disp_size`: the displacement (or memory offset), or a
@@ -100,6 +103,8 @@ class Encoding(
   ~vex: vex :: Int = 0,
   ~vvvv: vvvv :: Int = 0,
   ~vector_length: vector_length :: Int = 0,
+  ~evex: evex :: Int = 0,
+  ~disp_scale: disp_scale :: Int = 1,
 ):
   method has(flag :~ Int) :~ Boolean:
     (flags bits.and flag) != 0
