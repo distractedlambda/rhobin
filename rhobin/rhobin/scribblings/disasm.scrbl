@@ -165,14 +165,20 @@ assembly presents as a label.
   @rhombus(sections) selects the code sections instead,
   either as a list of names (each a byte string, or a string
   that stands for its UTF-8 encoding) or as a predicate on
-  names (which receives each name as an
-  @rhombus(ImmutableBytes, ~annot)); a Mach-O section is
-  selected if either its full name (such as
-  @tt{__TEXT,__text}) or its plain name (such as
-  @tt{__text}) is selected. In either case, a zero-fill
-  section is never a code section, and the lines of a
-  section that is not a code section are only labels and
-  data.
+  names. The predicate is called once for each section that
+  is not zero-fill, with the section's full name (i.e., its
+  @rhombus(disasm.Section.full_name), as an
+  @rhombus(ImmutableBytes, ~annot)), which for Mach-O
+  includes the segment's name, as in @tt{__TEXT,__text}. A
+  name in a list selects a section by its full name if it
+  contains a comma, and by its plain name otherwise; so, for
+  Mach-O, @rhombus("__TEXT,__const") selects only the
+  @tt{__const} section of the @tt{__TEXT} segment, while
+  @rhombus("__const") selects the @tt{__const} sections of
+  every segment (as with @tt{llvm-objdump -j}). In either
+  case, a zero-fill section is never a code section, and the
+  lines of a section that is not a code section are only
+  labels and data.
 
   The lines of a code section are found by decoding it from
   each of its @deftech{boundaries} to the next, where the
@@ -1074,10 +1080,12 @@ The flags are:
   of text, as by @rhombus(disasm.Listing.to_assembly);},
 
   @item{@tt{-j @italic{name}} or @tt{--section
-  @italic{name}}: disassemble the section named
-  @italic{name} as code, as by @rhombus(~sections), instead
-  of those that the object marks as code (which can be
-  repeated, to name several sections);},
+  @italic{name}}: disassemble the sections that
+  @italic{name} selects as code, as in a list given as
+  @rhombus(~sections) (so that a Mach-O @italic{name} can be
+  @tt{__TEXT,__text}, or just @tt{__text} for that section
+  of any segment), instead of those that the object marks as
+  code; it can be repeated, to name several sections;},
 
   @item{@tt{-C} or @tt{--demangle}: demangle names in the
   text with @tt{llvm-cxxfilt}, or with @tt{c++filt} if there

@@ -37,10 +37,11 @@ fun macho_symbol_location(secs :: Array, sym :: macho.Symbol) :: maybe(Location)
   | ~else: #false
 
 // The listing of a Mach-O object, where `select` (if any) chooses the
-// sections to disassemble as code (otherwise, those with instructions).
+// sections to disassemble as code by their full names (`__TEXT,__text`) and
+// plain names (`__text`), and otherwise, those with instructions.
 fun macho_listing(
   obj :: macho.Object,
-  select :: maybe(Function.of_arity(1)),
+  select :: maybe(Function.of_arity(2)),
   demangle :: maybe(Function.of_arity(1)),
 ) :: ListingData:
   def arch = macho_arch(obj)
@@ -70,7 +71,7 @@ fun macho_listing(
       def code:
         !zero
           && (match select
-              | f :: Function: (f(s.segment ++ #"," ++ s.name) || f(s.name)) && #true
+              | f :: Function: f((s.segment ++ #"," ++ s.name).snapshot(), s.name) && #true
               | ~else:
                   s.attributes.contains(#'pure_instructions)
                     || s.attributes.contains(#'some_instructions))

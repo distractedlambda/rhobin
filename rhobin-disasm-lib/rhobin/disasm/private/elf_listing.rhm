@@ -62,10 +62,11 @@ fun is_mapping_symbol(name :: Bytes) :: Boolean:
         | ~else: #false)
 
 // The listing of an ELF object, where `select` (if any) chooses the
-// sections to disassemble as code (otherwise, those with SHF_EXECINSTR).
+// sections to disassemble as code by their full and plain names, which are
+// the same (otherwise, those with SHF_EXECINSTR).
 fun elf_listing(
   obj :: elf.Object,
-  select :: maybe(Function.of_arity(1)),
+  select :: maybe(Function.of_arity(2)),
   demangle :: maybe(Function.of_arity(1)),
 ) :: ListingData:
   def arch = elf_arch(obj)
@@ -120,7 +121,7 @@ fun elf_listing(
       def code:
         !zero
           && (match select
-              | f :: Function: f(sec.name) && #true
+              | f :: Function: f(sec.name, sec.name) && #true
               | ~else: sec.flags.contains(#'execinstr))
       def rs = sort_relocations(relocs.get(i, []))
       def data_ranges = code && arch == #'aarch64 && mapping_ranges(mappings.get(i, []), size)

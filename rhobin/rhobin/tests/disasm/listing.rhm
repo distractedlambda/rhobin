@@ -390,12 +390,38 @@ check:
     s.name
   ~is [#".rodata"]
 
-check:
-  def l = disasm.disassemble(load("c-O2-arm64-apple-macos11.o"), ~sections: ["__DATA,__data"])
+fun code_section_names(l :: disasm.Listing) :: List:
   for List (s :: disasm.Section in l.sections):
     skip_when !s.code
     s.full_name
+
+check:
+  code_section_names(
+    disasm.disassemble(load("c-O2-arm64-apple-macos11.o"), ~sections: ["__DATA,__data"]))
   ~is [#"__DATA,__data"]
+
+// For Mach-O, a name with a comma is a segment's and a section's, and one
+// without a comma a section's in any segment; a predicate gets the full
+// names, once for each section.
+check:
+  def obj = load("cc-O2-arm64-apple-macos11.o")
+  def seen = MutableList()
+  def from_predicate:
+    disasm.disassemble(
+      obj,
+      ~sections: fun (n :: Bytes):
+                   seen.add(n)
+                   n == #"__DATA,__const")
+  [code_section_names(disasm.disassemble(obj, ~sections: ["__const", "__StaticInit"])),
+   code_section_names(disasm.disassemble(obj, ~sections: [#"__DATA,__const", "__TEXT,__text"])),
+   code_section_names(from_predicate),
+   seen.length() == (for Set (n in seen): n).length(),
+   seen.contains(#"__TEXT,__text"),
+   seen.contains(#"__text")]
+  ~is [[#"__TEXT,__StaticInit", #"__DATA,__const", #"__TEXT,__const"],
+       [#"__TEXT,__text", #"__DATA,__const"],
+       [#"__DATA,__const"],
+       #true, #true, #false]
 
 //==============================================================================
 // Raw code

@@ -41,22 +41,33 @@ fun to_listing(d :: ListingData) :: Listing:
     ~symbols: d.symbols,
     ~demangle: d.demangle)
 
-// A predicate on section names from a list of names (strings or byte
-// strings); for Mach-O, a name matches as `__TEXT,__text` or `__text`.
-fun section_selector(sections) :: maybe(Function.of_arity(1)):
+// The selector of code sections, as a function of a section's full name
+// (with its segment, for Mach-O) and its plain name: a predicate on full
+// names, or a list of names (strings or byte strings), where a name with a
+// comma is a full name and one without a comma is a plain name.
+fun section_selector(sections) :: maybe(Function.of_arity(2)):
   match sections
   | #false: #false
-  | f :: Function: f
+  | f :: Function: fun (full :: Bytes, plain :: Bytes): f(full)
   | names :: List:
-      def set:
-        for Set (n in names):
+      def bytes:
+        for List (n in names):
           match n
           | s :: String: s.utf8_bytes().snapshot()
           | b :: Bytes: b.snapshot()
-      fun (name :: Bytes): set.contains(name.snapshot())
+      def full_names:
+        for Set (b :: Bytes in bytes):
+          skip_when !(for any (c in b): c == Char",".to_int())
+          b
+      def plain_names:
+        for Set (b :: Bytes in bytes):
+          skip_when full_names.contains(b)
+          b
+      fun (full :: Bytes, plain :: Bytes):
+        full_names.contains(full.snapshot()) || plain_names.contains(plain.snapshot())
 
 // Disassembles an object: its code sections (those that are executable, or
-// those named by `sections`), with labels for its symbols and its
+// those that `sections` selects), with labels for its symbols and its
 // relocations applied to instructions. The `demangle` function (if any)
 // gives the names that the listing's text shows in place of symbol names,
 // or `#false` to show a name as it is.
@@ -125,7 +136,7 @@ module main:
         ~alias: "-j"
         ~multi
         ~init: { #'sections: [] }
-        ~help: "Disassemble the named section (repeatable; for Mach-O, `__text` or `__TEXT,__text`)"
+        ~help: "Disassemble the named section (repeatable; for Mach-O, `__TEXT,__text`, or `__text` in any segment)"
         cmdline.state[#'sections] := (cmdline.state[#'sections] :~ List).add(name)
       cmdline.flag "--demangle":
         ~alias: "-C"
