@@ -18,10 +18,10 @@ export:
 // operands in Intel order, and its encoding's details (`#false` for an
 // `Unknown`).
 class Instruction(
-  address :: Nat,
+  address :: Int.in(0, 0xFFFFFFFFFFFFFFFF),
   bytes :: ImmutableBytes,
   mnemonic :: Symbol,
-  operands :: List,
+  operands :: List.of(Operand),
   encoding :: maybe(Encoding),
 ):
   nonfinal
@@ -116,5 +116,5 @@ class Instruction(
 // instruction cut short by the end of the bytes. It prints as `.byte`.
 class Unknown():
   extends Instruction
-  constructor (address :: Nat, bytes :: ImmutableBytes):
+  constructor (address :: Int.in(0, 0xFFFFFFFFFFFFFFFF), bytes :: ImmutableBytes):
     super(address, bytes, #'unknown, [], #false)()

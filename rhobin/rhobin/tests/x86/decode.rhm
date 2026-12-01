@@ -282,6 +282,14 @@ check x86.decode(hex_bytes("90488b05"), ~start: 1).bytes ~is hex_bytes("488b05")
 check dec("66666666666666666666666666666690").size ~is 1
 check dec("666666666666666666666666666690").size ~is 15
 
+// Addresses are 64 bits, or 32 in 32-bit mode, and wrap around.
+check x86.decode(hex_bytes("90"), ~address: 1 bits.(<<) 64) ~throws "does not satisfy annotation"
+check x86.decode(hex_bytes("90"), ~address: 1 bits.(<<) 32, ~mode: 32) ~throws "32-bit mode"
+check (for List (i :: x86.Instruction in x86.decode_all(hex_bytes("9090"), ~address: 0xFFFFFFFF, ~mode: 32)):
+         i.address) ~is [0xFFFFFFFF, 0]
+check (for List (i :: x86.Instruction in x86.decode_all(hex_bytes("9090"), ~address: 0xFFFFFFFFFFFFFFFF)):
+         i.address) ~is [0xFFFFFFFFFFFFFFFF, 0]
+
 block:
   def all = x86.decode_all(hex_bytes("554889e5e800000000c3"), ~address: 0x400)
   check (for List (i :: x86.Instruction in all): i.address) ~is [0x400, 0x401, 0x404, 0x409]
@@ -321,6 +329,11 @@ block:
   check s.prefixes ~is ["lock"]
   check s.mnemonic ~is "cmpxchgq"
   check s.operands ~is [reg("rcx"), x86.Memory(~base: reg("rdx"), ~size: 64)]
+
+// LLVM's `%st` for the implicit top of the x87 stack is literal text.
+check dec("dbe9").syntax().operands ~is [reg("st(1)"), x86.Literal("%st")]
+check dec("dbe9").syntax(~syntax: #'intel).operands ~is [x86.Literal("st"), reg("st(1)")]
+check dec("ffd0").syntax().operands ~is [x86.Indirect(reg("rax"))]
 
 check x86.register_by_name("st(3)") ~is reg("st(3)")
 check (reg("r13d") :: x86.Register).number ~is 13

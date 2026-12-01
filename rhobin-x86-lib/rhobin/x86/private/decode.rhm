@@ -29,12 +29,12 @@ export:
 
 //==============================================================================
 // Decodes the instruction at `start`, whose address is `address`, from the
-// bytes of `bstr` up to `end`.
+// bytes of `bstr` up to `end`. (In 32-bit mode, addresses are 32 bits.)
 fun decode(
   bstr :: Bytes,
   ~start: start :: Nat = 0,
   ~end: end :: maybe(Nat) = #false,
-  ~address: address :: Nat = 0,
+  ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
   ~mode: mode :: Any.of(64, 32) = 64,
 ) :: Instruction:
   def stop = end || bstr.length()
@@ -43,15 +43,24 @@ fun decode(
       ~who: "x86.decode",
       "no bytes to decode",
       error.val(~label: "start", start), error.val(~label: "end", stop))
+  check_address("x86.decode", address, mode)
   decode_at(bstr, start, stop, address, mode)
 
+fun check_address(who :~ String, address :~ Int, mode :~ Int) :~ Void:
+  when mode == 32 && address > 0xFFFFFFFF
+  | error(
+      ~who: who,
+      "address out of range for 32-bit mode",
+      error.val(~label: "address", address))
+
 // Decodes all instructions from `start` up to `end`, the first of which is
-// at `address`.
+// at `address`; the addresses of the others wrap around at the end of the
+// address space (of 64 or 32 bits).
 fun decode_all(
   bstr :: Bytes,
   ~start: start :: Nat = 0,
   ~end: end :: maybe(Nat) = #false,
-  ~address: address :: Nat = 0,
+  ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
   ~mode: mode :: Any.of(64, 32) = 64,
 ) :~ List.of(Instruction):
   def stop = end || bstr.length()
@@ -60,12 +69,14 @@ fun decode_all(
       ~who: "x86.decode_all",
       "bad range",
       error.val(~label: "start", start), error.val(~label: "end", stop))
+  check_address("x86.decode_all", address, mode)
+  def mask = if mode == 64 | 0xFFFFFFFFFFFFFFFF | 0xFFFFFFFF
   // (Consing and reversing is much faster than adding to a `List`, and
   // Racket's `cons` doesn't check that `acc` is a list.)
   recur loop(pos :~ Int = start, acc = PairList[]):
     if pos >= stop
     | (rkt.reverse(acc) :~ PairList).to_list()
-    | def insn = decode_at(bstr, pos, stop, address + (pos - start), mode)
+    | def insn = decode_at(bstr, pos, stop, (address + (pos - start)) bits.and mask, mode)
       loop(pos + insn.size, rkt.cons(insn, acc))
 
 //==============================================================================

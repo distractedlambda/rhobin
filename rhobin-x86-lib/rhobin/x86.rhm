@@ -25,6 +25,7 @@ export:
   Encoding
   Syntax
   Indirect
+  Literal
   Register
   RegisterKind
   register_by_name

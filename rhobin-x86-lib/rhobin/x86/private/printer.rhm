@@ -134,7 +134,7 @@ fun att_operands(e :~ Entry, operands :~ List, osize :~ Int, keep_segment :~ Boo
       match op2
       | _ :: (Register || Memory) when e.has(flag_indirect): Indirect(op2)
       // LLVM shows the implicit top of the x87 stack as `%st`.
-      | _ :: Register when spec.kind == #'fixed && spec.size == 80: Symbolic("%st")
+      | _ :: Register when spec.kind == #'fixed && spec.size == 80: Literal("%st")
       | ~else: op2
   if e.has(flag_keep_order) | ops | ops.reverse()
 
@@ -154,7 +154,7 @@ fun intel_operands(e :~ Entry, operands :~ List, osize :~ Int, keep_segment :~ B
     | i :: Immediate when unsigned_imm(e, spec, i, osize):
         Immediate((i.value :~ Int) + (1 bits.(<<) osize), i.size)
     // LLVM shows the implicit top of the x87 stack as `st`.
-    | _ :: Register when spec.kind == #'fixed && spec.size == 80: Symbolic("st")
+    | _ :: Register when spec.kind == #'fixed && spec.size == 80: Literal("st")
     | ~else: op
 
 // Whether Intel syntax leaves an instruction's operand size implicit

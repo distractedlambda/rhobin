@@ -11,18 +11,23 @@ import:
 export:
   Syntax
   Indirect
+  Literal
   hex
   hex_unsigned
 
 // An operand that AT&T syntax marks with `*` (that of an indirect branch).
-class Indirect(operand)
+class Indirect(operand :: Operand)
+
+// Text that a syntax object prints as it is, such as LLVM's `%st` for the
+// top of the x87 stack.
+class Literal(text :: String)
 
 // `prefixes` are printed before the mnemonic, separated by spaces: prefix
 // mnemonics (`lock`, `rep`, ...), separate prefix instructions (`data16`,
 // `rex64`, `lock;`, `.byte 0x44;`, ...), and LLVM's pseudo-prefixes
 // (`{disp32}`, ...). `operands` are in printing order; besides operand
-// values, they can be an `Indirect` operand, or plain integers (the bytes of
-// a `.byte` directive).
+// values, they can be an `Indirect` operand, a `Literal`, or plain integers
+// (the bytes of a `.byte` directive).
 class Syntax(
   ~style: style :: Any.of(#'att, #'intel) = #'att,
   ~prefixes: prefixes :: List.of(String) = [],
@@ -98,9 +103,8 @@ fun write_att_operand(out :~ Port.Output, op) :~ Void:
       write_att_operand(out, ind.operand)
   | n :: Int:
       // A byte of a `.byte` directive.
-      out.write_string(if n < 16 | "0x0" | "0x")
-      out.write_string(rkt.#{number->string}(n, 16))
-  | s :: Symbolic: out.write_string(s.text)
+      write_byte(out, n)
+  | l :: Literal: out.write_string(l.text)
 
 fun write_byte(out :~ Port.Output, n :~ Int) :~ Void:
   out.write_string(if n < 16 | "0x0" | "0x")
@@ -167,7 +171,7 @@ fun write_intel_operand(out :~ Port.Output, op) :~ Void:
       | n :: Int: out.write_string(hex_unsigned(n))
   | ind :: Indirect: write_intel_operand(out, ind.operand)
   | n :: Int: write_byte(out, n)
-  | s :: Symbolic: out.write_string(s.text)
+  | l :: Literal: out.write_string(l.text)
 
 fun write_broadcast(out :~ Port.Output, m :~ Memory) :~ Void:
   match m.broadcast

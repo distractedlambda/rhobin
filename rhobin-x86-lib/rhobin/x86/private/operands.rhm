@@ -76,7 +76,7 @@ enum RoundingMode
 class Rounding(mode :: RoundingMode)
 
 // The target of a relative branch, as an absolute address.
-class Relative(target :: Int || Symbolic)
+class Relative(target :: Int.in(0, 0xFFFFFFFFFFFFFFFF) || Symbolic)
 
 annot.macro 'Operand': 'Register || Immediate || Memory || Masked || Rounding || Relative'
 

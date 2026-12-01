@@ -191,7 +191,7 @@ decoder deliberately differs from LLVM, are as follows:
     bstr :: Bytes,
     ~start: start :: Nat = 0,
     ~end: end :: maybe(Nat) = #false,
-    ~address: address :: Nat = 0,
+    ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
     ~mode: mode :: Any.of(64, 32) = 64,
   ) :: x86.Instruction
 ){
@@ -211,8 +211,10 @@ decoder deliberately differs from LLVM, are as follows:
   The result is an @rhombus(x86.Unknown, ~class) if the
   bytes do not begin an instruction that this library knows,
   as described above. It is an error for the range from
-  @rhombus(start) to @rhombus(end) to be empty, or for
-  @rhombus(end) to exceed the length of @rhombus(bstr).
+  @rhombus(start) to @rhombus(end) to be empty, for
+  @rhombus(end) to exceed the length of @rhombus(bstr), or
+  for @rhombus(address) to exceed 2@superscript{32} - 1 in
+  32-bit mode.
 
   @examples(
     ~eval: x86_eval
@@ -234,7 +236,7 @@ decoder deliberately differs from LLVM, are as follows:
     bstr :: Bytes,
     ~start: start :: Nat = 0,
     ~end: end :: maybe(Nat) = #false,
-    ~address: address :: Nat = 0,
+    ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
     ~mode: mode :: Any.of(64, 32) = 64,
   ) :: List.of(x86.Instruction)
 ){
@@ -243,14 +245,17 @@ decoder deliberately differs from LLVM, are as follows:
   length of @rhombus(bstr)), one after another, as by
   @rhombus(x86.decode), where the first instruction is at
   @rhombus(address) and each subsequent one follows the one
-  before it. The instructions cover the range exactly, since
-  bytes that do not decode become
+  before it (with addresses that wrap around to @rhombus(0)
+  after 2@superscript{64} - 1, or after 2@superscript{32} -
+  1 in 32-bit mode). The instructions cover the range
+  exactly, since bytes that do not decode become
   @rhombus(x86.Unknown, ~class)s; an empty range produces an
   empty list.
 
   It is an error for @rhombus(start) to exceed
-  @rhombus(end), or for @rhombus(end) to exceed the length
-  of @rhombus(bstr).
+  @rhombus(end), for @rhombus(end) to exceed the length of
+  @rhombus(bstr), or for @rhombus(address) to exceed
+  2@superscript{32} - 1 in 32-bit mode.
 
   @examples(
     ~eval: x86_eval
@@ -263,10 +268,10 @@ decoder deliberately differs from LLVM, are as follows:
 
 @doc(
   class x86.Instruction(
-    address :: Nat,
+    address :: Int.in(0, 0xFFFFFFFFFFFFFFFF),
     bytes :: ImmutableBytes,
     mnemonic :: Symbol,
-    operands :: List,
+    operands :: List.of(x86.Operand),
     encoding :: maybe(x86.Encoding),
   ):
     nonfinal
@@ -338,7 +343,10 @@ decoder deliberately differs from LLVM, are as follows:
 @doc(
   class x86.Unknown():
     extends x86.Instruction
-    constructor (address :: Nat, bytes :: ImmutableBytes)
+    constructor (
+      address :: Int.in(0, 0xFFFFFFFFFFFFFFFF),
+      bytes :: ImmutableBytes,
+    )
 ){
   Bytes at @rhombus(address) that do not decode as an
   instruction: an undefined or unsupported opcode, an
@@ -727,10 +735,11 @@ a label (such as @tt{.L1+5}), using
   @secref("x86-printing"). The @rhombus(operands) are
   @rhombus(x86.Operand, ~annot)s, except that an
   @rhombus(x86.Indirect, ~class) marks the operand of an
-  indirect branch, an @rhombus(x86.Symbolic, ~class) can
-  stand for any text (such as the @tt{%st} that LLVM shows
-  for the top of the x87 stack), and plain integers are the
-  bytes of a @tt{.byte} directive.
+  indirect branch, an @rhombus(x86.Literal, ~class) stands
+  for text that has no operand of its own (such as the
+  @tt{%st} that LLVM shows for the implicit top of the x87
+  stack), and plain integers are the bytes of a @tt{.byte}
+  directive.
 
   The @rhombus(x86.Syntax.to_string) method produces the
   text of the syntax: the @rhombus(prefixes), each followed
@@ -751,12 +760,29 @@ a label (such as @tt{.L1+5}), using
 }
 
 @doc(
-  class x86.Indirect(operand)
+  class x86.Indirect(operand :: x86.Operand)
 ){
   The @rhombus(operand) of an indirect branch in a syntax
   object, which AT&T syntax marks with a @tt{*} (as in
   @tt{callq *%rax} or @tt{jmpq *0x8(%rax)}), and which Intel
   syntax prints as it is.
+}
+
+@doc(
+  class x86.Literal(text :: String)
+){
+  An operand of a syntax object that prints as the
+  @rhombus(text) itself, in either syntax. The printer uses
+  it for the @tt{%st} (or @tt{st}, in Intel syntax) that
+  LLVM shows for the implicit top of the x87 stack, in place
+  of the register @tt{%st(0)}, which the instruction's
+  @rhombus(x86.Instruction.operands) have.
+
+  @examples(
+    ~eval: x86_eval
+    ~repl:
+      x86.decode(#"\xDB\xE9").syntax().operands
+  )
 }
 
 @//=============================================================================
@@ -1103,7 +1129,9 @@ without a SIB byte.
 }
 
 @doc(
-  class x86.Relative(target :: Int || x86.Symbolic)
+  class x86.Relative(
+    target :: Int.in(0, 0xFFFFFFFFFFFFFFFF) || x86.Symbolic,
+  )
 ){
   The target of a relative branch, as an absolute address
   (i.e., the address of the end of the instruction plus its
