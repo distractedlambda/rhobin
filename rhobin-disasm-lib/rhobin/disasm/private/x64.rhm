@@ -46,7 +46,9 @@ fun is_pc_relative_field(i :: x86.Instruction, f :: x86.Field) :: Boolean:
 //==============================================================================
 // ELF relocations: for each type that an instruction's field can carry, the
 // specifier that makes LLVM's assembler choose it, and whether it's
-// PC-relative.
+// PC-relative (or `#'got` for R_386_GOTPC, an immediate relative to the
+// GOT that the assembler makes from `_GLOBAL_OFFSET_TABLE_`). For i386,
+// whose relocations are REL, the addend is the value in place.
 
 def elf_table :: Map:
   {"R_X86_64_PC32": [#false, #true],
@@ -71,7 +73,26 @@ def elf_table :: Map:
    "R_X86_64_DTPOFF64": ["DTPOFF", #false],
    "R_X86_64_GOTOFF64": ["GOTOFF", #false],
    "R_X86_64_SIZE32": ["SIZE", #false],
-   "R_X86_64_SIZE64": ["SIZE", #false]}
+   "R_X86_64_SIZE64": ["SIZE", #false],
+   "R_386_32": [#false, #false],
+   "R_386_16": [#false, #false],
+   "R_386_8": [#false, #false],
+   "R_386_PC32": [#false, #true],
+   "R_386_PC16": [#false, #true],
+   "R_386_PC8": [#false, #true],
+   "R_386_PLT32": ["PLT", #true],
+   "R_386_GOT32": ["GOT", #false],
+   "R_386_GOT32X": ["GOT", #false],
+   "R_386_GOTOFF": ["GOTOFF", #false],
+   "R_386_GOTPC": [#false, #'got],
+   "R_386_TLS_GD": ["tlsgd", #false],
+   "R_386_TLS_LDM": ["tlsldm", #false],
+   "R_386_TLS_LDO_32": ["dtpoff", #false],
+   "R_386_TLS_IE": ["indntpoff", #false],
+   "R_386_TLS_GOTIE": ["gotntpoff", #false],
+   "R_386_TLS_LE": ["ntpoff", #false],
+   "R_386_TLS_IE_32": ["gottpoff", #false],
+   "R_386_TLS_LE_32": ["tpoff", #false]}
 
 // The reference for an ELF relocation of an instruction at offset `off` in
 // its section, with `symbol` as the relocation's symbol, or `#false` if the
@@ -84,6 +105,9 @@ fun x64_elf_ref(
 ) :: maybe(Ref):
   def k = r.offset - off
   match [x64_field(i, k), elf_table.get(r.type_name, #false)]
+  | [f :: x86.Field, [_, #'got]] when f.size == r.size && f.kind == #'immediate:
+      // The assembler adds the field's offset in the instruction.
+      Ref(~field: k, ~expr: Expr(~symbol: symbol, ~addend: r.addend - k), ~relocation: r)
   | [f :: x86.Field, [spec, pcrel]] when f.size == r.size && pcrel == is_pc_relative_field(i, f):
       // A PC-relative expression is relative to the end of the instruction,
       // and the relocation to the field.
@@ -140,4 +164,10 @@ fun x64_elf_data_directive(type_name :: String) :: maybe(List):
   | "R_X86_64_PC32": [".long", #true, 4, #false]
   | "R_X86_64_DTPOFF32": [".long", #false, 4, "DTPOFF"]
   | "R_X86_64_DTPOFF64": [".quad", #false, 8, "DTPOFF"]
+  | "R_386_32": [".long", #false, 4, #false]
+  | "R_386_16": [".short", #false, 2, #false]
+  | "R_386_8": [".byte", #false, 1, #false]
+  | "R_386_PC32": [".long", #true, 4, #false]
+  | "R_386_GOTOFF": [".long", #false, 4, "GOTOFF"]
+  | "R_386_TLS_LDO_32": [".long", #false, 4, "dtpoff"]
   | ~else: #false

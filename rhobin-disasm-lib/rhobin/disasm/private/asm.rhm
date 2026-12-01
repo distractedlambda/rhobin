@@ -80,6 +80,9 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     | ~else: {}
 
   property format :: Format: l.format
+  // Whether relocations are REL, with their addends in place (as for ELF
+  // i386), so that a `.reloc` comes with the addend in the bytes.
+  property is_rel :: Boolean: l.format == #'elf && l.arch == #'x86
   property style :: ExprStyle:
     match [l.format, l.arch]
     | [#'elf, #'aarch64]: #'colon
@@ -217,12 +220,17 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
   // The directives for an instruction: `.reloc`s for relocations that its
   // fields don't express, then the instruction.
   method code_lines(s :: Section, c :: Code) :: List.of(String):
-    def covered = for Set (r :: Ref in kept_refs(c)): r.relocation
+    def text = instruction_text(s, c)
+    // A reference is lost if the instruction can only be printed as bytes.
+    def covered:
+      for Set (r :: Ref in kept_refs(c)):
+        skip_when !text.contains(expr(r.expr))
+        r.relocation
     def relocs:
       for List (r :: Relocation in c.relocations):
         skip_when covered.contains(r)
         reloc_directive(r, r.offset - c.offset)
-    relocs ++ [instruction_text(s, c)]
+    relocs ++ [text]
 
   method reloc_directive(r :: Relocation, delta :: Int) :: String:
     match format
@@ -235,7 +243,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
               | n :: Bytes: name(n)
               | ~else: "0"
         ".reloc ." ++ hex_signed(delta) ++ ", " ++ r.type_name ++ ", " ++ sym
-          ++ hex_signed(r.addend)
+          ++ (if is_rel | "" | hex_signed(r.addend))
     | ~else:
         "// unsupported relocation: " ++ r.type_name ++ " "
           ++ (match r.symbol | n :: Bytes: name_string(n) | ~else: "")
@@ -263,7 +271,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
             def n = rel.type_name
             sym.type == #'gnu_ifunc || sym.type == #'tls || sec.flags.contains(#'tls)
               || (sec.flags.contains(#'merge) && rel.addend != 0)
-              || n.contains("GOT") || n.contains("TLS") || n.contains("TPREL")
+              || (n.contains("GOT") && !n.contains("GOTOFF")) || n.contains("TLS") || n.contains("TPREL")
               || n.contains("DTPREL") || n.contains("TPOFF") || n.contains("DTPOFF")
         | ~else: #true
     | ~else: #true
@@ -449,9 +457,10 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         def natural:
           match l.arch
           | #'aarch64: a64_elf_data_directive(rel.type_name)
-          | #'x86_64: x64_elf_data_directive(rel.type_name)
+          | #'x86_64 || #'x86: x64_elf_data_directive(rel.type_name)
           | ~else: #false
-        def zero = for all (b in data_bytes(d, off, size)): b == 0
+        // RELA relocations leave zeros in place; REL ones, the addend.
+        def zero = is_rel || (for all (b in data_bytes(d, off, size)): b == 0)
         match natural
         | [dir :: String, pcrel, n, & spec] when n == size && zero && keeps_symbol(rel):
             def sym:

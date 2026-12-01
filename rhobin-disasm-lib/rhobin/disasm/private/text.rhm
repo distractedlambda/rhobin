@@ -28,6 +28,8 @@ fun listing_text(
   ~symbolize: symbolize :: Boolean,
 ) :: String:
   def names = Names(l)
+  // Addresses are as wide as the architecture's.
+  def width = if l.arch == #'x86 | 8 | 16
   def out = Port.Output.open_string()
   for (sec :: Section in l.sections):
     skip_when !sec.code
@@ -36,12 +38,12 @@ fun listing_text(
     | [Label(~offset: 0), & _]: #void
     | ~else:
         out.write_string(
-          "\n" ++ hex_padded(sec.address, 16) ++ " <" ++ name_string(sec.full_name) ++ ">:\n")
+          "\n" ++ hex_padded(sec.address, width) ++ " <" ++ name_string(sec.full_name) ++ ">:\n")
     for (line in sec.lines):
       match line
       | lab :: Label:
           out.write_string(
-            "\n" ++ hex_padded(lab.address, 16) ++ " <" ++ names.display(lab.name) ++ ">:\n")
+            "\n" ++ hex_padded(lab.address, width) ++ " <" ++ names.display(lab.name) ++ ">:\n")
       | c :: Code:
           def text:
             instruction_text(
@@ -58,11 +60,11 @@ fun listing_text(
             address_column(c.address) ++ bytes_column(l.arch, c.instruction, raw_bytes) ++ text
               ++ comment ++ "\n")
           when show_relocations
-          | write_relocations(out, sec, c.relocations, names)
+          | write_relocations(out, sec, c.relocations, names, width)
       | d :: Data:
           write_data(out, l.arch, d, raw_bytes)
           when show_relocations
-          | write_relocations(out, sec, d.relocations, names)
+          | write_relocations(out, sec, d.relocations, names, width)
   out.get_string()
 
 fun address_column(address :: Nat) :: String:
@@ -107,7 +109,7 @@ fun instruction_text(
         | i
       sym.to_string(~syntax: syntax, ~aliases: aliases, ~exact: #false)
 
-fun write_relocations(out :: Port.Output, sec :: Section, rs :: List.of(Relocation), names :: Names):
+fun write_relocations(out :: Port.Output, sec :: Section, rs :: List.of(Relocation), names :: Names, width :: Nat):
   for (r in rs):
     def sym:
       match r.symbol
@@ -118,7 +120,7 @@ fun write_relocations(out :: Port.Output, sec :: Section, rs :: List.of(Relocati
       | m :: Bytes: "-" ++ names.display(m)
       | ~else: ""
     out.write_string(
-      "\t\t" ++ hex_padded(sec.address + r.offset, 16) ++ ":  " ++ r.type_name ++ "\t" ++ sym
+      "\t\t" ++ hex_padded(sec.address + r.offset, width) ++ ":  " ++ r.type_name ++ "\t" ++ sym
         ++ minus ++ hex_signed(r.addend) ++ "\n")
 
 fun write_data(out :: Port.Output, arch :: Arch, d :: Data, raw_bytes :: Boolean):

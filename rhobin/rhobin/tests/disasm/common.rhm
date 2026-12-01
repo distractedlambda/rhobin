@@ -45,16 +45,16 @@ fun read_object(bstr :: Bytes) :: elf.Object || macho.Object:
 // The fixture objects for each target, compiled from the same sources.
 def fixture_names :: List.of(String):
   for List:
-    each target in ["x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-apple-macos11",
-                    "arm64-apple-macos11"]
+    each target in ["x86_64-linux-gnu", "aarch64-linux-gnu", "i386-linux-gnu",
+                    "x86_64-apple-macos11", "arm64-apple-macos11"]
     each prefix in ["c-O2-", "c-O0-", "cc-O2-", "cc-O0-"]
     prefix ++ target ++ ".o"
 
 // The fixtures assembled from `relocs-*.s`, with relocations of every type
 // that the library maps to an instruction field or data directive.
 def reloc_fixture_names :: List.of(String):
-  for List (target in ["x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-apple-macos11",
-                       "arm64-apple-macos11"]):
+  for List (target in ["x86_64-linux-gnu", "aarch64-linux-gnu", "i386-linux-gnu",
+                       "x86_64-apple-macos11", "arm64-apple-macos11"]):
     "relocs-" ++ target ++ ".o"
 
 //==============================================================================

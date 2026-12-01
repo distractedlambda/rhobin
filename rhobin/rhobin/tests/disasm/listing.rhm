@@ -77,7 +77,8 @@ check:
 
 check:
   for all (name in elf_fixtures):
-    text(name).contains("\n0000000000000000 <classify>:\n")
+    text(name).contains(
+      if name.contains("i386") | "\n00000000 <classify>:\n" | "\n0000000000000000 <classify>:\n")
       || !name.starts_with("c-")
   ~is #true
 
@@ -141,7 +142,10 @@ check:
     skip_when !name.starts_with("c-O2")
     def t = text(name)
     def expected :: List:
-      match [name.contains("apple"), name.contains("x86_64")]
+      match [name.contains("apple"), name.contains("x86_64") || name.contains("i386")]
+      | _ when name.contains("i386"):
+          ["\tcalll\text_fn@PLT", "ext_var@GOT(%", "$_GLOBAL_OFFSET_TABLE_+0x", "@GOTOFF(%",
+           "tls_var@tlsgd("]
       | [#false, #false]:
           ["\tb\text_fn", ":got:ext_var", "[x8, :got_lo12:ext_var]", "tls_var",
            ":lo12:"]
@@ -181,7 +185,9 @@ check:
 check:
   for all (name in elf_fixtures):
     def t = text(name)
-    t.contains(if name.contains("x86_64") | "R_X86_64_PLT32\text_fn" | "R_AARCH64_CALL26\t")
+    if name.contains("aarch64")
+    | t.contains("R_AARCH64_CALL26\t")
+    | t.contains("_PLT32\text_fn") || t.contains("_PC32\text_fn")
   ~is #true
 
 //==============================================================================

@@ -5,6 +5,7 @@
 import:
   rhobin/elf
   rhobin/common/list open
+  rhobin/common/binary open
   "model.rhm" open
   "build.rhm" open
   "a64.rhm" open
@@ -85,7 +86,7 @@ fun elf_listing(
           | ~else: Array()
         def converted:
           for List (r :: elf.Relocation in rs.relocations):
-            convert_relocation(obj, arch, secs, syms, r)
+            convert_relocation(obj, arch, secs, syms, r, !rs.rela && secs[rs.target])
         relocs[rs.target] := (relocs.get(rs.target, []) :~ List) ++ converted
     | ~else: #void
   // Labels and mapping symbols by section.
@@ -141,7 +142,7 @@ fun elf_listing(
                   r.symbol
                     && (match arch
                         | #'aarch64: a64_elf_ref(r, inst, reloc_symbol(r))
-                        | #'x86_64: x64_elf_ref(r, inst, off, reloc_symbol(r))
+                        | #'x86_64 || #'x86: x64_elf_ref(r, inst, off, reloc_symbol(r))
                         | ~else: #false),
           ~locate: fun (a :: Int): Location(i, a - sec.address)))
   ListingData(~format: #'elf, ~arch: arch, ~sections: sections, ~object: obj, ~demangle: demangle)
@@ -159,8 +160,15 @@ fun convert_relocation(
   secs :: Array,
   syms :: Array,
   r :: elf.Relocation,
+  rel_target :: Any,
 ) :: Relocation:
   def type_name = elf_reloc_name(obj.machine, r.type) || to_string(r.type)
+  def size = elf_reloc_size(arch, type_name)
+  // A REL relocation's addend is the value in place.
+  def addend:
+    match rel_target
+    | t :: elf.RawSection: in_place(t.content, r.offset, size, obj.byte_order == #'big)
+    | ~else: r.addend
   def (name, section):
     match r.symbol
     | n :: Nat when n < syms.length():
@@ -172,12 +180,26 @@ fun convert_relocation(
     | ~else: values(#false, #false)
   Relocation(
     ~offset: r.offset,
-    ~size: elf_reloc_size(arch, type_name),
+    ~size: size,
     ~type: r.type,
     ~type_name: type_name,
     ~symbol: name,
     ~section: section,
-    ~addend: r.addend)
+    ~addend: addend)
+
+fun sext(v :: Int, width :: Nat) :: Int:
+  if v bits.and (1 bits.(<<) (width - 1)) != 0
+  | v - (1 bits.(<<) width)
+  | v
+
+// The value in place at a relocation, as a signed number.
+fun in_place(content :: Bytes, offset :: Nat, size :: Nat, big :: Boolean) :: Int:
+  cond
+  | offset + size > content.length(): 0
+  | size == 8: s64_ref(content, offset, big)
+  | size == 4: s32_ref(content, offset, big)
+  | size == 2: sext(u16_ref(content, offset, big), 16)
+  | ~else: sext(content[offset], 8)
 
 // The data ranges of a section, from its mapping symbols.
 fun mapping_ranges(ms :: List, size :: Nat) :: List:
