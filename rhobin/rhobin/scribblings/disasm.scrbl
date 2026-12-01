@@ -406,7 +406,10 @@ instance), by copying its bytes with @rhombusmodname(ffi):
   symbols of its relocations (which, for a section-relative
   relocation, is the name of a section, and which include
   the subtracted symbols of Mach-O relocation pairs). Each
-  name appears once, in no particular order.
+  name appears once, where it first appears in the
+  @tech{lines} of the listing's sections (in order), with a
+  label's name before the names of the relocations of the
+  line that follows it.
 }
 
 @doc(

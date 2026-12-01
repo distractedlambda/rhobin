@@ -13,22 +13,30 @@ export:
   filter_demangler
   listing_names
 
-// The names that a listing's text shows: labels and relocations' symbols.
+// The names that a listing's text shows, labels and relocations' symbols,
+// each once, in the order in which they first appear in the sections'
+// lines (and then in relocations that no line has).
 fun listing_names(l :: ListingData) :: List.of(ImmutableBytes):
-  def names :: MutableSet = MutableSet()
+  def seen :: MutableSet = MutableSet()
+  def names :: MutableList = MutableList()
+  fun add(n) :: Void:
+    match n
+    | b :: Bytes when !seen.contains(b):
+        seen.add(b)
+        names.add(b)
+    | ~else: #void
+  fun add_relocations(rs :: List.of(Relocation)) :: Void:
+    for (r in rs):
+      add(r.symbol)
+      add(r.minus)
   for (s :: Section in l.sections):
     for (line in s.lines):
       match line
-      | lab :: Label: names.add(lab.name)
-      | ~else: #void
-    for (r :: Relocation in s.relocations):
-      match r.symbol
-      | n :: Bytes: names.add(n)
-      | ~else: #void
-      match r.minus
-      | n :: Bytes: names.add(n)
-      | ~else: #void
-  for List (n in names): n
+      | lab :: Label: add(lab.name)
+      | c :: Code: add_relocations(c.relocations)
+      | d :: Data: add_relocations(d.relocations)
+    add_relocations(s.relocations)
+  names.snapshot()
 
 // A demangler for `names` that runs `program` (a path, or a name to find on
 // PATH) once, with `args`, giving it the names one per line and reading the

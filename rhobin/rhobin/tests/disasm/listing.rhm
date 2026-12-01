@@ -284,10 +284,22 @@ check:
     [name, problem]
   ~is []
 
-// The names that the text shows, for a demangling filter.
+// The names that the text shows, for a demangling filter: each once, in
+// the order of their first appearance.
 check:
-  listing("cc-O2-x86_64-linux-gnu.o").names.contains(#"_Z7checkedi")
-  ~is #true
+  def l = disasm.disassemble_bytes(
+    #"\x00\x00\x00\x14\x00\x00\x00\x94",
+    ~arch: #'aarch64,
+    ~symbols: {"b": 4, "a": 0, "c": 4, "z": 0x100})
+  l.names
+  ~is [#"a", #"b", #"c"]
+
+check:
+  def names = listing("cc-O2-x86_64-linux-gnu.o").names
+  [names.contains(#"_Z7checkedi"),
+   names.length() == (for Set (n in names): n).length(),
+   names == listing("cc-O2-x86_64-linux-gnu.o").names]
+  ~is [#true, #true, #true]
 
 // A real demangler: `llvm-cxxfilt` as a filter (stripping Mach-O's leading
 // underscore).
