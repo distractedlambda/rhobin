@@ -33,7 +33,7 @@ fun env_nat(name :: String, default :: Nat) :: Nat:
   | ~else: default
 
 def base_seed = env_nat("RHOBIN_TEST_SEED", Random().random(seed_limit))
-def trials = env_nat("RHOBIN_TEST_TRIALS", 4000)
+def trials = env_nat("RHOBIN_TEST_TRIALS", 20000)
 def verbose = env_nat("RHOBIN_TEST_VERBOSE", 0) > 0
 
 def rnd :: Random:
