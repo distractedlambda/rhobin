@@ -131,7 +131,7 @@ fun byte_at(bstr :~ Bytes, end :~ Int, i :~ Int) :~ Int:
   if i < end | bstr[i] | 0
 
 fun unknown(bstr :~ Bytes, start :~ Int, size :~ Int, address :~ Int) :~ Instruction:
-  Unknown(address, immutable_subbytes(bstr, start, start + size))
+  _Unknown(address, immutable_subbytes(bstr, start, start + size), #'unknown, [], #false)()
 
 // The prefixes before the opcode: the last segment override (or 0); whether
 // there are 0x66 and 0x67 prefixes; the last of 0xF2 and 0xF3 (or 0); and
@@ -600,9 +600,8 @@ fun decode_operands(
   def by_osize = (via bits.and via_osz) != 0
   def by_w = (via bits.and via_w) != 0
   def st = OpState(
-    after_modrm, 0, 0, #false, -1, 0, 0, 0, 0, 0, 0, by_osize || e.suffix_osize,
-    (via bits.and via_asz) != 0, #false, #false, #false, (via bits.and via_l) != 0, 1, #false,
-    #false, 1, 0)
+    after_modrm, by_osize || e.suffix_osize, (via bits.and via_asz) != 0,
+    (via bits.and via_l) != 0)
   when mod >= 0 && mod != 3
   | modrm_memory(st, bstr, end, mod, rm, asize, rex_x, rex_b, long_mode)
 
@@ -816,41 +815,34 @@ fun decode_operands(
              | 32: 2
              | ~else: 3]
       def opcode_offset = p.opcode_offset
-      Instruction(
+      _Instruction(
         address,
         immutable_subbytes(bstr, start, pos),
         mnemonic,
         operands2,
         _Encoding(
           e,
-          mode,
-          (cond
-           | vex: (vex :~ VexInfo).offset
-           | rex != 0: opcode_offset - 1 - start
-           | ~else: opcode_offset - start),
-          rex,
-          st.rex_used,
-          opcode_offset - start,
-          map,
-          opcode,
-          modrm,
-          st.sib,
-          if st.disp_size == 0 | 0 | st.disp_offset - start,
-          st.disp_size,
-          if st.imm_size == 0 | 0 | st.imm_offset - start,
-          st.imm_size,
-          if st.imm2_size == 0 | 0 | st.imm2_offset - start,
-          st.imm2_size,
-          osize,
-          asize,
-          mandatory,
-          seg,
-          st.flags,
-          if vex | (vex :~ VexInfo).kind | vex_none,
-          vvvv + v2,
-          if vex | (vex :~ VexInfo).l | 0,
-          if ev | (ev :~ EvexInfo).payload | 0,
-          st.disp_scale))
+          encoding_layout(
+            mode,
+            (cond
+             | vex: (vex :~ VexInfo).offset
+             | rex != 0: opcode_offset - 1 - start
+             | ~else: opcode_offset - start),
+            opcode_offset - start,
+            map,
+            modrm,
+            st.sib,
+            if st.disp_size == 0 | 0 | st.disp_offset - start,
+            st.disp_size,
+            if st.imm_size == 0 | 0 | st.imm_offset - start,
+            st.imm_size,
+            if st.imm2_size == 0 | 0 | st.imm2_offset - start,
+            st.imm2_size,
+            if vex | (vex :~ VexInfo).l | 0),
+          encoding_prefix(
+            opcode, rex, st.rex_used, mandatory, seg, st.flags,
+            if vex | (vex :~ VexInfo).kind | vex_none, vvvv + v2, st.disp_scale),
+          encoding_vector(if ev | (ev :~ EvexInfo).payload | 0, osize, asize)))
 
 // What decoding an instruction's operands finds out, besides the operands:
 // the position after the fields read so far; the REX bits that the
@@ -862,28 +854,30 @@ fun decode_operands(
 // variables that helper functions share, which would each need a box.)
 class OpState(
   mutable pos :~ Int,
-  mutable rex_used :~ Int,
-  mutable flags :~ Int,
-  mutable invalid :~ Boolean,
-  mutable sib :~ Int,
-  mutable disp_offset :~ Int,
-  mutable disp_size :~ Int,
-  mutable imm_offset :~ Int,
-  mutable imm_size :~ Int,
-  mutable imm2_offset :~ Int,
-  mutable imm2_size :~ Int,
   mutable uses_osize :~ Boolean,
   mutable uses_asize :~ Boolean,
-  mutable uses_vvvv :~ Boolean,
-  mutable uses_r2 :~ Boolean,
-  mutable uses_v2 :~ Boolean,
   mutable uses_l :~ Boolean,
-  mutable disp_scale :~ Int,
-  mutable mem_base :~ maybe(Register),
-  mutable mem_index :~ maybe(Register),
-  mutable mem_scale :~ Int,
-  mutable mem_disp :~ Int,
-)
+):
+  // (Fields rather than constructor arguments, since a call with more than
+  // 20 arguments is much slower.)
+  field rex_used :~ Int = 0
+  field flags :~ Int = 0
+  field invalid :~ Boolean = #false
+  field sib :~ Int = -1
+  field disp_offset :~ Int = 0
+  field disp_size :~ Int = 0
+  field imm_offset :~ Int = 0
+  field imm_size :~ Int = 0
+  field imm2_offset :~ Int = 0
+  field imm2_size :~ Int = 0
+  field uses_vvvv :~ Boolean = #false
+  field uses_r2 :~ Boolean = #false
+  field uses_v2 :~ Boolean = #false
+  field disp_scale :~ Int = 1
+  field mem_base :~ maybe(Register) = #false
+  field mem_index :~ maybe(Register) = #false
+  field mem_scale :~ Int = 1
+  field mem_disp :~ Int = 0
 
 fun read_disp(st :~ OpState, bstr :~ Bytes, end :~ Int, n :~ Int) :~ Void:
   def pos = st.pos

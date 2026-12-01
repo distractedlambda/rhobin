@@ -361,31 +361,30 @@ decoder deliberately differs from LLVM, are as follows:
 }
 
 @doc(
-  class x86.Encoding(
-    mode :: Int,
-    prefix_end :: Int,
-    rex :: Int,
-    rex_used :: Int,
-    opcode_offset :: Int,
-    map :: Int,
-    opcode :: Int,
-    modrm :: Int,
-    sib :: Int,
-    disp_offset :: Int,
-    disp_size :: Int,
-    imm_offset :: Int,
-    imm_size :: Int,
-    imm2_offset :: Int,
-    imm2_size :: Int,
-    operand_size :: Int,
-    address_size :: Int,
-    mandatory :: Int,
-    segment :: Int,
-    vvvv :: Int,
-    vector_length :: Int,
-    evex :: Int,
-    disp_scale :: Int,
-  )
+  class x86.Encoding()
+  property (enc :: x86.Encoding).mode :: Int
+  property (enc :: x86.Encoding).prefix_end :: Int
+  property (enc :: x86.Encoding).rex :: Int
+  property (enc :: x86.Encoding).rex_used :: Int
+  property (enc :: x86.Encoding).opcode_offset :: Int
+  property (enc :: x86.Encoding).map :: Int
+  property (enc :: x86.Encoding).opcode :: Int
+  property (enc :: x86.Encoding).modrm :: Int
+  property (enc :: x86.Encoding).sib :: Int
+  property (enc :: x86.Encoding).disp_offset :: Int
+  property (enc :: x86.Encoding).disp_size :: Int
+  property (enc :: x86.Encoding).imm_offset :: Int
+  property (enc :: x86.Encoding).imm_size :: Int
+  property (enc :: x86.Encoding).imm2_offset :: Int
+  property (enc :: x86.Encoding).imm2_size :: Int
+  property (enc :: x86.Encoding).operand_size :: Int
+  property (enc :: x86.Encoding).address_size :: Int
+  property (enc :: x86.Encoding).mandatory :: Int
+  property (enc :: x86.Encoding).segment :: Int
+  property (enc :: x86.Encoding).vvvv :: Int
+  property (enc :: x86.Encoding).vector_length :: Int
+  property (enc :: x86.Encoding).evex :: Int
+  property (enc :: x86.Encoding).disp_scale :: Int
   property (enc :: x86.Encoding).vex :: maybe(x86.VexKind)
   property (enc :: x86.Encoding).flags :: List.of(x86.EncodingFlag)
   property (enc :: x86.Encoding).mod :: Int
@@ -405,11 +404,12 @@ decoder deliberately differs from LLVM, are as follows:
   The details of an instruction's encoding that its operands
   do not capture, as the decoder found them, and as printing
   the exact encoding needs them. Only the decoder makes
-  these (there is no public constructor), and it also keeps
-  in them its own description of the instruction's form,
-  which is not part of this library's interface. All
-  offsets are in bytes from the start of the instruction.
-  More specifically:
+  these (there is no public constructor); it packs the
+  details into a few numbers, which the properties unpack,
+  and it also keeps its own description of the
+  instruction's form, which is not part of this library's
+  interface. All offsets are in bytes from the start of the
+  instruction. More specifically:
   @itemlist(
     @item{The @rhombus(mode) is @rhombus(64) or
     @rhombus(32), as given to @rhombus(x86.decode).},

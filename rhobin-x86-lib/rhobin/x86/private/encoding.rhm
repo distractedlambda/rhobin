@@ -2,16 +2,20 @@
 
 // The details of an instruction's encoding that its operands don't capture,
 // and that printing the exact encoding needs. Offsets are relative to the
-// start of the instruction. Only the decoder makes these, positionally
-// (since a constructor with keywords would be much slower), with
-// `_Encoding`, which also gives the printer access to the private fields.
+// start of the instruction. Only the decoder makes these, with
+// `_Encoding` and the `encoding_` functions that pack the fields;
+// `_Encoding` also gives the printer access to the private fields.
 
 import:
+  rhombus/fixnum as fx
   "spec.rhm" open
 
 export:
   Encoding
   _Encoding
+  encoding_layout
+  encoding_prefix
+  encoding_vector
   VexKind
   EncodingFlag
   enc_osize_used
@@ -110,42 +114,52 @@ def flag_symbols = [
 // - `flag_bits`: a combination of the `enc_` flags, which `flags` shows as
 //   `EncodingFlag`s.
 // - `entry`: the table entry of the instruction's form.
+//
+// To keep instructions small, these are packed into three fixnums
+// (`layout`, `prefix`, and `vector`), and unpacked by properties; see
+// `encoding_layout` and the like.
 class Encoding(
   private entry :~ Entry,
-  mode :~ Int,
-  prefix_end :~ Int,
-  rex :~ Int,
-  rex_used :~ Int,
-  opcode_offset :~ Int,
-  map :~ Int,
-  opcode :~ Int,
-  modrm :~ Int,
-  sib :~ Int,
-  disp_offset :~ Int,
-  disp_size :~ Int,
-  imm_offset :~ Int,
-  imm_size :~ Int,
-  imm2_offset :~ Int,
-  imm2_size :~ Int,
-  operand_size :~ Int,
-  address_size :~ Int,
-  mandatory :~ Int,
-  segment :~ Int,
-  private flag_bits :~ Int,
-  private vex_code :~ Int,
-  vvvv :~ Int,
-  vector_length :~ Int,
-  evex :~ Int,
-  disp_scale :~ Int,
+  private layout :~ Int,
+  private prefix :~ Int,
+  private vector :~ Int,
 ):
   internal _Encoding
   constructor ~error
 
-  private method has_bit(flag :~ Int) :~ Boolean:
-    (flag_bits bits.and flag) != 0
+  property prefix_end :~ Int: layout fx.bits.and 0xF
+  property opcode_offset :~ Int: (layout fx.bits.(>>) 4) fx.bits.and 0xF
+  property disp_offset :~ Int: (layout fx.bits.(>>) 8) fx.bits.and 0xF
+  property disp_size :~ Int: (layout fx.bits.(>>) 12) fx.bits.and 0xF
+  property imm_offset :~ Int: (layout fx.bits.(>>) 16) fx.bits.and 0xF
+  property imm_size :~ Int: (layout fx.bits.(>>) 20) fx.bits.and 0xF
+  property imm2_offset :~ Int: (layout fx.bits.(>>) 24) fx.bits.and 0xF
+  property imm2_size :~ Int: (layout fx.bits.(>>) 28) fx.bits.and 0xF
+  property modrm :~ Int: ((layout fx.bits.(>>) 32) fx.bits.and 0x1FF) - 1
+  property sib :~ Int: ((layout fx.bits.(>>) 41) fx.bits.and 0x1FF) - 1
+  property map :~ Int: (layout fx.bits.(>>) 50) fx.bits.and 0x7
+  property mode :~ Int: if ((layout fx.bits.(>>) 53) fx.bits.and 1) == 1 | 64 | 32
+  property vector_length :~ Int: (layout fx.bits.(>>) 54) fx.bits.and 0x3
+  property mod :~ Int:
+    def m = modrm
+    if m < 0 | -1 | m fx.bits.(>>) 6
 
-  property mod :: Int:
-    if modrm < 0 | -1 | modrm bits.(>>) 6
+  property opcode :~ Int: prefix fx.bits.and 0xFF
+  property rex :~ Int: (prefix fx.bits.(>>) 8) fx.bits.and 0xFF
+  property rex_used :~ Int: (prefix fx.bits.(>>) 16) fx.bits.and 0xF
+  property mandatory :~ Int: (prefix fx.bits.(>>) 20) fx.bits.and 0xFF
+  property segment :~ Int: (prefix fx.bits.(>>) 28) fx.bits.and 0xFF
+  private property flag_bits :~ Int: (prefix fx.bits.(>>) 36) fx.bits.and 0x7F
+  private property vex_code :~ Int: (prefix fx.bits.(>>) 43) fx.bits.and 0x7
+  property vvvv :~ Int: (prefix fx.bits.(>>) 46) fx.bits.and 0x1F
+  property disp_scale :~ Int: (prefix fx.bits.(>>) 51) fx.bits.and 0x7F
+
+  property evex :~ Int: vector fx.bits.and 0xFFFFFF
+  property operand_size :~ Int: (vector fx.bits.(>>) 24) fx.bits.and 0x7F
+  property address_size :~ Int: (vector fx.bits.(>>) 31) fx.bits.and 0x7F
+
+  private method has_bit(flag :~ Int) :~ Boolean:
+    (flag_bits fx.bits.and flag) != 0
 
   property vex :: maybe(VexKind):
     match vex_code
@@ -158,3 +172,56 @@ class Encoding(
     for List (bit in flag_order, flag in flag_symbols):
       skip_when (flag_bits bits.and bit) == 0
       flag
+
+// A field's value at its position in a packed word, and the sum of such
+// values. (The values never overflow a fixnum, and wrapping fixnum
+// operations are much faster than generic or overflow-checking ones.)
+fun at(v :~ Int, shift :~ Int) :~ Int:
+  v fx.wraparound.bits.(<<) shift
+
+fun sum(a :~ Int, b :~ Int, c :~ Int) :~ Int:
+  a fx.wraparound.(+) b fx.wraparound.(+) c
+
+// The packed words of an `Encoding`, from its fields (as described above),
+// which don't overlap. (In three functions, since a call with more than 20
+// arguments is much slower.)
+fun encoding_layout(
+  mode :~ Int,
+  prefix_end :~ Int,
+  opcode_offset :~ Int,
+  map :~ Int,
+  modrm :~ Int,
+  sib :~ Int,
+  disp_offset :~ Int,
+  disp_size :~ Int,
+  imm_offset :~ Int,
+  imm_size :~ Int,
+  imm2_offset :~ Int,
+  imm2_size :~ Int,
+  vector_length :~ Int,
+) :~ Int:
+  def offsets = sum(prefix_end, at(opcode_offset, 4), at(disp_offset, 8))
+  def sizes = sum(at(disp_size, 12), at(imm_offset, 16), at(imm_size, 20))
+  def imm2 = sum(at(imm2_offset, 24), at(imm2_size, 28), 0)
+  def bytes = sum(at(modrm fx.(+) 1, 32), at(sib fx.(+) 1, 41), at(map, 50))
+  def rest = sum(at(if mode == 64 | 1 | 0, 53), at(vector_length, 54), 0)
+  sum(sum(offsets, sizes, imm2), bytes, rest)
+
+fun encoding_prefix(
+  opcode :~ Int,
+  rex :~ Int,
+  rex_used :~ Int,
+  mandatory :~ Int,
+  segment :~ Int,
+  flag_bits :~ Int,
+  vex_code :~ Int,
+  vvvv :~ Int,
+  disp_scale :~ Int,
+) :~ Int:
+  def rex_bits = sum(opcode, at(rex, 8), at(rex_used, 16))
+  def legacy = sum(at(mandatory, 20), at(segment, 28), at(flag_bits, 36))
+  def vex = sum(at(vex_code, 43), at(vvvv, 46), at(disp_scale, 51))
+  sum(rex_bits, legacy, vex)
+
+fun encoding_vector(evex :~ Int, operand_size :~ Int, address_size :~ Int) :~ Int:
+  sum(evex, at(operand_size, 24), at(address_size, 31))

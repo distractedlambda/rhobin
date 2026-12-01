@@ -12,19 +12,31 @@ import:
 
 export:
   Instruction
+  _Instruction
   Unknown
+  _Unknown
 
 // An instruction at `address`, encoded as `bytes`: its (Intel) mnemonic, its
 // operands in Intel order, and its encoding's details (`#false` for an
-// `Unknown`).
+// `Unknown`). The constructor checks its arguments, but the decoder makes
+// instructions with `_Instruction`, which doesn't.
 class Instruction(
-  address :: Int.in(0, 0xFFFFFFFFFFFFFFFF),
-  bytes :: ImmutableBytes,
-  mnemonic :: Symbol,
-  operands :: List.of(Operand),
-  encoding :: maybe(Encoding),
+  address :~ Int,
+  bytes :~ ImmutableBytes,
+  mnemonic :~ Symbol,
+  operands :~ List.of(Operand),
+  encoding :~ maybe(Encoding),
 ):
   nonfinal
+  internal _Instruction
+  constructor (
+    address :: Int.in(0, 0xFFFFFFFFFFFFFFFF),
+    bytes :: ImmutableBytes,
+    mnemonic :: Symbol,
+    operands :: List.of(Operand),
+    encoding :: maybe(Encoding),
+  ):
+    super(address, bytes, mnemonic, operands, encoding)
 
   property size :: Nat:
     bytes.length()
@@ -100,7 +112,7 @@ class Instruction(
                 replaced := #true
                 Relative(sym)
             | ~else: op
-        !refused && replaced && Instruction(address, bytes, mnemonic, new_operands, encoding)
+        !refused && replaced && _Instruction(address, bytes, mnemonic, new_operands, encoding)
     | ~else:
         error(~who: "x86.Instruction.symbolize", "instruction has no such field",
               error.val(~label: "field", which),
@@ -139,7 +151,10 @@ class Instruction(
 
 // Bytes that don't decode as an instruction: an undefined opcode, or an
 // instruction cut short by the end of the bytes. It prints as `.byte`.
+// (The decoder makes these with `_Unknown`, which takes the fields of an
+// `Instruction`, and doesn't check them.)
 class Unknown():
   extends Instruction
+  internal _Unknown
   constructor (address :: Int.in(0, 0xFFFFFFFFFFFFFFFF), bytes :: ImmutableBytes):
     super(address, bytes, #'unknown, [], #false)()
