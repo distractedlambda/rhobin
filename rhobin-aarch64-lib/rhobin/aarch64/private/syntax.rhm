@@ -131,7 +131,11 @@ fun no_shift(op) :: Boolean:
 // Aliases
 
 fun alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Syntax):
-  (is_sve_alias_opcode(opcode) && sve_alias_syntax(opcode, operands))
+  // SVE encodings have op0 (bits 28:25) of 0b0010; checking that first keeps
+  // other instructions from paying for the opcode test.
+  (word bits.and 0x1E000000 == 0x04000000
+     && is_sve_alias_opcode(opcode)
+     && sve_alias_syntax(opcode, operands))
     || base_alias_syntax(opcode, operands, word)
 
 fun base_alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Syntax):
