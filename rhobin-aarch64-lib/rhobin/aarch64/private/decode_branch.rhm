@@ -1,0 +1,247 @@
+#lang rhombus/static
+
+// Decoding branches, exception generation, and system instructions
+// (op0 = 101x).
+
+import:
+  "operand.rhm" open
+  "instruction.rhm" open
+  "common.rhm" open
+
+export:
+  decode_branch
+
+fun decode_branch(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  match fld(w, 26, 6)
+  | 0b000101: mk(w, a, #'b, [Target(a + sext(fld(w, 0, 26), 26) * 4)])
+  | 0b100101: mk(w, a, #'bl, [Target(a + sext(fld(w, 0, 26), 26) * 4)])
+  | ~else:
+      match fld(w, 25, 6)
+      | 0b011010:
+          // Compare and branch (immediate)
+          def sf = bit(w, 31)
+          mk(
+            w, a, if bit(w, 24) == 0 | #'cbz | #'cbnz,
+            [gpr(sf, rd(w)), Target(a + sext(fld(w, 5, 19), 19) * 4)])
+      | 0b011011:
+          // Test and branch (immediate)
+          def b5 = bit(w, 31)
+          mk(
+            w, a, if bit(w, 24) == 0 | #'tbz | #'tbnz,
+            [gpr(b5, rd(w)), dimm((b5 bits.(<<) 5) bits.or fld(w, 19, 5)),
+             Target(a + sext(fld(w, 5, 14), 14) * 4)])
+      | 0b111010: decode_cmpbr(w, a)
+      | ~else:
+          match fld(w, 24, 8)
+          | 0b01010100:
+              // Conditional branch (immediate)
+              def target = Target(a + sext(fld(w, 5, 19), 19) * 4)
+              mk(w, a, if bit(w, 4) == 0 | #'#{b.cond} | #'#{bc.cond}, [Cond(fld(w, 0, 4)), target])
+          | 0b01010101:
+              // The PAuth_LR `retaasppc` and `retabsppc`
+              cond
+              | fld(w, 22, 2) == 0 && rd(w) == 31:
+                  mk(
+                    w, a, if bit(w, 21) == 0 | #'retaasppc | #'retabsppc,
+                    [Target(a - (fld(w, 5, 16) bits.(<<) 2))])
+              | ~else: #false
+          | 0b11010100: decode_exception(w, a)
+          | 0b11010101:
+              match fld(w, 22, 2)
+              | 0: decode_system(w, a)
+              | 1: decode_system128(w, a)
+              | ~else: #false
+          | n :: Int when (n bits.(>>) 1) == 0b1101011: decode_branch_reg(w, a)
+          | ~else: #false
+
+//==============================================================================
+// Compare and branch (register and immediate), CMPBR
+
+def cmpbr_reg :: Array:
+  Array(#'cbgt, #'cbge, #'cbhi, #'cbhs, #false, #false, #'cbeq, #'cbne)
+
+def cmpbr_byte :: Array:
+  Array(#'cbbgt, #'cbbge, #'cbbhi, #'cbbhs, #false, #false, #'cbbeq, #'cbbne)
+
+def cmpbr_half :: Array:
+  Array(#'cbhgt, #'cbhge, #'cbhhi, #'cbhhs, #false, #false, #'cbheq, #'cbhne)
+
+def cmpbr_imm :: Array:
+  Array(#'cbgt, #'cblt, #'cbhi, #'cblo, #false, #false, #'cbeq, #'cbne)
+
+fun decode_cmpbr(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def sf = bit(w, 31)
+  def cc = fld(w, 21, 3)
+  def target = Target(a + sext(fld(w, 5, 9), 9) * 4)
+  cond
+  | bit(w, 30) == 0 || bit(w, 29) == 0: #false
+  | bit(w, 24) == 0:
+      def kind = fld(w, 14, 2)
+      def opcode:
+        match kind
+        | 0: cmpbr_reg[cc]
+        | 2: (if sf == 0 | cmpbr_byte[cc] | #false)
+        | 3: (if sf == 0 | cmpbr_half[cc] | #false)
+        | ~else: #false
+      match opcode
+      | op :: Symbol: mk(w, a, op, [gpr(sf, rd(w)), gpr(sf, rm(w)), target])
+      | ~else: #false
+  | bit(w, 14) == 0:
+      match cmpbr_imm[cc]
+      | op :: Symbol: mk(w, a, op, [gpr(sf, rd(w)), imm(fld(w, 15, 6)), target])
+      | ~else: #false
+  | ~else: #false
+
+//==============================================================================
+// Exception generation
+
+fun decode_exception(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def opc = fld(w, 21, 3)
+  def ll = fld(w, 0, 2)
+  def ops = [imm(fld(w, 5, 16))]
+  cond
+  | fld(w, 2, 3) != 0: #false
+  | ~else:
+      match opc
+      | 0:
+          match ll
+          | 1: mk(w, a, #'svc, ops)
+          | 2: mk(w, a, #'hvc, ops)
+          | 3: mk(w, a, #'smc, ops)
+          | ~else: #false
+      | 1: (if ll == 0 | mk(w, a, #'brk, ops) | #false)
+      | 2: (if ll == 0 | mk(w, a, #'hlt, ops) | #false)
+      | 5:
+          match ll
+          | 1: mk(w, a, #'dcps1, ops)
+          | 2: mk(w, a, #'dcps2, ops)
+          | 3: mk(w, a, #'dcps3, ops)
+          | ~else: #false
+      | ~else: #false
+
+//==============================================================================
+// System instructions
+
+fun sys_operands(w :~ Int) :~ List:
+  [dimm(fld(w, 16, 3)), CReg(fld(w, 12, 4)), CReg(fld(w, 8, 4)), dimm(fld(w, 5, 3))]
+
+fun decode_system(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def l = bit(w, 21)
+  def op0 = fld(w, 19, 2)
+  def op1 = fld(w, 16, 3)
+  def crn = fld(w, 12, 4)
+  def crm = fld(w, 8, 4)
+  def op2 = fld(w, 5, 3)
+  def t = rd(w)
+  match op0
+  | 0:
+      cond
+      | l == 1: #false
+      | crn == 2 && op1 == 3 && t == 31:
+          mk(w, a, #'hint, [imm((crm bits.(<<) 3) bits.or op2)])
+      | crn == 3 && op1 == 3 && t == 31: decode_barrier(w, a, crm, op2)
+      | crn == 4 && t == 31: decode_pstate(w, a, op1, crm, op2)
+      | crn == 1 && op1 == 3 && crm == 0 && op2 <= 1:
+          mk(w, a, if op2 == 0 | #'wfet | #'wfit, [X(t)])
+      | ~else: #false
+  | 1:
+      if l == 0
+      | mk(w, a, #'sys, sys_operands(w).add(X(t)))
+      | mk(w, a, #'sysl, [X(t), & sys_operands(w)])
+  | ~else:
+      def reg = SysReg(op0, op1, crn, crm, op2, ~write: l == 0)
+      if l == 0
+      | mk(w, a, #'msr, [reg, X(t)])
+      | mk(w, a, #'mrs, [X(t), reg])
+
+fun decode_barrier(w :~ Int, a :~ Int, crm :~ Int, op2 :~ Int) :~ maybe(Instruction):
+  match op2
+  | 1:
+      if (crm bits.and 3) == 2
+      | mk(w, a, #'dsb, [Barrier((crm bits.or 3), ~nxs: #true)])
+      | #false
+  | 2: mk(w, a, #'clrex, [imm(crm)])
+  | 4: mk(w, a, #'dsb, [Barrier(crm)])
+  | 5: mk(w, a, #'dmb, [Barrier(crm)])
+  | 6: mk(w, a, #'isb, [Barrier(crm)])
+  | 7: mk_nc(w, a, #'sb, [], crm == 0)
+  | ~else: #false
+
+fun decode_pstate(w :~ Int, a :~ Int, op1 :~ Int, crm :~ Int, op2 :~ Int) :~ maybe(Instruction):
+  fun pstate(field :~ Symbol): mk(w, a, #'msr, [PState(field), imm(crm)])
+  fun pstate1(field :~ Symbol):
+    if (crm bits.(>>) 1) == 0
+    | mk(w, a, #'msr, [PState(field), imm(crm)])
+    | #false
+  match (op1 bits.(<<) 3) bits.or op2
+  | 0b000000: mk_nc(w, a, #'cfinv, [], crm == 0)
+  | 0b000001: mk_nc(w, a, #'xaflag, [], crm == 0)
+  | 0b000010: mk_nc(w, a, #'axflag, [], crm == 0)
+  | 0b000011: pstate(#'uao)
+  | 0b000100: pstate(#'pan)
+  | 0b000101: pstate(#'spsel)
+  | 0b001000: pstate1(#'allint)
+  | 0b001001: pstate1(#'pm)
+  | 0b011001: pstate(#'ssbs)
+  | 0b011010: pstate(#'dit)
+  | 0b011011:
+      match crm bits.(>>) 1
+      | 1: mk(w, a, #'msr, [PState(#'svcrsm), imm(crm bits.and 1)])
+      | 2: mk(w, a, #'msr, [PState(#'svcrza), imm(crm bits.and 1)])
+      | 3: mk(w, a, #'msr, [PState(#'svcrsmza), imm(crm bits.and 1)])
+      | ~else: #false
+  | 0b011100: pstate(#'tco)
+  | 0b011110: pstate(#'daifset)
+  | 0b011111: pstate(#'daifclr)
+  | ~else: #false
+
+// The 128-bit system instructions (FEAT_D128): `sysp`, `msrr`, and `mrrs`,
+// which take a pair of registers (the first even-numbered).
+fun decode_system128(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def l = bit(w, 21)
+  def op0 = fld(w, 19, 2)
+  def t = rd(w)
+  def pair = [X(t), X(if t == 31 | 31 | t + 1)]
+  cond
+  | (t bits.and 1) == 1 && t != 31: #false
+  | op0 == 1 && l == 0: mk(w, a, #'sysp, sys_operands(w) ++ pair)
+  | op0 >= 2:
+      def reg = SysReg(op0, fld(w, 16, 3), fld(w, 12, 4), fld(w, 8, 4), fld(w, 5, 3), ~write: l == 0)
+      if t == 31
+      | #false
+      | if l == 0
+        | mk(w, a, #'msrr, [reg, & pair])
+        | mk(w, a, #'mrrs, [& pair, reg])
+  | ~else: #false
+
+//==============================================================================
+// Unconditional branch (register)
+
+fun decode_branch_reg(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def opc = fld(w, 21, 4)
+  def op3 = fld(w, 10, 6)
+  def n = rn(w)
+  def op4 = rd(w)
+  cond
+  | fld(w, 16, 5) != 31: #false
+  | opc <= 2 && op3 == 0 && op4 == 0:
+      mk(w, a, match opc | 0: #'br | 1: #'blr | ~else: #'ret, [X(n)])
+  | opc <= 1 && (op3 == 2 || op3 == 3) && op4 == 31:
+      def opcode:
+        match (opc bits.(<<) 1) bits.or (op3 bits.and 1)
+        | 0: #'braaz | 1: #'brabz | 2: #'blraaz | ~else: #'blrabz
+      mk(w, a, opcode, [X(n)])
+  | opc == 2 && (op3 == 2 || op3 == 3) && n == 31:
+      if op4 == 31
+      | mk(w, a, if op3 == 2 | #'retaa | #'retab, [])
+      | mk(w, a, if op3 == 2 | #'retaasppcr | #'retabsppcr, [X(op4)])
+  | opc == 4 && op3 == 0 && n == 31 && op4 == 0: mk(w, a, #'eret, [])
+  | opc == 4 && (op3 == 2 || op3 == 3) && n == 31 && op4 == 31:
+      mk(w, a, if op3 == 2 | #'eretaa | #'eretab, [])
+  | opc == 5 && op3 == 0 && n == 31 && op4 == 0: mk(w, a, #'drps, [])
+  | (opc == 8 || opc == 9) && (op3 == 2 || op3 == 3):
+      def opcode:
+        match (opc bits.and 1) * 2 + (op3 bits.and 1)
+        | 0: #'braa | 1: #'brab | 2: #'blraa | ~else: #'blrab
+      mk(w, a, opcode, [X(n), XS(op4)])
+  | ~else: #false

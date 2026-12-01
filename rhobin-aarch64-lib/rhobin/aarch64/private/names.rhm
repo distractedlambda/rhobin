@@ -1,0 +1,347 @@
+#lang rhombus/static
+
+// Names of system operands: system registers, prefetch operations, hints,
+// PSTATE fields, and the operations of `sys` that have aliases (`ic`, `dc`,
+// `at`, and `tlbi`). These cover the common operands, not every one that
+// LLVM knows; the others print in a generic form.
+
+export:
+  sysreg_key
+  sysreg_name
+  prefetch_name
+  hint_name
+  sys_alias
+  SysAlias
+
+//==============================================================================
+// System registers, by encoding (op0 - 2, op1, CRn, CRm, op2, as 1, 3, 4, 4,
+// and 3 bits). `#'ro` registers have names only for `mrs`, and `#'wo` ones
+// only for `msr`, since LLVM rejects a name in the wrong direction.
+
+def sysreg_rows :: List:
+  [
+  ["nzcv", #'rw, 3, 3, 4, 2, 0],
+  ["daif", #'rw, 3, 3, 4, 2, 1],
+  ["fpcr", #'rw, 3, 3, 4, 4, 0],
+  ["fpsr", #'rw, 3, 3, 4, 4, 1],
+  ["dit", #'rw, 3, 3, 4, 2, 5],
+  ["ssbs", #'rw, 3, 3, 4, 2, 6],
+  ["pan", #'rw, 3, 0, 4, 2, 3],
+  ["uao", #'rw, 3, 0, 4, 2, 4],
+  ["tco", #'rw, 3, 3, 4, 2, 7],
+  ["spsel", #'rw, 3, 0, 4, 2, 0],
+  ["currentel", #'ro, 3, 0, 4, 2, 2],
+  ["svcr", #'rw, 3, 3, 4, 2, 2],
+  ["tpidr_el0", #'rw, 3, 3, 13, 0, 2],
+  ["tpidrro_el0", #'rw, 3, 3, 13, 0, 3],
+  ["tpidr2_el0", #'rw, 3, 3, 13, 0, 5],
+  ["tpidr_el1", #'rw, 3, 0, 13, 0, 4],
+  ["tpidr_el2", #'rw, 3, 4, 13, 0, 2],
+  ["tpidr_el3", #'rw, 3, 6, 13, 0, 2],
+  ["cntfrq_el0", #'rw, 3, 3, 14, 0, 0],
+  ["cntpct_el0", #'ro, 3, 3, 14, 0, 1],
+  ["cntvct_el0", #'ro, 3, 3, 14, 0, 2],
+  ["cntpctss_el0", #'ro, 3, 3, 14, 0, 5],
+  ["cntvctss_el0", #'ro, 3, 3, 14, 0, 6],
+  ["cntp_ctl_el0", #'rw, 3, 3, 14, 2, 1],
+  ["cntp_cval_el0", #'rw, 3, 3, 14, 2, 2],
+  ["cntp_tval_el0", #'rw, 3, 3, 14, 2, 0],
+  ["cntv_ctl_el0", #'rw, 3, 3, 14, 3, 1],
+  ["cntv_cval_el0", #'rw, 3, 3, 14, 3, 2],
+  ["cntv_tval_el0", #'rw, 3, 3, 14, 3, 0],
+  ["cntkctl_el1", #'rw, 3, 0, 14, 1, 0],
+  ["cnthctl_el2", #'rw, 3, 4, 14, 1, 0],
+  ["cntvoff_el2", #'rw, 3, 4, 14, 0, 3],
+  ["ctr_el0", #'ro, 3, 3, 0, 0, 1],
+  ["dczid_el0", #'ro, 3, 3, 0, 0, 7],
+  ["rndr", #'ro, 3, 3, 2, 4, 0],
+  ["rndrrs", #'ro, 3, 3, 2, 4, 1],
+  ["midr_el1", #'ro, 3, 0, 0, 0, 0],
+  ["mpidr_el1", #'ro, 3, 0, 0, 0, 5],
+  ["revidr_el1", #'ro, 3, 0, 0, 0, 6],
+  ["aidr_el1", #'ro, 3, 1, 0, 0, 7],
+  ["clidr_el1", #'ro, 3, 1, 0, 0, 1],
+  ["ccsidr_el1", #'ro, 3, 1, 0, 0, 0],
+  ["csselr_el1", #'rw, 3, 2, 0, 0, 0],
+  ["id_aa64pfr0_el1", #'ro, 3, 0, 0, 4, 0],
+  ["id_aa64pfr1_el1", #'ro, 3, 0, 0, 4, 1],
+  ["id_aa64dfr0_el1", #'ro, 3, 0, 0, 5, 0],
+  ["id_aa64dfr1_el1", #'ro, 3, 0, 0, 5, 1],
+  ["id_aa64isar0_el1", #'ro, 3, 0, 0, 6, 0],
+  ["id_aa64isar1_el1", #'ro, 3, 0, 0, 6, 1],
+  ["id_aa64isar2_el1", #'ro, 3, 0, 0, 6, 2],
+  ["id_aa64mmfr0_el1", #'ro, 3, 0, 0, 7, 0],
+  ["id_aa64mmfr1_el1", #'ro, 3, 0, 0, 7, 1],
+  ["id_aa64mmfr2_el1", #'ro, 3, 0, 0, 7, 2],
+  ["id_aa64zfr0_el1", #'ro, 3, 0, 0, 4, 4],
+  ["id_aa64smfr0_el1", #'ro, 3, 0, 0, 4, 5],
+  ["sctlr_el1", #'rw, 3, 0, 1, 0, 0],
+  ["sctlr_el2", #'rw, 3, 4, 1, 0, 0],
+  ["sctlr_el3", #'rw, 3, 6, 1, 0, 0],
+  ["actlr_el1", #'rw, 3, 0, 1, 0, 1],
+  ["actlr_el2", #'rw, 3, 4, 1, 0, 1],
+  ["actlr_el3", #'rw, 3, 6, 1, 0, 1],
+  ["cpacr_el1", #'rw, 3, 0, 1, 0, 2],
+  ["cptr_el2", #'rw, 3, 4, 1, 1, 2],
+  ["cptr_el3", #'rw, 3, 6, 1, 1, 2],
+  ["ttbr0_el1", #'rw, 3, 0, 2, 0, 0],
+  ["ttbr1_el1", #'rw, 3, 0, 2, 0, 1],
+  ["ttbr0_el2", #'rw, 3, 4, 2, 0, 0],
+  ["ttbr0_el3", #'rw, 3, 6, 2, 0, 0],
+  ["tcr_el1", #'rw, 3, 0, 2, 0, 2],
+  ["tcr_el2", #'rw, 3, 4, 2, 0, 2],
+  ["tcr_el3", #'rw, 3, 6, 2, 0, 2],
+  ["mair_el1", #'rw, 3, 0, 10, 2, 0],
+  ["mair_el2", #'rw, 3, 4, 10, 2, 0],
+  ["mair_el3", #'rw, 3, 6, 10, 2, 0],
+  ["amair_el1", #'rw, 3, 0, 10, 3, 0],
+  ["vbar_el1", #'rw, 3, 0, 12, 0, 0],
+  ["vbar_el2", #'rw, 3, 4, 12, 0, 0],
+  ["vbar_el3", #'rw, 3, 6, 12, 0, 0],
+  ["elr_el1", #'rw, 3, 0, 4, 0, 1],
+  ["elr_el2", #'rw, 3, 4, 4, 0, 1],
+  ["elr_el3", #'rw, 3, 6, 4, 0, 1],
+  ["spsr_el1", #'rw, 3, 0, 4, 0, 0],
+  ["spsr_el2", #'rw, 3, 4, 4, 0, 0],
+  ["spsr_el3", #'rw, 3, 6, 4, 0, 0],
+  ["sp_el0", #'rw, 3, 0, 4, 1, 0],
+  ["sp_el1", #'rw, 3, 4, 4, 1, 0],
+  ["sp_el2", #'rw, 3, 6, 4, 1, 0],
+  ["esr_el1", #'rw, 3, 0, 5, 2, 0],
+  ["esr_el2", #'rw, 3, 4, 5, 2, 0],
+  ["esr_el3", #'rw, 3, 6, 5, 2, 0],
+  ["far_el1", #'rw, 3, 0, 6, 0, 0],
+  ["far_el2", #'rw, 3, 4, 6, 0, 0],
+  ["far_el3", #'rw, 3, 6, 6, 0, 0],
+  ["par_el1", #'rw, 3, 0, 7, 4, 0],
+  ["contextidr_el1", #'rw, 3, 0, 13, 0, 1],
+  ["hcr_el2", #'rw, 3, 4, 1, 1, 0],
+  ["scr_el3", #'rw, 3, 6, 1, 1, 0],
+  ["vttbr_el2", #'rw, 3, 4, 2, 1, 0],
+  ["vtcr_el2", #'rw, 3, 4, 2, 1, 2],
+  ["mdscr_el1", #'rw, 2, 0, 0, 2, 2],
+  ["oslar_el1", #'wo, 2, 0, 1, 0, 4],
+  ["oslsr_el1", #'ro, 2, 0, 1, 1, 4],
+  ["osdlr_el1", #'rw, 2, 0, 1, 3, 4],
+  ["mdccsr_el0", #'ro, 2, 3, 0, 1, 0],
+  ["dbgdtr_el0", #'rw, 2, 3, 0, 4, 0],
+  ["dbgdtrrx_el0", #'ro, 2, 3, 0, 5, 0],
+  ["dbgdtrtx_el0", #'wo, 2, 3, 0, 5, 0],
+  ["pmcr_el0", #'rw, 3, 3, 9, 12, 0],
+  ["pmccntr_el0", #'rw, 3, 3, 9, 13, 0],
+  ["pmuserenr_el0", #'rw, 3, 3, 9, 14, 0],
+  ["pmcntenset_el0", #'rw, 3, 3, 9, 12, 1],
+  ["pmcntenclr_el0", #'rw, 3, 3, 9, 12, 2],
+  ["pmselr_el0", #'rw, 3, 3, 9, 12, 5],
+  ["pmxevtyper_el0", #'rw, 3, 3, 9, 13, 1],
+  ["pmxevcntr_el0", #'rw, 3, 3, 9, 13, 2],
+  ["pmccfiltr_el0", #'rw, 3, 3, 14, 15, 7],
+  ["pmintenset_el1", #'rw, 3, 0, 9, 14, 1],
+  ["pmintenclr_el1", #'rw, 3, 0, 9, 14, 2],
+  ["pmovsclr_el0", #'rw, 3, 3, 9, 12, 3],
+  ["pmovsset_el0", #'rw, 3, 3, 9, 14, 3],
+  ["tfsr_el1", #'rw, 3, 0, 5, 6, 0],
+  ["tfsre0_el1", #'rw, 3, 0, 5, 6, 1],
+  ["gcr_el1", #'rw, 3, 0, 1, 0, 6],
+  ["rgsr_el1", #'rw, 3, 0, 1, 0, 5],
+  ["zcr_el1", #'rw, 3, 0, 1, 2, 0],
+  ["smcr_el1", #'rw, 3, 0, 1, 2, 6],
+  ["smpri_el1", #'rw, 3, 0, 1, 2, 4],
+  ["apiakeylo_el1", #'rw, 3, 0, 2, 1, 0],
+  ["apiakeyhi_el1", #'rw, 3, 0, 2, 1, 1],
+  ["apibkeylo_el1", #'rw, 3, 0, 2, 1, 2],
+  ["apibkeyhi_el1", #'rw, 3, 0, 2, 1, 3],
+  ["apdakeylo_el1", #'rw, 3, 0, 2, 2, 0],
+  ["apdakeyhi_el1", #'rw, 3, 0, 2, 2, 1],
+  ["apdbkeylo_el1", #'rw, 3, 0, 2, 2, 2],
+  ["apdbkeyhi_el1", #'rw, 3, 0, 2, 2, 3],
+  ["apgakeylo_el1", #'rw, 3, 0, 2, 3, 0],
+  ["apgakeyhi_el1", #'rw, 3, 0, 2, 3, 1],
+  ["icc_pmr_el1", #'rw, 3, 0, 4, 6, 0],
+  ["icc_iar1_el1", #'ro, 3, 0, 12, 12, 0],
+  ["icc_eoir1_el1", #'wo, 3, 0, 12, 12, 1],
+  ["icc_sre_el1", #'rw, 3, 0, 12, 12, 5],
+  ["icc_igrpen1_el1", #'rw, 3, 0, 12, 12, 7],
+  ["icc_sgi1r_el1", #'wo, 3, 0, 12, 11, 5],
+  ["icc_ctlr_el1", #'rw, 3, 0, 12, 12, 4],
+  ["icc_bpr1_el1", #'rw, 3, 0, 12, 12, 3],
+  ["icc_hppir1_el1", #'ro, 3, 0, 12, 12, 2],
+  ["icc_dir_el1", #'wo, 3, 0, 12, 11, 1],
+  ["icc_rpr_el1", #'ro, 3, 0, 12, 11, 3],
+  ["mvfr0_el1", #'ro, 3, 0, 0, 3, 0],
+  ["fpexc32_el2", #'rw, 3, 4, 5, 3, 0],
+  ["dlr_el0", #'rw, 3, 3, 4, 5, 1],
+  ["dspsr_el0", #'rw, 3, 3, 4, 5, 0],
+  ["isr_el1", #'ro, 3, 0, 12, 1, 0],
+  ["rmr_el1", #'rw, 3, 0, 12, 0, 2],
+  ["afsr0_el1", #'rw, 3, 0, 5, 1, 0],
+  ["afsr1_el1", #'rw, 3, 0, 5, 1, 1],
+  ["trfcr_el1", #'rw, 3, 0, 1, 2, 1],
+  ["gcspr_el0", #'rw, 3, 3, 2, 5, 1],
+  ["gcscr_el1", #'rw, 3, 0, 2, 5, 0],
+  ["gcspr_el1", #'rw, 3, 0, 2, 5, 1],
+  ["gcscre0_el1", #'rw, 3, 0, 2, 5, 2],
+  ["allint", #'rw, 3, 0, 4, 3, 0],
+  ["fpmr", #'rw, 3, 3, 4, 4, 2],
+  ]
+
+fun sysreg_key(op0 :: Int, op1 :: Int, crn :: Int, crm :: Int, op2 :: Int) :: Int:
+  def hi = ((op0 - 2) bits.(<<) 14) bits.or (op1 bits.(<<) 11) bits.or (crn bits.(<<) 7)
+  hi bits.or (crm bits.(<<) 3) bits.or op2
+
+def sysreg_names :: Pair:
+  def readable = MutableMap{}
+  def writable = MutableMap{}
+  for (row in sysreg_rows):
+    match row
+    | [name, access, op0, op1, crn, crm, op2]:
+        def key = sysreg_key(op0, op1, crn, crm, op2)
+        unless access == #'wo | readable[key] := name
+        unless access == #'ro | writable[key] := name
+  Pair(readable.snapshot(), writable.snapshot())
+
+fun sysreg_name(key :: Int, write :: Boolean) :: maybe(String):
+  def names :~ Map = if write | sysreg_names.rest | sysreg_names.first
+  names.get(key, #false)
+
+//==============================================================================
+// Prefetch operations: a type (bits 4-3), a target (bits 2-1), and a policy
+// (bit 0), except that type 3 is `ir` (with zeros) or unnamed.
+
+fun prefetch_name(op :: Int) :: maybe(String):
+  def type = op bits.(>>) 3
+  def target = (op bits.(>>) 1) bits.and 3
+  def strm = op bits.and 1
+  if type == 3
+  | op == 0b11000 && "ir"
+  | String.append(
+      match type | 0: "pld" | 1: "pli" | ~else: "pst",
+      match target | 0: "l1" | 1: "l2" | 2: "l3" | ~else: "slc",
+      if strm == 1 | "strm" | "keep")
+
+//==============================================================================
+// Hints (`hint #n`) with names of their own, as a mnemonic and possibly an
+// operand.
+
+def hint_rows :: List:
+  [
+    [0, "nop"], [1, "yield"], [2, "wfe"], [3, "wfi"], [4, "sev"], [5, "sevl"],
+    [6, "dgh"], [7, "xpaclri"], [8, "pacia1716"], [10, "pacib1716"],
+    [12, "autia1716"], [14, "autib1716"], [16, "esb"], [17, "psb", "csync"],
+    [18, "tsb", "csync"], [19, "gcsb", "dsync"], [20, "csdb"], [22, "clrbhb"],
+    [24, "paciaz"], [25, "paciasp"], [26, "pacibz"], [27, "pacibsp"],
+    [28, "autiaz"], [29, "autiasp"], [30, "autibz"], [31, "autibsp"],
+    [32, "bti"], [34, "bti", "c"], [36, "bti", "j"], [38, "bti", "jc"],
+    [39, "pacm"], [40, "chkfeat", "x16"],
+  ]
+
+def hint_names :: Map:
+  for Map (row in hint_rows):
+    match row
+    | [n, & rest]: values(n, rest)
+
+// A list of a mnemonic and possibly an operand, or `#false`.
+fun hint_name(n :: Int) :: maybe(List):
+  hint_names.get(n, #false)
+
+//==============================================================================
+// Aliases of `sys`: a mnemonic, an operation, and whether the operation takes
+// a register (`#'required`), takes none (`#'none`), or may take one
+// (`#'optional`). An alias applies to `#'none` and `#'optional` operations
+// only when the register is `xzr`, since otherwise LLVM would read the alias
+// without one as having `xzr`.
+
+class SysAlias(mnemonic :: String, operation :: String, register :: Symbol)
+
+def sys_rows :: List:
+  [
+  ["ic", "ialluis", 0, 7, 1, 0, #'none],
+  ["ic", "iallu", 0, 7, 5, 0, #'none],
+  ["ic", "ivau", 3, 7, 5, 1, #'required],
+  ["dc", "zva", 3, 7, 4, 1, #'required],
+  ["dc", "ivac", 0, 7, 6, 1, #'required],
+  ["dc", "isw", 0, 7, 6, 2, #'required],
+  ["dc", "cvac", 3, 7, 10, 1, #'required],
+  ["dc", "csw", 0, 7, 10, 2, #'required],
+  ["dc", "cvau", 3, 7, 11, 1, #'required],
+  ["dc", "civac", 3, 7, 14, 1, #'required],
+  ["dc", "cisw", 0, 7, 14, 2, #'required],
+  ["dc", "cvap", 3, 7, 12, 1, #'required],
+  ["dc", "cvadp", 3, 7, 13, 1, #'required],
+  ["dc", "igvac", 0, 7, 6, 3, #'required],
+  ["dc", "igsw", 0, 7, 6, 4, #'required],
+  ["dc", "cgsw", 0, 7, 10, 4, #'required],
+  ["dc", "cigsw", 0, 7, 14, 4, #'required],
+  ["dc", "cgvac", 3, 7, 10, 3, #'required],
+  ["dc", "cgvap", 3, 7, 12, 3, #'required],
+  ["dc", "cgvadp", 3, 7, 13, 3, #'required],
+  ["dc", "cigvac", 3, 7, 14, 3, #'required],
+  ["dc", "gva", 3, 7, 4, 3, #'required],
+  ["dc", "igdvac", 0, 7, 6, 5, #'required],
+  ["dc", "igdsw", 0, 7, 6, 6, #'required],
+  ["dc", "cgdsw", 0, 7, 10, 6, #'required],
+  ["dc", "cigdsw", 0, 7, 14, 6, #'required],
+  ["dc", "cgdvac", 3, 7, 10, 5, #'required],
+  ["dc", "cgdvap", 3, 7, 12, 5, #'required],
+  ["dc", "cgdvadp", 3, 7, 13, 5, #'required],
+  ["dc", "cigdvac", 3, 7, 14, 5, #'required],
+  ["dc", "gzva", 3, 7, 4, 4, #'required],
+  ["at", "s1e1r", 0, 7, 8, 0, #'required],
+  ["at", "s1e2r", 4, 7, 8, 0, #'required],
+  ["at", "s1e3r", 6, 7, 8, 0, #'required],
+  ["at", "s1e1w", 0, 7, 8, 1, #'required],
+  ["at", "s1e2w", 4, 7, 8, 1, #'required],
+  ["at", "s1e3w", 6, 7, 8, 1, #'required],
+  ["at", "s1e0r", 0, 7, 8, 2, #'required],
+  ["at", "s1e0w", 0, 7, 8, 3, #'required],
+  ["at", "s12e1r", 4, 7, 8, 4, #'required],
+  ["at", "s12e1w", 4, 7, 8, 5, #'required],
+  ["at", "s12e0r", 4, 7, 8, 6, #'required],
+  ["at", "s12e0w", 4, 7, 8, 7, #'required],
+  ["at", "s1e1rp", 0, 7, 9, 0, #'required],
+  ["at", "s1e1wp", 0, 7, 9, 1, #'required],
+  ["tlbi", "ipas2e1is", 4, 8, 0, 1, #'required],
+  ["tlbi", "ipas2le1is", 4, 8, 0, 5, #'required],
+  ["tlbi", "vmalle1is", 0, 8, 3, 0, #'optional],
+  ["tlbi", "alle2is", 4, 8, 3, 0, #'optional],
+  ["tlbi", "alle3is", 6, 8, 3, 0, #'optional],
+  ["tlbi", "vae1is", 0, 8, 3, 1, #'required],
+  ["tlbi", "vae2is", 4, 8, 3, 1, #'required],
+  ["tlbi", "vae3is", 6, 8, 3, 1, #'required],
+  ["tlbi", "aside1is", 0, 8, 3, 2, #'required],
+  ["tlbi", "vaae1is", 0, 8, 3, 3, #'required],
+  ["tlbi", "alle1is", 4, 8, 3, 4, #'optional],
+  ["tlbi", "vale1is", 0, 8, 3, 5, #'required],
+  ["tlbi", "vale2is", 4, 8, 3, 5, #'required],
+  ["tlbi", "vale3is", 6, 8, 3, 5, #'required],
+  ["tlbi", "vmalls12e1is", 4, 8, 3, 6, #'optional],
+  ["tlbi", "vaale1is", 0, 8, 3, 7, #'required],
+  ["tlbi", "ipas2e1", 4, 8, 4, 1, #'required],
+  ["tlbi", "ipas2le1", 4, 8, 4, 5, #'required],
+  ["tlbi", "vmalle1", 0, 8, 7, 0, #'none],
+  ["tlbi", "alle2", 4, 8, 7, 0, #'none],
+  ["tlbi", "alle3", 6, 8, 7, 0, #'none],
+  ["tlbi", "vae1", 0, 8, 7, 1, #'required],
+  ["tlbi", "vae2", 4, 8, 7, 1, #'required],
+  ["tlbi", "vae3", 6, 8, 7, 1, #'required],
+  ["tlbi", "aside1", 0, 8, 7, 2, #'required],
+  ["tlbi", "vaae1", 0, 8, 7, 3, #'required],
+  ["tlbi", "alle1", 4, 8, 7, 4, #'none],
+  ["tlbi", "vale1", 0, 8, 7, 5, #'required],
+  ["tlbi", "vale2", 4, 8, 7, 5, #'required],
+  ["tlbi", "vale3", 6, 8, 7, 5, #'required],
+  ["tlbi", "vmalls12e1", 4, 8, 7, 6, #'none],
+  ["tlbi", "vaale1", 0, 8, 7, 7, #'required],
+  ]
+
+fun sys_key(op1 :: Int, crn :: Int, crm :: Int, op2 :: Int) :: Int:
+  (op1 bits.(<<) 11) bits.or (crn bits.(<<) 7) bits.or (crm bits.(<<) 3) bits.or op2
+
+def sys_aliases :: Map:
+  for Map (row in sys_rows):
+    match row
+    | [mnemonic, operation, op1, crn, crm, op2, register]:
+        values(sys_key(op1, crn, crm, op2), SysAlias(mnemonic, operation, register))
+
+fun sys_alias(op1 :: Int, crn :: Int, crm :: Int, op2 :: Int) :: maybe(SysAlias):
+  sys_aliases.get(sys_key(op1, crn, crm, op2), #false)

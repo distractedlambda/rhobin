@@ -1,0 +1,328 @@
+#lang rhombus/static
+
+// Choosing the syntax of an instruction: its architectural mnemonic and
+// operands, or its preferred alias (following the Arm ARM's conditions, as
+// LLVM does), or `.inst`.
+//
+// An alias must assemble to the same word as the instruction it stands for,
+// so the conditions here never treat a `Symbolic` value as known: e.g.,
+// `add x0, sp, #0` is `mov x0, sp` only when the `#0` is a number.
+
+import:
+  lib("racket/base.rkt") as rkt
+  "operand.rhm" open
+  "names.rhm" open
+
+export:
+  instruction_syntax
+  inst_syntax
+
+fun inst_syntax(word :: Int) :: Syntax:
+  def digits :~ String = rkt.#{number->string}(word, 16)
+  Syntax(".inst", [Name("0x" ++ String.make(8 - digits.length(), Char"0") ++ digits)])
+
+fun instruction_syntax(
+  opcode :: Symbol,
+  operands :: List,
+  word :: Int,
+  quirk :: maybe(Symbol),
+  aliases :: Boolean,
+  exact :: Boolean,
+) :: Syntax:
+  cond
+  | opcode == #'unknown || quirk == #'unpredictable || (exact && quirk == #'noncanonical):
+      inst_syntax(word)
+  | aliases:
+      alias_syntax(opcode, operands) || plain_syntax(opcode, operands)
+  | ~else:
+      plain_syntax(opcode, operands)
+
+fun plain_syntax(opcode :: Symbol, operands :: List) :: Syntax:
+  match opcode
+  | #'#{b.cond} || #'#{bc.cond}:
+      match operands
+      | [c :: Cond, & rest]:
+          Syntax((if opcode == #'#{b.cond} | "b." | "bc.") ++ c.name, rest)
+  | ~else:
+      Syntax(to_string(opcode), operands)
+
+fun syn(mnemonic :: String, operands :: List) :: Syntax:
+  Syntax(mnemonic, operands)
+
+//==============================================================================
+// Conditions on operands
+
+fun is_zr(op) :: Boolean:
+  match op
+  | r :: Reg: r.is_zr
+  | ~else: #false
+
+fun is_sp(op) :: Boolean:
+  match op
+  | r :: Reg: r.is_sp
+  | ~else: #false
+
+fun is_x(op) :: Boolean:
+  match op
+  | r :: Reg: r.is_x
+  | ~else: #false
+
+fun imm_value(op) :: maybe(Int):
+  match op
+  | Imm(v, _): v
+  | ~else: #false
+
+fun same_reg(a, b) :: Boolean:
+  a == b
+
+// Whether a condition is one of `al` and `nv`.
+fun is_always(c :: Cond) :: Boolean:
+  c.code >= 14
+
+// The Arm ARM's MoveWidePreferred: whether `movz` or `movn` can encode
+// `value` (a `width`-bit bitpat), so that `orr` isn't `mov`.
+fun move_wide_preferred(value :: Int, width :: Int) :: Boolean:
+  def mask = (1 bits.(<<) width) - 1
+  def inv = (bits.not value) bits.and mask
+  fun one_half(v :: Int) :: Boolean:
+    for values(found = #false) (i in 0 .. width div 16):
+      found || ((v bits.and (bits.not (0xFFFF bits.(<<) (i * 16))) bits.and mask) == 0)
+  one_half(value) || one_half(inv)
+
+// The Arm ARM's BFXPreferred.
+fun bfx_preferred(sf :: Int, uns :: Boolean, imms :: Int, immr :: Int) :: Boolean:
+  cond
+  | imms < immr: #false
+  | imms == (if sf == 1 | 63 | 31): #false
+  | immr == 0 && sf == 0 && (imms == 7 || imms == 15): #false
+  | immr == 0 && sf == 1 && !uns && (imms == 7 || imms == 15 || imms == 31): #false
+  | ~else: #true
+
+fun no_shift(op) :: Boolean:
+  match op
+  | Shift(#'lsl, 0): #true
+  | ~else: #false
+
+//==============================================================================
+// Aliases
+
+fun alias_syntax(opcode :: Symbol, operands :: List) :: maybe(Syntax):
+  match opcode
+  // Data processing (immediate)
+  | #'add:
+      match operands
+      | [rd, rn, Imm(0, _)] when is_sp(rd) || is_sp(rn): syn("mov", [rd, rn])
+      | ~else: #false
+  | #'adds:
+      match operands
+      | [rd, rn, & rest] when is_zr(rd): syn("cmn", [rn, & rest])
+      | ~else: #false
+  | #'subs:
+      match operands
+      | [rd, rn, & rest] when is_zr(rd): syn("cmp", [rn, & rest])
+      | [rd, rn, rm :: Reg, & rest] when is_zr(rn): syn("negs", [rd, rm, & rest])
+      | ~else: #false
+  | #'sub:
+      match operands
+      | [rd, rn, rm :: Reg, & rest] when is_zr(rn): syn("neg", [rd, rm, & rest])
+      | ~else: #false
+  | #'orr:
+      match operands
+      | [rd, rn, Imm(v, _)] when is_zr(rn) && !move_wide_preferred(v, if is_x(rd) | 64 | 32):
+          syn("mov", [rd, Imm(v)])
+      | [rd, rn, rm :: Reg] when is_zr(rn): syn("mov", [rd, rm])
+      | ~else: #false
+  | #'orn:
+      match operands
+      | [rd, rn, rm, & rest] when is_zr(rn): syn("mvn", [rd, rm, & rest])
+      | ~else: #false
+  | #'ands:
+      match operands
+      | [rd, rn, & rest] when is_zr(rd): syn("tst", [rn, & rest])
+      | ~else: #false
+  | #'movz:
+      match operands
+      | [rd, Imm(v, _)]: syn("mov", [rd, Imm(v)])
+      | [rd, Imm(v, _), Shift(_, sh)] when v != 0: syn("mov", [rd, Imm(v bits.(<<) sh)])
+      | ~else: #false
+  | #'movn:
+      match operands
+      | [rd, Imm(v, _)] when is_x(rd) || v != 0xFFFF: syn("mov", [rd, Imm(movn_value(rd, v, 0))])
+      | [rd, Imm(v, _), Shift(_, sh)] when v != 0 && (is_x(rd) || v != 0xFFFF):
+          syn("mov", [rd, Imm(movn_value(rd, v, sh))])
+      | ~else: #false
+  | #'sbfm || #'ubfm || #'bfm:
+      match operands
+      | [rd, rn, Imm(immr, _), Imm(imms, _)]:
+          bitfield_alias(opcode, rd, rn, immr, imms)
+      | ~else: #false
+  | #'extr:
+      match operands
+      | [rd, rn, rm, lsb] when rn == rm: syn("ror", [rd, rn, lsb])
+      | ~else: #false
+  // Data processing (register)
+  | #'sbc:
+      match operands
+      | [rd, rn, rm] when is_zr(rn): syn("ngc", [rd, rm])
+      | ~else: #false
+  | #'sbcs:
+      match operands
+      | [rd, rn, rm] when is_zr(rn): syn("ngcs", [rd, rm])
+      | ~else: #false
+  | #'lslv: syn("lsl", operands)
+  | #'lsrv: syn("lsr", operands)
+  | #'asrv: syn("asr", operands)
+  | #'rorv: syn("ror", operands)
+  | #'subps:
+      match operands
+      | [rd, rn, rm] when is_zr(rd): syn("cmpp", [rn, rm])
+      | ~else: #false
+  | #'madd: mul_alias(operands, "mul")
+  | #'msub: mul_alias(operands, "mneg")
+  | #'smaddl: mul_alias(operands, "smull")
+  | #'smsubl: mul_alias(operands, "smnegl")
+  | #'umaddl: mul_alias(operands, "umull")
+  | #'umsubl: mul_alias(operands, "umnegl")
+  | #'csinc:
+      match operands
+      | [rd, rn, rm, c :: Cond] when !is_always(c) && rn == rm:
+          if is_zr(rn)
+          | syn("cset", [rd, c.inverse])
+          | syn("cinc", [rd, rn, c.inverse])
+      | ~else: #false
+  | #'csinv:
+      match operands
+      | [rd, rn, rm, c :: Cond] when !is_always(c) && rn == rm:
+          if is_zr(rn)
+          | syn("csetm", [rd, c.inverse])
+          | syn("cinv", [rd, rn, c.inverse])
+      | ~else: #false
+  | #'csneg:
+      match operands
+      | [rd, rn, rm, c :: Cond] when !is_always(c) && rn == rm:
+          syn("cneg", [rd, rn, c.inverse])
+      | ~else: #false
+  // Branches and system instructions
+  | #'ret:
+      match operands
+      | [Reg(#'x, 30)]: syn("ret", [])
+      | ~else: #false
+  | #'hint:
+      match operands
+      | [Imm(n, _)]:
+          match hint_name(n)
+          | [mnemonic]: syn(mnemonic, [])
+          | [mnemonic, op]: syn(mnemonic, [Name(op)])
+          | ~else: #false
+      | ~else: #false
+  | #'clrex:
+      match operands
+      | [Imm(15, _)]: syn("clrex", [])
+      | ~else: #false
+  | #'isb:
+      match operands
+      | [Barrier(15, ~nxs: #false)]: syn("isb", [])
+      | ~else: #false
+  | #'dsb:
+      match operands
+      | [Barrier(0, ~nxs: #false)]: syn("ssbb", [])
+      | [Barrier(4, ~nxs: #false)]: syn("pssbb", [])
+      | ~else: #false
+  | #'sys:
+      match operands
+      | [Imm(op1, _), CReg(crn), CReg(crm), Imm(op2, _), rt]:
+          sys_alias_syntax(op1, crn, crm, op2, rt)
+      | ~else: #false
+  | #'sysl:
+      match operands
+      | [rt, Imm(3, _), CReg(7), CReg(7), Imm(1, _)]: syn("gcspopm", [rt])
+      | [rt, Imm(3, _), CReg(7), CReg(7), Imm(3, _)]: syn("gcsss2", [rt])
+      | ~else: #false
+  | #'msr:
+      match operands
+      | [PState(#'svcrsm), Imm(v, _)]: syn(if v == 1 | "smstart" | "smstop", [Name("sm")])
+      | [PState(#'svcrza), Imm(v, _)]: syn(if v == 1 | "smstart" | "smstop", [Name("za")])
+      | [PState(#'svcrsmza), Imm(v, _)]: syn(if v == 1 | "smstart" | "smstop", [])
+      | ~else: #false
+  // Loads and stores
+  | ~else:
+      if opcode in lse_stores
+      | match operands
+        | [rs, rt, mem] when is_zr(rt):
+            syn("st" ++ (to_string(opcode).substring(2 ..)), [rs, mem])
+        | ~else: #false
+      | #false
+
+// The atomic operations without acquire semantics, which have aliases that
+// discard the loaded value (`stadd` for `ldadd` with `xzr` or `wzr`, ...).
+def lse_stores :: Set:
+  for Set:
+    each op: ["add", "clr", "eor", "set", "smax", "smin", "umax", "umin"]
+    each suffix: ["", "l", "b", "lb", "h", "lh"]
+    Symbol.from_string("ld" ++ op ++ suffix)
+
+// The value that `movn` moves, as a signed number.
+fun movn_value(rd, v :: Int, sh :: Int) :: Int:
+  def width = if is_x(rd) | 64 | 32
+  def bitpat = (bits.not (v bits.(<<) sh)) bits.and ((1 bits.(<<) width) - 1)
+  if bitpat bits.(?) (width - 1)
+  | bitpat - (1 bits.(<<) width)
+  | bitpat
+
+fun mul_alias(operands :: List, mnemonic :: String) :: maybe(Syntax):
+  match operands
+  | [rd, rn, rm, ra] when is_zr(ra): syn(mnemonic, [rd, rn, rm])
+  | ~else: #false
+
+fun bitfield_alias(opcode :: Symbol, rd, rn, immr :: Int, imms :: Int) :: maybe(Syntax):
+  def sf = if is_x(rd) | 1 | 0
+  def size = if sf == 1 | 64 | 32
+  def top = size - 1
+  // The 32-bit view of a 64-bit source, for the extensions.
+  fun wn(): match rn | Reg(_, n): Reg(#'w, n)
+  match opcode
+  | #'sbfm:
+      cond
+      | imms == top: syn("asr", [rd, rn, Imm(immr, #true)])
+      | imms < immr: syn("sbfiz", [rd, rn, Imm(size - immr, #true), Imm(imms + 1, #true)])
+      | bfx_preferred(sf, #false, imms, immr):
+          syn("sbfx", [rd, rn, Imm(immr, #true), Imm(imms - immr + 1, #true)])
+      | immr == 0 && imms == 7: syn("sxtb", [rd, wn()])
+      | immr == 0 && imms == 15: syn("sxth", [rd, wn()])
+      | immr == 0 && imms == 31: syn("sxtw", [rd, wn()])
+      | ~else: #false
+  | #'ubfm:
+      cond
+      | imms != top && imms + 1 == immr: syn("lsl", [rd, rn, Imm(top - imms, #true)])
+      | imms == top: syn("lsr", [rd, rn, Imm(immr, #true)])
+      | imms < immr: syn("ubfiz", [rd, rn, Imm(size - immr, #true), Imm(imms + 1, #true)])
+      | bfx_preferred(sf, #true, imms, immr):
+          syn("ubfx", [rd, rn, Imm(immr, #true), Imm(imms - immr + 1, #true)])
+      | sf == 0 && immr == 0 && imms == 7: syn("uxtb", [rd, rn])
+      | sf == 0 && immr == 0 && imms == 15: syn("uxth", [rd, rn])
+      | ~else: #false
+  | ~else:
+      cond
+      | imms < immr && is_zr(rn):
+          syn("bfc", [rd, Imm(size - immr, #true), Imm(imms + 1, #true)])
+      | imms < immr: syn("bfi", [rd, rn, Imm(size - immr, #true), Imm(imms + 1, #true)])
+      | ~else: syn("bfxil", [rd, rn, Imm(immr, #true), Imm(imms - immr + 1, #true)])
+
+fun sys_alias_syntax(op1 :: Int, crn :: Int, crm :: Int, op2 :: Int, rt) :: maybe(Syntax):
+  match sys_alias(op1, crn, crm, op2)
+  | SysAlias(mnemonic, operation, register):
+      cond
+      | register == #'required: syn(mnemonic, [Name(operation), rt])
+      | is_zr(rt): syn(mnemonic, [Name(operation)])
+      | ~else: #false
+  | ~else:
+      match [op1, crn, crm, op2]
+      | [3, 7, 7, 0]: syn("gcspushm", [rt])
+      | [3, 7, 7, 2]: syn("gcsss1", [rt])
+      | [3, 7, 3, 4]: syn("cfp", [Name("rctx"), rt])
+      | [3, 7, 3, 5]: syn("dvp", [Name("rctx"), rt])
+      | [3, 7, 3, 6]: syn("cosp", [Name("rctx"), rt])
+      | [3, 7, 3, 7]: syn("cpp", [Name("rctx"), rt])
+      | [1, 7, 2, 4] when is_zr(rt): syn("brb", [Name("iall")])
+      | [1, 7, 2, 5] when is_zr(rt): syn("brb", [Name("inj")])
+      | ~else: #false

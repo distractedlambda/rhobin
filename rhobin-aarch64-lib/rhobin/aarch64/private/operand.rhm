@@ -1,0 +1,370 @@
+#lang rhombus/static
+
+// The operands of instructions and of their syntax: registers, immediates,
+// shifts and extends, memory addressing modes, conditions, PC-relative
+// targets, and system operands. Every class is immutable and compares
+// structurally with `==`, and every one implements `Operand`, whose
+// `to_string` gives the operand's assembly text (LLVM's spelling).
+
+import:
+  lib("racket/base.rkt") as rkt
+  "names.rhm" open
+
+export:
+  Operand
+  RegKind
+  Reg
+  ElemSize
+  VReg
+  VElem
+  VList
+  VListElem
+  Imm
+  FImm
+  ShiftKind
+  Shift
+  ExtendKind
+  Extend
+  Cond
+  Target
+  Symbolic
+  MemOffset
+  MemPreIndex
+  MemPostIndex
+  MemIndex
+  SysReg
+  PState
+  CReg
+  Barrier
+  Prefetch
+  Name
+  Writeback
+  Syntax
+  hex
+
+//==============================================================================
+interface Operand:
+  abstract method to_string() :: String
+
+// `n` in hexadecimal with a `0x` prefix, after a sign if negative.
+fun hex(n :: Int) :: String:
+  if n < 0
+  | "-0x" ++ rkt.#{number->string}(-n, 16)
+  | "0x" ++ rkt.#{number->string}(n, 16)
+
+// `to_string`, which the `to_string` methods below hide.
+fun str(v) :: String:
+  to_string(v)
+
+fun imm_string(n :: Int) :: String:
+  "#" ++ hex(n)
+
+//==============================================================================
+// Registers. A general-purpose register is `#'x` or `#'w` (where number 31
+// is the zero register, `xzr` or `wzr`) or `#'sp` or `#'wsp` (number 31
+// only); the others are the scalar views of the FP/SIMD registers.
+
+enum RegKind
+| x
+| w
+| sp
+| wsp
+| b
+| h
+| s
+| d
+| q
+
+class Reg(kind :: RegKind, number :: Int.in(0, 31)):
+  implements Operand
+  constructor (kind :: RegKind, number :: Int.in(0, 31)):
+    when (kind == #'sp || kind == #'wsp) && number != 31
+    | error(
+        ~who: "aarch64.Reg",
+        "the stack pointer is register 31",
+        error.val(~label: "kind", kind),
+        error.val(~label: "number", number))
+    super(kind, number)
+
+  // Whether this is a 64-bit general-purpose register (including `sp`).
+  property is_x :: Boolean:
+    kind == #'x || kind == #'sp
+
+  property is_gpr :: Boolean:
+    kind == #'x || kind == #'w || kind == #'sp || kind == #'wsp
+
+  property is_zr :: Boolean:
+    number == 31 && (kind == #'x || kind == #'w)
+
+  property is_sp :: Boolean:
+    kind == #'sp || kind == #'wsp
+
+  override method to_string() :: String:
+    match kind
+    | #'x: (if number == 31 | "xzr" | "x" ++ str(number))
+    | #'w: (if number == 31 | "wzr" | "w" ++ str(number))
+    | #'sp: "sp"
+    | #'wsp: "wsp"
+    | #'b: "b" ++ str(number)
+    | #'h: "h" ++ str(number)
+    | #'s: "s" ++ str(number)
+    | #'d: "d" ++ str(number)
+    | #'q: "q" ++ str(number)
+
+// The size of a vector element.
+enum ElemSize
+| b
+| h
+| s
+| d
+| q
+
+fun elem_string(size :: ElemSize) :: String:
+  match size
+  | #'b: "b"
+  | #'h: "h"
+  | #'s: "s"
+  | #'d: "d"
+  | #'q: "q"
+
+// A vector register with an arrangement, such as `v0.16b` (`lanes` = 16,
+// `size` = `#'b`).
+class VReg(number :: Int.in(0, 31), size :: ElemSize, lanes :: PosInt):
+  implements Operand
+  override method to_string() :: String:
+    "v" ++ str(number) ++ "." ++ str(lanes) ++ elem_string(size)
+
+// An element of a vector register, such as `v1.d[1]`.
+class VElem(number :: Int.in(0, 31), size :: ElemSize, index :: Nat):
+  implements Operand
+  override method to_string() :: String:
+    "v" ++ str(number) ++ "." ++ elem_string(size) ++ "[" ++ str(index) ++ "]"
+
+// A list of consecutive (modulo 32) vector registers, such as
+// `{v0.16b, v1.16b}`.
+class VList(first :: Int.in(0, 31), count :: Int.in(1, 4), size :: ElemSize, lanes :: PosInt):
+  implements Operand
+  override method to_string() :: String:
+    def suffix = "." ++ str(lanes) ++ elem_string(size)
+    "{"
+      ++ String.append(
+        & for List (i in 0 .. count):
+          (if i == 0 | "" | ", ") ++ "v" ++ str((first + i) mod 32) ++ suffix)
+      ++ "}"
+
+// An element of each register of a list, such as `{v0.s, v1.s}[1]`.
+class VListElem(first :: Int.in(0, 31), count :: Int.in(1, 4), size :: ElemSize, index :: Nat):
+  implements Operand
+  override method to_string() :: String:
+    def suffix = "." ++ elem_string(size)
+    "{"
+      ++ String.append(
+        & for List (i in 0 .. count):
+          (if i == 0 | "" | ", ") ++ "v" ++ str((first + i) mod 32) ++ suffix)
+      ++ "}[" ++ str(index) ++ "]"
+
+//==============================================================================
+// Immediates. An `Imm` prints in hexadecimal unless `decimal` (as LLVM prints
+// bit positions, widths, and counts).
+
+class Imm(value :: Int, decimal :: Boolean = #false):
+  implements Operand
+  override method to_string() :: String:
+    if decimal
+    | "#" ++ str(value)
+    | imm_string(value)
+
+// A floating-point immediate, as of `fmov` (or the zero of `fcmp`).
+class FImm(value :: Flonum):
+  implements Operand
+  override method to_string() :: String:
+    "#" ++ rkt.#{number->string}(value)
+
+enum ShiftKind
+| lsl
+| lsr
+| asr
+| ror
+| msl
+
+// A shift of the preceding register operand, such as `lsl #12`.
+class Shift(kind :: ShiftKind, amount :: Nat):
+  implements Operand
+  override method to_string() :: String:
+    str(kind) ++ " #" ++ str(amount)
+
+enum ExtendKind
+| uxtb
+| uxth
+| uxtw
+| uxtx
+| sxtb
+| sxth
+| sxtw
+| sxtx
+| lsl
+
+// An extension of the preceding register operand, and a left shift
+// afterward when `amount` isn't `#false`. As an extension, `#'lsl` is a
+// spelling of `#'uxtx` (or of `#'uxtw` for 32-bit operations), which requires
+// an amount.
+class Extend(kind :: ExtendKind, amount :: maybe(Nat) = #false):
+  implements Operand
+  override method to_string() :: String:
+    match amount
+    | n :: Nat: str(kind) ++ " #" ++ str(n)
+    | ~else: str(kind)
+
+// A condition code (0 through 15), named as LLVM does (`hs` and `lo`
+// rather than `cs` and `cc`).
+class Cond(code :: Int.in(0, 15)):
+  implements Operand
+  property name :: String:
+    cond_names[code]
+
+  // The condition that holds exactly when this one doesn't (for `al` and
+  // `nv`, the other one, which also always holds).
+  property inverse :: Cond:
+    Cond(code bits.xor 1)
+
+  override method to_string() :: String:
+    cond_names[code]
+
+def cond_names :: Array:
+  Array("eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv")
+
+// The absolute address that a PC-relative operand refers to (for `adrp`, a
+// 4 KiB page). It prints as an address, without `#`, like `llvm-objdump`.
+class Target(address :: Int):
+  implements Operand
+  override method to_string() :: String:
+    hex(address)
+
+// An expression in place of a number (an immediate, a target, or an offset),
+// printed verbatim, such as `foo`, `:lo12:foo`, or `.+8`.
+class Symbolic(text :: String):
+  implements Operand
+  override method to_string() :: String:
+    text
+
+//==============================================================================
+// Memory addressing modes. The base is a 64-bit register (`sp` or `xN`).
+
+// `[base]` or `[base, #offset]`.
+class MemOffset(base :: Reg, offset :: Int || Symbolic = 0):
+  implements Operand
+  override method to_string() :: String:
+    match offset
+    | 0: "[" ++ base.to_string() ++ "]"
+    | n :: Int: "[" ++ base.to_string() ++ ", " ++ imm_string(n) ++ "]"
+    | s :: Symbolic: "[" ++ base.to_string() ++ ", " ++ s.text ++ "]"
+
+// `[base, #offset]!`.
+class MemPreIndex(base :: Reg, offset :: Int):
+  implements Operand
+  override method to_string() :: String:
+    "[" ++ base.to_string() ++ ", " ++ imm_string(offset) ++ "]!"
+
+// `[base], #offset` or `[base], xM`.
+class MemPostIndex(base :: Reg, offset :: Int || Reg):
+  implements Operand
+  override method to_string() :: String:
+    match offset
+    | n :: Int: "[" ++ base.to_string() ++ "], " ++ imm_string(n)
+    | r :: Reg: "[" ++ base.to_string() ++ "], " ++ r.to_string()
+
+// `[base, index]`, `[base, index, lsl #3]`, `[base, index, sxtw]`, ....
+class MemIndex(base :: Reg, index :: Reg, modifier :: maybe(Shift || Extend) = #false):
+  implements Operand
+  override method to_string() :: String:
+    match modifier
+    | m :: Operand: "[" ++ base.to_string() ++ ", " ++ index.to_string() ++ ", " ++ m.to_string() ++ "]"
+    | ~else: "[" ++ base.to_string() ++ ", " ++ index.to_string() ++ "]"
+
+//==============================================================================
+// System operands.
+
+// A system register of `mrs` and `msr` (and of `mrrs` and `msrr`), which
+// prints by name if it has one for the direction of access, and otherwise in
+// the generic form, such as `s3_0_c15_c2_0`.
+class SysReg(
+  op0 :: Int.in(2, 3),
+  op1 :: Int.in(0, 7),
+  crn :: Int.in(0, 15),
+  crm :: Int.in(0, 15),
+  op2 :: Int.in(0, 7),
+  ~write: write :: Boolean = #false,
+):
+  implements Operand
+  property encoding :: Int:
+    sysreg_key(op0, op1, crn, crm, op2)
+
+  property name :: maybe(String):
+    sysreg_name(encoding, write)
+
+  override method to_string() :: String:
+    sysreg_name(encoding, write)
+      || ("s" ++ str(op0) ++ "_" ++ str(op1) ++ "_c" ++ str(crn)
+            ++ "_c" ++ str(crm) ++ "_" ++ str(op2))
+
+// A PSTATE field of `msr` (immediate), such as `#'daifset`.
+class PState(field :: Symbol):
+  implements Operand
+  override method to_string() :: String:
+    str(field)
+
+// An operand of `sys` and `sysl`, such as `c7`.
+class CReg(number :: Int.in(0, 15)):
+  implements Operand
+  override method to_string() :: String:
+    "c" ++ str(number)
+
+// The option of a barrier (`dmb`, `dsb`, or `isb`), which prints by name if
+// it has one (such as `ish`), and otherwise as an immediate. With `nxs`, it's
+// the option of `dsb` (nXS), and `option` is one of 3, 7, 11, and 15.
+class Barrier(option :: Int.in(0, 15), ~nxs: nxs :: Boolean = #false):
+  implements Operand
+  override method to_string() :: String:
+    if nxs
+    | (barrier_names[option] :~ String) ++ "nxs"
+    | match barrier_names[option]
+      | "": imm_string(option)
+      | name: name
+
+def barrier_names :: Array:
+  Array(
+    "", "oshld", "oshst", "osh", "", "nshld", "nshst", "nsh",
+    "", "ishld", "ishst", "ish", "", "ld", "st", "sy")
+
+// The operation of a prefetch (`prfm` and `prfum`), which prints by name if
+// it has one (such as `pldl1keep`), and otherwise as an immediate.
+class Prefetch(op :: Int.in(0, 31)):
+  implements Operand
+  override method to_string() :: String:
+    prefetch_name(op) || imm_string(op)
+
+// A keyword of syntax that has no meaning as an operand of the instruction
+// itself, such as the operation of `dc` (`civac`) or the target of `bti`.
+class Name(text :: String):
+  implements Operand
+  override method to_string() :: String:
+    text
+
+// An operand with writeback, as of the memory copy and set instructions,
+// such as `[x0]!` or `x2!`.
+class Writeback(operand :: Reg || MemOffset):
+  implements Operand
+  override method to_string() :: String:
+    (operand :~ Operand).to_string() ++ "!"
+
+//==============================================================================
+// The syntax of an instruction: a mnemonic and operands, after choosing an
+// alias.
+class Syntax(mnemonic :: String, operands :: List.of(Operand) = []):
+  method to_string(~separator: separator :: String = " ") :: String:
+    let out = Port.Output.open_string()
+    out.write_string(mnemonic)
+    for (op :~ Operand in operands, i in 0 ..):
+      out.write_string(if i == 0 | separator | ", ")
+      out.write_string(op.to_string())
+    out.get_string()

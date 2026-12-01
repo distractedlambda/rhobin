@@ -1,0 +1,184 @@
+#lang rhombus/static
+
+// Decoding scalar floating-point data processing (op0 = x111, with bit 28
+// set and bit 30 clear).
+
+import:
+  "operand.rhm" open
+  "instruction.rhm" open
+  "common.rhm" open
+
+export:
+  decode_fp
+
+// The size (as for `fpr`) of a `ptype`, or `#false` for the reserved 10.
+fun ptype_size(ptype :~ Int) :~ maybe(Int):
+  match ptype
+  | 0: 2
+  | 1: 3
+  | 3: 1
+  | ~else: #false
+
+fun decode_fp(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def size = ptype_size(fld(w, 22, 2))
+  cond
+  | bit(w, 24) == 1:
+      // Data-processing (3 source)
+      match size
+      | sz :: Int when bit(w, 31) == 0 && bit(w, 29) == 0:
+          def opcode:
+            match (bit(w, 21) bits.(<<) 1) bits.or bit(w, 15)
+            | 0: #'fmadd | 1: #'fmsub | 2: #'fnmadd | ~else: #'fnmsub
+          mk(w, a, opcode, [fpr(sz, rd(w)), fpr(sz, rn(w)), fpr(sz, rm(w)), fpr(sz, ra(w))])
+      | ~else: #false
+  | bit(w, 21) == 0: decode_fixed(w, a, size)
+  | fld(w, 10, 6) == 0: decode_int(w, a, size)
+  | bit(w, 31) == 1 || bit(w, 29) == 1: #false
+  | ~else:
+      match size
+      | sz :: Int:
+          match fld(w, 10, 2)
+          | 0:
+              cond
+              | fld(w, 10, 5) == 0b10000: decode_fp1(w, a, sz)
+              | fld(w, 10, 4) == 0b1000: decode_fcmp(w, a, sz)
+              | fld(w, 10, 3) == 0b100: decode_fmov_imm(w, a, sz)
+              | ~else: #false
+          | 1:
+              mk(
+                w, a, if bit(w, 4) == 0 | #'fccmp | #'fccmpe,
+                [fpr(sz, rn(w)), fpr(sz, rm(w)), imm(fld(w, 0, 4)), Cond(fld(w, 12, 4))])
+          | 2: decode_fp2(w, a, sz)
+          | ~else:
+              mk(w, a, #'fcsel, [fpr(sz, rd(w)), fpr(sz, rn(w)), fpr(sz, rm(w)), Cond(fld(w, 12, 4))])
+      | ~else: #false
+
+// Conversion between floating-point and fixed-point.
+fun decode_fixed(w :~ Int, a :~ Int, size :~ maybe(Int)) :~ maybe(Instruction):
+  def sf = bit(w, 31)
+  def scale = fld(w, 10, 6)
+  def fbits = dimm(64 - scale)
+  match size
+  | sz :: Int when bit(w, 29) == 0 && (sf == 1 || scale >= 32):
+      match fld(w, 16, 5)
+      | 0b00010: mk(w, a, #'scvtf, [fpr(sz, rd(w)), gpr(sf, rn(w)), fbits])
+      | 0b00011: mk(w, a, #'ucvtf, [fpr(sz, rd(w)), gpr(sf, rn(w)), fbits])
+      | 0b11000: mk(w, a, #'fcvtzs, [gpr(sf, rd(w)), fpr(sz, rn(w)), fbits])
+      | 0b11001: mk(w, a, #'fcvtzu, [gpr(sf, rd(w)), fpr(sz, rn(w)), fbits])
+      | ~else: #false
+  | ~else: #false
+
+def to_int_names :: Array:
+  // By rmode:opcode, for opcodes 0 and 1 (and 4 and 5 with rmode 0)
+  Array(
+    #'fcvtns, #'fcvtnu, #'scvtf, #'ucvtf, #'fcvtas, #'fcvtau, #false, #false,
+    #'fcvtps, #'fcvtpu, #false, #false, #false, #false, #false, #false,
+    #'fcvtms, #'fcvtmu, #false, #false, #false, #false, #false, #false,
+    #'fcvtzs, #'fcvtzu, #false, #false, #false, #false, #false, #false)
+
+def fprcvt_names :: Array:
+  // By rmode:opcode, for the FPRCVT conversions between FP/SIMD registers
+  Array(
+    #false, #false, #false, #false, #false, #false, #false, #false,
+    #false, #false, #'fcvtns, #'fcvtnu, #false, #false, #false, #false,
+    #false, #false, #'fcvtps, #'fcvtpu, #'fcvtms, #'fcvtmu, #'fcvtzs, #'fcvtzu,
+    #false, #false, #'fcvtas, #'fcvtau, #'scvtf, #'ucvtf, #false, #false)
+
+// Conversion between floating-point and integer.
+fun decode_int(w :~ Int, a :~ Int, size :~ maybe(Int)) :~ maybe(Instruction):
+  def sf = bit(w, 31)
+  def ptype = fld(w, 22, 2)
+  def op = fld(w, 16, 5)
+  def d = rd(w)
+  def n = rn(w)
+  cond
+  | bit(w, 29) == 1: #false
+  | ptype == 2:
+      cond
+      | sf == 1 && op == 0b01110: mk(w, a, #'fmov, [X(d), VElem(n, #'d, 1)])
+      | sf == 1 && op == 0b01111: mk(w, a, #'fmov, [VElem(d, #'d, 1), X(n)])
+      | ~else: #false
+  | ~else:
+      def sz :~ Int = size
+      match op
+      | 0b00110 || 0b00111:
+          cond
+          | (sf == 0 && ptype == 1) || (sf == 1 && ptype == 0): #false
+          | op == 0b00110: mk(w, a, #'fmov, [gpr(sf, d), fpr(sz, n)])
+          | ~else: mk(w, a, #'fmov, [fpr(sz, d), gpr(sf, n)])
+      | 0b11110:
+          if sf == 0 && ptype == 1
+          | mk(w, a, #'fjcvtzs, [W(d), D(n)])
+          | #false
+      | ~else:
+          match to_int_names[op]
+          | opcode :: Symbol:
+              if opcode == #'scvtf || opcode == #'ucvtf
+              | mk(w, a, opcode, [fpr(sz, d), gpr(sf, n)])
+              | mk(w, a, opcode, [gpr(sf, d), fpr(sz, n)])
+          | ~else:
+              match fprcvt_names[op]
+              | opcode :: Symbol when (if sf == 0 | ptype != 0 | ptype != 1):
+                  def isz = if sf == 0 | 2 | 3
+                  if opcode == #'scvtf || opcode == #'ucvtf
+                  | mk(w, a, opcode, [fpr(sz, d), fpr(isz, n)])
+                  | mk(w, a, opcode, [fpr(isz, d), fpr(sz, n)])
+              | ~else: #false
+
+def fp1_names :: Array:
+  Array(
+    #'fmov, #'fabs, #'fneg, #'fsqrt, #false, #false, #false, #false,
+    #'frintn, #'frintp, #'frintm, #'frintz, #'frinta, #false, #'frintx, #'frinti,
+    #'frint32z, #'frint32x, #'frint64z, #'frint64x)
+
+// Data-processing (1 source).
+fun decode_fp1(w :~ Int, a :~ Int, sz :~ Int) :~ maybe(Instruction):
+  def opcode = fld(w, 15, 6)
+  def d = rd(w)
+  def n = rn(w)
+  cond
+  | opcode >= 4 && opcode <= 7:
+      // `fcvt` between precisions, and `bfcvt`
+      def to = match opcode | 4: 2 | 5: 3 | 7: 1 | ~else: #false
+      cond
+      | opcode == 6: (if sz == 2 | mk(w, a, #'bfcvt, [H(d), S(n)]) | #false)
+      | to == sz: #false
+      | ~else: mk(w, a, #'fcvt, [fpr(to, d), fpr(sz, n)])
+  | opcode >= 16 && sz == 1: #false
+  | opcode < 20:
+      match fp1_names[opcode]
+      | op :: Symbol: mk(w, a, op, [fpr(sz, d), fpr(sz, n)])
+      | ~else: #false
+  | ~else: #false
+
+fun decode_fcmp(w :~ Int, a :~ Int, sz :~ Int) :~ maybe(Instruction):
+  cond
+  | fld(w, 14, 2) != 0 || fld(w, 0, 3) != 0: #false
+  | ~else:
+      def opcode = if bit(w, 4) == 0 | #'fcmp | #'fcmpe
+      if bit(w, 3) == 0
+      | mk(w, a, opcode, [fpr(sz, rn(w)), fpr(sz, rm(w))])
+      | mk_nc(w, a, opcode, [fpr(sz, rn(w)), FImm(0.0)], rm(w) == 0)
+
+// The value of an 8-bit floating-point immediate (the architecture's
+// VFPExpandImm), which is the same at every precision.
+fun fp_imm(imm8 :~ Int) :~ Flonum:
+  def e = if bit(imm8, 6) == 0 | fld(imm8, 4, 2) + 1 | fld(imm8, 4, 2) - 3
+  def mag = (16 + fld(imm8, 0, 4)) * (if e >= 0 | 1 bits.(<<) e | 1 / (1 bits.(<<) (-e))) / 16
+  def v :~ Flonum = mag * 1.0
+  if bit(imm8, 7) == 1 | -v | v
+
+fun decode_fmov_imm(w :~ Int, a :~ Int, sz :~ Int) :~ maybe(Instruction):
+  if fld(w, 5, 5) == 0
+  | mk(w, a, #'fmov, [fpr(sz, rd(w)), FImm(fp_imm(fld(w, 13, 8)))])
+  | #false
+
+def fp2_names :: Array:
+  Array(#'fmul, #'fdiv, #'fadd, #'fsub, #'fmax, #'fmin, #'fmaxnm, #'fminnm, #'fnmul)
+
+// Data-processing (2 source).
+fun decode_fp2(w :~ Int, a :~ Int, sz :~ Int) :~ maybe(Instruction):
+  def opcode = fld(w, 12, 4)
+  if opcode <= 8
+  | mk(w, a, fp2_names[opcode], [fpr(sz, rd(w)), fpr(sz, rn(w)), fpr(sz, rm(w))])
+  | #false

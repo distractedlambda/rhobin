@@ -1,0 +1,91 @@
+#lang rhombus/static
+
+// Decoded instructions: an architectural opcode (the mnemonic of the
+// instruction, not of an alias) and its operands, with the word that encodes
+// it and its address.
+
+import:
+  lib("racket/base.rkt") as rkt
+  "operand.rhm" open
+  "syntax.rhm" open
+
+export:
+  Quirk
+  Instruction
+  Unknown
+
+// What's unusual about an encoding:
+//  - `#'noncanonical`: bits that should be zero (or one) aren't, so that
+//    assembling the instruction's text gives a different word;
+//  - `#'unpredictable`: the behavior is CONSTRAINED UNPREDICTABLE (such as
+//    an `ldp` that loads a register twice), and LLVM refuses to assemble it.
+enum Quirk
+| noncanonical
+| unpredictable
+
+class Instruction(
+  address :: Int,
+  word :: Int.in(0, 0xFFFFFFFF),
+  opcode :: Symbol,
+  operands :: List,
+  quirk :: maybe(Quirk) = #false,
+):
+  nonfinal
+
+  property size :: Int:
+    4
+
+  property bytes :: Bytes:
+    rkt.#{integer->integer-bytes}(word, 4, #false, #false)
+
+  // The syntax to print: with the preferred alias (if `aliases`) or the
+  // architectural mnemonic otherwise, and `.inst` if the instruction can't be
+  // printed so as to assemble to `word` (if `exact`) or at all.
+  method syntax(~aliases: aliases :: Any.to_boolean = #true, ~exact: exact :: Any.to_boolean = #false) :: Syntax:
+    instruction_syntax(opcode, operands, word, quirk, aliases, exact)
+
+  method to_string(
+    ~aliases: aliases :: Any.to_boolean = #true,
+    ~exact: exact :: Any.to_boolean = #false,
+    ~separator: separator :: String = " ",
+  ) :: String:
+    instruction_syntax(opcode, operands, word, quirk, aliases, exact).to_string(~separator: separator)
+
+  // The instruction with `sym` in place of its relocatable value: the target
+  // of a branch, `adr`, `adrp`, or literal load; the immediate of `add`,
+  // `sub`, `adds`, or `subs` (immediate), and of `movz`, `movn`, or `movk`
+  // (whose shift is then left to the expression); or the offset of a load or
+  // store with an unsigned immediate offset. Gives `#false` if the
+  // instruction has none of these.
+  method symbolize(sym :: Symbolic) :: maybe(Instruction):
+    match symbolized_operands(opcode, operands, sym)
+    | ops :: List: Instruction(address, word, opcode, ops, quirk)
+    | ~else: #false
+
+// A word that doesn't encode an instruction (that is decoded), which prints as
+// `.inst`.
+class Unknown():
+  extends Instruction
+  constructor (address :: Int, word :: Int.in(0, 0xFFFFFFFF)):
+    super(address, word, #'unknown, [], #false)()
+
+fun symbolized_operands(opcode :: Symbol, operands :: List, sym :: Symbolic) :: maybe(List):
+  match opcode
+  | #'add || #'adds || #'sub || #'subs:
+      match operands
+      | [rd, rn, _ :: Imm, & rest]: [rd, rn, sym, & rest]
+      | ~else: #false
+  | #'movz || #'movn || #'movk:
+      match operands
+      | [rd, _ :: Imm, & _]: [rd, sym]
+      | ~else: #false
+  | #'ldr || #'str || #'ldrb || #'strb || #'ldrh || #'strh || #'ldrsb || #'ldrsh
+      || #'ldrsw || #'prfm:
+      match operands
+      | [r, MemOffset(base, _)]: [r, MemOffset(base, sym)]
+      | [r, _ :: Target]: [r, sym]
+      | ~else: #false
+  | ~else:
+      for values(result = #false) (op in operands, i in 0 ..):
+        final_when op is_a Target
+        if op is_a Target | operands.set(i, sym) | #false
