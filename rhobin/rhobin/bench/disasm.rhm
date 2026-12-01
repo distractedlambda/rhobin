@@ -2,10 +2,11 @@
 
 // Benchmarks for `rhobin/disasm`: disassembling objects into listings (which
 // includes decoding their code and symbolizing it with their relocations),
-// and rendering listings as text and as assembly, over the compiler-output
-// fixtures of the tests (grouped by target) and over synthetic ELF objects
-// large enough that per-instruction and per-relocation costs dominate; also,
-// disassembling the synthetic objects' code as raw bytes. Run directly with
+// and rendering listings as text (with relocations) and as assembly, over
+// the compiler-output fixtures of the tests (grouped by target, plus the
+// vectorized ones) and over synthetic ELF objects large enough that
+// per-instruction and per-relocation costs dominate; also, disassembling the
+// synthetic objects' code as raw bytes. Run directly with
 //   racket rhobin/rhobin/bench/disasm.rhm --help
 
 import:
@@ -194,11 +195,12 @@ def synthetic_count = 2048
 
 def fixture_targets :: List.of(String):
   ["aarch64-linux-gnu", "x86_64-linux-gnu", "i386-linux-gnu", "arm64-apple-macos11",
-   "x86_64-apple-macos11"]
+   "x86_64-apple-macos11", "i386-apple-macos10.7"]
 
 def inputs :: List:
   [& (for List (target in fixture_targets):
         ["fixtures-" ++ target, memo(fun (): fixture_objects(target))]),
+   ["fixtures-vector", memo(fun (): common.vector_fixture_names.map(common.load))],
    ["synthetic-aarch64-elf", memo(fun (): [synthetic_object(aarch64_shape, synthetic_count)])],
    ["synthetic-x86_64-elf", memo(fun (): [synthetic_object(x86_64_shape, synthetic_count)])]]
 
