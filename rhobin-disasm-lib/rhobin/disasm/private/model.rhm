@@ -88,8 +88,9 @@ class Label(~name: name :: ImmutableBytes, ~symbol: symbol :: Any = #false):
 
 // An instruction (an `aarch64.Instruction` or `x86.Instruction`), the
 // relocations that apply to its bytes, the expressions that replace its
-// relocated fields, and the location of its PC-relative target if that's
-// not relocated.
+// relocated fields, and the location of its PC-relative target (a branch
+// target, or what a RIP-relative operand refers to) if that's not
+// relocated.
 class Code(
   ~instruction: instruction :: Any,
   ~relocations: relocations :: List.of(Relocation) = [],
