@@ -1,0 +1,118 @@
+#lang rhombus/static
+
+// Printing a listing in the style of `llvm-objdump -d -r`: each code
+// section's labels and instructions, with addresses, raw bytes, symbolic
+// operands for relocated fields, `<sym+0x10>` comments for PC-relative
+// targets, and relocation lines.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhobin/aarch64
+  rhobin/common/list open
+  "model.rhm" open
+  "expr.rhm" open
+  "a64.rhm" open
+  "names.rhm" open
+
+export:
+  listing_text
+
+fun listing_text(
+  l :: ListingData,
+  ~relocations: show_relocations :: Boolean,
+  ~aliases: aliases :: Boolean,
+  ~syntax: syntax :: Any.of(#'att, #'intel),
+  ~raw_bytes: raw_bytes :: Boolean,
+  ~symbolize: symbolize :: Boolean,
+) :: String:
+  def names = Names(l)
+  def out = Port.Output.open_string()
+  for (sec :: Section in l.sections):
+    skip_when !sec.code
+    out.write_string("\nDisassembly of section " ++ name_string(sec.full_name) ++ ":\n")
+    match sec.lines
+    | [Label(~offset: 0), & _]: #void
+    | ~else:
+        out.write_string(
+          "\n" ++ hex_padded(sec.address, 16) ++ " <" ++ name_string(sec.full_name) ++ ">:\n")
+    for (line in sec.lines):
+      match line
+      | lab :: Label:
+          out.write_string(
+            "\n" ++ hex_padded(lab.address, 16) ++ " <" ++ names.display(lab.name) ++ ">:\n")
+      | c :: Code:
+          def text:
+            instruction_text(
+              l.arch, c, names, ~aliases: aliases, ~syntax: syntax, ~symbolize: symbolize)
+          def comment:
+            match c.target
+            | loc :: Location: " <" ++ names.location_display(loc) ++ ">"
+            | ~else: ""
+          out.write_string(
+            address_column(c.address) ++ bytes_column(l.arch, c.instruction, raw_bytes) ++ text
+              ++ comment ++ "\n")
+          when show_relocations
+          | write_relocations(out, sec, c.relocations, names)
+      | d :: Data:
+          write_data(out, l.arch, d, raw_bytes)
+          when show_relocations
+          | write_relocations(out, sec, d.relocations, names)
+  out.get_string()
+
+fun address_column(address :: Nat) :: String:
+  def s = hex_digits(address)
+  (if s.length() < 8 | String.make(8 - s.length(), Char" ") | "") ++ s ++ ": "
+
+fun bytes_column(arch :: Arch, i, raw_bytes :: Boolean) :: String:
+  if !raw_bytes
+  | ""
+  | match i
+    | a :: aarch64.Instruction: hex_padded(a.word, 8) ++ "     \t"
+
+fun instruction_text(
+  arch :: Arch,
+  c :: Code,
+  names :: Names,
+  ~aliases: aliases :: Boolean,
+  ~syntax: syntax,
+  ~symbolize: symbolize :: Boolean,
+) :: String:
+  match c.instruction
+  | i :: aarch64.Instruction:
+      def field:
+        symbolize
+          && (match c.refs
+              | [r :: Ref, & _]: expr_text(r.expr, fun (s): names.text_symbol(s), names.style)
+              | ~else: #false)
+      a64_text(i, field, ~aliases: aliases, ~exact: #false, ~separator: "\t")
+
+fun write_relocations(out :: Port.Output, sec :: Section, rs :: List.of(Relocation), names :: Names):
+  for (r in rs):
+    def sym:
+      match r.symbol
+      | s :: Bytes: names.display(s)
+      | ~else: "*ABS*"
+    def minus:
+      match r.minus
+      | m :: Bytes: "-" ++ names.display(m)
+      | ~else: ""
+    out.write_string(
+      "\t\t" ++ hex_padded(sec.address + r.offset, 16) ++ ":  " ++ r.type_name ++ "\t" ++ sym
+        ++ minus ++ hex_signed(r.addend) ++ "\n")
+
+fun write_data(out :: Port.Output, arch :: Arch, d :: Data, raw_bytes :: Boolean):
+  def bstr :~ Bytes = d.bytes || Bytes.make(d.size, 0)
+  fun loop(pos :: Nat):
+    when pos < d.size
+    | def n = (if pos + 4 <= d.size | 4 | 1)
+      def v = for values(v = 0) (k in 0 .. n): v + (bstr[pos + k] bits.(<<) (8 * k))
+      def raw:
+        cond
+        | !raw_bytes: ""
+        | n == 4: hex_padded(v, 8) ++ "     \t"
+        | ~else: hex_padded(v, 2) ++ "           \t"
+      out.write_string(
+        address_column(d.address + pos) ++ raw ++ (if n == 4 | ".word\t" | ".byte\t") ++ "0x"
+          ++ hex_padded(v, 2 * n) ++ "\n")
+      loop(pos + n)
+  loop(0)

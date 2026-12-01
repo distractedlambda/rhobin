@@ -1,0 +1,95 @@
+#lang rhombus/static
+
+// Printing symbolic expressions and names, and hexadecimal numbers.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhobin/common/binary open
+  "model.rhm" open
+
+export:
+  ExprStyle
+  expr_text
+  hex
+  hex_digits
+  hex_signed
+  hex_padded
+  name_string
+  quote_name
+
+// How a relocation specifier is spelled: `:lo12:sym+8` (ELF AArch64,
+// `#'colon`), `sym+8@PAGEOFF` (Mach-O arm64, `#'after_addend`), or
+// `sym@GOTPCREL+8` (x86, `#'after_symbol`).
+enum ExprStyle
+| colon
+| after_addend
+| after_symbol
+
+// `n` (which isn't negative) in hexadecimal digits.
+fun hex_digits(n :: Int) :: String:
+  rkt.#{string->immutable-string}(rkt.#{number->string}(n, 16))
+
+fun hex(n :: Int) :: String:
+  if n < 0
+  | "-0x" ++ hex_digits(-n)
+  | "0x" ++ hex_digits(n)
+
+// `+0x8` or `-0x8`, or the empty string for 0.
+fun hex_signed(n :: Int) :: String:
+  cond
+  | n > 0: "+0x" ++ hex_digits(n)
+  | n < 0: "-0x" ++ hex_digits(-n)
+  | ~else: ""
+
+// `n` in hexadecimal, without a prefix, padded with zeros to `width` digits.
+fun hex_padded(n :: Nat, width :: Nat) :: String:
+  def s = hex_digits(n)
+  if s.length() < width
+  | String.make(width - s.length(), Char"0") ++ s
+  | s
+
+// A name as text, decoded as UTF-8 (with invalid sequences replaced).
+fun name_string(name :: Bytes) :: String:
+  utf8_string(name, 0, name.length())
+
+// Whether `name` can appear in assembly unquoted: an identifier that isn't
+// a register's name.
+fun is_plain_name(s :: String, is_register :: Function.of_arity(1)) :: Boolean:
+  s.length() > 0
+    && (for all (c in s, i in 0 ..):
+          (c >= Char"a" && c <= Char"z") || (c >= Char"A" && c <= Char"Z") || c == Char"_"
+            || c == Char"." || c == Char"$" || (i > 0 && c >= Char"0" && c <= Char"9"))
+    && !is_register(s)
+
+// A name for assembly: as it is if that parses as a symbol, and quoted
+// otherwise.
+fun quote_name(name :: Bytes, ~is_register: is_register :: Function.of_arity(1) = fun (s): #false) :: String:
+  def s = name_string(name)
+  if is_plain_name(s, is_register)
+  | s
+  | def out = Port.Output.open_string()
+    out.write_string("\"")
+    for (c in s):
+      when c == Char"\"" || c == Char"\\"
+      | out.write_string("\\")
+      out.write_char(c)
+    out.write_string("\"")
+    out.get_string()
+
+// The text of an expression, where `name` gives the text of a symbol (a name
+// or a location).
+fun expr_text(e :: Expr, name :: Function.of_arity(1), style :: ExprStyle) :: String:
+  def sym :: String = name(e.symbol)
+  def add = hex_signed(e.addend)
+  def minus :: String:
+    match e.minus
+    | #false: ""
+    | #'here: "-."
+    | m: "-" ++ name(m)
+  match e.specifier
+  | #false: sym ++ minus ++ add
+  | spec :: String:
+      match style
+      | #'colon: ":" ++ spec ++ ":" ++ sym ++ minus ++ add
+      | #'after_addend: sym ++ add ++ "@" ++ spec ++ minus
+      | #'after_symbol: sym ++ "@" ++ spec ++ add ++ minus

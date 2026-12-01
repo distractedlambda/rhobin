@@ -1,0 +1,56 @@
+#lang rhombus/static
+
+// Round trips of compiled objects through assembly: disassembling each
+// fixture and assembling the listing's assembly with `llvm-mc` gives an
+// object with the same code sections, byte for byte, and the same
+// relocations (by offset, type, symbol name, and addend), with aliases on
+// and off. Skipped without `llvm-mc`.
+
+import:
+  rhobin/disasm
+  "common.rhm" open
+
+// Descriptions of the ways in which the round trip of a fixture differs
+// from the original.
+fun differences(name :: String, aliases :: Boolean) :: List.of(String):
+  def obj = load(name)
+  def l = disasm.disassemble(obj)
+  def obj2 = assemble(l.to_assembly(~aliases: aliases), l.triple)
+  def a = code_sections(obj)
+  def b = code_sections(obj2)
+  def what = name ++ (if aliases | "" | " (no aliases)")
+  if a.length() != b.length()
+  | [what ++ ": " ++ to_string(a.length()) ++ " code sections, not " ++ to_string(b.length())]
+  | for List:
+      each k: 0 .. a.length()
+      def sa :: List = a[k]
+      def sb :: List = b[k]
+      def [name_a, content_a, relocs_a :: List] = sa
+      def [name_b, content_b, relocs_b :: List] = sb
+      def place = what ++ ": " ++ to_string(name_a)
+      each diff:
+        cond
+        | name_a != name_b: [place ++ ": section " ++ to_string(name_b)]
+        | content_a != content_b: [place ++ ": different code"]
+        | relocs_a.length() != relocs_b.length():
+            [place ++ ": " ++ to_string(relocs_a.length()) ++ " relocations, not "
+               ++ to_string(relocs_b.length())]
+        | ~else:
+            for List (ra in relocs_a, rb in relocs_b):
+              skip_when ra == rb
+              place ++ ": " ++ to_string(ra) ++ " became " ++ to_string(rb)
+      diff
+
+def fixtures :: List.of(String):
+  for List (name in fixture_names):
+    skip_when name.contains("x86_64")
+    name
+
+when llvm_mc
+| check:
+    for List:
+      each name: fixtures
+      each aliases: [#true, #false]
+      each d: differences(name, aliases)
+      d
+    ~is []

@@ -1,0 +1,122 @@
+#lang rhombus/static
+
+// Building the lines of a section: decoding its code between boundaries
+// (labels and data ranges), and attaching relocations to the lines they
+// apply to.
+
+import:
+  rhobin/common/binary open
+  rhobin/common/list open
+  "model.rhm" open
+  "arch.rhm" open
+
+export:
+  build_lines
+  sort_relocations
+  sort_labels
+
+fun sort_relocations(rs :: List.of(Relocation)) :: List.of(Relocation):
+  rs.sort(fun (a :: Relocation, b :: Relocation): a.offset < b.offset)
+
+fun sort_labels(ls :: List.of(Label)) :: List.of(Label):
+  ls.sort(fun (a :: Label, b :: Label): a.offset < b.offset)
+
+// The lines of a section, where `labels` are sorted by offset, `data` lists
+// the ranges (`[start, end]`) of a code section that hold data, and
+// `relocations` are sorted by offset. For a code section, `ref` gives the
+// reference (if any) for a relocation of an instruction, and `locate` the
+// location of a PC-relative target address.
+fun build_lines(
+  ~arch: arch :: Arch,
+  ~content: content :: maybe(Bytes),
+  ~address: address :: Nat,
+  ~size: size :: Nat,
+  ~code: code :: Boolean,
+  ~labels: labels :: List.of(Label),
+  ~data: data :: List.of(List) = [],
+  ~relocations: relocations :: List.of(Relocation),
+  ~ref: ref :: Function.of_arity(2) = fun (r, i): #false,
+  ~locate: locate :: Function.of_arity(1) = fun (a): #false,
+) :: List.of(Line):
+  // The boundaries: the ends, labels, and data ranges.
+  def bounds :: List.of(Int):
+    def s = MutableSet{0, size}
+    for (l :: Label in labels):
+      when l.offset <= size
+      | s.add(l.offset)
+    for (d :: List in data):
+      s.add(math.max(0, math.min(size, d[0])))
+      s.add(math.max(0, math.min(size, d[1])))
+    s.snapshot().to_list().sort()
+  fun is_data(start :: Int) :: Boolean:
+    for any (d :: List in data):
+      d[0] <= start && start < d[1]
+  def lines :: MutableList = MutableList()
+  def rels :: Array = list_to_array(relocations)
+  def mutable next_rel :: Nat = 0
+  def mutable next_label :: Nat = 0
+  def label_arr :: Array = list_to_array(labels)
+  // Adds the labels at offsets up to `offset`.
+  fun add_labels(offset :: Int) :: Void:
+    when next_label < label_arr.length() && (label_arr[next_label] :~ Label).offset <= offset
+    | lines.add(label_arr[next_label])
+      next_label := next_label + 1
+      add_labels(offset)
+  // The relocations that apply to bytes from `start` to `end`, after
+  // skipping those before `start` (which fall between lines).
+  fun take_relocations(start :: Int, end :: Int) :: List.of(Relocation):
+    recur skip ():
+      when next_rel < rels.length() && (rels[next_rel] :~ Relocation).offset < start
+      | next_rel := next_rel + 1
+        skip()
+    recur take (acc :: List = []):
+      if next_rel < rels.length() && (rels[next_rel] :~ Relocation).offset < end
+      | def r = rels[next_rel]
+        next_rel := next_rel + 1
+        take(acc.add(r))
+      | acc
+  fun add_data(start :: Int, end :: Int) :: Void:
+    when end > start
+    | lines.add(
+        Data(
+          ~offset: start,
+          ~address: address + start,
+          ~size: end - start,
+          ~bytes: content && immutable_subbytes(content :~ Bytes, start, end),
+          ~relocations: take_relocations(start, end)))
+  fun add_code(start :: Int, end :: Int) :: Void:
+    def bstr :~ Bytes = content
+    def insts = decode_range(arch, bstr, start, end, address + start)
+    def last_end:
+      for values(pos = start) (i in insts):
+        def off = pos
+        def n = instruction_size(i)
+        def rs = take_relocations(off, off + n)
+        def refs:
+          for List (r in rs):
+            def f = ref(r, i)
+            skip_when !f
+            f
+        def ref_fields = refs.map(fun (f :: Ref): f.field)
+        def target:
+          match instruction_target(arch, i, ref_fields)
+          | a :: Int: locate(a)
+          | ~else: #false
+        lines.add(
+          Code(
+            ~offset: off,
+            ~address: address + off,
+            ~instruction: i,
+            ~relocations: rs,
+            ~refs: refs,
+            ~target: target))
+        off + n
+    add_data(last_end, end)
+  for (b in bounds, e in bounds.drop(1)):
+    add_labels(b)
+    cond
+    | !content: add_data(b, e)
+    | code && !is_data(b): add_code(b, e)
+    | ~else: add_data(b, e)
+  add_labels(size)
+  lines.snapshot()

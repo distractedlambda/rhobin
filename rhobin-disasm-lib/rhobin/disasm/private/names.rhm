@@ -1,0 +1,122 @@
+#lang rhombus/static
+
+// Names for the text of a listing: demangled names, and the nearest label
+// for a location (`classify+0x24`).
+
+import:
+  rhobin/elf
+  rhobin/macho
+  rhobin/common/list open
+  "model.rhm" open
+  "expr.rhm" open
+
+export:
+  Names
+  is_generated_symbol
+  is_temporary_name
+
+// Whether a Mach-O symbol is one that the assembler makes for a section's
+// start (`ltmp0`, ...), which assembling the listing makes again.
+fun is_generated_symbol(name :: Bytes, sym) :: Boolean:
+  sym is_a macho.Symbol
+    && !(sym :~ macho.Symbol).external
+    && name.length() > 4
+    && name.subbytes(0, 4) is_now #"ltmp"
+    && (for all (b in name.subbytes(4, name.length())): b >= 0x30 && b <= 0x39)
+
+// Whether a name is an assembler-local one, which tools don't show when
+// there's another name for the same place.
+fun is_temporary_name(name :: Bytes) :: Boolean:
+  (name.length() >= 2 && name[0] == 0x2E && name[1] == 0x4C) // .L
+    || (name.length() >= 1 && name[0] == 0x4C) // L
+    || (name.length() >= 2 && name[0] == 0x6C && name[1] == 0x5F) // l_
+
+fun label_score(l :: Label) :: Int:
+  def kind:
+    cond
+    | is_generated_symbol(l.name, l.symbol): 0
+    | is_temporary_name(l.name): 1
+    | ~else: 2
+  def (global, typed):
+    match l.symbol
+    | s :: elf.Symbol:
+        values(s.binding != #'local, s.type == #'func || s.type == #'object)
+    | s :: macho.Symbol: values(s.external, #true)
+    | ~else: values(#true, #true)
+  kind * 4 + (if global | 2 | 0) + (if typed | 1 | 0)
+
+class Names(l :: ListingData):
+  field demangle_cache :: MutableMap = MutableMap()
+  // By section index: an array of labels, sorted by offset, with the
+  // preferred one at each offset.
+  field labels :: Map:
+    for Map (sec :: Section in l.sections):
+      def best :: MutableMap = MutableMap()
+      for (line in sec.lines):
+        match line
+        | lab :: Label:
+            match best.get(lab.offset, #false)
+            | prev :: Label when label_score(prev) >= label_score(lab): #void
+            | ~else: best[lab.offset] := lab
+        | ~else: #void
+      def sorted = best.values().sort(fun (a :: Label, b :: Label): a.offset < b.offset)
+      values(sec.index, list_to_array(sorted))
+  field sections :: Map:
+    for Map (sec :: Section in l.sections):
+      values(sec.index, sec)
+
+  property style :: ExprStyle:
+    match [l.format, l.arch]
+    | [#'elf, #'aarch64]: #'colon
+    | [_, #'aarch64]: #'after_addend
+    | ~else: #'after_symbol
+
+  // A name as the listing shows it: demangled, if the demangler gives a
+  // string for it.
+  method display(name :: Bytes) :: String:
+    match l.demangle
+    | f :: Function:
+        match demangle_cache.get(name, #false)
+        | s :: String: s
+        | ~else:
+            def s:
+              match f(name.snapshot())
+              | s :: String: s
+              | ~else: name_string(name)
+            demangle_cache[name.snapshot()] := s
+            s
+    | ~else: name_string(name)
+
+  method section_name(index :: Nat) :: String:
+    match sections.get(index, #false)
+    | s :: Section: name_string(s.full_name)
+    | ~else: "section" ++ to_string(index)
+
+  // The preferred label at or before a location in its section.
+  method label_before(loc :: Location) :: maybe(Label):
+    match labels.get(loc.section, #false)
+    | arr :: Array:
+        recur search (lo :: Int = 0, hi :: Int = arr.length()):
+          // The last label in [lo, hi) at or before the offset, if any.
+          if lo >= hi
+          | lo > 0 && arr[lo - 1]
+          | def mid = (lo + hi) div 2
+            if (arr[mid] :~ Label).offset <= loc.offset
+            | search(mid + 1, hi)
+            | search(lo, mid)
+    | ~else: #false
+
+  // A location as `name+0x10`, for comments.
+  method location_display(loc :: Location) :: String:
+    match label_before(loc)
+    | lab :: Label: display(lab.name) ++ hex_signed(loc.offset - lab.offset)
+    | ~else: section_name(loc.section) ++ hex_signed(loc.offset)
+
+  // A symbol of an expression, as a listing's text shows it.
+  method text_symbol(sym :: ImmutableBytes || Location) :: String:
+    match sym
+    | name :: Bytes: display(name)
+    | loc :: Location:
+        if l.format == #'elf
+        | section_name(loc.section) ++ hex_signed(loc.offset)
+        | location_display(loc)

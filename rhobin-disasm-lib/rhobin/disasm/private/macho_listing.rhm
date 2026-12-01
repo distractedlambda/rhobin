@@ -1,0 +1,289 @@
+#lang rhombus/static
+
+// Listings of Mach-O objects.
+
+import:
+  rhobin/macho
+  rhobin/common/binary open
+  rhobin/common/list open
+  "model.rhm" open
+  "build.rhm" open
+  "a64.rhm" open
+  "names.rhm" open
+  "reloc_names.rhm" open
+
+export:
+  macho_listing
+  macho_arch
+  macho_symbol_location
+
+fun macho_arch(obj :: macho.Object) :: Arch:
+  match obj.cpu_type
+  | #'arm64: #'aarch64
+  | #'x86_64: #'x86_64
+  | #'x86: #'x86
+  | c:
+      error(
+        ~who: "disasm.disassemble",
+        "unsupported CPU type",
+        error.val(~label: "CPU type", c))
+
+// The location of a defined symbol's address, if it's in a section.
+fun macho_symbol_location(secs :: Array, sym :: macho.Symbol) :: maybe(Location):
+  match sym.section
+  | i :: Nat when i < secs.length():
+      Location(i, sym.value - (secs[i] :~ macho.Section).address)
+  | ~else: #false
+
+// The listing of a Mach-O object, where `select` (if any) chooses the
+// sections to disassemble as code (otherwise, those with instructions).
+fun macho_listing(
+  obj :: macho.Object,
+  select :: maybe(Function.of_arity(1)),
+  demangle :: maybe(Function.of_arity(1)),
+) :: ListingData:
+  def arch = macho_arch(obj)
+  def big = obj.byte_order == #'big
+  def secs :: Array = list_to_array(obj.sections)
+  def syms :: Array = list_to_array(obj.symbols)
+  // Labels by section.
+  def labels :: MutableMap = MutableMap()
+  for (s in obj.symbols):
+    match s
+    | sym :: macho.Symbol:
+        match macho_symbol_location(secs, sym)
+        | loc :: Location:
+            def sec :~ macho.Section = secs[loc.section]
+            labels[loc.section] := (labels.get(loc.section, []) :~ List).add(
+              Label(~offset: loc.offset, ~address: sym.value, ~name: sym.name, ~symbol: sym))
+        | ~else: #void
+    | ~else: #void
+  def data_in_code = data_in_code_ranges(obj, secs)
+  def generated = generated_symbols(secs, obj.symbols)
+  def sections:
+    for List (s :: macho.Section in obj.sections, i in 0 ..):
+      def (content, size, zero):
+        match s
+        | c :: macho.ContentSection: values(c.content, c.content.length(), #false)
+        | z :: macho.ZeroFillSection: values(#false, z.size, #true)
+      def code:
+        !zero
+          && (match select
+              | f :: Function: (f(s.segment ++ #"," ++ s.name) || f(s.name)) && #true
+              | ~else:
+                  s.attributes.contains(#'pure_instructions)
+                    || s.attributes.contains(#'some_instructions))
+      def rs:
+        match s
+        | c :: macho.ContentSection:
+            sort_relocations(convert_relocations(obj, arch, big, secs, syms, c))
+        | ~else: []
+      fun locate(a :: Int) :: maybe(Location):
+        section_location(secs, a)
+      Section(
+        ~index: i,
+        ~name: s.name,
+        ~segment: s.segment,
+        ~address: s.address,
+        ~size: size,
+        ~code: code,
+        ~zero_fill: zero,
+        ~relocations: rs,
+        ~lines: build_lines(
+          ~arch: arch,
+          ~content: content,
+          ~address: s.address,
+          ~size: size,
+          ~code: code,
+          ~labels: sort_labels(labels.get(i, [])),
+          ~data: data_in_code.get(i, []),
+          ~relocations: rs,
+          ~ref: fun (r :: Relocation, inst):
+                  match arch
+                  | #'aarch64:
+                      def (sym, addend) = expr_symbol(secs, generated, r, 0)
+                      a64_macho_ref(r, inst, sym, addend)
+                  | ~else: #false,
+          ~locate: locate))
+  ListingData(~format: #'macho, ~arch: arch, ~sections: sections, ~object: obj, ~demangle: demangle)
+
+// The location of an address, in the section that holds it (or that it
+// ends).
+fun section_location(secs :: Array, a :: Int) :: maybe(Location):
+  def n = secs.length()
+  def inside:
+    for values(found = #false) (i in 0 .. n):
+      def s :~ macho.Section = secs[i]
+      break_when found
+      def size = section_size(s)
+      s.address <= a && a < s.address + size && Location(i, a - s.address)
+  inside
+    || (for values(found = #false) (i in 0 .. n):
+          def s :~ macho.Section = secs[i]
+          break_when found
+          s.address + section_size(s) == a && Location(i, a - s.address))
+
+fun section_size(s :: macho.Section) :: Nat:
+  match s
+  | c :: macho.ContentSection: c.content.length()
+  | z :: macho.ZeroFillSection: z.size
+
+// The locations of the symbols that the assembler makes for the starts of
+// sections, by name.
+fun generated_symbols(secs :: Array, syms :: List) :: Map:
+  for Map (s in syms):
+    skip_when !(s is_a macho.Symbol && is_generated_symbol((s :~ macho.Symbol).name, s))
+    def sym :~ macho.Symbol = s
+    def loc = macho_symbol_location(secs, sym)
+    skip_when !loc
+    values(sym.name, loc)
+
+// The symbol and addend of a relocation's expression: a name, or a location
+// for a relocation against a section or a symbol that the assembler makes
+// (with the addend folded in). The `target` is the address that a
+// section-relative relocation refers to.
+fun expr_symbol(
+  secs :: Array,
+  generated :: Map,
+  r :: Relocation,
+  target :: Int,
+) :: values(ImmutableBytes || Location, Int):
+  match r.section
+  | i :: Nat: values(Location(i, target - (secs[i] :~ macho.Section).address), 0)
+  | ~else:
+      match generated.get(r.symbol, #false)
+      | loc :: Location: values(Location(loc.section, loc.offset + r.addend), 0)
+      | ~else: values(r.symbol, r.addend)
+
+//==============================================================================
+// Relocations
+
+fun sext(v :: Int, width :: Nat) :: Int:
+  if v bits.and (1 bits.(<<) (width - 1)) != 0
+  | v - (1 bits.(<<) width)
+  | v
+
+// The value in place at a relocation, as a signed number.
+fun in_place(content :: Bytes, offset :: Nat, size :: Nat, big :: Boolean) :: Int:
+  cond
+  | offset + size > content.length(): 0
+  | size == 8: s64_ref(content, offset, big)
+  | size == 4: s32_ref(content, offset, big)
+  | size == 2: sext(u16_ref(content, offset, big), 16)
+  | ~else: sext(content[offset], 8)
+
+fun convert_relocations(
+  obj :: macho.Object,
+  arch :: Arch,
+  big :: Boolean,
+  secs :: Array,
+  syms :: Array,
+  c :: macho.ContentSection,
+) :: List.of(Relocation):
+  def addend_type = arch == #'aarch64 && 10
+  def subtractor_type = if arch == #'aarch64 | 1 | 5
+  fun target_name(r :: macho.Relocation) :: values(maybe(ImmutableBytes), maybe(Nat)):
+    if r.extern
+    | if r.symbol_number < syms.length()
+      | values((syms[r.symbol_number] :~ macho.SymbolEntry).name, #false)
+      | values(#false, #false)
+    | def i = r.symbol_number - 1
+      if i >= 0 && i < secs.length()
+      | values((secs[i] :~ macho.Section).name, i)
+      | values(#false, #false)
+  def (out, _, _):
+    for values(out :: List = [], addend = #false, minus = #false) (e in c.relocations):
+      match e
+      | r :: macho.Relocation when r.type == addend_type && !r.extern:
+          values(out, sext(r.symbol_number, 24), #false)
+      | r :: macho.Relocation when r.type == subtractor_type && r.extern && !minus:
+          def (name, _) = target_name(r)
+          values(out, #false, name || #"")
+      | r :: macho.Relocation:
+          def (name, section) = target_name(r)
+          def size = 1 bits.(<<) r.length
+          def is_instruction_field:
+            arch == #'aarch64 && r.type >= 2 && r.type <= 9 && r.type != 7
+          def value:
+            cond
+            | addend: addend
+            | is_instruction_field: 0
+            | ~else: in_place(c.content, r.offset, size, big)
+          def type_name = macho_reloc_name(obj.cpu_type, r.type) || to_string(r.type)
+          values(
+            out.add(
+              Relocation(
+                ~offset: r.offset,
+                ~size: size,
+                ~type: r.type,
+                ~type_name: type_name,
+                ~symbol: name,
+                ~section: section,
+                ~addend: value,
+                ~pc_relative: r.pc_relative,
+                ~minus: minus)),
+            #false,
+            #false)
+      | r :: macho.RelocationEntry:
+          values(
+            out.add(
+              Relocation(
+                ~offset: r.offset,
+                ~size: 1 bits.(<<) r.length,
+                ~type: r.type,
+                ~type_name: macho_reloc_name(obj.cpu_type, r.type) || to_string(r.type),
+                ~pc_relative: r.pc_relative)),
+            #false,
+            #false)
+  out
+
+//==============================================================================
+// Data in code
+
+// The size of a load command, as LLVM's writer lays it out.
+fun command_size(c :: macho.Command, is64 :: Boolean) :: Nat:
+  match c
+  | s :: macho.SegmentCommand:
+      if is64 | 72 + 80 * s.sections.length() | 56 + 68 * s.sections.length()
+  | _ :: macho.SymbolTableCommand: 24
+  | _ :: macho.DynamicSymbolTableCommand: 80
+  | b :: macho.BuildVersionCommand: 24 + 8 * b.tools.length()
+  | _ :: macho.VersionMinCommand: 16
+  | _ :: macho.LinkEditDataCommand: 16
+  | l :: macho.LinkerOptionCommand:
+      def n = for values(n = 12) (o in l.options): n + (o :~ Bytes).length() + 1
+      def align = if is64 | 8 | 4
+      ((n + align - 1) div align) * align
+  | r :: macho.RawCommand: 8 + r.content.length()
+  | ~else: 0
+
+// The data ranges of code sections, by section index, from the
+// LC_DATA_IN_CODE command (if any). Its entries give offsets in the file,
+// which the model doesn't keep; they're computed by assuming that section
+// contents start after the load commands, at offsets that follow their
+// addresses, as in objects that LLVM writes.
+fun data_in_code_ranges(obj :: macho.Object, secs :: Array) :: Map:
+  def is64 = obj.cls == #'macho64
+  def big = obj.byte_order == #'big
+  def entries :: maybe(Bytes):
+    for values(found = #false) (c in obj.commands):
+      break_when found
+      match c
+      | l :: macho.LinkEditDataCommand when l.type == #'data_in_code: l.content
+      | ~else: #false
+  match entries
+  | bstr :: Bytes:
+      def start:
+        (if is64 | 32 | 28) + (for values(n = 0) (c in obj.commands): n + command_size(c, is64))
+      def ranges :: MutableMap = MutableMap()
+      for (k in 0 .. bstr.length() div 8):
+        def off = u32_ref(bstr, 8 * k, big) - start
+        def len = u16_ref(bstr, 8 * k + 4, big)
+        for (s in secs, i in 0 ..):
+          match s
+          | c :: macho.ContentSection when c.address <= off && off < c.address + c.content.length():
+              def rel = off - c.address
+              ranges[i] := (ranges.get(i, []) :~ List).add([rel, rel + len])
+          | ~else: #void
+      ranges.snapshot()
+  | ~else: {}

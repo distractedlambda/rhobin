@@ -1,0 +1,190 @@
+#lang rhombus/static
+
+// Listings of ELF objects.
+
+import:
+  rhobin/elf
+  rhobin/common/list open
+  "model.rhm" open
+  "build.rhm" open
+  "a64.rhm" open
+  "reloc_names.rhm" open
+
+export:
+  elf_listing
+  elf_arch
+  elf_reloc_size
+  is_mapping_symbol
+
+fun elf_arch(obj :: elf.Object) :: Arch:
+  match obj.machine
+  | #'aarch64: #'aarch64
+  | #'x86_64: #'x86_64
+  | #'x86: #'x86
+  | m:
+      error(
+        ~who: "disasm.disassemble",
+        "unsupported machine",
+        error.val(~label: "machine", m))
+
+// The number of bytes that a relocation type applies to.
+fun elf_reloc_size(arch :: Arch, type_name :: String) :: Nat:
+  match arch
+  | #'aarch64:
+      match type_name
+      | "R_AARCH64_ABS64" || "R_AARCH64_PREL64" || "R_AARCH64_TLS_DTPMOD64"
+          || "R_AARCH64_TLS_DTPREL64" || "R_AARCH64_TLS_TPREL64" || "R_AARCH64_GLOB_DAT"
+          || "R_AARCH64_JUMP_SLOT" || "R_AARCH64_RELATIVE" || "R_AARCH64_TLSDESC"
+          || "R_AARCH64_IRELATIVE":
+          8
+      | "R_AARCH64_ABS16" || "R_AARCH64_PREL16": 2
+      | ~else: 4
+  | ~else:
+      cond
+      | type_name.ends_with("64") || type_name == "R_X86_64_GLOB_DAT"
+          || type_name == "R_X86_64_JUMP_SLOT" || type_name == "R_X86_64_RELATIVE"
+          || type_name == "R_X86_64_IRELATIVE":
+          8
+      | type_name.ends_with("_16") || type_name.ends_with("PC16"): 2
+      | type_name.ends_with("_8") || type_name.ends_with("PC8"): 1
+      | ~else: 4
+
+// Whether a symbol is a mapping symbol (`$x`, `$d`, and so on), which marks
+// code and data but isn't a label.
+fun is_mapping_symbol(name :: Bytes) :: Boolean:
+  name.length() >= 2
+    && name[0] == Char"$".to_int()
+    && (name.length() == 2 || name[2] == Char".".to_int())
+    && (match name[1]
+        | 0x78 || 0x64 || 0x61 || 0x74: #true // x d a t
+        | ~else: #false)
+
+// The listing of an ELF object, where `select` (if any) chooses the
+// sections to disassemble as code (otherwise, those with SHF_EXECINSTR).
+fun elf_listing(
+  obj :: elf.Object,
+  select :: maybe(Function.of_arity(1)),
+  demangle :: maybe(Function.of_arity(1)),
+) :: ListingData:
+  def arch = elf_arch(obj)
+  def secs :: Array = list_to_array(obj.sections)
+  def symtab :: maybe(elf.SymbolTableSection):
+    for values(t = #false) (s in obj.sections):
+      final_when s is_a elf.SymbolTableSection
+      s is_a elf.SymbolTableSection && s
+  def symbols :: List.of(elf.Symbol) = (symtab && (symtab :~ elf.SymbolTableSection).symbols) || []
+  // Relocations by the index of their section.
+  def relocs :: MutableMap = MutableMap()
+  for (s in obj.sections):
+    match s
+    | rs :: elf.RelocationSection:
+        def syms :: Array:
+          match secs[rs.symbol_table]
+          | t :: elf.SymbolTableSection: list_to_array(t.symbols)
+          | ~else: Array()
+        def converted:
+          for List (r :: elf.Relocation in rs.relocations):
+            convert_relocation(obj, arch, secs, syms, r)
+        relocs[rs.target] := (relocs.get(rs.target, []) :~ List) ++ converted
+    | ~else: #void
+  // Labels and mapping symbols by section.
+  def labels :: MutableMap = MutableMap()
+  def mappings :: MutableMap = MutableMap()
+  for (sym :: elf.Symbol in symbols):
+    match sym.section
+    | i :: Nat when i < secs.length():
+        def sec :~ elf.Section = secs[i]
+        def off = if sec.address > 0 && sym.value >= sec.address | sym.value - sec.address | sym.value
+        cond
+        | sym.type == #'section || sym.type == #'file: #void
+        | is_mapping_symbol(sym.name):
+            mappings[i] := (mappings.get(i, []) :~ List).add([off, sym.name[1] == 0x64])
+        | ~else:
+            labels[i] := (labels.get(i, []) :~ List).add(
+              Label(~offset: off, ~address: sec.address + off, ~name: sym.name, ~symbol: sym))
+    | ~else: #void
+  def sections:
+    for List (s in obj.sections, i in 0 ..):
+      def (content, size, zero):
+        match s
+        | r :: elf.RawSection: values(r.content, r.content.length(), #false)
+        | n :: elf.NoBitsSection: values(#false, n.size, #true)
+        | ~else: values(#false, #false, #false)
+      skip_when !size
+      def sec :~ elf.Section = s
+      def code:
+        !zero
+          && (match select
+              | f :: Function: f(sec.name) && #true
+              | ~else: sec.flags.contains(#'execinstr))
+      def rs = sort_relocations(relocs.get(i, []))
+      def data_ranges = code && arch == #'aarch64 && mapping_ranges(mappings.get(i, []), size)
+      Section(
+        ~index: i,
+        ~name: sec.name,
+        ~address: sec.address,
+        ~size: size,
+        ~code: code,
+        ~zero_fill: zero,
+        ~relocations: rs,
+        ~lines: build_lines(
+          ~arch: arch,
+          ~content: content,
+          ~address: sec.address,
+          ~size: size,
+          ~code: code,
+          ~labels: sort_labels(labels.get(i, [])),
+          ~data: data_ranges || [],
+          ~relocations: rs,
+          ~ref: fun (r :: Relocation, inst):
+                  r.symbol
+                    && (match arch
+                        | #'aarch64: a64_elf_ref(r, inst, reloc_symbol(r))
+                        | ~else: #false),
+          ~locate: fun (a :: Int): Location(i, a - sec.address)))
+  ListingData(~format: #'elf, ~arch: arch, ~sections: sections, ~object: obj, ~demangle: demangle)
+
+// The symbol of a relocation's expression: its name, or for a relocation
+// against a section symbol, the section's start.
+fun reloc_symbol(r :: Relocation) :: ImmutableBytes || Location:
+  match r.section
+  | i :: Nat: Location(i, 0)
+  | ~else: r.symbol
+
+fun convert_relocation(
+  obj :: elf.Object,
+  arch :: Arch,
+  secs :: Array,
+  syms :: Array,
+  r :: elf.Relocation,
+) :: Relocation:
+  def type_name = elf_reloc_name(obj.machine, r.type) || to_string(r.type)
+  def (name, section):
+    match r.symbol
+    | n :: Nat when n < syms.length():
+        def sym :~ elf.Symbol = syms[n]
+        match sym.section
+        | i :: Nat when sym.type == #'section && i < secs.length():
+            values((secs[i] :~ elf.Section).name, i)
+        | ~else: values(sym.name, #false)
+    | ~else: values(#false, #false)
+  Relocation(
+    ~offset: r.offset,
+    ~size: elf_reloc_size(arch, type_name),
+    ~type: r.type,
+    ~type_name: type_name,
+    ~symbol: name,
+    ~section: section,
+    ~addend: r.addend)
+
+// The data ranges of a section, from its mapping symbols.
+fun mapping_ranges(ms :: List, size :: Nat) :: List:
+  def sorted = ms.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0])
+  def (ranges, open):
+    for values(ranges :: List = [], open = #false) (m :: List in sorted):
+      def [off :: Int, is_data] = m
+      cond
+      | is_data && !open: values(ranges, off)
+      | !is_data && open: values(ranges.add([open, off]), #false)
+      | ~else: values(ranges, open)
+  if open | ranges.add([open, size]) | ranges

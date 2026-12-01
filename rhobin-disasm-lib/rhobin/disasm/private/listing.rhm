@@ -1,0 +1,58 @@
+#lang rhombus/static
+
+// Listings, with their printers.
+
+import:
+  "model.rhm" open
+  "text.rhm" open
+  "asm.rhm" open
+
+export:
+  Listing
+
+// A disassembled object (or raw code): its sections, each with lines.
+class Listing():
+  extends ListingData
+
+  // The listing in the style of `llvm-objdump -d -r`: with the relocations
+  // of each line (if `relocations`), preferred aliases (if `aliases`), the
+  // given x86 syntax, raw bytes (if `raw_bytes`), and expressions in place of
+  // relocated fields (if `symbolize`). Names are demangled.
+  method to_string(
+    ~relocations: relocations :: Any.to_boolean = #true,
+    ~aliases: aliases :: Any.to_boolean = #true,
+    ~syntax: syntax :: Any.of(#'att, #'intel) = #'att,
+    ~raw_bytes: raw_bytes :: Any.to_boolean = #true,
+    ~symbolize: symbolize :: Any.to_boolean = #true,
+  ) :: String:
+    listing_text(
+      this,
+      ~relocations: relocations,
+      ~aliases: aliases,
+      ~syntax: syntax,
+      ~raw_bytes: raw_bytes,
+      ~symbolize: symbolize)
+
+  // The listing as GNU assembly that LLVM's assembler (`llvm-mc
+  // -filetype=obj`, for the object's target) turns back into an object
+  // with the same code and relocations: instructions are printed exactly,
+  // with preferred aliases if `aliases`, in the given x86 syntax. Names are
+  // never demangled.
+  method to_assembly(
+    ~aliases: aliases :: Any.to_boolean = #true,
+    ~syntax: syntax :: Any.of(#'att, #'intel) = #'att,
+  ) :: String:
+    listing_assembly(this, ~aliases: aliases, ~syntax: syntax)
+
+  // An LLVM target triple for assembling the listing's assembly.
+  property triple :: String:
+    match [format, arch]
+    | [#'elf, #'aarch64]: "aarch64-linux-gnu"
+    | [#'elf, #'x86_64]: "x86_64-linux-gnu"
+    | [#'elf, #'x86]: "i386-linux-gnu"
+    | [#'macho, #'aarch64]: "arm64-apple-macos"
+    | [#'macho, #'x86_64]: "x86_64-apple-macos"
+    | [#'macho, #'x86]: "i386-apple-macos"
+    | [_, #'aarch64]: "aarch64"
+    | [_, #'x86_64]: "x86_64"
+    | ~else: "i386"

@@ -1,0 +1,144 @@
+#lang rhombus/static
+
+// Helpers for the disasm tests: fixtures, running LLVM's assembler on a
+// listing's assembly, and the code sections and relocations of objects, in
+// a form that two objects can be compared by.
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/system.rkt") as system
+  rhombus/meta open
+  rhombus/runtime_path
+  rhobin/elf
+  rhobin/macho
+  rhobin/disasm
+
+export:
+  fixture_path
+  load
+  fixture_names
+  llvm_mc
+  find_tool
+  run
+  assemble
+  code_sections
+
+runtime_path.def fixtures: "fixtures"
+
+fun fixture_path(name :: String) :: Path:
+  Path.add(fixtures, name)
+
+fun load(name :: String) :: elf.Object || macho.Object:
+  def in = Port.Input.open_file(fixture_path(name))
+  def out = Port.Output.open_bytes()
+  in.copy_to(out)
+  in.close()
+  read_object(out.get_bytes())
+
+fun read_object(bstr :: Bytes) :: elf.Object || macho.Object:
+  if bstr.length() >= 4 && bstr[0] == 0x7F && bstr[1] == 0x45
+  | elf.Object.from_bytes(bstr)
+  | macho.Object.from_bytes(bstr)
+
+// The fixture objects for each target, compiled from the same sources.
+def fixture_names :: List.of(String):
+  for List:
+    each target in ["x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-apple-macos11",
+                    "arm64-apple-macos11"]
+    each prefix in ["c-O2-", "c-O0-", "cc-O2-", "cc-O0-"]
+    prefix ++ target ++ ".o"
+
+//==============================================================================
+// Tools
+
+fun find_tool(name :: String) :: maybe(Path):
+  rkt.#{find-executable-path}(name)
+
+// `llvm-mc`, or `#false` without one on PATH, in which case the checks that
+// need it are skipped.
+def llvm_mc :: maybe(Path) = find_tool("llvm-mc")
+
+// Runs an executable with arguments and `input` as its standard input, and
+// returns whether it succeeded, its standard output, and its standard error.
+fun run(exe :: Path, args :: List, input :: Bytes) :: values(Boolean, Bytes, String):
+  def out = Port.Output.open_bytes()
+  def err = Port.Output.open_bytes()
+  def ok:
+    parameterize {
+      Port.Input.current: Port.Input.open_bytes(input),
+      Port.Output.current: out,
+      Port.Output.current_error: err,
+    }:
+      system.#{system*}(exe, & args)
+  values(ok, out.get_bytes(), err.get_string())
+
+// Assembles a listing's assembly for its target with `llvm-mc`.
+fun assemble(text :: String, triple :: String) :: elf.Object || macho.Object:
+  def args:
+    ["-triple=" ++ triple, "-filetype=obj", "-o", "-"]
+      ++ (if triple.starts_with("aarch64") || triple.starts_with("arm64") | ["-mattr=+all"] | [])
+  def (ok, out, err) = run(llvm_mc :~ Path, args, text.utf8_bytes())
+  unless ok
+  | error(~who: "assemble", "llvm-mc failed", error.text(~label: "stderr", err))
+  read_object(out)
+
+//==============================================================================
+// Code sections
+
+// The code sections of an object, as a list of `[name, content,
+// relocations]`, where relocations are lists that compare with `==`: for
+// ELF, `[offset, type, symbol, addend]` (with a section symbol's section
+// name); for Mach-O, `[offset, type, length, pc_relative, target]`, where
+// the target is a symbol's name, a section's `segment,name`, or the addend
+// of an ARM64_RELOC_ADDEND.
+fun code_sections(obj :: elf.Object || macho.Object) :: List:
+  match obj
+  | e :: elf.Object: elf_code_sections(e)
+  | m :: macho.Object: macho_code_sections(m)
+
+fun elf_code_sections(obj :: elf.Object) :: List:
+  def secs = obj.sections
+  for List (s in secs, i in 0 ..):
+    skip_when !(s is_a elf.RawSection && (s :~ elf.RawSection).flags.contains(#'execinstr))
+    def sec :~ elf.RawSection = s
+    def relocs:
+      for values(acc :: List = []) (rs in secs):
+        match rs
+        | r :: elf.RelocationSection when r.target == i:
+            def syms = (secs[r.symbol_table] :~ elf.SymbolTableSection).symbols
+            acc ++ (for List (rel :: elf.Relocation in r.relocations):
+                      def name:
+                        match rel.symbol
+                        | n :: Nat:
+                            def sym :~ elf.Symbol = syms[n]
+                            match sym.section
+                            | k :: Nat when sym.type == #'section: (secs[k] :~ elf.Section).name
+                            | ~else: sym.name
+                        | ~else: #false
+                      [rel.offset, rel.type, name, rel.addend])
+        | ~else: acc
+    [sec.name, sec.content, relocs.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0])]
+
+fun macho_code_sections(obj :: macho.Object) :: List:
+  def secs = obj.sections
+  def syms = obj.symbols
+  for List (s in secs):
+    skip_when !(s is_a macho.ContentSection
+                  && (s.attributes.contains(#'pure_instructions)
+                        || s.attributes.contains(#'some_instructions)))
+    def sec :~ macho.ContentSection = s
+    def relocs:
+      for List (e in sec.relocations):
+        match e
+        | r :: macho.Relocation:
+            def target:
+              cond
+              | r.extern: (syms[r.symbol_number] :~ macho.SymbolEntry).name
+              | (obj.cpu_type == #'arm64 && r.type == 10): r.symbol_number
+              | ~else:
+                  def t :~ macho.Section = secs[r.symbol_number - 1]
+                  (t.segment ++ #"," ++ t.name).snapshot()
+            [r.offset, r.type, r.length, r.pc_relative, target]
+        | ~else: [e]
+    [(sec.segment ++ #"," ++ sec.name).snapshot(), sec.content,
+     relocs.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0])]

@@ -1,3 +1,66 @@
 #lang rhombus/static
 
-// Placeholder; see the design brief.
+// Disassembly of object files (ELF and Mach-O, for AArch64 and x86) and of
+// raw code: listings of labels, instructions, and data, symbolized with the
+// objects' symbols and relocations, printed in the style of `llvm-objdump`
+// or as assembly that reassembles to the same code and relocations.
+
+import:
+  rhobin/elf
+  rhobin/macho
+  "disasm/private/model.rhm" open
+  "disasm/private/listing.rhm" open
+  "disasm/private/elf_listing.rhm" open
+  "disasm/private/macho_listing.rhm" open
+
+export:
+  disassemble
+  Listing
+  Arch
+  Format
+  Section
+  Line
+  Label
+  Code
+  Data
+  Relocation
+  Ref
+  Expr
+  Location
+
+fun to_listing(d :: ListingData) :: Listing:
+  Listing(
+    ~format: d.format,
+    ~arch: d.arch,
+    ~sections: d.sections,
+    ~object: d.object,
+    ~demangle: d.demangle)
+
+// A predicate on section names from a list of names (strings or byte
+// strings); for Mach-O, a name matches as `__TEXT,__text` or `__text`.
+fun section_selector(sections) :: maybe(Function.of_arity(1)):
+  match sections
+  | #false: #false
+  | f :: Function: f
+  | names :: List:
+      def set:
+        for Set (n in names):
+          match n
+          | s :: String: s.utf8_bytes().snapshot()
+          | b :: Bytes: b.snapshot()
+      fun (name :: Bytes): set.contains(name.snapshot())
+
+// Disassembles an object: its code sections (those that are executable, or
+// those named by `sections`), with labels for its symbols and its
+// relocations applied to instructions. The `demangle` function (if any)
+// gives the names that the listing's text shows in place of symbol names,
+// or `#false` to show a name as it is.
+fun disassemble(
+  obj :: elf.Object || macho.Object,
+  ~sections: sections :: maybe(List.of(String || Bytes) || Function.of_arity(1)) = #false,
+  ~demangle: demangle :: maybe(Function.of_arity(1)) = #false,
+) :: Listing:
+  def select = section_selector(sections)
+  match obj
+  | e :: elf.Object: to_listing(elf_listing(e, select, demangle))
+  | m :: macho.Object: to_listing(macho_listing(m, select, demangle))
