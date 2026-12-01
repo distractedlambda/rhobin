@@ -12,6 +12,7 @@ import:
   lib("racket/base.rkt") as rkt
   "operand.rhm" open
   "names.rhm" open
+  "syntax_sve.rhm" open
 
 export:
   instruction_syntax
@@ -107,6 +108,10 @@ fun no_shift(op) :: Boolean:
 // Aliases
 
 fun alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Syntax):
+  (opcode in sve_alias_opcodes && sve_alias_syntax(opcode, operands))
+    || base_alias_syntax(opcode, operands, word)
+
+fun base_alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Syntax):
   match opcode
   // Data processing (immediate)
   | #'add:
