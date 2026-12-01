@@ -220,7 +220,8 @@ fun decode_system128(w :~ Int, a :~ Int) :~ maybe(Instruction):
   | (t bits.and 1) == 1 && t != 31: #false
   | op0 == 1 && l == 0: mk(w, a, #'sysp, sys_operands(w) ++ pair)
   | ~else:
-      def reg = SysReg(op0, fld(w, 16, 3), fld(w, 12, 4), fld(w, 8, 4), fld(w, 5, 3), ~write: l == 0)
+      def reg:
+        SysReg(op0, fld(w, 16, 3), fld(w, 12, 4), fld(w, 8, 4), fld(w, 5, 3), ~write: l == 0)
       if t == 31
       | #false
       | if l == 0

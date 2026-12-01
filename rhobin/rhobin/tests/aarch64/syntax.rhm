@@ -130,7 +130,9 @@ def cases :: List:
     [0x9eae0020, "fmov x0, v1.d[1]", "fmov x0, v1.d[1]"],
     [0x4cdfa000, "ld1 {v0.16b, v1.16b}, [x0], #0x20", "ld1 {v0.16b, v1.16b}, [x0], #0x20"],
     [0x0dc29000, "ld1 {v0.s}[1], [x0], x2", "ld1 {v0.s}[1], [x0], x2"],
-    [0x4d60e420, "ld4r {v0.8h, v1.8h, v2.8h, v3.8h}, [x1]", "ld4r {v0.8h, v1.8h, v2.8h, v3.8h}, [x1]"],
+    [
+      0x4d60e420, "ld4r {v0.8h, v1.8h, v2.8h, v3.8h}, [x1]",
+      "ld4r {v0.8h, v1.8h, v2.8h, v3.8h}, [x1]"],
     [0x8b2163e0, "add x0, sp, x1", "add x0, sp, x1"],
     [0x0b214be0, "add w0, wsp, w1, lsl #2", "add w0, wsp, w1, lsl #2"],
     [0x8b22c020, "add x0, x1, w2, sxtw", "add x0, x1, w2, sxtw"],

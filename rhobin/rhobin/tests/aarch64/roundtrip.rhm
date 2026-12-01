@@ -58,6 +58,10 @@ def insns :: List.of(aarch64.Instruction):
 fun hex(n :: Int) :: String:
   "0x" ++ (rkt.#{number->string}(n, 16) :~ String)
 
+// The first few of a list of failures.
+fun first(l :: List) :: List:
+  l.take(math.min(l.length(), 20))
+
 fun failure(what :: String, details :: List) :: Void:
   error(
     ~who: "aarch64 round trip",
@@ -70,7 +74,9 @@ when llvm_mc
   for:
     each aliases: [#true, #false]
     each exact: [#true, #false]
-    def lines = for List (i :~ aarch64.Instruction in known): i.to_string(~aliases: aliases, ~exact: exact)
+    def lines:
+      for List (i :~ aarch64.Instruction in known):
+        i.to_string(~aliases: aliases, ~exact: exact)
     def out = assemble(lines)
     def bad:
       for List (i :~ aarch64.Instruction in known, l :: String in lines, o in out):
@@ -88,7 +94,7 @@ when llvm_mc
     | failure(
         "assembled text differs (aliases: " ++ to_string(aliases) ++ ", exact: "
           ++ to_string(exact) ++ ")",
-        bad.take(math.min(bad.length(), 20)))
+        first(bad))
 
 // The decoder knows the words that LLVM does, in the groups it implements,
 // and no others.
@@ -103,9 +109,9 @@ when llvm_mc
       skip_when ok || i is_a aarch64.Unknown || i.quirk == #'unpredictable
       hex(w) ++ ": " ++ i.to_string()
   unless only_llvm == []
-  | failure("LLVM decodes words that the decoder doesn't", only_llvm.take(math.min(only_llvm.length(), 20)))
+  | failure("LLVM decodes words that the decoder doesn't", first(only_llvm))
   unless only_ours == []
-  | failure("the decoder decodes words that LLVM doesn't", only_ours.take(math.min(only_ours.length(), 20)))
+  | failure("the decoder decodes words that LLVM doesn't", first(only_ours))
   // Coverage of uniformly random words, for the record.
   def uniform = words.take(math.max(1, trials div templates.length()))
   def ours = for values(n = 0) (w in uniform): if aarch64.decode(w) is_a aarch64.Unknown | n | n + 1
@@ -146,4 +152,4 @@ when llvm_mc
       skip_when o == i.word
       hex(i.word) ++ ": " ++ i.to_string() ++ " => " ++ (if o is_a Int | hex(o) | to_string(o))
   unless bad == []
-  | failure("symbolic targets differ", bad.take(math.min(bad.length(), 20)))
+  | failure("symbolic targets differ", first(bad))

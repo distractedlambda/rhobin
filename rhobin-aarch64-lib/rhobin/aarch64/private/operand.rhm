@@ -235,7 +235,9 @@ class Cond(code :: Int.in(0, 15)):
     cond_names[code]
 
 def cond_names :: Array:
-  Array("eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv")
+  Array(
+    "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc",
+    "hi", "ls", "ge", "lt", "gt", "le", "al", "nv")
 
 // The absolute address that a PC-relative operand refers to (for `adrp`, a
 // 4 KiB page). It prints as an address, without `#`, like `llvm-objdump`.
@@ -282,7 +284,8 @@ class MemIndex(base :: Reg, index :: Reg, modifier :: maybe(Shift || Extend) = #
   implements Operand
   override method to_string() :: String:
     match modifier
-    | m :: Operand: "[" ++ base.to_string() ++ ", " ++ index.to_string() ++ ", " ++ m.to_string() ++ "]"
+    | m :: Operand:
+        "[" ++ base.to_string() ++ ", " ++ index.to_string() ++ ", " ++ m.to_string() ++ "]"
     | ~else: "[" ++ base.to_string() ++ ", " ++ index.to_string() ++ "]"
 
 //==============================================================================

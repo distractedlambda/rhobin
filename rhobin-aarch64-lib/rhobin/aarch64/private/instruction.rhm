@@ -42,7 +42,10 @@ class Instruction(
   // The syntax to print: with the preferred alias (if `aliases`) or the
   // architectural mnemonic otherwise, and `.inst` if the instruction can't be
   // printed so as to assemble to `word` (if `exact`) or at all.
-  method syntax(~aliases: aliases :: Any.to_boolean = #true, ~exact: exact :: Any.to_boolean = #false) :: Syntax:
+  method syntax(
+    ~aliases: aliases :: Any.to_boolean = #true,
+    ~exact: exact :: Any.to_boolean = #false,
+  ) :: Syntax:
     instruction_syntax(opcode, operands, word, quirk, aliases, exact)
 
   method to_string(
@@ -50,7 +53,8 @@ class Instruction(
     ~exact: exact :: Any.to_boolean = #false,
     ~separator: separator :: String = " ",
   ) :: String:
-    instruction_syntax(opcode, operands, word, quirk, aliases, exact).to_string(~separator: separator)
+    def syntax = instruction_syntax(opcode, operands, word, quirk, aliases, exact)
+    syntax.to_string(~separator: separator)
 
   // The instruction with `sym` in place of its relocatable value: the target
   // of a branch, `adr`, `adrp`, or literal load; the immediate of `add`,

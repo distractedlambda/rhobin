@@ -117,7 +117,8 @@ fun llvm_decodes(ws :: List.of(Int)) :: List.of(Boolean):
         String.append(
           & for List (i in 0 .. 4): "0x" ++ rkt.#{number->string}(b[i], 16) ++ " ")
           ++ "\n")
-  def values(ok, out, err) = run(llvm_mc :~ Path, ["--disassemble", "-triple=aarch64", "-mattr=+all"], src.utf8_bytes())
+  def args = ["--disassemble", "-triple=aarch64", "-mattr=+all"]
+  def values(ok, out, err) = run(llvm_mc :~ Path, args, src.utf8_bytes())
   def invalid = diagnostics(err, "warning: invalid instruction encoding")
   for List (w in ws, i in 1 ..):
     !invalid.has_key(i)

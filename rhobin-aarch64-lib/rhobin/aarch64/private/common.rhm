@@ -170,7 +170,13 @@ fun mk_up(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List, ok :~ Any) :~ 
   Instruction(a, w, opcode, operands, if ok | #false | #'unpredictable)
 
 // An instruction with a quirk (or none, for `#false`).
-fun mk_q(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List, quirk :~ maybe(Symbol)) :~ Instruction:
+fun mk_q(
+  w :~ Int,
+  a :~ Int,
+  opcode :~ Symbol,
+  operands :~ List,
+  quirk :~ maybe(Symbol),
+) :~ Instruction:
   Instruction(a, w, opcode, operands, quirk)
 
 //==============================================================================

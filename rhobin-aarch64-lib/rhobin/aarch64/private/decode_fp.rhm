@@ -50,7 +50,9 @@ fun decode_fp(w :~ Int, a :~ Int) :~ maybe(Instruction):
                 [fpr(sz, rn(w)), fpr(sz, rm(w)), imm(fld(w, 0, 4)), Cond(fld(w, 12, 4))])
           | 2: decode_fp2(w, a, sz)
           | ~else:
-              mk(w, a, #'fcsel, [fpr(sz, rd(w)), fpr(sz, rn(w)), fpr(sz, rm(w)), Cond(fld(w, 12, 4))])
+              mk(
+                w, a, #'fcsel,
+                [fpr(sz, rd(w)), fpr(sz, rn(w)), fpr(sz, rm(w)), Cond(fld(w, 12, 4))])
       | ~else: #false
 
 // Conversion between floating-point and fixed-point.

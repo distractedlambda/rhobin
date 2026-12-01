@@ -33,7 +33,7 @@ fun instruction_syntax(
   | opcode == #'unknown || quirk == #'unpredictable || (exact && quirk == #'noncanonical):
       inst_syntax(word)
   | aliases:
-      alias_syntax(opcode, operands) || plain_syntax(opcode, operands)
+      alias_syntax(opcode, operands, word) || plain_syntax(opcode, operands)
   | ~else:
       plain_syntax(opcode, operands)
 
@@ -106,7 +106,7 @@ fun no_shift(op) :: Boolean:
 //==============================================================================
 // Aliases
 
-fun alias_syntax(opcode :: Symbol, operands :: List) :: maybe(Syntax):
+fun alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Syntax):
   match opcode
   // Data processing (immediate)
   | #'add:
@@ -245,6 +245,22 @@ fun alias_syntax(opcode :: Symbol, operands :: List) :: maybe(Syntax):
       | [PState(#'svcrsmza), Imm(v, _)]: syn(if v == 1 | "smstart" | "smstop", [])
       | ~else: #false
   // Loads and stores
+  | #'prfm:
+      match operands
+      | [Prefetch(op), MemIndex(base, Reg(_, m), _)] when op >= 24:
+          // A range prefetch
+          def option = (bits.field(word, 15, 16) bits.(<<) 1) bits.or bits.field(word, 13, 14)
+          def s = bits.field(word, 12, 13)
+          def rop = (option bits.(<<) 4) bits.or (s bits.(<<) 3) bits.or (op bits.and 7)
+          def name:
+            match rop
+            | 0: Name("pldkeep")
+            | 1: Name("pstkeep")
+            | 4: Name("pldstrm")
+            | 5: Name("pststrm")
+            | ~else: Imm(rop, #true)
+          syn("rprfm", [name, Reg(#'x, m), MemOffset(base)])
+      | ~else: #false
   | ~else:
       if opcode in lse_stores
       | match operands
@@ -254,12 +270,20 @@ fun alias_syntax(opcode :: Symbol, operands :: List) :: maybe(Syntax):
       | #false
 
 // The atomic operations without acquire semantics, which have aliases that
-// discard the loaded value (`stadd` for `ldadd` with `xzr` or `wzr`, ...).
+// discard the loaded value (`stadd` for `ldadd` with `xzr` or `wzr`, ...,
+// and `sttadd` for the unprivileged `ldtadd`).
 def lse_stores :: Set:
-  for Set:
-    each op: ["add", "clr", "eor", "set", "smax", "smin", "umax", "umin"]
-    each suffix: ["", "l", "b", "lb", "h", "lh"]
-    Symbol.from_string("ld" ++ op ++ suffix)
+  def lse:
+    for Set:
+      each op: ["add", "clr", "eor", "set", "smax", "smin", "umax", "umin"]
+      each suffix: ["", "l", "b", "lb", "h", "lh"]
+      Symbol.from_string("ld" ++ op ++ suffix)
+  def lsui:
+    for Set:
+      each op: ["add", "clr", "set"]
+      each suffix: ["", "l"]
+      Symbol.from_string("ldt" ++ op ++ suffix)
+  lse ++ lsui
 
 // The value that `movn` moves, as a signed number.
 fun movn_value(rd, v :: Int, sh :: Int) :: Int:
