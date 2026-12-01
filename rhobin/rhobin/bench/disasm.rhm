@@ -1,0 +1,264 @@
+#lang rhombus/static
+
+// Benchmarks for `rhobin/disasm`: disassembling objects into listings (which
+// includes decoding their code and symbolizing it with their relocations),
+// and rendering listings as text and as assembly, over the compiler-output
+// fixtures of the tests (grouped by target) and over synthetic ELF objects
+// large enough that per-instruction and per-relocation costs dominate; also,
+// disassembling the synthetic objects' code as raw bytes. Run directly with
+//   racket rhobin/rhobin/bench/disasm.rhm --help
+
+import:
+  rhobin/elf
+  rhobin/disasm
+  "harness.rhm" open
+  "../tests/disasm/common.rhm" as common
+
+export:
+  benchmarks
+
+//==============================================================================
+// Inputs, built on first use, so that benchmarks that `--filter` leaves out
+// don't pay for their setup.
+
+fun memo(make :: Function.of_arity(0)) :: Function.of_arity(0):
+  def mutable ready = #false
+  def mutable value = #false
+  fun ():
+    unless ready
+    | value := make()
+      ready := #true
+    value
+
+//------------------------------------------------------------------------------
+// Compiler output: the fixture objects for one target (C and C++ at -O0 and
+// -O2, and the assembled object with relocations of every mapped type).
+
+fun fixture_objects(target :: String) :: List:
+  for List (prefix in ["c-O2-", "c-O0-", "cc-O2-", "cc-O0-", "relocs-"]):
+    common.load(prefix ++ target ++ ".o")
+
+//------------------------------------------------------------------------------
+// Synthetic objects: `count` copies of a small function, each of which
+// refers (through relocations) to a global variable, to the next function,
+// and to an external symbol, and branches within itself; plus a table of
+// pointers to all of the functions, with a data relocation for each.
+
+// The shape of a synthetic function: its machine, its code, and its
+// relocations (as `[offset, type, target, addend]`, where the target is
+// `#'var`, `#'callee`, or `#'ext`), and the type of a 64-bit absolute data
+// relocation.
+class Shape(
+  ~machine: machine :: elf.Machine,
+  ~body: body :: Bytes,
+  ~relocations: relocations :: List.of(List),
+  ~abs64: abs64 :: Nat,
+)
+
+fun words(ws :: List.of(Int)) :: Bytes:
+  def bstr = Bytes.make(4 * ws.length(), 0)
+  for (w in ws, i in 0 ..):
+    for (k in 0 .. 4):
+      bstr[4 * i + k] := (w bits.(>>) (8 * k)) bits.and 0xFF
+  bstr
+
+fun concat(parts :: List.of(Bytes)) :: Bytes:
+  def out = Port.Output.open_bytes()
+  for (p in parts):
+    out.write_bytes(p)
+  out.get_bytes()
+
+def aarch64_shape:
+  Shape(
+    ~machine: #'aarch64,
+    ~body: words(
+      [0xA9BF7BFD, // stp x29, x30, [sp, #-0x10]!
+       0x910003FD, // mov x29, sp
+       0x90000000, // adrp x0, var
+       0x91000000, // add x0, x0, :lo12:var
+       0xB9400001, // ldr w1, [x0]
+       0x340000A1, // cbz w1, .+0x14
+       0x94000000, // bl callee
+       0x0B000021, // add w1, w1, w0
+       0x7100343F, // cmp w1, #0xd
+       0x54000068, // b.hi .+0xc
+       0x90000008, // adrp x8, :got:ext
+       0xF9400108, // ldr x8, [x8, :got_lo12:ext]
+       0xB9000101, // str w1, [x8]
+       0x2A0103E0, // mov w0, w1
+       0xA8C17BFD, // ldp x29, x30, [sp], #0x10
+       0xD65F03C0]), // ret
+    ~relocations: [
+      [0x08, 275, #'var, 0], // R_AARCH64_ADR_PREL_PG_HI21
+      [0x0C, 277, #'var, 0], // R_AARCH64_ADD_ABS_LO12_NC
+      [0x18, 283, #'callee, 0], // R_AARCH64_CALL26
+      [0x28, 311, #'ext, 0], // R_AARCH64_ADR_GOT_PAGE
+      [0x2C, 312, #'ext, 0]], // R_AARCH64_LD64_GOT_LO12_NC
+    ~abs64: 257) // R_AARCH64_ABS64
+
+def x86_64_shape:
+  Shape(
+    ~machine: #'x86_64,
+    ~body: concat(
+      [#"\x55", // push %rbp
+       #"\x48\x89\xE5", // mov %rsp, %rbp
+       #"\x48\x8D\x05\x00\x00\x00\x00", // lea var(%rip), %rax
+       #"\x8B\x08", // mov (%rax), %ecx
+       #"\x85\xC9", // test %ecx, %ecx
+       #"\x74\x07", // je .+9
+       #"\xE8\x00\x00\x00\x00", // call callee@PLT
+       #"\x01\xC1", // add %eax, %ecx
+       #"\x48\x8B\x05\x00\x00\x00\x00", // mov ext@GOTPCREL(%rip), %rax
+       #"\x89\x08", // mov %ecx, (%rax)
+       #"\x89\xC8", // mov %ecx, %eax
+       #"\x5D", // pop %rbp
+       #"\xC3", // ret
+       #"\x0F\x1F\x80\x00\x00\x00\x00", // nopl 0x0(%rax)
+       #"\x0F\x1F\x40\x00"]), // nopl 0x0(%rax)
+    ~relocations: [
+      [0x07, 2, #'var, -4], // R_X86_64_PC32
+      [0x12, 4, #'callee, -4], // R_X86_64_PLT32
+      [0x1B, 42, #'ext, -4]], // R_X86_64_REX_GOTPCRELX
+    ~abs64: 1) // R_X86_64_64
+
+def synthetic_vars = 64
+def synthetic_externals = 16
+
+// The code of `count` copies of a function.
+fun synthetic_code(shape :: Shape, count :: Nat) :: Bytes:
+  def size = shape.body.length()
+  def code = Bytes.make(size * count, 0)
+  for (i in 0 .. count):
+    code.copy_from(i * size, shape.body)
+  code
+
+fun synthetic_object(shape :: Shape, count :: Nat) :: elf.Object:
+  def size = shape.body.length()
+  def code = synthetic_code(shape, count)
+  // Symbols: the functions, then the variables, then the externals.
+  def var_base = count
+  def ext_base = count + synthetic_vars
+  def symbols:
+    [& (for List (i in 0 .. count):
+          elf.Symbol(
+            ~name: "function_" +& i, ~value: i * size, ~size: size,
+            ~type: #'func, ~binding: #'global, ~section: 1)),
+     & (for List (j in 0 .. synthetic_vars):
+          elf.Symbol(
+            ~name: "variable_" +& j, ~value: 8 * j, ~size: 8,
+            ~type: #'object, ~binding: #'global, ~section: 2)),
+     & (for List (k in 0 .. synthetic_externals):
+          elf.Symbol(~name: "external_" +& k, ~binding: #'global))]
+  def text_relocations:
+    for List:
+      each i: 0 .. count
+      each r :~ List: shape.relocations
+      def [offset :: Nat, type :: Nat, target, addend :: Int] = r
+      def symbol:
+        match target
+        | #'var: var_base + i mod synthetic_vars
+        | #'callee: (i + 1) mod count
+        | #'ext: ext_base + i mod synthetic_externals
+      elf.Relocation(~offset: i * size + offset, ~type: type, ~symbol: symbol, ~addend: addend)
+  def table_relocations:
+    for List (i in 0 .. count):
+      elf.Relocation(~offset: 8 * i, ~type: shape.abs64, ~symbol: i)
+  elf.Object(
+    ~machine: shape.machine,
+    ~section_names: 0,
+    ~sections: [
+      elf.StringTableSection(~name: ".strtab"),
+      elf.RawSection(
+        ~name: ".text", ~flags: {#'alloc, #'execinstr}, ~alignment: 16,
+        ~content: code.snapshot()),
+      elf.RawSection(
+        ~name: ".data", ~flags: {#'alloc, #'write}, ~alignment: 8,
+        ~content: Bytes.make(8 * synthetic_vars, 0).snapshot()),
+      elf.RawSection(
+        ~name: ".data.rel.ro", ~flags: {#'alloc, #'write}, ~alignment: 8,
+        ~content: Bytes.make(8 * count, 0).snapshot()),
+      elf.SymbolTableSection(
+        ~name: ".symtab", ~alignment: 8, ~string_table: 0, ~symbols: symbols),
+      elf.RelocationSection(
+        ~name: ".rela.text", ~flags: {#'info_link}, ~alignment: 8,
+        ~symbol_table: 4, ~target: 1, ~relocations: text_relocations),
+      elf.RelocationSection(
+        ~name: ".rela.data.rel.ro", ~flags: {#'info_link}, ~alignment: 8,
+        ~symbol_table: 4, ~target: 3, ~relocations: table_relocations)])
+
+def synthetic_count = 2048
+
+//==============================================================================
+// Each input (a list of objects) yields a benchmark of disassembling it, and
+// of rendering its listings, which are built beforehand.
+
+def fixture_targets :: List.of(String):
+  ["aarch64-linux-gnu", "x86_64-linux-gnu", "i386-linux-gnu", "arm64-apple-macos11",
+   "x86_64-apple-macos11"]
+
+def inputs :: List:
+  [& (for List (target in fixture_targets):
+        ["fixtures-" ++ target, memo(fun (): fixture_objects(target))]),
+   ["synthetic-aarch64-elf", memo(fun (): [synthetic_object(aarch64_shape, synthetic_count)])],
+   ["synthetic-x86_64-elf", memo(fun (): [synthetic_object(x86_64_shape, synthetic_count)])]]
+
+// The number of bytes in the code sections of listings.
+fun code_bytes(listings :: List.of(disasm.Listing)) :: Nat:
+  for values(n = 0):
+    each l: listings
+    each s :~ disasm.Section: l.sections
+    skip_when !s.code
+    n + s.size
+
+def ops = [#'disassemble, #'text, #'assembly]
+
+def object_benchmarks :: List.of(Benchmark):
+  for List:
+    each entry :~ List: inputs
+    each op: ops
+    def [name :: String, get :: Function] = entry
+    Benchmark(
+      "disasm/" +& op +& "/" +& name,
+      fun ():
+        def objs :: List = get()
+        def listings :: List.of(disasm.Listing):
+          for List (o in objs): disasm.disassemble(o)
+        Workload(
+          match op
+          | #'disassemble:
+              fun ():
+                for (o in objs):
+                  disasm.disassemble(o)
+          | #'text:
+              fun ():
+                for (l :~ disasm.Listing in listings):
+                  l.to_string()
+          | #'assembly:
+              fun ():
+                for (l :~ disasm.Listing in listings):
+                  l.to_assembly(),
+          ~bytes: code_bytes(listings)))
+
+// Raw code: the code of a synthetic object, with a symbol for each function.
+def raw_benchmarks :: List.of(Benchmark):
+  for List:
+    each [name, shape :~ Shape, arch]:
+      [["synthetic-aarch64", aarch64_shape, #'aarch64],
+       ["synthetic-x86_64", x86_64_shape, #'x86_64]]
+    Benchmark(
+      "disasm/disassemble-bytes/" +& name,
+      fun ():
+        def size = shape.body.length()
+        def code = synthetic_code(shape, synthetic_count)
+        def symbols:
+          for Map (i in 0 .. synthetic_count):
+            values("function_" +& i, 0x10000 + i * size)
+        Workload(
+          fun ():
+            disasm.disassemble_bytes(code, ~arch: arch, ~address: 0x10000, ~symbols: symbols),
+          ~bytes: code.length()))
+
+def benchmarks :: List.of(Benchmark) = object_benchmarks ++ raw_benchmarks
+
+module main:
+  run_main(benchmarks)
