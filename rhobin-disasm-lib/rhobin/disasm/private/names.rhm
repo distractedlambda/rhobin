@@ -130,6 +130,16 @@ class Names(l :: ListingData):
         | lab :: Label: display(lab.name) ++ hex_signed(loc.offset - lab.offset)
         | ~else: section_name(loc.section) ++ hex_signed(loc.offset)
 
+  // An address as `name+0x10`, by the section that holds it (or ends at it).
+  method address_display(a :: Int) :: String:
+    def holder:
+      for values(found = #false) (sec :: Section in l.sections):
+        final_when sec.address <= a && a < sec.address + sec.size
+        if sec.address <= a && a <= sec.address + sec.size | sec | found
+    match holder
+    | sec :: Section: location_display(Location(sec.index, a - sec.address))
+    | ~else: hex(a)
+
   // A symbol of an expression, as a listing's text shows it.
   method text_symbol(sym :: ImmutableBytes || Location) :: String:
     match sym

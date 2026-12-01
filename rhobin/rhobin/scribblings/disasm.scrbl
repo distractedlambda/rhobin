@@ -219,12 +219,9 @@ assembly presents as a label.
   The supported objects are ELF objects for AArch64
   (@rhombus(#'aarch64)), x86-64 (@rhombus(#'x86_64)), and
   32-bit x86 (@rhombus(#'x86)), and Mach-O objects for arm64
-  (@rhombus(#'arm64)) and x86-64 (@rhombus(#'x86_64));
-  disassembling an object for any other machine fails with
-  an error. A Mach-O object for 32-bit x86 (@rhombus(#'x86))
-  is decoded as well, but its relocations (including its
-  scattered relocations) are only attached to lines, and
-  never symbolized; its assembly does not reproduce them.
+  (@rhombus(#'arm64)), x86-64 (@rhombus(#'x86_64)), and
+  32-bit x86 (@rhombus(#'x86)); disassembling an object for
+  any other machine fails with an error.
 
   @rhombusblock(
     def obj = elf.Object.from_bytes(bstr)
@@ -477,7 +474,11 @@ presents the section's @tech{lines} in order:
   after the instruction or data that it applies to, which
   gives its address, its type, and its symbol (or @tt{*ABS*}
   without one) and addend, as in @tt{R_AARCH64_CALL26
-  helper+0x8}.})
+  helper+0x8}; for a scattered relocation (of 32-bit x86
+  Mach-O), it instead gives the address that the relocation
+  refers to, and the subtracted address if any, each
+  relative to the nearest preceding label, as in
+  @tt{GENERIC_RELOC_SECTDIFF _counter-(_classify+0xb)}.})
 
 Where several labels share a location, the comments that
 name it use the one that is most likely the name of
@@ -652,12 +653,31 @@ The following are known not to round-trip:
   @item{In Mach-O, the @tt{LC_DATA_IN_CODE} entries (i.e.,
   @tt{.data_region} directives) and linker optimization
   hints (@tt{.loh} directives), neither of which affects
-  code or relocations; and any relocation without a symbolic
+  code or relocations; any relocation without a symbolic
   form, which is reproduced only as a comment, since LLVM's
-  assembler has no @tt{.reloc} directive for Mach-O.},
+  assembler has no @tt{.reloc} directive for Mach-O; and an
+  indirect symbol of a symbol-pointer or stub section that
+  is absolute, or that is local without a local symbol at
+  the address in its entry.})
 
-  @item{The relocations of a Mach-O object for 32-bit x86,
-  which are not interpreted at all.})
+For 32-bit x86, a Mach-O object's relocations refer to
+addresses as well as to symbols and sections: a scattered
+@tt{GENERIC_RELOC_VANILLA} refers to an address plus an
+offset, and a @tt{GENERIC_RELOC_SECTDIFF} or
+@tt{GENERIC_RELOC_LOCAL_SECTDIFF} (with the
+@tt{GENERIC_RELOC_PAIR} that follows it) to the difference
+of two addresses, as in the references of
+position-independent code to its PIC base. LLVM's
+assembler chooses among these forms by the expression's
+symbols, so the assembly names each address with a symbol
+that leads it to the same form, where there is one (a
+symbol defined there that is not a weak definition, and
+that is external for @tt{GENERIC_RELOC_SECTDIFF} and not
+external for @tt{GENERIC_RELOC_LOCAL_SECTDIFF}), and
+otherwise with a label, as in @tt{movl
+_counter-Ldis0_b(%ecx), %eax}. The entries of a section of
+symbol pointers (such as @tt{__IMPORT,__pointers}) are each
+preceded by their @tt{.indirect_symbol} directive.
 
 @margin_note{An x86 instruction that can be printed exactly
 only as bytes loses its symbolic operand, even though LLVM's
@@ -928,6 +948,8 @@ they print.
     ~addend: addend :: Int = 0,
     ~pc_relative: pc_relative :: Boolean = #false,
     ~minus: minus :: maybe(ImmutableBytes) = #false,
+    ~address: address :: maybe(Nat) = #false,
+    ~minus_address: minus_address :: maybe(Nat) = #false,
   )
 ){
   A relocation of an ELF or Mach-O object, in a form common
@@ -946,9 +968,13 @@ they print.
   target symbol, or, for a section-relative relocation
   (i.e., one against an ELF section symbol, or a Mach-O
   relocation that is not external), the name of the target
-  section, whose index is then the @rhombus(section). It is
-  @rhombus(#false) for a relocation without a symbol (such
-  as a Mach-O scattered relocation).
+  section, whose index is then the @rhombus(section). For a
+  Mach-O scattered relocation (of 32-bit x86), which refers
+  to an address instead, the @rhombus(address) is that
+  address (the relocation's @tt{r_value}), and the
+  @rhombus(symbol) and @rhombus(section) are those of the
+  section that holds it. The @rhombus(symbol) is
+  @rhombus(#false) for a relocation without a symbol.
 
   The @rhombus(addend) is whatever the format records as the
   addend: the addend of an ELF relocation with an explicit
@@ -974,7 +1000,12 @@ they print.
   symbol of a Mach-O @tt{SUBTRACTOR} pair, which becomes a
   single relocation, with the type of the pair's second
   relocation; similarly, an @tt{ARM64_RELOC_ADDEND} becomes
-  part of the relocation that follows it.
+  part of the relocation that follows it. In the same way, a
+  32-bit x86 @tt{GENERIC_RELOC_SECTDIFF} or
+  @tt{GENERIC_RELOC_LOCAL_SECTDIFF} and the
+  @tt{GENERIC_RELOC_PAIR} after it become a single
+  relocation, whose @rhombus(minus_address) is the address
+  of the pair (i.e., the address that is subtracted).
 }
 
 @doc(

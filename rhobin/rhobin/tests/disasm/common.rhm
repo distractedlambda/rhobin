@@ -48,7 +48,7 @@ fun read_object(bstr :: Bytes) :: elf.Object || macho.Object:
 def fixture_names :: List.of(String):
   for List:
     each target in ["x86_64-linux-gnu", "aarch64-linux-gnu", "i386-linux-gnu",
-                    "x86_64-apple-macos11", "arm64-apple-macos11"]
+                    "x86_64-apple-macos11", "arm64-apple-macos11", "i386-apple-macos10.7"]
     each prefix in ["c-O2-", "c-O0-", "cc-O2-", "cc-O0-"]
     prefix ++ target ++ ".o"
 
@@ -63,7 +63,7 @@ def vector_fixture_names :: List.of(String):
 // that the library maps to an instruction field or data directive.
 def reloc_fixture_names :: List.of(String):
   for List (target in ["x86_64-linux-gnu", "aarch64-linux-gnu", "i386-linux-gnu",
-                       "x86_64-apple-macos11", "arm64-apple-macos11"]):
+                       "x86_64-apple-macos11", "arm64-apple-macos11", "i386-apple-macos10.7"]):
     "relocs-" ++ target ++ ".o"
 
 // The fixtures assembled from `locals-*.s`, with relocations against named
@@ -113,8 +113,10 @@ fun assemble(text :: String, triple :: String) :: elf.Object || macho.Object:
 // relocations]`, where relocations are lists that compare with `==`: for
 // ELF, `[offset, type, symbol, addend]` (with a section symbol's section
 // name); for Mach-O, `[offset, type, length, pc_relative, target]`, where
-// the target is a symbol's name, a section's `segment,name`, or the addend
-// of an ARM64_RELOC_ADDEND.
+// the target is a symbol's name, a section's `segment,name`, the addend of
+// an ARM64_RELOC_ADDEND, or the address of a scattered relocation (with
+// that of the GENERIC_RELOC_PAIR after it, if any); and the indirect
+// symbols of each section, by name.
 fun code_sections(obj :: elf.Object || macho.Object) :: List:
   match obj
   | e :: elf.Object: elf_code_sections(e, #true)
@@ -163,7 +165,7 @@ fun macho_code_sections(obj :: macho.Object, code_only :: Boolean) :: List:
                         || s.attributes.contains(#'some_instructions)))
     def sec :~ macho.ContentSection = s
     def relocs:
-      for List (e in sec.relocations):
+      for values(acc :: List = []) (e in sec.relocations):
         match e
         | r :: macho.Relocation:
             def target:
@@ -173,7 +175,16 @@ fun macho_code_sections(obj :: macho.Object, code_only :: Boolean) :: List:
               | ~else:
                   def t :~ macho.Section = secs[r.symbol_number - 1]
                   (t.segment ++ #"," ++ t.name).snapshot()
-            [r.offset, r.type, r.length, r.pc_relative, target]
-        | ~else: [e]
+            acc.add([r.offset, r.type, r.length, r.pc_relative, target])
+        | r :: macho.ScatteredRelocation when r.type == 1 && acc != []:
+            // A PAIR, with the relocation before it.
+            acc.take(acc.length() - 1).add((acc.last :~ List).add(["pair", r.value]))
+        | r :: macho.ScatteredRelocation:
+            acc.add([r.offset, r.type, r.length, r.pc_relative, ["scattered", r.value]])
+    def indirect:
+      for List (i in sec.indirect_symbols):
+        match i
+        | n :: Nat: (syms[n] :~ macho.SymbolEntry).name
+        | ~else: i
     [(sec.segment ++ #"," ++ sec.name).snapshot(), sec.content,
-     relocs.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0])]
+     relocs.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0]) ++ indirect]

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Regenerates the disasm fixture objects: prog.c and prog.cc compiled by
-# clang for ELF x86-64, AArch64, and i386 and for Mach-O x86-64 and arm64,
+# clang for ELF x86-64, AArch64, and i386 and for Mach-O x86-64, arm64, and
+# i386 (for macOS 10.7, the first with thread-local variables),
 # at -O2 (ELF: position-independent) and -O0 (ELF: not
 # position-independent); vector.c compiled at -O2 with AVX2 and AVX-512
 # for x86 and with SVE2 for AArch64; and the relocs-*.s and locals-*.s
@@ -9,7 +10,8 @@
 # survive regeneration, not exact bytes.
 set -e
 cd "$(dirname "$0")"
-for target in x86_64-linux-gnu aarch64-linux-gnu i386-linux-gnu x86_64-apple-macos11 arm64-apple-macos11; do
+for target in x86_64-linux-gnu aarch64-linux-gnu i386-linux-gnu x86_64-apple-macos11 \
+    arm64-apple-macos11 i386-apple-macos10.7; do
   case $target in
   *linux*) o2=-fPIC; o0=-fno-pic ;;
   *) o2=; o0= ;;

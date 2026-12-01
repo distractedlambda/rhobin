@@ -56,8 +56,11 @@ class Expr(
 // and `section` is that section's index. The `addend` is what the format
 // records: an ELF relocation's addend, the addend of a Mach-O arm64
 // relocation (from its ARM64_RELOC_ADDEND), or else the value in place
-// (Mach-O x86-64 and data). A Mach-O SUBTRACTOR pair is one relocation,
-// with the subtracted symbol as `minus`.
+// (Mach-O x86 and data). A Mach-O SUBTRACTOR pair is one relocation, with
+// the subtracted symbol as `minus`. A Mach-O scattered relocation (of
+// 32-bit x86) refers to an `address` (its `r_value`), in the section that
+// is its `section`; a SECTDIFF or LOCAL_SECTDIFF pair is one relocation,
+// with the address of its PAIR as `minus_address`.
 class Relocation(
   ~offset: offset :: Nat,
   ~size: size :: Nat,
@@ -68,6 +71,8 @@ class Relocation(
   ~addend: addend :: Int = 0,
   ~pc_relative: pc_relative :: Boolean = #false,
   ~minus: minus :: maybe(ImmutableBytes) = #false,
+  ~address: address :: maybe(Nat) = #false,
+  ~minus_address: minus_address :: maybe(Nat) = #false,
 )
 
 // What replaces a field of an instruction: an expression, for the field of

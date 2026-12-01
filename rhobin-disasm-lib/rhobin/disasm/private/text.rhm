@@ -120,17 +120,24 @@ fun write_relocations(
   width :: Nat,
 ):
   for (r in rs):
+    // A scattered relocation shows the addresses it refers to (as the
+    // nearest labels), without the value in place.
     def sym:
-      match r.symbol
-      | s :: Bytes: names.display(s)
+      match [r.address, r.symbol]
+      | [a :: Int, _]: names.address_display(a)
+      | [_, s :: Bytes]: names.display(s)
       | ~else: "*ABS*"
     def minus:
-      match r.minus
-      | m :: Bytes: "-" ++ names.display(m)
+      match [r.minus_address, r.minus]
+      | [a :: Int, _]:
+          def t = names.address_display(a)
+          if t.contains("+") || t.contains("-") | "-(" ++ t ++ ")" | "-" ++ t
+      | [_, m :: Bytes]: "-" ++ names.display(m)
       | ~else: ""
+    def addend = if r.address | "" | hex_signed(r.addend)
     out.write_string(
       "\t\t" ++ hex_padded(sec.address + r.offset, width) ++ ":  " ++ r.type_name ++ "\t" ++ sym
-        ++ minus ++ hex_signed(r.addend) ++ "\n")
+        ++ minus ++ addend ++ "\n")
 
 fun write_data(out :: Port.Output, arch :: Arch, d :: Data, raw_bytes :: Boolean):
   def bstr :~ Bytes = d.bytes || Bytes.make(d.size, 0)

@@ -136,14 +136,16 @@ module main:
         ~alias: "-j"
         ~multi
         ~init: { #'sections: [] }
-        ~help: "Disassemble the named section (repeatable; for Mach-O, `__TEXT,__text`, or `__text` in any segment)"
+        ~help: ("Disassemble the named section (repeatable; for Mach-O, `__TEXT,__text`,"
+                  ++ " or `__text` in any segment)")
         cmdline.state[#'sections] := (cmdline.state[#'sections] :~ List).add(name)
       cmdline.flag "--demangle":
         ~alias: "-C"
         ~help: "Demangle names with llvm-cxxfilt or c++filt"
         cmdline.state[#'demangle] := #'auto
       cmdline.flag "--demangle-with" command:
-        ~help: "Demangle names by piping them through a filter command (a program and arguments, quoted as for a shell)"
+        ~help: ("Demangle names by piping them through a filter command (a program and"
+                  ++ " its arguments, quoted as for a shell)")
         cmdline.state[#'demangle] := command_words(command)
       cmdline.args file
 

@@ -88,7 +88,12 @@ fun expr_text(e :: Expr, name :: Function.of_arity(1), style :: ExprStyle) :: St
     match e.minus
     | #false: ""
     | #'here: "-."
-    | m: "-" ++ name(m)
+    | m:
+        // In parentheses, if it's a sum (such as a label plus an offset).
+        def t :: String = name(m)
+        if !t.starts_with("\"") && (t.contains("+") || t.contains("-"))
+        | "-(" ++ t ++ ")"
+        | "-" ++ t
   match e.specifier
   | #false: sym ++ minus ++ add
   | spec :: String:

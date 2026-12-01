@@ -181,6 +181,9 @@ check:
     def t = text(name)
     def expected :: List:
       match [name.contains("apple"), name.contains("x86_64") || name.contains("i386")]
+      | _ when name.contains("i386-apple"):
+          ["\tcalll\t_ext_fn", "\t_counter-(_classify+0x", "\t_hidden_counter-(_use_globals+0x",
+           "_tls_var@TLVP-(_use_tls+0x"]
       | _ when name.contains("i386"):
           ["\tcalll\text_fn@PLT", "ext_var@GOT(%", "$_GLOBAL_OFFSET_TABLE_+0x", "@GOTOFF(%",
            "tls_var@tlsgd("]
@@ -262,7 +265,8 @@ check:
     each [name, part]: [["locals-x86_64-linux-gnu.o", "\tcallq\tlocal_fn@PLT\n"],
                         ["locals-x86_64-linux-gnu.o", "\tmovq\tlocal_var@GOTPCREL(%rip), %rax\n"],
                         ["locals-x86_64-linux-gnu.o", "\tleaq\tlocal_str+0x2(%rip), %rax\n"],
-                        ["locals-x86_64-linux-gnu.o", "\t.reloc .+0x3, R_X86_64_PC32, local_var-0x4\n"],
+                        ["locals-x86_64-linux-gnu.o",
+                         "\t.reloc .+0x3, R_X86_64_PC32, local_var-0x4\n"],
                         ["locals-x86_64-linux-gnu.o", "\t.reloc ., R_X86_64_64, local_str\n"],
                         ["locals-x86_64-linux-gnu.o", "\t.quad local_str+0x1\n"],
                         ["locals-i386-linux-gnu.o", "\tcalll\tlocal_fn@PLT\n"],
@@ -272,10 +276,32 @@ check:
                         ["locals-aarch64-linux-gnu.o", "\tadrp x0, :got:local_var\n"],
                         ["locals-aarch64-linux-gnu.o", "\tadd x2, x2, :lo12:local_str+0x3\n"],
                         ["locals-aarch64-linux-gnu.o", "\t.reloc ., R_AARCH64_CALL26, local_fn\n"],
-                        ["locals-aarch64-linux-gnu.o", "\t.reloc ., R_AARCH64_ADR_PREL_PG_HI21, local_str\n"]]
+                        ["locals-aarch64-linux-gnu.o",
+                         "\t.reloc ., R_AARCH64_ADR_PREL_PG_HI21, local_str\n"]]
     skip_when listing(name).to_assembly().contains(part)
     [name, part]
   ~is []
+
+// The assembly of 32-bit x86 Mach-O names the addresses of scattered
+// relocations with symbols where they give the same relocations, and
+// otherwise with labels; it has the indirect symbols of symbol pointers;
+// and in Intel syntax, an instruction with a difference of symbols is in
+// AT&T syntax, which LLVM can parse.
+check:
+  def l = listing("relocs-i386-apple-macos10.7.o")
+  def a = l.to_assembly()
+  def intel = l.to_assembly(~syntax: #'intel)
+  [a.contains("\tcalll\t_g+0x4\n"), a.contains("\tmovl\t_var+0x8, %eax\n"),
+   a.contains("\tmovl\t_var-Ldis0_37(%ecx), %eax\n"),
+   a.contains("\tmovl\t_lvar-Ldis0_37+0x4(%ecx), %eax\n"),
+   a.contains("\tmovl\tLdis3_0-Ldis0_37(%ecx), %eax\n"),
+   a.contains("\tmovl\t_ext_tls@TLVP-Ldis0_37(%ecx), %eax\n"),
+   a.contains("\t.long _lvar-_f+0x4\n"),
+   a.contains("\t.indirect_symbol _ext\n"), a.contains("\t.indirect_symbol _lvar\n"),
+   a.contains("\t.macosx_version_min 10, 7\n"),
+   intel.contains("\t.att_syntax\n\tmovl\t_var-Ldis0_37(%ecx), %eax\n\t.intel_syntax noprefix\n"),
+   intel.contains("\tmov\teax, dword ptr [_var+0x8]\n")]
+  ~is [#true, #true, #true, #true, #true, #true, #true, #true, #true, #true, #true, #true]
 
 // Clang's i386 objects refer to constants in mergeable sections with
 // R_386_GOTOFF against their local symbols, which LLVM's assembler keeps.
@@ -310,7 +336,8 @@ check:
        & (if name.contains("O2") || has_instruction(t, "\tdemangled(" ++ prefix ++ "_Z7checkedi)")
           | []
           | ["operand"]),
-       & (if name.contains("O2")
+       // (32-bit x86 Mach-O calls in a section are relative to it.)
+       & (if name.contains("O2") || name.contains("i386-apple")
                || (for any (line in t.split("\n")):
                      line.starts_with("\t\t")
                        && line.contains("\tdemangled(" ++ prefix ++ "_Z7checkedi)"))
