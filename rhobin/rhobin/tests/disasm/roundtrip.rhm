@@ -3,8 +3,9 @@
 // Round trips of objects through assembly: disassembling each fixture and
 // assembling the listing's assembly with `llvm-mc` gives an object with the
 // same code sections, byte for byte, and the same relocations (by offset,
-// type, symbol name, and addend), with aliases on and off; and likewise for
-// its other sections with contents. Skipped without `llvm-mc`.
+// type, symbol name, and addend), with aliases on and off (and for x86, in
+// both AT&T and Intel syntax); and likewise for its other sections with
+// contents. Skipped without `llvm-mc`.
 
 import:
   rhobin/disasm
@@ -15,14 +16,16 @@ import:
 fun differences(
   name :: String,
   aliases :: Boolean,
+  syntax :: Any.of(#'att, #'intel),
   sections :: Function.of_arity(1),
 ) :: List.of(String):
   def obj = load(name)
   def l = disasm.disassemble(obj)
-  def obj2 = assemble(l.to_assembly(~aliases: aliases), l.triple)
+  def obj2 = assemble(l.to_assembly(~aliases: aliases, ~syntax: syntax), l.triple)
   def a :: List = sections(obj)
   def b :: List = sections(obj2)
-  def what = name ++ (if aliases | "" | " (no aliases)")
+  def what:
+    name ++ (if aliases | "" | " (no aliases)") ++ (if syntax == #'intel | " (Intel)" | "")
   if a.length() != b.length()
   | [what ++ ": " ++ to_string(a.length()) ++ " code sections, not " ++ to_string(b.length())]
   | for List:
@@ -45,14 +48,18 @@ fun differences(
               place ++ ": " ++ to_string(ra) ++ " became " ++ to_string(rb)
       diff
 
-def fixtures :: List.of(String) = fixture_names ++ reloc_fixture_names
+def fixtures :: List.of(String) = fixture_names ++ vector_fixture_names ++ reloc_fixture_names
+
+fun is_x86(name :: String) :: Boolean:
+  name.contains("x86_64") || name.contains("i386")
 
 when llvm_mc
 | check:
     for List:
       each name: fixtures
       each aliases: [#true, #false]
-      each d: differences(name, aliases, code_sections)
+      each syntax: if is_x86(name) | [#'att, #'intel] | [#'att]
+      each d: differences(name, aliases, syntax, code_sections)
       d
     ~is []
 
@@ -60,6 +67,21 @@ when llvm_mc
 | check:
     for List:
       each name: fixtures
-      each d: differences(name, #true, content_sections)
+      each syntax: if is_x86(name) | [#'att, #'intel] | [#'att]
+      each d: differences(name, #true, syntax, content_sections)
       d
     ~is []
+
+// Intel syntax keeps every symbolic operand that AT&T syntax does: its
+// assembly needs no more `.reloc` directives.
+check:
+  for List:
+    each name: fixtures
+    skip_when !is_x86(name)
+    def l = disasm.disassemble(load(name))
+    fun count(syntax) :: Int:
+      for values(n = 0) (line in l.to_assembly(~syntax: syntax).split("\n")):
+        if line.contains(".reloc ") | n + 1 | n
+    skip_when count(#'intel) == count(#'att)
+    name
+  ~is []

@@ -17,8 +17,12 @@ import:
 fun listing(name :: String, ~demangle: demangle = #false) :: disasm.Listing:
   disasm.disassemble(load(name), ~demangle: demangle)
 
-fun text(name :: String, ~demangle: demangle = #false) :: String:
-  listing(name, ~demangle: demangle).to_string(~relocations: #true)
+fun text(
+  name :: String,
+  ~demangle: demangle = #false,
+  ~syntax: syntax = #'att,
+) :: String:
+  listing(name, ~demangle: demangle).to_string(~relocations: #true, ~syntax: syntax)
 
 // The instruction lines of a listing's text (with their tab-separated
 // address-and-bytes, mnemonic, and operands).
@@ -179,6 +183,30 @@ check:
                         ["c-O0-x86_64-linux-gnu.o", "ext_tls@GOTTPOFF(%rip)"],
                         ["c-O0-x86_64-linux-gnu.o", "\tcounter, %e"]]
     skip_when has_instruction(text(name), part)
+    [name, part]
+  ~is []
+
+// ... and likewise in Intel syntax, for x86 (including AVX-512 memory
+// operands with broadcasts).
+check:
+  for List:
+    each [name, part]: [["c-O2-x86_64-linux-gnu.o", "\tcall\text_fn@PLT"],
+                        ["c-O2-x86_64-linux-gnu.o", "qword ptr [rip + ext_var@GOTPCREL]"],
+                        ["c-O2-x86_64-linux-gnu.o", "[rip + tls_var@TLSGD]"],
+                        ["c-O2-i386-linux-gnu.o", "\tcall\text_fn@PLT"],
+                        ["c-O2-i386-linux-gnu.o", "dword ptr [ebx + ext_var@GOT]"],
+                        ["c-O2-i386-linux-gnu.o", ", offset _GLOBAL_OFFSET_TABLE_+0x"],
+                        ["c-O2-i386-linux-gnu.o", "@GOTOFF]"],
+                        ["c-O0-x86_64-linux-gnu.o", "dword ptr [counter]"],
+                        ["c-O0-x86_64-linux-gnu.o", "@TPOFF]"],
+                        ["c-O2-x86_64-apple-macos11.o", "\tjmp\t_ext_fn"],
+                        ["c-O2-x86_64-apple-macos11.o", "qword ptr [rip + _ext_var@GOTPCREL]"],
+                        ["c-O2-x86_64-apple-macos11.o", "dword ptr [rip + _counter]"],
+                        ["vec-avx512-i386-linux-gnu.o", "@GOTOFF]{1to16}"],
+                        ["vec-avx512-x86_64-linux-gnu.o", "zmm"],
+                        ["vec-avx512-x86_64-linux-gnu.o", "[rip + .LCPI"],
+                        ["vec-avx512-x86_64-apple-macos11.o", "[rip + __TEXT,__literal"]]
+    skip_when has_instruction(text(name, ~syntax: #'intel), part)
     [name, part]
   ~is []
 

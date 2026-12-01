@@ -17,6 +17,7 @@ export:
   fixture_path
   load
   fixture_names
+  vector_fixture_names
   reloc_fixture_names
   llvm_mc
   find_tool
@@ -49,6 +50,13 @@ def fixture_names :: List.of(String):
                     "x86_64-apple-macos11", "arm64-apple-macos11"]
     each prefix in ["c-O2-", "c-O0-", "cc-O2-", "cc-O0-"]
     prefix ++ target ++ ".o"
+
+// The fixtures compiled from `vector.c`: vectorized code (AVX2 and AVX-512
+// for x86, SVE2 for AArch64, Advanced SIMD for Mach-O arm64).
+def vector_fixture_names :: List.of(String):
+  ["vec-avx2-x86_64-linux-gnu.o", "vec-avx512-x86_64-linux-gnu.o", "vec-avx512-i386-linux-gnu.o",
+   "vec-avx512-x86_64-apple-macos11.o", "vec-sve2-aarch64-linux-gnu.o",
+   "vec-arm64-apple-macos11.o"]
 
 // The fixtures assembled from `relocs-*.s`, with relocations of every type
 // that the library maps to an instruction field or data directive.
