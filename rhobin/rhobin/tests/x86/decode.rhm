@@ -1,0 +1,204 @@
+#lang rhombus/static
+
+// Decoding and printing particular instructions, and the model around them:
+// operands, fields, symbolization, and undecodable bytes.
+
+import:
+  rhobin/x86
+
+fun hex_bytes(s :: String) :: Bytes:
+  def digits = String.join(String.split(s, " "), "")
+  def b = Bytes.make(digits.length() div 2)
+  for (i in 0 .. b.length()):
+    b[i] := String.to_int(digits.substring(2 * i, 2 * i + 2), ~radix: 16)
+  b
+
+fun dec(s :: String, ~address: address :: Nat = 0) :: x86.Instruction:
+  x86.decode(hex_bytes(s), ~address: address)
+
+fun att(s :: String, ~address: address :: Nat = 0) :: String:
+  dec(s, ~address: address).to_string()
+
+fun exact(s :: String) :: String:
+  dec(s).to_string(~exact: #true)
+
+fun reg(name :: String) :: x86.Register:
+  x86.register_by_name(name)
+
+//==============================================================================
+// Printing, as llvm-objdump does
+
+check att("4889e5") ~is "movq\t%rsp, %rbp"
+check att("55") ~is "pushq\t%rbp"
+check att("4155") ~is "pushq\t%r13"
+check att("c3") ~is "retq"
+check att("83c0ff") ~is "addl\t$-0x1, %eax"
+check att("b8ffffffff") ~is "movl\t$0xffffffff, %eax"
+check att("48c7c0ffffffff") ~is "movq\t$-0x1, %rax"
+check att("48b8efcdab8967452301") ~is "movabsq\t$0x123456789abcdef, %rax"
+check att("04eb") ~is "addb\t$-0x15, %al"
+check att("c1e005") ~is "shll\t$0x5, %eax"
+check att("d1e0") ~is "shll\t%eax"
+check att("d3e8") ~is "shrl\t%cl, %eax"
+check att("0fb6c0") ~is "movzbl\t%al, %eax"
+check att("4863c7") ~is "movslq\t%edi, %rax"
+check att("4898") ~is "cltq"
+check att("99") ~is "cltd"
+check att("0f44c1") ~is "cmovel\t%ecx, %eax"
+check att("0f94c0") ~is "sete\t%al"
+check att("40b6ff") ~is "movb\t$-0x1, %sil"
+check att("86c4") ~is "xchgb\t%ah, %al"
+check att("f3a5") ~is "rep movsl\t(%rsi), %es:(%rdi)"
+check att("f348ab") ~is "rep stosq\t%rax, %es:(%rdi)"
+check att("f0480fb10a") ~is "lock cmpxchgq\t%rcx, (%rdx)"
+check att("64488b042528000000") ~is "movq\t%fs:0x28, %rax"
+check att("8b442408") ~is "movl\t0x8(%rsp), %eax"
+check att("8b04a5f0ffffff") ~is "movl\t-0x10(,%riz,4), %eax"
+check att("8b0420") ~is "movl\t(%rax,%riz), %eax"
+check att("418b0424") ~is "movl\t(%r12), %eax"
+check att("678b4004") ~is "movl\t0x4(%eax), %eax"
+check att("488d0d10000000") ~is "leaq\t0x10(%rip), %rcx"
+check att("e800000000", ~address: 0x1000) ~is "callq\t0x1005"
+check att("ebfe", ~address: 0x20) ~is "jmp\t0x20"
+check att("0f8410000000") ~is "je\t0x16"
+check att("ffd0") ~is "callq\t*%rax"
+check att("ff2425f0000000") ~is "jmpq\t*0xf0"
+check att("3effe0") ~is "notrack jmpq\t*%rax"
+check att("c8100001") ~is "enter\t$0x10, $0x1"
+check att("f30f1efa") ~is "endbr64"
+check att("0f1f440000") ~is "nopl\t(%rax,%rax)"
+check att("662e0f1f840000000000") ~is "nopw\t%cs:(%rax,%rax)"
+check att("f390") ~is "pause"
+check att("4190") ~is "xchgl\t%r8d, %eax"
+check att("0f05") ~is "syscall"
+check att("0f01d0") ~is "xgetbv"
+check att("0f20d8") ~is "movq\t%cr3, %rax"
+check att("8cd8") ~is "movl\t%ds, %eax"
+check att("0fa2") ~is "cpuid"
+
+// x87, with AT&T's reversed `fsub`/`fdiv` when the result is in st(i).
+check att("d9e8") ~is "fld1"
+check att("dbe9") ~is "fucomi\t%st(1), %st"
+check att("dec9") ~is "fmulp\t%st, %st(1)"
+check att("dce9") ~is "fsubr\t%st, %st(1)"
+check att("dee1") ~is "fsubp\t%st, %st(1)"
+check att("db6c2408") ~is "fldt\t0x8(%rsp)"
+check att("dd1c24") ~is "fstpl\t(%rsp)"
+check att("df2c24") ~is "fildll\t(%rsp)"
+check att("d9c9") ~is "fxch\t%st(1)"
+
+// SSE through SSE4.2.
+check att("0f28c8") ~is "movaps\t%xmm0, %xmm1"
+check att("f20f1003") ~is "movsd\t(%rbx), %xmm0"
+check att("66480f6ec0") ~is "movq\t%rax, %xmm0"
+check att("f30f2ac0") ~is "cvtsi2ss\t%eax, %xmm0"
+check att("f30f2a00") ~is "cvtsi2ssl\t(%rax), %xmm0"
+check att("0fc2c100") ~is "cmpeqps\t%xmm1, %xmm0"
+check att("0fc2c108") ~is "cmpps\t$0x8, %xmm1, %xmm0"
+check dec("0fc2c100").to_string(~aliases: #false) ~is "cmpps\t$0x0, %xmm1, %xmm0"
+check att("660f3a0fc108") ~is "palignr\t$0x8, %xmm1, %xmm0"
+check att("660f3810c1") ~is "pblendvb\t%xmm0, %xmm1, %xmm0"
+check att("660f3a63c10c") ~is "pcmpistri\t$0xc, %xmm1, %xmm0"
+check att("f20f38f1c1") ~is "crc32l\t%ecx, %eax"
+check att("f3480fb8c1") ~is "popcntq\t%rcx, %rax"
+check att("660f3821c1") ~is "pmovsxbd\t%xmm1, %xmm0"
+check att("0f3800c1") ~is "pshufb\t%mm1, %mm0"
+
+//==============================================================================
+// Exact printing
+
+check exact("8bc8") ~is "movl.s\t%eax, %ecx"
+check exact("8b4000") ~is "{disp8} movl\t(%rax), %eax"
+check exact("8b8000000000") ~is "{disp32} movl\t(%rax), %eax"
+check exact("4001c0") ~is "{rex} addl\t%eax, %eax"
+check exact("2e01c0") ~is "cs addl\t%eax, %eax"
+check exact("6601c0") ~is "addw\t%ax, %ax"
+check exact("666601c0") ~is "data16 addw\t%ax, %ax"
+check exact("f0660100") ~is "lock; addw\t%ax, (%rax)"
+check exact("66f00100") ~is "lock addw\t%ax, (%rax)"
+check exact("4483c001") ~is ".byte 0x44; addl\t$0x1, %eax"
+check exact("4800c0") ~is "rex64 addb\t%al, %al"
+check exact("e900000000") ~is "{disp32} jmp\t0x5"
+check exact("66662e0f1f840000000000") ~is "data16 data16 {disp32} nopl\t%cs:(%rax,%rax)"
+// What LLVM can't produce: the reversed form of `add`, and `add` of a
+// small immediate with a 32-bit field.
+check exact("03c8") ~is ".byte\t0x03, 0xc8"
+check exact("81c001000000") ~is ".byte\t0x81, 0xc0, 0x01, 0x00, 0x00, 0x00"
+
+//==============================================================================
+// The model
+
+block:
+  def i = dec("488b4c2408")
+  check i.mnemonic ~is #'mov
+  check i.size ~is 5
+  check i.operands ~is [reg("rcx"), x86.Memory(~base: reg("rsp"), ~disp: 8, ~size: 64)]
+  check (i.encoding :: x86.Encoding).rex ~is 0x48
+  check (i.encoding :: x86.Encoding).operand_size ~is 64
+
+check dec("f20f1003").mnemonic ~is #'movsd
+check dec("a5").mnemonic ~is #'movsd
+check dec("48a5").mnemonic ~is #'movsq
+check dec("d1e0").operands ~is [reg("eax"), x86.Immediate(1, 0)]
+check dec("4088f0").operands ~is [reg("al"), reg("sil")]
+check dec("88f0").operands ~is [reg("al"), reg("dh")]
+
+check dec("488b0510000000", ~address: 0x1000).rip_target ~is 0x1017
+check dec("8b00").rip_target ~is #false
+
+// Undecodable and truncated bytes.
+block:
+  def i = dec("0f04")
+  check i is_a x86.Unknown ~is #true
+  check i.bytes ~is #"\x0F".snapshot()
+  check i.to_string() ~is ".byte\t0x0f"
+check dec("c4e27918").size ~is 1
+check dec("8b").size ~is 1
+check x86.decode(hex_bytes("90488b05"), ~start: 1).bytes ~is hex_bytes("488b05").snapshot()
+check dec("66666666666666666666666666666690").size ~is 1
+check dec("666666666666666666666666666690").size ~is 15
+
+block:
+  def all = x86.decode_all(hex_bytes("554889e5e800000000c3"), ~address: 0x400)
+  check (for List (i :: x86.Instruction in all): i.address) ~is [0x400, 0x401, 0x404, 0x409]
+  check (for List (i :: x86.Instruction in all): i.to_string()) ~is [
+    "pushq\t%rbp", "movq\t%rsp, %rbp", "callq\t0x409", "retq"]
+
+//==============================================================================
+// Fields and symbolization
+
+check dec("488b0500000000").fields() ~is [x86.Field(#'displacement, 3, 4)]
+check dec("e800000000").fields() ~is [x86.Field(#'relative, 1, 4)]
+check dec("7400").fields() ~is [x86.Field(#'relative, 1, 1)]
+check dec("c7800001000078563412").fields() ~is [
+  x86.Field(#'displacement, 2, 4), x86.Field(#'immediate, 6, 4)]
+check dec("c8100001").fields() ~is [x86.Field(#'immediate, 1, 2), x86.Field(#'immediate2, 3, 1)]
+check dec("48a11122334455667788").fields() ~is [x86.Field(#'displacement, 2, 8)]
+check dec("4889e5").fields() ~is []
+
+check dec("e800000000").symbolize(#'relative, x86.Symbolic("foo@PLT")).to_string() ~is "callq\tfoo@PLT"
+check dec("488b0500000000").symbolize(3, x86.Symbolic("foo@GOTPCREL")).to_string() ~is (
+  "movq\tfoo@GOTPCREL(%rip), %rax")
+check dec("c7800001000078563412").symbolize(6, x86.Symbolic("sym")).to_string() ~is (
+  "movl\t$sym, 0x100(%rax)")
+check dec("b800000000").symbolize(#'immediate, x86.Symbolic("sym")).to_string(~exact: #true) ~is (
+  "movl\t$sym, %eax")
+check dec("8b8000000000").symbolize(#'displacement, x86.Symbolic("x")).to_string(~exact: #true) ~is (
+  "movl\tx(%rax), %eax")
+check dec("8b4000").symbolize(#'displacement, x86.Symbolic("x")).to_string(~exact: #true) ~is (
+  "{disp8} movl\tx(%rax), %eax")
+check dec("4889e5").symbolize(#'immediate, x86.Symbolic("x")) ~throws "no such field"
+
+//==============================================================================
+// Syntax
+
+block:
+  def s = dec("f0480fb10a").syntax()
+  check s.prefixes ~is ["lock"]
+  check s.mnemonic ~is "cmpxchgq"
+  check s.operands ~is [reg("rcx"), x86.Memory(~base: reg("rdx"), ~size: 64)]
+
+check x86.register_by_name("st(3)") ~is reg("st(3)")
+check (reg("r13d") :: x86.Register).number ~is 13
+check (reg("ah") :: x86.Register).kind ~is #'gpr_high
+check x86.register_by_name("nope") ~is #false

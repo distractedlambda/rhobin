@@ -1,8 +1,5 @@
 #lang rhombus/static/and_meta
 
-import:
-  "registers.rhm" open
-
 // The vocabulary of the opcode tables: operand specifiers, table entries,
 // and the nodes that select an entry by the parts of an encoding (the ModRM
 // byte's fields, mandatory prefixes, operand size, ...).
@@ -13,11 +10,17 @@ import:
 //   "<mnemonic>[/<att>] [<operand>,<operand>,...] [<flag> ...]"
 //
 // The mnemonic is Intel's, and `<att>` is the AT&T mnemonic if it differs.
-// A `~` at the end of either one stands for an AT&T size suffix (`b`, `w`,
-// `l`, or `q`), taken from the size of the first general-purpose operand (or
-// the operand size, if there is none), or with `~<n>`, from operand `n`
-// (counting from 1, in Intel order). Operands are written in Intel order;
-// see `parse_operand` for their notation, and `flag_names` for the flags.
+// A `~` at the end of the AT&T mnemonic (or of a lone mnemonic) stands for
+// a size suffix (`b`, `w`, `l`, or `q`), taken from the size of the first
+// general-purpose operand (or the operand size, if there is none), or with
+// `~<n>`, from operand `n` (counting from 1, in Intel order). A `~` at the
+// end of an Intel mnemonic that's followed by an AT&T one likewise stands
+// for an Intel suffix (`b`, `w`, `d`, or `q`), as string instructions have.
+// Operands are written in Intel order; see `parse_operand` for their
+// notation, and the definitions of the `flag_` constants for the flags.
+
+import:
+  "registers.rhm" open
 
 export:
   OpSpec
@@ -98,8 +101,11 @@ def size_p = -4
 // - #'A: a far pointer immediate (only outside 64-bit mode).
 // - #'fixed: a fixed register, `reg`; #'acc: the accumulator (rax, eax,
 //   or ax) of `size` `v` or `z`.
-class OpSpec(kind :: Symbol, size :: Int, ~signed: signed :: Boolean = #false,
-             ~reg: reg :: maybe(Register) = #false)
+class OpSpec(
+  kind :: Symbol,
+  size :: Int,
+  ~signed: signed :: Boolean = #false,
+  ~reg: reg :: maybe(Register) = #false)
 
 fun parse_size(s :~ String, what :~ String) :~ Int:
   match s

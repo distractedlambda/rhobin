@@ -58,11 +58,12 @@ fun decode_all(
       ~who: "x86.decode_all",
       "bad range",
       error.val(~label: "start", start), error.val(~label: "end", stop))
-  recur loop(pos :~ Int = start, acc :~ List = []):
+  // (Consing and reversing is much faster than adding to a `List`.)
+  recur loop(pos :~ Int = start, acc :~ PairList = PairList[]):
     if pos >= stop
-    | acc
+    | acc.reverse().to_list()
     | def insn = decode_at(bstr, pos, stop, address + (pos - start), mode)
-      loop(pos + insn.size, acc.add(insn))
+      loop(pos + insn.size, PairList.cons(insn, acc))
 
 //==============================================================================
 // Helpers

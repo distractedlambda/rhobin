@@ -113,10 +113,14 @@ fun att_operands(e :~ Entry, operands :~ List, osize :~ Int, keep_segment :~ Boo
       | ~else: op2
   if e.has(flag_keep_order) | ops | ops.reverse()
 
-// The mnemonic, with its AT&T suffix and `.s` (in exact mode); `#false` if
-// a predicate alias applies and drops the immediate.
-fun att_mnemonic(e :~ Entry, osize :~ Int, operands :~ List, aliases :~ Boolean)
-  :~ values(String, Boolean):
+// The mnemonic, with its AT&T suffix, and whether a predicate alias
+// (`cmpeqps` for `cmpps $0`) applies, which drops the immediate.
+fun att_mnemonic(
+  e :~ Entry,
+  osize :~ Int,
+  operands :~ List,
+  aliases :~ Boolean,
+) :~ values(String, Boolean):
   def base:
     match e.suffix_op
     | n :: Int when !e.has(flag_mem_suffix) || (n > 0 && operands[n - 1] is_a Memory):
@@ -129,9 +133,13 @@ fun att_mnemonic(e :~ Entry, osize :~ Int, operands :~ List, aliases :~ Boolean)
     | ~else: values(base, #false)
   | values(base, #false)
 
-fun att_syntax(address :~ Int, bytes :~ Bytes, operands :~ List, enc :~ maybe(Encoding),
-               ~aliases: aliases :~ Boolean = #true,
-               ~exact: exact :~ Boolean = #false) :~ Syntax:
+fun att_syntax(
+  bytes :~ Bytes,
+  operands :~ List,
+  enc :~ maybe(Encoding),
+  ~aliases: aliases :~ Boolean = #true,
+  ~exact: exact :~ Boolean = #false,
+) :~ Syntax:
   match enc
   | enc :: Encoding:
       if exact
@@ -147,9 +155,6 @@ fun last_rep(bytes :~ Bytes, enc :~ Encoding) :~ Int:
   for values(r = 0) (i in 0 .. enc.prefix_end):
     def b = bytes[i]
     if b == 0xF2 || b == 0xF3 | b | r
-
-fun is_string(e :~ Entry) :~ Boolean:
-  e.has(flag_rep) || e.has(flag_repe)
 
 // The mnemonic and operands, at the instruction's operand size or (with
 // `wide`) as if it had no 0x66 prefix.
@@ -187,8 +192,7 @@ fun can_widen(e :~ Entry) :~ Boolean:
     && !(for any (spec :~ OpSpec in e.ops):
            (spec.kind == #'I || spec.kind == #'J) && (spec.size == size_v || spec.size == size_z))
 
-fun natural_syntax(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~ Boolean)
-  :~ Syntax:
+fun natural_syntax(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~ Boolean) :~ Syntax:
   def e = enc.entry
   // Like LLVM, show prefixes that may matter: `lock`, `notrack`, `rep`
   // (unless it's a mandatory prefix), and an unneeded 0x67.
@@ -209,8 +213,12 @@ fun natural_syntax(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~
         | ~else: [])]
   Syntax(~prefixes: prefixes, ~mnemonic: mnemonic, ~operands: ops)
 
-fun exact_syntax(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~ Boolean)
-  :~ maybe(Syntax):
+fun exact_syntax(
+  bytes :~ Bytes,
+  operands :~ List,
+  enc :~ Encoding,
+  aliases :~ Boolean,
+) :~ maybe(Syntax):
   def e = enc.entry
   def mod3 = enc.mod == 3
   def imm_value:
@@ -237,8 +245,12 @@ fun exact_syntax(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~ B
               && for any (op in operands): op is_a Relative))
   ok && exact_prefixes(bytes, operands, enc, aliases)
 
-fun exact_prefixes(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~ Boolean)
-  :~ maybe(Syntax):
+fun exact_prefixes(
+  bytes :~ Bytes,
+  operands :~ List,
+  enc :~ Encoding,
+  aliases :~ Boolean,
+) :~ maybe(Syntax):
   def e = enc.entry
   def mode = enc.mode
   def mod = enc.mod
@@ -283,8 +295,7 @@ fun exact_prefixes(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~
 
   // Tries to print the instruction with the given prefixes attached, and
   // with or without its operand-size prefix (`wide`).
-  fun attempt(attach :~ Boolean, attach_seg :~ Boolean, ~wide: wide :~ Boolean = #false)
-    :~ maybe(Syntax):
+  fun attempt(attach :~ Boolean, attach_seg :~ Boolean, ~wide: wide :~ Boolean = #false) :~ maybe(Syntax):
     // LLVM doesn't recognize predicate aliases after a prefix.
     def plain = attach && (lock || notrack || rep != 0)
     def (mnemonic0, ops) = core(operands, enc, aliases && !plain, attach_seg, ~wide: wide)
