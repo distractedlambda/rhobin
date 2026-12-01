@@ -326,6 +326,14 @@ check:
     aarch64.SysReg(3, 3, 13, 0, 2), 0xde82, "tpidr_el0",
     0x51a5, #false, "s1_2_c3_c4_5"]
 
+// Whether an `Imm` prints in decimal takes no part in equality.
+check:
+  [aarch64.Imm(3) == aarch64.Imm(3, #true),
+   aarch64.Imm(3) == aarch64.Imm(4, #true),
+   {aarch64.Imm(3): "three"}.get(aarch64.Imm(3, #true), #false),
+   aarch64.Imm(3, #true).to_string()]
+  ~is [#true, #false, "three", "#3"]
+
 //==============================================================================
 // Symbolization
 

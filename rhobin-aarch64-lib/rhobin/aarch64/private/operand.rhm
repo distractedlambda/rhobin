@@ -283,10 +283,17 @@ class VListElem(first :: Int.in(0, 31), count :: Int.in(1, 4), size :: ElemSize,
 
 //==============================================================================
 // Immediates. An `Imm` prints in hexadecimal unless `decimal` (as LLVM prints
-// bit positions, widths, and counts).
+// bit positions, widths, and counts), which is only a hint for printing, and
+// so takes no part in `==`.
 
 class Imm(value :: Int, decimal :: Boolean = #false):
   implements Operand
+  private implements Equatable
+  private override equals(other :~ Imm, recur):
+    recur(value, other.value)
+  private override hash_code(recur):
+    Equatable.hash_code_combine(0x1A64, recur(value))
+
   override method to_string() :: String:
     if decimal
     | "#" ++ dec(value)

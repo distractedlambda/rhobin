@@ -547,11 +547,11 @@ produces its text, as LLVM spells it.
 An operand records only what its text conveys, and not how
 an instruction encodes it; the same
 @rhombus(aarch64.Reg, ~class), for instance, can come from
-any of an instruction's register fields. Some operands
-record a little more than their value, however, so as to
-print it as LLVM does (such as
-@rhombus(aarch64.Imm.decimal)), and two operands that differ
-only in that respect are not @rhombus(==).
+any of an instruction's register fields. An
+@rhombus(aarch64.Imm, ~class) records a little more than its
+value, however, so as to print it as LLVM does (namely,
+@rhombus(aarch64.Imm.decimal)), but that hint takes no part
+in @rhombus(==).
 
 @doc(
   interface aarch64.Operand
@@ -622,6 +622,18 @@ only in that respect are not @rhombus(==).
   @rhombus(decimal) is true, as LLVM prints bit positions,
   widths, counts, and the like (such as the @tt{#4, #8} of
   @tt{ubfx x0, x1, #4, #8}).
+
+  Since @rhombus(decimal) only affects printing, it is
+  ignored by @rhombus(==) (and hashing); an immediate is
+  equal to another with the same @rhombus(value), however
+  either prints.
+
+  @examples(
+    ~eval: aarch64_eval
+    ~repl:
+      aarch64.Imm(4, #true).to_string()
+      aarch64.Imm(4) == aarch64.Imm(4, #true)
+  )
 }
 
 @doc(
