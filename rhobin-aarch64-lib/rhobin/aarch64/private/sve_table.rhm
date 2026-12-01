@@ -2,8 +2,9 @@
 
 // The encodings of SVE and SVE2 instructions, as rows of `decode_table.rhm`.
 // The rows follow the Arm ARM's encodings; they were drafted from LLVM's
-// TableGen records and are checked against LLVM's assembler and disassembler
-// by the round-trip tests.
+// TableGen records by `rhobin/rhobin/tests/aarch64/tools/regen-tables.sh`
+// (which regenerates this module), and are checked against LLVM's assembler
+// and disassembler by the round-trip tests.
 
 export:
   sve_rows

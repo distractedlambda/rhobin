@@ -96,4 +96,10 @@ result files out of the repository: timings are particular to a machine.
 - Write Rhombus, preferring `#lang rhombus/static`. Docs use `#lang rhombus/scribble/manual`.
 - Test fixtures (e.g., object files) live beside the tests that use them, with the sources and a
   script that regenerates them; tests check properties that survive regeneration, not exact bytes.
+- Some decoding tables are generated from LLVM, with their generators kept under the tests'
+  `tools/` directories: AArch64's SVE and SME tables (`rhobin/rhobin/tests/aarch64/tools/
+  regen-tables.sh`, from LLVM's TableGen records) and part of x86's EVEX tables
+  (`rhobin/rhobin/tests/x86/tools/regen-evex.sh`, from what LLVM's disassembler decodes).
+  Fix their rows by changing the generator and regenerating, not by hand, and regenerate them
+  when moving to a new LLVM release.
 - Licensed MIT (`LICENSE`).
