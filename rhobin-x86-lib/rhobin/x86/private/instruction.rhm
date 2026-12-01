@@ -137,18 +137,20 @@ class Instruction(
 
   method syntax(
     ~syntax: style :: Any.of(#'att, #'intel) = #'att,
-    ~aliases: aliases :: Any.to_boolean = #true,
-    ~exact: exact :: Any.to_boolean = #false,
+    ~aliases: aliases :: Boolean = #true,
+    ~exact: exact :: Boolean = #false,
   ) :: Syntax:
     print_syntax(style, bytes, operands, encoding, ~aliases: aliases, ~exact: exact)
 
   method to_string(
     ~syntax: style :: Any.of(#'att, #'intel) = #'att,
-    ~aliases: aliases :: Any.to_boolean = #true,
-    ~exact: exact :: Any.to_boolean = #false,
+    ~aliases: aliases :: Boolean = #true,
+    ~exact: exact :: Boolean = #false,
     ~separator: separator :: String = " ",
   ) :: String:
-    syntax(~syntax: style, ~aliases: aliases, ~exact: exact).to_string(~separator: separator)
+    syntax_text(
+      print_syntax(style, bytes, operands, encoding, ~aliases: aliases, ~exact: exact),
+      separator)
 
   private implements Printable
   private override describe(mode, recur):

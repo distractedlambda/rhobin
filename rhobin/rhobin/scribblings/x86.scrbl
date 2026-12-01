@@ -673,8 +673,8 @@ a label (such as @tt{.L1+5}), using
 @doc(
   method (insn :: x86.Instruction).syntax(
     ~syntax: style :: Any.of(#'att, #'intel) = #'att,
-    ~aliases: aliases :: Any.to_boolean = #true,
-    ~exact: exact :: Any.to_boolean = #false,
+    ~aliases: aliases :: Boolean = #true,
+    ~exact: exact :: Boolean = #false,
   ) :: x86.Syntax
 ){
   Produces the syntax to print for @rhombus(insn), in AT&T
@@ -711,8 +711,8 @@ a label (such as @tt{.L1+5}), using
 @doc(
   method (insn :: x86.Instruction).to_string(
     ~syntax: style :: Any.of(#'att, #'intel) = #'att,
-    ~aliases: aliases :: Any.to_boolean = #true,
-    ~exact: exact :: Any.to_boolean = #false,
+    ~aliases: aliases :: Boolean = #true,
+    ~exact: exact :: Boolean = #false,
     ~separator: separator :: String = " ",
   ) :: String
 ){
