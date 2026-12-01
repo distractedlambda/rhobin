@@ -7,7 +7,7 @@
 // without `~exact`, for an encoding with a non-canonical field, a word with
 // the same text). The words that LLVM's disassembler accepts must also be
 // the ones that the decoder knows, outside the groups that are left out
-// (SVE and SME).
+// (SME).
 //
 // A failure reports the base seed; replay it with
 //   RHOBIN_TEST_SEED=<seed> raco test <this file>
@@ -39,13 +39,15 @@ def templates :: List:
     ["simd-3same", 0x9F200400, 0x0E200400],
     ["simd-element", 0x9F000400, 0x0F000000],
     ["crypto", 0xFF000000, 0xCE000000],
+    ["sve", 0x1E000000, 0x04000000],
+    ["sve-int", 0xFF000000, 0x04000000],
+    ["sve-ldst", 0x9E000000, 0x84000000],
   ]
 
 // The groups that the decoder leaves out.
 fun is_unimplemented(w :: Int) :: Boolean:
   match bits.field(w, 25, 29)
   | 0: w bits.(?) 31
-  | 2: #true
   | ~else: #false
 
 def words :: List:

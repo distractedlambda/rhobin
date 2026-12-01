@@ -1,0 +1,22 @@
+#lang rhombus/static
+
+// Decoding SVE and SVE2 (op0 = 0010) with the table of `sve_table.rhm`,
+// which is built on first use.
+
+import:
+  "instruction.rhm" open
+  "decode_table.rhm" open
+  "sve_table.rhm" open
+
+export:
+  decode_sve
+
+def mutable sve_table :: maybe(Table) = #false
+
+fun decode_sve(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def table :~ Table:
+    sve_table || (block:
+                    def t = make_table(sve_rows)
+                    sve_table := t
+                    t)
+  table_decode(table, w, a)

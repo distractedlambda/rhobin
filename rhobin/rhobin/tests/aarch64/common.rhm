@@ -77,7 +77,9 @@ fun diagnostics(err :: String, kind :: String) :: Map:
 
 // Assembles one line per instruction with `llvm-mc` (each line must give one
 // 4-byte word), and returns a list with the word of each line, or the
-// error message for lines that LLVM rejects.
+// error message for lines that LLVM rejects. (LLVM also rejects an
+// instruction after a `movprfx` that can't follow it, so such a `movprfx`
+// is assembled on its own.)
 fun assemble(lines :: List.of(String)) :: List:
   def mc :~ Path = llvm_mc
   fun attempt(lines :: List.of(String)) :: values(Boolean, Bytes, String):
@@ -87,18 +89,30 @@ fun assemble(lines :: List.of(String)) :: List:
   if ok
   | words(elf.Object.from_bytes(out), lines.length())
   | // Find the bad lines, and assemble the others in their place.
-    def bad = diagnostics(err, "error")
-    when bad.length() == 0
+    def errors = diagnostics(err, "error")
+    when errors.length() == 0
     | error(~who: "assemble", "llvm-mc failed", error.text(~label: "stderr", err))
+    def prefixes:
+      for Set:
+        each (i, msg :~ String): errors
+        skip_when !msg.contains("following a movprfx")
+        i - 1
+    def bad:
+      for Map:
+        each (i, msg :~ String): errors
+        skip_when msg.contains("following a movprfx")
+        values(i, msg)
     def lines2:
       for List (l in lines, i in 1 ..):
-        if bad.has_key(i) | ".inst 0" | l
+        if bad.has_key(i) || prefixes.contains(i) | ".inst 0" | l
     def values(ok2, out2, err2) = attempt(lines2)
     unless ok2
     | error(~who: "assemble", "llvm-mc failed again", error.text(~label: "stderr", err2))
     def ws = words(elf.Object.from_bytes(out2), lines.length())
-    for List (w in ws, i in 1 ..):
-      bad.get(i, w)
+    for List (w in ws, l in lines, i in 1 ..):
+      cond
+      | prefixes.contains(i): assemble([l])[0]
+      | ~else: bad.get(i, w)
 
 fun words(obj :: elf.Object, n :: Nat) :: List:
   def text = text_section(obj)

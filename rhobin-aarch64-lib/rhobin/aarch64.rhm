@@ -39,6 +39,19 @@ export:
   MemPostIndex
   MemIndex
   Writeback
+  MemVL
+  ZReg
+  ZElem
+  PredQualifier
+  PReg
+  PNReg
+  ZList
+  PList
+  PElem
+  Indexed
+  Pattern
+  Mul
+  SVEPrefetch
   SysReg
   PState
   CReg

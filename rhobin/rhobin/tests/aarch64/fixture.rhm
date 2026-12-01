@@ -38,11 +38,10 @@ fun code(name :: String) :: List.of(aarch64.Instruction):
     each i: aarch64.decode_bytes(raw.content, ~address: raw.address)
     i
 
-// SVE and SME are left to a later version of the decoder.
+// SME is left to a later version of the decoder.
 fun is_unimplemented(w :: Int) :: Boolean:
   match bits.field(w, 25, 29)
   | 0: w bits.(?) 31
-  | 2: #true
   | ~else: #false
 
 check:

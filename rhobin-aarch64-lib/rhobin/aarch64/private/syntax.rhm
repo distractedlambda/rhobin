@@ -162,7 +162,10 @@ fun alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Synta
       | [rd, rn, rm, lsb] when rn == rm: syn("ror", [rd, rn, lsb])
       | ~else: #false
   // Advanced SIMD
-  | #'not: syn("mvn", operands)
+  | #'not:
+      match operands
+      | [_ :: VReg, _ :: VReg]: syn("mvn", operands)
+      | ~else: #false
   | #'ins: syn("mov", operands)
   | #'umov:
       match operands

@@ -40,8 +40,22 @@ export:
   Prefetch
   Name
   Writeback
+  ZReg
+  ZElem
+  PredQualifier
+  PReg
+  PNReg
+  ZList
+  PList
+  PElem
+  Indexed
+  MemVL
+  Pattern
+  Mul
+  SVEPrefetch
   Syntax
   hex
+  elem_string
 
 //==============================================================================
 interface Operand:
@@ -269,16 +283,147 @@ class Symbolic(text :: String):
     text
 
 //==============================================================================
-// Memory addressing modes. The base is a 64-bit register (`sp` or `xN`).
+// Scalable vectors and predicates (SVE and SME).
+
+fun maybe_elem_string(size :: maybe(ElemSize)) :: String:
+  if size | "." ++ elem_string(size) | ""
+
+// A scalable vector register, such as `z0.s`, or `z0` without an element
+// size.
+class ZReg(number :: Int.in(0, 31), size :: maybe(ElemSize) = #false):
+  implements Operand
+  override method to_string() :: String:
+    "z" ++ str(number) ++ maybe_elem_string(size)
+
+// An element (or a 128-bit segment) of a scalable vector register, such as
+// `z1.s[2]`.
+class ZElem(number :: Int.in(0, 31), size :: maybe(ElemSize), index :: Nat):
+  implements Operand
+  override method to_string() :: String:
+    "z" ++ str(number) ++ maybe_elem_string(size) ++ "[" ++ str(index) ++ "]"
+
+// How a governing predicate treats inactive elements: zeroing (`/z`) or
+// merging (`/m`).
+enum PredQualifier
+| z
+| m
+
+fun qualifier_string(q :: maybe(PredQualifier)) :: String:
+  match q
+  | #'z: "/z"
+  | #'m: "/m"
+  | ~else: ""
+
+// A predicate register, such as `p0.b`, `p1/z` (as a governing predicate),
+// or `p2`.
+class PReg(
+  number :: Int.in(0, 15),
+  size :: maybe(ElemSize) = #false,
+  qualifier :: maybe(PredQualifier) = #false,
+):
+  implements Operand
+  override method to_string() :: String:
+    "p" ++ str(number) ++ maybe_elem_string(size) ++ qualifier_string(qualifier)
+
+// A predicate-as-counter register, such as `pn8.b` or `pn9/z`.
+class PNReg(
+  number :: Int.in(0, 15),
+  size :: maybe(ElemSize) = #false,
+  qualifier :: maybe(PredQualifier) = #false,
+):
+  implements Operand
+  override method to_string() :: String:
+    "pn" ++ str(number) ++ maybe_elem_string(size) ++ qualifier_string(qualifier)
+
+// A list of scalable vector registers, such as `{z0.s, z1.s}`, which are
+// consecutive (modulo 32), or `stride` apart (`{z0.s, z8.s}`).
+class ZList(
+  first :: Int.in(0, 31),
+  count :: Int.in(1, 4),
+  size :: maybe(ElemSize),
+  stride :: PosInt = 1,
+):
+  implements Operand
+  override method to_string() :: String:
+    def suffix = maybe_elem_string(size)
+    "{"
+      ++ String.append(
+        & for List (i in 0 .. count):
+          (if i == 0 | "" | ", ") ++ "z" ++ str((first + i * stride) mod 32) ++ suffix)
+      ++ "}"
+
+// A list of consecutive predicate registers, such as `{p0.b, p1.b}`.
+class PList(first :: Int.in(0, 15), count :: Int.in(1, 4), size :: maybe(ElemSize)):
+  implements Operand
+  override method to_string() :: String:
+    def suffix = maybe_elem_string(size)
+    "{"
+      ++ String.append(
+        & for List (i in 0 .. count):
+          (if i == 0 | "" | ", ") ++ "p" ++ str((first + i) mod 16) ++ suffix)
+      ++ "}"
+
+// An element of a predicate selected by a register and an offset, such as
+// `p2.s[w12, 1]` (of `psel`).
+class PElem(reg :: PReg || PNReg, index :: Reg, offset :: Nat):
+  implements Operand
+  override method to_string() :: String:
+    (reg :~ Operand).to_string() ++ "[" ++ index.to_string() ++ ", " ++ str(offset) ++ "]"
+
+// An operand with an index, such as `pn8[1]` (of `pext`).
+class Indexed(base :: Operand, index :: Nat):
+  implements Operand
+  override method to_string() :: String:
+    base.to_string() ++ "[" ++ str(index) ++ "]"
+
+// A predicate constraint (of `ptrue`, `cntd`, ...), which prints by name if it
+// has one (such as `vl8` or `all`), and otherwise as an immediate.
+class Pattern(code :: Int.in(0, 31)):
+  implements Operand
+  override method to_string() :: String:
+    match pattern_names[code]
+    | "": "#" ++ str(code)
+    | name: name
+
+def pattern_names :: Array:
+  Array(
+    "pow2", "vl1", "vl2", "vl3", "vl4", "vl5", "vl6", "vl7",
+    "vl8", "vl16", "vl32", "vl64", "vl128", "vl256", "", "",
+    "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "mul4", "mul3", "all")
+
+// The multiplier of an element count, such as `mul #4`.
+class Mul(factor :: PosInt):
+  implements Operand
+  override method to_string() :: String:
+    "mul #" ++ str(factor)
+
+// The operation of an SVE prefetch (`prfb`, ...), which prints by name if it
+// has one (such as `pldl1keep`), and otherwise as an immediate.
+class SVEPrefetch(op :: Int.in(0, 15)):
+  implements Operand
+  override method to_string() :: String:
+    match sve_prefetch_names[op]
+    | "": "#" ++ str(op)
+    | name: name
+
+def sve_prefetch_names :: Array:
+  Array(
+    "pldl1keep", "pldl1strm", "pldl2keep", "pldl2strm", "pldl3keep", "pldl3strm", "", "",
+    "pstl1keep", "pstl1strm", "pstl2keep", "pstl2strm", "pstl3keep", "pstl3strm", "", "")
+
+//==============================================================================
+// Memory addressing modes. The base is a 64-bit register (`sp` or `xN`), or
+// for SVE's vector addressing, a `ZReg`.
 
 // `[base]` or `[base, #offset]`.
-class MemOffset(base :: Reg, offset :: Int || Symbolic = 0):
+class MemOffset(base :: Reg || ZReg, offset :: Int || Symbolic = 0):
   implements Operand
   override method to_string() :: String:
     match offset
-    | 0: "[" ++ base.to_string() ++ "]"
-    | n :: Int: "[" ++ base.to_string() ++ ", " ++ imm_string(n) ++ "]"
-    | s :: Symbolic: "[" ++ base.to_string() ++ ", " ++ s.text ++ "]"
+    | 0: "[" ++ (base :~ Operand).to_string() ++ "]"
+    | n :: Int: "[" ++ (base :~ Operand).to_string() ++ ", " ++ imm_string(n) ++ "]"
+    | s :: Symbolic: "[" ++ (base :~ Operand).to_string() ++ ", " ++ s.text ++ "]"
 
 // `[base, #offset]!`.
 class MemPreIndex(base :: Reg, offset :: Int):
@@ -294,14 +439,28 @@ class MemPostIndex(base :: Reg, offset :: Int || Reg):
     | n :: Int: "[" ++ base.to_string() ++ "], " ++ imm_string(n)
     | r :: Reg: "[" ++ base.to_string() ++ "], " ++ r.to_string()
 
-// `[base, index]`, `[base, index, lsl #3]`, `[base, index, sxtw]`, ....
-class MemIndex(base :: Reg, index :: Reg, modifier :: maybe(Shift || Extend) = #false):
+// `[base, index]`, `[base, index, lsl #3]`, `[base, index, sxtw]`, ...,
+// where SVE's base or index can be a `ZReg` (`[x0, z1.d, lsl #3]`).
+class MemIndex(
+  base :: Reg || ZReg,
+  index :: Reg || ZReg,
+  modifier :: maybe(Shift || Extend) = #false,
+):
   implements Operand
   override method to_string() :: String:
     match modifier
     | m :: Operand:
-        "[" ++ base.to_string() ++ ", " ++ index.to_string() ++ ", " ++ m.to_string() ++ "]"
-    | ~else: "[" ++ base.to_string() ++ ", " ++ index.to_string() ++ "]"
+        "[" ++ (base :~ Operand).to_string() ++ ", " ++ (index :~ Operand).to_string() ++ ", " ++ m.to_string() ++ "]"
+    | ~else: "[" ++ (base :~ Operand).to_string() ++ ", " ++ (index :~ Operand).to_string() ++ "]"
+
+// `[base, #offset, mul vl]`, an offset in multiples of the vector (or
+// predicate) length, or `[base]` for a zero offset.
+class MemVL(base :: Reg, offset :: Int):
+  implements Operand
+  override method to_string() :: String:
+    if offset == 0
+    | "[" ++ base.to_string() ++ "]"
+    | "[" ++ base.to_string() ++ ", #" ++ str(offset) ++ ", mul vl]"
 
 //==============================================================================
 // System operands.
