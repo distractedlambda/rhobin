@@ -189,7 +189,8 @@ def one_byte_map :~ Array:
   put(m, 0x8B, "mov~ Gv,Ev rev")
   put(m, 0x8C, mod("mov~ Mw,Sw", "mov~ Rv,Sw"))
   put(m, 0x8D, "lea~ Gv,M")
-  put(m, 0x8E, mod("mov~ Sw,Mw", "mov~ Sw,Rv"))
+  // LLVM assembles `movw %ax, %ds` without 0x66, which doesn't matter.
+  put(m, 0x8E, mod("mov~ Sw,Mw", wsplit("mov~ Sw,Rd", "mov~ Sw,Rq")))
   put(m, 0x8F, reg0(mod("pop~ Ev d64", "pop~ Ev d64 noexact")))
   // 0x90 with REX.B is `xchg %r8, %rax` (see `xchg_rax_entry`).
   put(m, 0x90, pfx(~none: "nop", ~f3: "pause"))

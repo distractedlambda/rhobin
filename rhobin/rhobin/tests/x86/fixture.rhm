@@ -1,0 +1,76 @@
+#lang rhombus/static
+
+// Compiler-generated code (see `fixtures/build.sh`): every instruction must
+// decode, print in exact mode without any `.byte`, and assemble back to the
+// same bytes; and in the natural mode, assemble to an equivalent
+// instruction.
+
+import:
+  rhobin/elf
+  rhobin/x86
+  "common.rhm" open
+
+def fixtures = [
+  "sse-O0.o", "sse-O2.o", "x87-O0.o", "x87-O2.o", "general-O0.o", "general-O2.o"]
+
+// The instructions of an object's code sections, each decoded at the
+// section's address.
+fun code_of(name :: String) :: List.of(x86.Instruction):
+  def obj = elf.Object.from_bytes(fixture_bytes(name))
+  fun code(s) :: List:
+    match s
+    | r :: elf.RawSection when r.flags.contains(#'execinstr):
+        x86.decode_all(r.content, ~address: 0x10000)
+    | ~else: []
+  for List:
+    each s in obj.sections
+    each insn in code(s)
+    insn
+
+def insns :: List:
+  for List:
+    each name in fixtures
+    each insn in code_of(name)
+    insn
+
+check insns.length() > 1000 ~is #true
+
+check:
+  for List (insn :: x86.Instruction in insns):
+    skip_when !(insn is_a x86.Unknown)
+    insn.bytes
+  ~is []
+
+check:
+  for List (insn :: x86.Instruction in insns):
+    def text = insn.to_string(~exact: #true)
+    skip_when !String.contains(text, ".byte")
+    text
+  ~is []
+
+when llvm_mc
+| fun texts(exact :: Boolean) :: List:
+    for List (insn :: x86.Instruction in insns, i in 0 ..):
+      symbolize_targets(insn, i).to_string(~exact: exact)
+
+  // Exact mode: the same bytes.
+  def exact = assemble(texts(#true))
+  check:
+    for List (insn :: x86.Instruction in insns, text in texts(#true), code in exact.codes):
+      skip_when code == insn.bytes
+      [text, insn.bytes, code]
+    ~is []
+
+  // Natural mode: an equivalent instruction.
+  def natural = assemble(texts(#false))
+  check:
+    for List (insn :: x86.Instruction in insns, text in texts(#false), code in natural.codes):
+      def ok:
+        match code
+        | b :: Bytes:
+            def again = x86.decode(b, ~address: insn.address)
+            again.size == b.length() && equivalent(insn, again)
+        | ~else: #false
+      skip_when ok
+      [text, insn.bytes, code]
+    ~is []

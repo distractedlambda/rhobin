@@ -64,14 +64,21 @@ fun separate_prefix(b :~ Int, mode :~ Int) :~ String:
 // segment of a string source or a memory offset, 0x66, `lock`, `notrack`,
 // and the mandatory prefix. (The REX prefix follows, and is handled
 // separately.)
-fun implied_prefixes(enc :~ Encoding, late_seg :~ Boolean, seg :~ Boolean,
-                     lock :~ Boolean, rep :~ Int, notrack :~ Boolean) :~ List:
+fun implied_prefixes(
+  enc :~ Encoding,
+  late_seg :~ Boolean,
+  seg :~ Boolean,
+  lock :~ Boolean,
+  rep :~ Int,
+  notrack :~ Boolean,
+  osize :~ Boolean,
+) :~ List:
   def mutable l :~ List = []
   when seg && !late_seg | l := l.add(enc.segment)
   when rep != 0 | l := l.add(rep)
   when enc.has(enc_asize_used) | l := l.add(0x67)
   when seg && late_seg | l := l.add(enc.segment)
-  when enc.has(enc_osize_used) | l := l.add(0x66)
+  when osize | l := l.add(0x66)
   when lock | l := l.add(0xF0)
   when notrack | l := l.add(0x3E)
   when enc.mandatory != 0 | l := l.add(enc.mandatory)
@@ -108,12 +115,12 @@ fun att_operands(e :~ Entry, operands :~ List, osize :~ Int, keep_segment :~ Boo
 
 // The mnemonic, with its AT&T suffix and `.s` (in exact mode); `#false` if
 // a predicate alias applies and drops the immediate.
-fun att_mnemonic(e :~ Entry, enc :~ Encoding, operands :~ List, aliases :~ Boolean)
+fun att_mnemonic(e :~ Entry, osize :~ Int, operands :~ List, aliases :~ Boolean)
   :~ values(String, Boolean):
   def base:
     match e.suffix_op
     | n :: Int when !e.has(flag_mem_suffix) || (n > 0 && operands[n - 1] is_a Memory):
-        e.att ++ suffix_char(suffix_size(e, n, enc.operand_size))
+        e.att ++ suffix_char(suffix_size(e, n, osize))
     | ~else: e.att
   if aliases && cmp_mnemonics.contains(e.intel)
   | match operands.last
@@ -144,12 +151,41 @@ fun last_rep(bytes :~ Bytes, enc :~ Encoding) :~ Int:
 fun is_string(e :~ Entry) :~ Boolean:
   e.has(flag_rep) || e.has(flag_repe)
 
-fun core(operands :~ List, enc :~ Encoding, aliases :~ Boolean, keep_segment :~ Boolean)
-  :~ values(String, List):
+// The mnemonic and operands, at the instruction's operand size or (with
+// `wide`) as if it had no 0x66 prefix.
+fun core(
+  operands :~ List,
+  enc :~ Encoding,
+  aliases :~ Boolean,
+  keep_segment :~ Boolean,
+  ~wide: wide :~ Boolean = #false,
+) :~ values(String, List):
   def e = enc.entry
-  def (mnemonic, drop_imm) = att_mnemonic(e, enc, operands, aliases)
-  def ops = if drop_imm | operands.drop_last(1) | operands
-  values(mnemonic, att_operands(e, ops, enc.operand_size, keep_segment))
+  def osize = if wide | default_osize(enc) | enc.operand_size
+  def ops0:
+    if wide
+    | for List (op in operands, spec :~ OpSpec in e.ops):
+        match op
+        | r :: Register when spec.size == size_v && r.kind == #'gpr: gpr(osize, r.number)
+        | r :: Register when spec.size == size_z && r.kind == #'gpr: gpr(32, r.number)
+        | ~else: op
+    | operands
+  def (mnemonic, drop_imm) = att_mnemonic(e, osize, ops0, aliases)
+  def ops = if drop_imm | ops0.drop_last(1) | ops0
+  values(mnemonic, att_operands(e, ops, osize, keep_segment))
+
+fun default_osize(enc :~ Encoding) :~ Int:
+  def e = enc.entry
+  if enc.mode == 64 && (e.has(flag_d64) || e.has(flag_f64)) | 64 | 32
+
+// Whether an instruction's 0x66 prefix could be printed separately, with
+// the rest of it at the default operand size: only if the operand size
+// shows only in the suffix and registers, and no field's size depends on
+// it.
+fun can_widen(e :~ Entry) :~ Boolean:
+  e.suffix_op
+    && !(for any (spec :~ OpSpec in e.ops):
+           (spec.kind == #'I || spec.kind == #'J) && (spec.size == size_v || spec.size == size_z))
 
 fun natural_syntax(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~ Boolean)
   :~ Syntax:
@@ -245,14 +281,18 @@ fun exact_prefixes(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~
   def notrack = enc.has(enc_notrack)
   def rep = if enc.mandatory == 0 | last_rep(bytes, enc) | 0
 
-  // Tries to print the instruction with the given prefixes attached.
-  fun attempt(attach :~ Boolean, attach_seg :~ Boolean) :~ maybe(Syntax):
+  // Tries to print the instruction with the given prefixes attached, and
+  // with or without its operand-size prefix (`wide`).
+  fun attempt(attach :~ Boolean, attach_seg :~ Boolean, ~wide: wide :~ Boolean = #false)
+    :~ maybe(Syntax):
     // LLVM doesn't recognize predicate aliases after a prefix.
     def plain = attach && (lock || notrack || rep != 0)
-    def (mnemonic0, ops) = core(operands, enc, aliases && !plain, attach_seg)
+    def (mnemonic0, ops) = core(operands, enc, aliases && !plain, attach_seg, ~wide: wide)
     def mnemonic = if e.has(flag_rev) && mod == 3 | mnemonic0 ++ ".s" | mnemonic0
-    def implied = implied_prefixes(enc, late_seg, seg_used && attach_seg, lock && attach,
-                                   if attach | rep | 0, notrack && attach)
+    def implied:
+      implied_prefixes(
+        enc, late_seg, seg_used && attach_seg, lock && attach, if attach | rep | 0,
+        notrack && attach, enc.has(enc_osize_used) && !wide)
     cond
     | stray_rex && (!separate_rex || implied.length() > 0): #false
     | ends_with(legacy, implied):
@@ -272,4 +312,14 @@ fun exact_prefixes(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~
           ~mnemonic: mnemonic,
           ~operands: ops)
     | ~else: #false
-  attempt(#true, #true) || attempt(#false, #true) || (seg_used && attempt(#false, #false))
+  // As a last resort, an operand-size prefix can be printed separately,
+  // which LLVM puts wherever it is (as for the padding that LLVM itself
+  // emits, such as `66 66 2E 0F 1F 84 00 ...`, which it can't assemble as
+  // an instruction).
+  def widen_ok = enc.has(enc_osize_used) && can_widen(e)
+  (attempt(#true, #true)
+     || attempt(#false, #true)
+     || (seg_used && attempt(#false, #false))
+     || (widen_ok && attempt(#true, #true, ~wide: #true))
+     || (widen_ok && attempt(#false, #true, ~wide: #true))
+     || (widen_ok && seg_used && attempt(#false, #false, ~wide: #true)))
