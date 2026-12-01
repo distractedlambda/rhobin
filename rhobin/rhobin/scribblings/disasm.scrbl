@@ -377,8 +377,9 @@ instance), by copying its bytes with @rhombusmodname(ffi):
   the symbols of raw code, as
   @rhombus(disasm.disassemble_bytes) describes them, and are
   empty for an object, whose symbols are in its
-  @rhombus(object) (and in its @rhombus(disasm.Label, ~class)
-  lines). The @rhombus(demangle) function is the listing's
+  @rhombus(object) (and in its
+  @rhombus(disasm.Label, ~class) lines). The
+  @rhombus(demangle) function is the listing's
   @tech{demangler}, if any.
 
   The renderings consult the @rhombus(object) for what the
