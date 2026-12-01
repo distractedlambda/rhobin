@@ -286,9 +286,10 @@ class MemIndex(base :: Reg, index :: Reg, modifier :: maybe(Shift || Extend) = #
 
 // A system register of `mrs` and `msr` (and of `mrrs` and `msrr`), which
 // prints by name if it has one for the direction of access, and otherwise in
-// the generic form, such as `s3_0_c15_c2_0`.
+// the generic form, such as `s3_0_c15_c2_0`. (An `op0` of 0 or 1 is
+// unallocated, but LLVM decodes it, so it's kept.)
 class SysReg(
-  op0 :: Int.in(2, 3),
+  op0 :: Int.in(0, 3),
   op1 :: Int.in(0, 7),
   crn :: Int.in(0, 15),
   crm :: Int.in(0, 15),
@@ -300,10 +301,10 @@ class SysReg(
     sysreg_key(op0, op1, crn, crm, op2)
 
   property name :: maybe(String):
-    sysreg_name(encoding, write)
+    op0 >= 2 && sysreg_name(encoding, write)
 
   override method to_string() :: String:
-    sysreg_name(encoding, write)
+    name
       || ("s" ++ str(op0) ++ "_" ++ str(op1) ++ "_c" ++ str(crn)
             ++ "_c" ++ str(crm) ++ "_" ++ str(op2))
 

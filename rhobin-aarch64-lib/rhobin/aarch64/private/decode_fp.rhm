@@ -141,7 +141,7 @@ fun decode_fp1(w :~ Int, a :~ Int, sz :~ Int) :~ maybe(Instruction):
       // `fcvt` between precisions, and `bfcvt`
       def to = match opcode | 4: 2 | 5: 3 | 7: 1 | ~else: #false
       cond
-      | opcode == 6: (if sz == 2 | mk(w, a, #'bfcvt, [H(d), S(n)]) | #false)
+      | opcode == 6: (if sz == 3 | mk(w, a, #'bfcvt, [H(d), S(n)]) | #false)
       | to == sz: #false
       | ~else: mk(w, a, #'fcvt, [fpr(to, d), fpr(sz, n)])
   | opcode >= 16 && sz == 1: #false
