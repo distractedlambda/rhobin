@@ -12,6 +12,7 @@ import:
   rhobin/aarch64
   rhobin/x86
   rhobin/disasm
+  lib("rhobin/disasm/private/demangle.rhm").command_words
   "common.rhm" open
 
 fun listing(name :: String, ~demangle: demangle = #false) :: disasm.Listing:
@@ -354,6 +355,30 @@ when cxxfilt
       skip_when t.contains(part)
       [name, part]
     ~is []
+
+// The command line's `--demangle-with` splits its command as a shell would.
+check:
+  [command_words("llvm-cxxfilt -_"),
+   command_words("  'my filter' \"a b\\\"c\\\\d\\x\" e\\ f g''h  "),
+   command_words("")]
+  ~is [["llvm-cxxfilt", "-_"], ["my filter", "a b\"c\\d\\x", "e f", "gh"], []]
+
+check:
+  command_words("'open")
+  ~throws "unterminated single quote"
+
+def racket = find_tool(to_string(rkt.#{find-system-path}(#'#{exec-file})))
+
+when cxxfilt && racket
+| check:
+    def (ok, out, err):
+      run(
+        racket :~ Path,
+        ["-l-", "rhobin/disasm", "--demangle-with", "'llvm-cxxfilt' -_",
+         to_string(fixture_path("cc-O0-arm64-apple-macos11.o"))],
+        #"")
+    [ok, to_string(out).contains("<shapes::total_area(shapes::Shape const* const*, int)>:")]
+    ~is [#true, #true]
 
 //==============================================================================
 // Choosing sections

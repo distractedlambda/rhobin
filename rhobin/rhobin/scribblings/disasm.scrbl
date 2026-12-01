@@ -1087,15 +1087,25 @@ The flags are:
 
   @item{@tt{--demangle-with @italic{command}}: demangle
   names in the text with @italic{command}, a program and its
-  arguments separated by spaces, as by
-  @rhombus(disasm.filter_demangler).})
+  arguments, as by @rhombus(disasm.filter_demangler) (with
+  exactly those arguments). The @italic{command} is split
+  into words as a POSIX shell would split it, but without
+  any expansions: at whitespace, except where single quotes
+  enclose literal text, double quotes enclose text in which
+  a backslash escapes @litchar{"}, @litchar{\},
+  @litchar{$}, or @litchar{`}, or a backslash escapes the
+  character after it. It is an error for a quote to be
+  unterminated, or for the command to have no words.})
 
-For example, the following disassembles an object, and then
-reassembles it into another with the same code and
-relocations:
+For example, the following disassembles an object (with
+relocations, and with names demangled by @tt{llvm-cxxfilt}),
+disassembles it again with names demangled by another
+filter (whose path has a space in it), and then reassembles
+it into another object with the same code and relocations:
 
 @verbatim(~indent: 2){
 racket -l- rhobin/disasm -r -C prog.o
+racket -l- rhobin/disasm --demangle-with "'/opt/my tools/demangle' -v" prog.o
 racket -l- rhobin/disasm -S prog.o > prog.s
 llvm-mc -triple=x86_64-linux-gnu -filetype=obj prog.s -o prog2.o
 }

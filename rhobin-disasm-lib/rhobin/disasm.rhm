@@ -100,6 +100,7 @@ module main:
     rhobin/elf
     rhobin/macho
     parent
+    "disasm/private/demangle.rhm" open
 
   def config :: Map:
     cmdline.parse:
@@ -129,10 +130,10 @@ module main:
       cmdline.flag "--demangle":
         ~alias: "-C"
         ~help: "Demangle names with llvm-cxxfilt or c++filt"
-        cmdline.state[#'demangle] := ["llvm-cxxfilt"]
-      cmdline.flag "--demangle-with" program:
-        ~help: "Demangle names by piping them through a filter program (with arguments)"
-        cmdline.state[#'demangle] := program.split(" ")
+        cmdline.state[#'demangle] := #'auto
+      cmdline.flag "--demangle-with" command:
+        ~help: "Demangle names by piping them through a filter command (a program and arguments, quoted as for a shell)"
+        cmdline.state[#'demangle] := command_words(command)
       cmdline.args file
 
   def file :: String = (config[#'args] :~ List)[0]
@@ -150,14 +151,17 @@ module main:
   def listing0 :: Listing = disassemble(obj, ~sections: sections != [] && sections)
   def listing :: Listing:
     match config.get(#'demangle, #false)
-    | [program :: String, arg, ...]:
+    | #'auto:
+        // Either filter needs `-_` to strip the underscore of Mach-O names.
         def found:
-          rkt.#{find-executable-path}(program)
-            || (program == "llvm-cxxfilt" && rkt.#{find-executable-path}("c++filt"))
-            || error(~who: "disasm", "demangler not found", error.val(~label: "program", program))
-        def strip = if obj is_a macho.Object && program.contains("llvm-cxxfilt") | ["-_"] | []
-        listing0.with_demangle(
-          filter_demangler(found, if [arg, ...] == [] | strip | [arg, ...], listing0.names))
+          rkt.#{find-executable-path}("llvm-cxxfilt")
+            || rkt.#{find-executable-path}("c++filt")
+            || error(~who: "disasm", "no llvm-cxxfilt or c++filt found")
+        def args = if obj is_a macho.Object | ["-_"] | []
+        listing0.with_demangle(filter_demangler(found, args, listing0.names))
+    | [program :: String, arg :: String, ...]:
+        listing0.with_demangle(filter_demangler(program, [arg, ...], listing0.names))
+    | []: error(~who: "disasm", "empty demangling command")
     | ~else: listing0
   def syntax = if config.get(#'intel, #false) | #'intel | #'att
   print(
