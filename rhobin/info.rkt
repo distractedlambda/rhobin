@@ -7,11 +7,14 @@
 (define deps
   '("base"
     "profile-lib"
+    "rhobin-aarch64-lib"
     "rhobin-common-lib"
+    "rhobin-disasm-lib"
     "rhobin-elf-lib"
     "rhobin-jitlink-lib"
     "rhobin-llvm-lib"
     "rhobin-macho-lib"
+    "rhobin-x86-lib"
     "rhombus-lib"))
 
 (define build-deps
