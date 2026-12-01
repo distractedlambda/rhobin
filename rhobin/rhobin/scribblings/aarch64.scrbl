@@ -1169,8 +1169,15 @@ means that no size is printed.
   which a @rhombus(aarch64.ZASlice, ~class) selects one or
   more by index.
 
-  A @rhombus(direction) without a @rhombus(tile) is
-  meaningless, and does not print as valid syntax.
+  It is an error for a @rhombus(direction) to be given
+  without a @rhombus(tile), for a @rhombus(tile) to be given
+  without a @rhombus(size), or for the @rhombus(tile) to be
+  out of range for the @rhombus(size) (whose tiles are
+  numbered from @rhombus(0) up to @rhombus(0) for
+  @rhombus(#'b), @rhombus(1) for @rhombus(#'h), @rhombus(3)
+  for @rhombus(#'s), @rhombus(7) for @rhombus(#'d), and
+  @rhombus(15) for @rhombus(#'q)), since none of these
+  combinations has a syntax.
 }
 
 @doc(

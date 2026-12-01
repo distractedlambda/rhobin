@@ -334,6 +334,25 @@ check:
    aarch64.Imm(3, #true).to_string()]
   ~is [#true, #false, "three", "#3"]
 
+// ZA's tiles need an element size (and exist only as many as it allows),
+// and slices need a tile.
+check:
+  [aarch64.ZA().to_string(), aarch64.ZA(#false, #'s).to_string(),
+   aarch64.ZA(3, #'s).to_string(), aarch64.ZA(15, #'q, #'v).to_string()]
+  ~is ["za", "za.s", "za3.s", "za15v.q"]
+
+check:
+  aarch64.ZA(#false, #'s, #'h)
+  ~throws "slices require a tile"
+
+check:
+  aarch64.ZA(0)
+  ~throws "a tile requires an element size"
+
+check:
+  aarch64.ZA(2, #'h)
+  ~throws "no such tile"
+
 //==============================================================================
 // Symbolization
 

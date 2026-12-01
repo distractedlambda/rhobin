@@ -481,19 +481,46 @@ enum TileDirection
 
 // SME's ZA array (`za`, or with an element size, `za.s`), a tile of it
 // (`za1.s`), or a tile's horizontal or vertical slices (`za1h.s`), which an
-// index selects in a `ZASlice`.
+// index selects in a `ZASlice`. A tile needs a size (which determines how
+// many tiles there are), and slices need a tile.
 class ZA(
   tile :: maybe(Nat) = #false,
   size :: maybe(ElemSize) = #false,
   direction :: maybe(TileDirection) = #false,
 ):
   implements Operand
+  constructor (
+    tile :: maybe(Nat) = #false,
+    size :: maybe(ElemSize) = #false,
+    direction :: maybe(TileDirection) = #false,
+  ):
+    fun fail(msg :: String):
+      error(
+        ~who: "aarch64.ZA",
+        msg,
+        error.val(~label: "tile", tile),
+        error.val(~label: "size", size),
+        error.val(~label: "direction", direction))
+    cond
+    | direction && !tile: fail("slices require a tile")
+    | tile && !size: fail("a tile requires an element size")
+    | tile && (tile :~ Int) >= tile_count(size): fail("no such tile for the element size")
+    | ~else: super(tile, size, direction)
   override method to_string() :: String:
     cat(
       "za",
       if tile | dec(tile) | "",
       match direction | #'h: "h" | #'v: "v" | ~else: "",
       maybe_elem_string(size))
+
+// The number of ZA tiles with elements of `size`.
+fun tile_count(size :~ ElemSize) :~ Int:
+  match size
+  | #'b: 1
+  | #'h: 2
+  | #'s: 4
+  | #'d: 8
+  | #'q: 16
 
 // Slices of ZA selected by a register and an offset (or the `count`
 // consecutive offsets from `offset`), in vector groups of `vg`, such as
