@@ -4,15 +4,25 @@
 
 import:
   "harness.rhm" open
+  "aarch64.rhm" as aarch64
+  "disasm.rhm" as disasm
   "elf.rhm" as elf
   "jitlink.rhm" as jitlink
   "llvm.rhm" as llvm
   "macho.rhm" as macho
+  "x86.rhm" as x86
 
 export:
   benchmarks
 
-def benchmarks :: List.of(Benchmark) = elf.benchmarks ++ jitlink.benchmarks ++ llvm.benchmarks ++ macho.benchmarks
+def benchmarks :: List.of(Benchmark):
+  aarch64.benchmarks
+    ++ disasm.benchmarks
+    ++ elf.benchmarks
+    ++ jitlink.benchmarks
+    ++ llvm.benchmarks
+    ++ macho.benchmarks
+    ++ x86.benchmarks
 
 module main:
   run_main(benchmarks)
