@@ -137,11 +137,20 @@ check dec("c4e27d900cd0").operands ~is [
   reg("ymm1"), x86.Memory(~base: reg("rax"), ~index: reg("ymm2"), ~scale: 8, ~size: 32), reg("ymm0")]
 block:
   def enc :: x86.Encoding = dec("c4c17c58c1").encoding
-  check enc.vex ~is 3
+  check enc.vex ~is #'vex3
   check enc.vector_length ~is 1
   check enc.map ~is 1
   check enc.vvvv ~is 0
-check (dec("c5f858c1").encoding :: x86.Encoding).vex ~is 2
+  check enc.flags ~is [#'vector_length]
+check (dec("c5f858c1").encoding :: x86.Encoding).vex ~is #'vex2
+check (dec("4889e5").encoding :: x86.Encoding).vex ~is #false
+check (dec("4088f0").encoding :: x86.Encoding).flags ~is [#'low_byte_register]
+check (dec("66678b4004").encoding :: x86.Encoding).flags ~is [
+  #'operand_size_prefix, #'address_size_prefix]
+check (dec("3effe0").encoding :: x86.Encoding).flags ~is [#'notrack]
+check (dec("62e1fd48104c2401").encoding :: x86.Encoding).vvvv ~is 0
+// (EVEX's V' is the top bit of vvvv.)
+check (dec("62f1740058c2").encoding :: x86.Encoding).vvvv ~is 17
 
 //==============================================================================
 // EVEX: AVX-512
@@ -169,7 +178,7 @@ check dec("62f17c5858c2").operands.last ~is x86.Rounding(#'ru_sae)
 check dec("62e1fd48104c2401").operands[1] ~is x86.Memory(~base: reg("rsp"), ~disp: 0x40, ~size: 512)
 block:
   def enc :: x86.Encoding = dec("62e1fd48104c2401").encoding
-  check enc.vex ~is 4
+  check enc.vex ~is #'evex
   check enc.vector_length ~is 2
   check enc.disp_scale ~is 64
   check dec("62e1fd48104c2401").fields() ~is [x86.Field(#'displacement, 7, 1)]

@@ -196,5 +196,5 @@ fun equivalent(a :: x86.Instruction, b :: x86.Instruction) :: Boolean:
     [l[0], l[2], l[1], & l.drop(3)]
   (a.mnemonic == b.mnemonic
      && (a_ops == b_ops
-           || (a_ops.length() >= 3 && (b.encoding :: x86.Encoding).vex == 2
+           || (a_ops.length() >= 3 && (b.encoding :: x86.Encoding).vex == #'vex2
                  && swapped(a_ops) == b_ops)))

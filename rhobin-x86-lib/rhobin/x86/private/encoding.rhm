@@ -2,14 +2,18 @@
 
 // The details of an instruction's encoding that its operands don't capture,
 // and that printing the exact encoding needs. Offsets are relative to the
-// start of the instruction. (Only the decoder makes these, positionally,
-// since a constructor with keywords would be much slower.)
+// start of the instruction. Only the decoder makes these, positionally
+// (since a constructor with keywords would be much slower), with
+// `_Encoding`, which also gives the printer access to the private fields.
 
 import:
   "spec.rhm" open
 
 export:
   Encoding
+  _Encoding
+  VexKind
+  EncodingFlag
   enc_osize_used
   enc_asize_used
   enc_seg_used
@@ -54,6 +58,30 @@ def vex_2 = 2
 def vex_3 = 3
 def vex_evex = 4
 
+// The kinds of VEX prefix: two-byte (0xC5), three-byte (0xC4), and EVEX
+// (0x62).
+enum VexKind
+| vex2
+| vex3
+| evex
+
+// The `enc_` flags, for clients.
+enum EncodingFlag
+| operand_size_prefix
+| address_size_prefix
+| segment_override
+| low_byte_register
+| notrack
+| vector_length
+| ignored_bits
+
+def flag_order = [
+  enc_osize_used, enc_asize_used, enc_seg_used, enc_rex_low8, enc_notrack, enc_l_used,
+  enc_ignored_bits]
+def flag_symbols = [
+  #'operand_size_prefix, #'address_size_prefix, #'segment_override, #'low_byte_register,
+  #'notrack, #'vector_length, #'ignored_bits]
+
 // - `mode`: 64 or 32.
 // - `prefix_end`: the offset of the REX or VEX prefix that applies (if
 //   any), or else of the opcode; the bytes before it are legacy prefixes
@@ -63,8 +91,9 @@ def vex_evex = 4
 //   (W = 8, R = 4, X = 2, B = 1) that affect the instruction. With a VEX
 //   prefix, `rex` has its W, R, X, and B bits (un-inverted) in the bits of
 //   a REX prefix, with 0x40.
-// - `vex`: the kind of VEX prefix (`vex_none`, ...); `vvvv`, its register
-//   field (un-inverted); and `vector_length`, its L field (0 or 1, or with
+// - `vex_code`: the kind of VEX prefix (`vex_none`, ...), which `vex`
+//   shows as a `VexKind`; `vvvv`, its register field (un-inverted, with
+//   EVEX's V' as bit 4); and `vector_length`, its L field (0 or 1, or with
 //   EVEX, 0-2, or 2 if EVEX.L'L is a rounding mode).
 // - `evex`: EVEX's payload bytes (P0, P1, P2, from the most significant),
 //   or 0; `disp_scale`, the factor (N) that scales an EVEX instruction's
@@ -78,9 +107,11 @@ def vex_evex = 4
 // - `mandatory`: the prefix (0x66, 0xF2, or 0xF3) that selects the
 //   instruction, or 0; `segment`: the segment-override prefix that applies,
 //   or 0.
-// - `flags`: a combination of the `enc_` flags.
+// - `flag_bits`: a combination of the `enc_` flags, which `flags` shows as
+//   `EncodingFlag`s.
+// - `entry`: the table entry of the instruction's form.
 class Encoding(
-  entry :~ Entry,
+  private entry :~ Entry,
   mode :~ Int,
   prefix_end :~ Int,
   rex :~ Int,
@@ -100,14 +131,30 @@ class Encoding(
   address_size :~ Int,
   mandatory :~ Int,
   segment :~ Int,
-  flags :~ Int,
-  vex :~ Int,
+  private flag_bits :~ Int,
+  private vex_code :~ Int,
   vvvv :~ Int,
   vector_length :~ Int,
   evex :~ Int,
   disp_scale :~ Int,
 ):
-  method has(flag :~ Int) :~ Boolean:
-    (flags bits.and flag) != 0
-  property mod :~ Int:
+  internal _Encoding
+  constructor ~error
+
+  private method has_bit(flag :~ Int) :~ Boolean:
+    (flag_bits bits.and flag) != 0
+
+  property mod :: Int:
     if modrm < 0 | -1 | modrm bits.(>>) 6
+
+  property vex :: maybe(VexKind):
+    match vex_code
+    | 2: #'vex2
+    | 3: #'vex3
+    | 4: #'evex
+    | ~else: #false
+
+  property flags :: List.of(EncodingFlag):
+    for List (bit in flag_order, flag in flag_symbols):
+      skip_when (flag_bits bits.and bit) == 0
+      flag

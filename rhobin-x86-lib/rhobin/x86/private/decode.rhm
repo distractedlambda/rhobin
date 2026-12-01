@@ -932,7 +932,7 @@ fun decode_operands(
         immutable_subbytes(bstr, start, pos),
         mnemonic,
         operands2,
-        Encoding(
+        _Encoding(
           e,
           mode,
           (cond
@@ -958,7 +958,7 @@ fun decode_operands(
           seg,
           flags,
           if vex | (vex :~ VexInfo).kind | vex_none,
-          vvvv,
+          vvvv + v2,
           if vex | (vex :~ VexInfo).l | 0,
           if ev | (ev :~ EvexInfo).payload | 0,
           disp_scale))

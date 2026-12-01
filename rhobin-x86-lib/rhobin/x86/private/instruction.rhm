@@ -58,7 +58,7 @@ class Instruction(
     match field
     | f :: Field:
         def kind = f.kind
-        def specs :~ Array = (encoding :~ Encoding).entry.ops
+        def specs :~ Array = (encoding :~ _Encoding).entry.ops
         def mutable seen_imm = 0
         def new_operands:
           for List (op in operands, i in 0 ..):

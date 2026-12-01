@@ -362,7 +362,6 @@ decoder deliberately differs from LLVM, are as follows:
 
 @doc(
   class x86.Encoding(
-    entry,
     mode :: Int,
     prefix_end :: Int,
     rex :: Int,
@@ -382,29 +381,36 @@ decoder deliberately differs from LLVM, are as follows:
     address_size :: Int,
     mandatory :: Int,
     segment :: Int,
-    flags :: Int,
-    vex :: Int,
     vvvv :: Int,
     vector_length :: Int,
     evex :: Int,
     disp_scale :: Int,
   )
-  method (enc :: x86.Encoding).has(flag :: Int) :: Boolean
+  property (enc :: x86.Encoding).vex :: maybe(x86.VexKind)
+  property (enc :: x86.Encoding).flags :: List.of(x86.EncodingFlag)
   property (enc :: x86.Encoding).mod :: Int
+  enum x86.VexKind
+  | vex2
+  | vex3
+  | evex
+  enum x86.EncodingFlag
+  | operand_size_prefix
+  | address_size_prefix
+  | segment_override
+  | low_byte_register
+  | notrack
+  | vector_length
+  | ignored_bits
 ){
   The details of an instruction's encoding that its operands
   do not capture, as the decoder found them, and as printing
   the exact encoding needs them. Only the decoder makes
-  these, and it constructs them by position (since a
-  constructor with keywords would be much slower), without
-  checking the fields. All offsets are in bytes from the
-  start of the instruction. More specifically:
+  these (there is no public constructor), and it also keeps
+  in them its own description of the instruction's form,
+  which is not part of this library's interface. All
+  offsets are in bytes from the start of the instruction.
+  More specifically:
   @itemlist(
-    @item{The @rhombus(entry) is the decoder's internal
-    description of the instruction's form (its mnemonics,
-    operand specifications, and so on), which is not part of
-    this library's interface.},
-
     @item{The @rhombus(mode) is @rhombus(64) or
     @rhombus(32), as given to @rhombus(x86.decode).},
 
@@ -426,8 +432,9 @@ decoder deliberately differs from LLVM, are as follows:
     opcode map (@rhombus(0) for the one-byte map, and
     @rhombus(1), @rhombus(2), and @rhombus(3) for @tt{0F},
     @tt{0F38}, and @tt{0F3A}, or with a VEX or EVEX prefix,
-    the number of the prefix's map, from @rhombus(1) to
-    @rhombus(6)), and the opcode byte itself.},
+    the number of the prefix's map, which is the same for
+    those three, and @rhombus(5) or @rhombus(6) for
+    AVX512-FP16's maps), and the opcode byte itself.},
 
     @item{The @rhombus(modrm) and @rhombus(sib) are the
     ModRM and SIB bytes, or @rhombus(-1) for each that is
@@ -454,46 +461,51 @@ decoder deliberately differs from LLVM, are as follows:
     there is none; and the @rhombus(segment) is the
     segment-override prefix that applies, or @rhombus(0).},
 
-    @item{The @rhombus(flags) are a combination of the
-    following bits, which the @rhombus(x86.Encoding.has)
-    method tests: @rhombus(1) if @tt{0x66} sets the operand
-    size; @rhombus(2) if @tt{0x67} sets the size of an
-    address that the instruction uses; @rhombus(4) if the
-    segment override applies to a memory operand;
-    @rhombus(8) if the instruction uses @tt{%spl},
-    @tt{%bpl}, @tt{%sil}, or @tt{%dil} (and so needs a REX
-    prefix); @rhombus(16) if @tt{0x3E} marks an indirect
-    branch as @tt{notrack}; @rhombus(32) if VEX.L (or EVEX's
-    @tt{L'L}) affects the instruction; and @rhombus(64) if
-    the encoding sets bits that the instruction ignores, and
-    that LLVM's assembler would not set (such as the low
-    bits of an @tt{is4} immediate).},
-
-    @item{The @rhombus(vex) is the kind of VEX prefix:
-    @rhombus(0) for none, @rhombus(2) for a two-byte VEX
-    prefix (@tt{0xC5}), @rhombus(3) for a three-byte one
-    (@tt{0xC4}), and @rhombus(4) for EVEX (@tt{0x62}). The
-    @rhombus(vvvv) is the prefix's @tt{vvvv} field
-    (un-inverted, and with EVEX's @tt{V'} as its fifth bit),
-    and the @rhombus(vector_length) is its L field
-    (@rhombus(0) or @rhombus(1)), or EVEX's @tt{L'L}
-    (@rhombus(0) through @rhombus(2), or @rhombus(2) when it
-    is a rounding mode).},
+    @item{The @rhombus(x86.Encoding.vex) property is the
+    kind of VEX prefix: @rhombus(#'vex2) for a two-byte VEX
+    prefix (@tt{0xC5}), @rhombus(#'vex3) for a three-byte one
+    (@tt{0xC4}), @rhombus(#'evex) for EVEX (@tt{0x62}), or
+    @rhombus(#false) for none. The @rhombus(vvvv) is the
+    prefix's @tt{vvvv} field (un-inverted, and with EVEX's
+    @tt{V'} as its fifth bit), or @rhombus(0), and the
+    @rhombus(vector_length) is its L field (@rhombus(0) or
+    @rhombus(1)), or EVEX's @tt{L'L} (@rhombus(0) through
+    @rhombus(2), or @rhombus(2) when it is a rounding mode).},
 
     @item{The @rhombus(evex) is the payload of an EVEX
     prefix (its three bytes after @tt{0x62}, as one number
     with the first in the most significant byte), or
     @rhombus(0), and the @rhombus(disp_scale) is the factor
     (the N of ``disp8*N'') by which EVEX scales an 8-bit
-    displacement, or @rhombus(1).})
+    displacement, or @rhombus(1).},
+
+    @item{The @rhombus(x86.Encoding.flags) property lists
+    the facts about the encoding that printing it exactly
+    depends on, in the order of the enumeration:
+    @rhombus(#'operand_size_prefix) if @tt{0x66} sets the
+    operand size; @rhombus(#'address_size_prefix) if
+    @tt{0x67} sets the size of an address that the
+    instruction uses; @rhombus(#'segment_override) if the
+    segment override applies to a memory operand;
+    @rhombus(#'low_byte_register) if the instruction uses
+    @tt{%spl}, @tt{%bpl}, @tt{%sil}, or @tt{%dil} (and so
+    needs a REX prefix); @rhombus(#'notrack) if @tt{0x3E}
+    marks an indirect branch as @tt{notrack};
+    @rhombus(#'vector_length) if VEX.L (or EVEX's @tt{L'L})
+    affects the instruction; and @rhombus(#'ignored_bits) if
+    the encoding sets bits that the instruction ignores, and
+    that LLVM's assembler would not set (such as the low
+    bits of an @tt{is4} immediate).})
 
   @examples(
     ~eval: x86_eval
     ~repl:
       def enc = x86.decode(#"\x48\x8B\x44\x24\x08").encoding
-      [enc.rex, enc.rex_used]
+      [enc.prefix_end, enc.rex, enc.rex_used]
       [enc.map, enc.opcode, enc.modrm, enc.sib]
       [enc.disp_offset, enc.disp_size]
+      x86.decode(#"\x66\x8B\x44\x24\x08").encoding.flags
+      x86.decode(#"\xC5\xFC\x58\xC1").encoding.vex
   )
 }
 

@@ -23,6 +23,8 @@ export:
   Instruction
   Unknown
   Encoding
+  VexKind
+  EncodingFlag
   Syntax
   Indirect
   Literal
