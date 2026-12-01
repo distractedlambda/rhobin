@@ -12,9 +12,13 @@ import:
   "disasm/private/listing.rhm" open
   "disasm/private/elf_listing.rhm" open
   "disasm/private/macho_listing.rhm" open
+  "disasm/private/raw_listing.rhm" open
+  "disasm/private/demangle.rhm" open
 
 export:
   disassemble
+  disassemble_bytes
+  filter_demangler
   Listing
   Arch
   Format
@@ -64,3 +68,102 @@ fun disassemble(
   match obj
   | e :: elf.Object: to_listing(elf_listing(e, select, demangle))
   | m :: macho.Object: to_listing(macho_listing(m, select, demangle))
+
+// Disassembles raw code for an architecture, such as the output of a JIT
+// compiler: the bytes of `bstr`, starting at `address`, with labels for
+// `symbols` (a map from names, as strings or byte strings, to addresses),
+// which also name PC-relative targets outside the code.
+fun disassemble_bytes(
+  bstr :: Bytes,
+  ~arch: arch :: Arch,
+  ~address: address :: Nat = 0,
+  ~symbols: symbols :: Map = {},
+  ~demangle: demangle :: maybe(Function.of_arity(1)) = #false,
+) :: Listing:
+  def syms:
+    for List ((name, a) in symbols):
+      def n :~ ImmutableBytes:
+        match name
+        | s :: String: s.utf8_bytes().snapshot()
+        | b :: Bytes: b.snapshot()
+      [a, n]
+  to_listing(raw_listing(bstr, arch, address, syms, demangle))
+
+//==============================================================================
+// A small command-line `objdump`: `racket -l- rhobin/disasm [flag ...] file`.
+
+module main:
+  import:
+    rhombus/cmdline
+    lib("racket/base.rkt") as rkt
+    rhobin/elf
+    rhobin/macho
+    parent
+
+  def config :: Map:
+    cmdline.parse:
+      cmdline.flag "--reloc":
+        ~alias: "-r"
+        ~help: "Show the relocations of each instruction"
+        cmdline.state[#'reloc] := #true
+      cmdline.flag "--no-aliases":
+        ~help: "Print instructions without their preferred aliases"
+        cmdline.state[#'no_aliases] := #true
+      cmdline.flag "--intel":
+        ~help: "Print x86 instructions in Intel syntax"
+        cmdline.state[#'intel] := #true
+      cmdline.flag "--no-show-raw-insn":
+        ~help: "Leave out the bytes of instructions"
+        cmdline.state[#'no_raw] := #true
+      cmdline.flag "--assembly":
+        ~alias: "-S"
+        ~help: "Print assembly that reassembles to the same code and relocations"
+        cmdline.state[#'assembly] := #true
+      cmdline.flag "--section" name:
+        ~alias: "-j"
+        ~multi
+        ~init: { #'sections: [] }
+        ~help: "Disassemble the named section (repeatable; for Mach-O, `__text` or `__TEXT,__text`)"
+        cmdline.state[#'sections] := (cmdline.state[#'sections] :~ List).add(name)
+      cmdline.flag "--demangle":
+        ~alias: "-C"
+        ~help: "Demangle names with llvm-cxxfilt or c++filt"
+        cmdline.state[#'demangle] := ["llvm-cxxfilt"]
+      cmdline.flag "--demangle-with" program:
+        ~help: "Demangle names by piping them through a filter program (with arguments)"
+        cmdline.state[#'demangle] := program.split(" ")
+      cmdline.args file
+
+  def file :: String = (config[#'args] :~ List)[0]
+  def bstr :: Bytes:
+    def in = Port.Input.open_file(file)
+    def out = Port.Output.open_bytes()
+    in.copy_to(out)
+    in.close()
+    out.get_bytes()
+  def obj:
+    if bstr.length() >= 4 && bstr[0] == 0x7F && bstr[1] == 0x45
+    | elf.Object.from_bytes(bstr)
+    | macho.Object.from_bytes(bstr)
+  def sections = config[#'sections]
+  def listing0 :: Listing = disassemble(obj, ~sections: sections != [] && sections)
+  def listing :: Listing:
+    match config.get(#'demangle, #false)
+    | [program :: String, arg, ...]:
+        def found:
+          rkt.#{find-executable-path}(program)
+            || (program == "llvm-cxxfilt" && rkt.#{find-executable-path}("c++filt"))
+            || error(~who: "disasm", "demangler not found", error.val(~label: "program", program))
+        def strip = if obj is_a macho.Object && program.contains("llvm-cxxfilt") | ["-_"] | []
+        listing0.with_demangle(
+          filter_demangler(found, if [arg, ...] == [] | strip | [arg, ...], listing0.names))
+    | ~else: listing0
+  def syntax = if config.get(#'intel, #false) | #'intel | #'att
+  print(
+    if config.get(#'assembly, #false)
+    | listing.to_assembly(~aliases: !config.get(#'no_aliases, #false), ~syntax: syntax)
+    | listing.to_string(
+        ~relocations: config.get(#'reloc, #false),
+        ~aliases: !config.get(#'no_aliases, #false),
+        ~syntax: syntax,
+        ~raw_bytes: !config.get(#'no_raw, #false)))

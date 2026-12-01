@@ -114,9 +114,21 @@ class Names(l :: ListingData):
 
   // A location as `name+0x10`, for comments.
   method location_display(loc :: Location) :: String:
-    match label_before(loc)
-    | lab :: Label: display(lab.name) ++ hex_signed(loc.offset - lab.offset)
-    | ~else: section_name(loc.section) ++ hex_signed(loc.offset)
+    def sec :: maybe(Section) = sections.get(loc.section, #false)
+    cond
+    | l.format == #'raw && sec && (loc.offset < 0 || loc.offset > (sec :~ Section).size):
+        // A target outside raw code, named by the nearest symbol before it.
+        def a = (sec :~ Section).address + loc.offset
+        def best:
+          for values(best = #false) (s :: List in (l.object :~ List)):
+            if (s[0] :~ Int) <= a | s | best
+        match best
+        | [b :: Int, n :: Bytes]: display(n) ++ hex_signed(a - b)
+        | ~else: hex(a)
+    | ~else:
+        match label_before(loc)
+        | lab :: Label: display(lab.name) ++ hex_signed(loc.offset - lab.offset)
+        | ~else: section_name(loc.section) ++ hex_signed(loc.offset)
 
   // A symbol of an expression, as a listing's text shows it.
   method text_symbol(sym :: ImmutableBytes || Location) :: String:

@@ -1,0 +1,74 @@
+#lang rhombus/static
+
+// Demangling names by piping them through a filter program, such as
+// `c++filt` or `llvm-cxxfilt`.
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/system.rkt") as system
+  rhobin/common/binary open
+  "model.rhm" open
+
+export:
+  filter_demangler
+  listing_names
+
+// The names that a listing's text shows: labels and relocations' symbols.
+fun listing_names(l :: ListingData) :: List.of(ImmutableBytes):
+  def names :: MutableSet = MutableSet()
+  for (s :: Section in l.sections):
+    for (line in s.lines):
+      match line
+      | lab :: Label: names.add(lab.name)
+      | ~else: #void
+    for (r :: Relocation in s.relocations):
+      match r.symbol
+      | n :: Bytes: names.add(n)
+      | ~else: #void
+      match r.minus
+      | n :: Bytes: names.add(n)
+      | ~else: #void
+  for List (n in names): n
+
+// A demangler for `names` that runs `program` (a path, or a name to find on
+// PATH) once, with `args`, giving it the names one per line and reading the
+// results one per line. It gives `#false` for a name that the filter leaves
+// as it is, and for names that aren't in `names`.
+fun filter_demangler(
+  program :: Path || String,
+  args :: List.of(String),
+  names :: List.of(Bytes),
+) :: Function.of_arity(1):
+  def exe :: Path:
+    match program
+    | p :: Path: p
+    | s :: String:
+        (s.contains("/") && Path(s)) || rkt.#{find-executable-path}(s)
+          || error(~who: "disasm", "demangler not found", error.val(~label: "program", s))
+  def plain:
+    for List (n in names):
+      skip_when (for any (b in n): b == 0x0A || b == 0x0D)
+      n.snapshot()
+  def input:
+    def out = Port.Output.open_bytes()
+    for (n :: Bytes in plain):
+      out.write_bytes(n)
+      out.write_bytes(#"\n")
+    out.get_bytes()
+  def out = Port.Output.open_bytes()
+  def ok:
+    parameterize {
+      Port.Input.current: Port.Input.open_bytes(input),
+      Port.Output.current: out,
+      Port.Output.current_error: Port.Output.open_bytes(),
+    }:
+      system.#{system*}(exe, & args)
+  unless ok
+  | error(~who: "disasm", "demangler failed", error.val(~label: "program", exe))
+  def text :: Bytes = out.get_bytes()
+  def results :: List = utf8_string(text, 0, text.length()).split("\n")
+  def table :: Map:
+    for Map (n :: Bytes in plain, r :: String in results):
+      skip_when r == utf8_string(n, 0, n.length())
+      values(n, r)
+  fun (name :: Bytes): table.get(name.snapshot(), #false)

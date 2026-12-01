@@ -266,10 +266,12 @@ fun command_size(c :: macho.Command, is64 :: Boolean) :: Nat:
   | ~else: 0
 
 // The data ranges of code sections, by section index, from the
-// LC_DATA_IN_CODE command (if any). Its entries give offsets in the file,
-// which the model doesn't keep; they're computed by assuming that section
-// contents start after the load commands, at offsets that follow their
-// addresses, as in objects that LLVM writes.
+// LC_DATA_IN_CODE command (if any). Its entries give offsets in the file
+// (which the model doesn't keep), except that LLVM writes addresses into
+// relocatable objects. An entry's offset is taken as an address if it lies in
+// a section, and otherwise as a file offset, assuming that section contents
+// start after the load commands at offsets that follow their addresses (as
+// in objects that LLVM writes).
 fun data_in_code_ranges(obj :: macho.Object, secs :: Array) :: Map:
   def is64 = obj.cls == #'macho64
   def big = obj.byte_order == #'big
@@ -285,13 +287,16 @@ fun data_in_code_ranges(obj :: macho.Object, secs :: Array) :: Map:
         (if is64 | 32 | 28) + (for values(n = 0) (c in obj.commands): n + command_size(c, is64))
       def ranges :: MutableMap = MutableMap()
       for (k in 0 .. bstr.length() div 8):
-        def off = u32_ref(bstr, 8 * k, big) - start
+        def raw = u32_ref(bstr, 8 * k, big)
         def len = u16_ref(bstr, 8 * k + 4, big)
-        for (s in secs, i in 0 ..):
-          match s
-          | c :: macho.ContentSection when c.address <= off && off < c.address + c.content.length():
-              def rel = off - c.address
-              ranges[i] := (ranges.get(i, []) :~ List).add([rel, rel + len])
-          | ~else: #void
+        fun place(off :: Int) :: Boolean:
+          for any (s in secs, i in 0 ..):
+            match s
+            | c :: macho.ContentSection when c.address <= off && off < c.address + c.content.length():
+                def rel = off - c.address
+                ranges[i] := (ranges.get(i, []) :~ List).add([rel, rel + len])
+                #true
+            | ~else: #false
+        place(raw) || place(raw - start)
       ranges.snapshot()
   | ~else: {}

@@ -1,0 +1,52 @@
+#lang rhombus/static
+
+// Listings of raw code, such as the output of a JIT compiler.
+
+import:
+  rhobin/common/list open
+  "model.rhm" open
+  "build.rhm" open
+
+export:
+  raw_listing
+
+// The listing of code in `bstr` at `address`, with labels for the symbols
+// (pairs of a name and an address) that lie in it. The listing's `object` is
+// the list of all symbols, as `[address, name]` sorted by address, which
+// names targets outside the code.
+fun raw_listing(
+  bstr :: Bytes,
+  arch :: Arch,
+  address :: Nat,
+  symbols :: List.of(List),
+  demangle :: maybe(Function.of_arity(1)),
+) :: ListingData:
+  def size = bstr.length()
+  def sorted = symbols.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0])
+  def labels:
+    for List (s :: List in sorted):
+      def [a :: Int, name] = s
+      skip_when !(a >= address && a <= address + size)
+      Label(~offset: a - address, ~address: a, ~name: name)
+  def section:
+    Section(
+      ~index: 0,
+      ~name: #".text",
+      ~address: address,
+      ~size: size,
+      ~code: #true,
+      ~lines: build_lines(
+        ~arch: arch,
+        ~content: bstr,
+        ~address: address,
+        ~size: size,
+        ~code: #true,
+        ~labels: labels,
+        ~relocations: [],
+        ~locate: fun (a :: Int): Location(0, a - address)))
+  ListingData(
+    ~format: #'raw,
+    ~arch: arch,
+    ~sections: [section],
+    ~object: sorted,
+    ~demangle: demangle)

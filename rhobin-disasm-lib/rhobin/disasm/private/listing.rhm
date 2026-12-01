@@ -6,6 +6,7 @@ import:
   "model.rhm" open
   "text.rhm" open
   "asm.rhm" open
+  "demangle.rhm" open
 
 export:
   Listing
@@ -43,6 +44,20 @@ class Listing():
     ~syntax: syntax :: Any.of(#'att, #'intel) = #'att,
   ) :: String:
     listing_assembly(this, ~aliases: aliases, ~syntax: syntax)
+
+  // The listing with another demangler for its text.
+  method with_demangle(demangle :: maybe(Function.of_arity(1))) :: Listing:
+    Listing(
+      ~format: format,
+      ~arch: arch,
+      ~sections: sections,
+      ~object: object,
+      ~demangle: demangle)
+
+  // The names that the listing's text can show (as the object has them):
+  // those of labels and of relocations' symbols.
+  property names :: List.of(ImmutableBytes):
+    listing_names(this)
 
   // An LLVM target triple for assembling the listing's assembly.
   property triple :: String:
