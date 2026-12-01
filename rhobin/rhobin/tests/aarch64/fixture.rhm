@@ -3,7 +3,7 @@
 // Round trips of compiler-generated code (see fixtures/build.sh): every
 // instruction of the code sections must assemble back to its word with
 // `llvm-mc`, with aliases on and off and with `~exact` on and off, and every
-// word outside the groups that the decoder leaves out must decode.
+// word must decode.
 
 import:
   lib("racket/base.rkt") as rkt
@@ -38,17 +38,11 @@ fun code(name :: String) :: List.of(aarch64.Instruction):
     each i: aarch64.decode_bytes(raw.content, ~address: raw.address)
     i
 
-// SME is left to a later version of the decoder.
-fun is_unimplemented(w :: Int) :: Boolean:
-  match bits.field(w, 25, 29)
-  | 0: w bits.(?) 31
-  | ~else: #false
-
 check:
   for List:
     each name: fixtures
     each i: code(name)
-    skip_when !(i is_a aarch64.Unknown) || is_unimplemented(i.word)
+    skip_when !(i is_a aarch64.Unknown)
     name ++ ": " ++ hex(i.word)
   ~is []
 

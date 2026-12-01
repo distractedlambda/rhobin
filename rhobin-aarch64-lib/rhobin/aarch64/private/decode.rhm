@@ -31,8 +31,9 @@ fun decode_word(w :~ Int, a :~ Int) :~ Instruction:
     | 0b0100 || 0b0110 || 0b1100 || 0b1110: decode_ldst(w, a)
     | 0b0010: decode_sve(w, a)
     | 0b0000:
-        if fld(w, 16, 16) == 0
-        | mk(w, a, #'udf, [imm(fld(w, 0, 16))])
-        | #false
+        cond
+        | bit(w, 31) == 1: decode_sme(w, a)
+        | fld(w, 16, 16) == 0: mk(w, a, #'udf, [imm(fld(w, 0, 16))])
+        | ~else: #false
     | ~else: #false
   insn || Unknown(a, w)

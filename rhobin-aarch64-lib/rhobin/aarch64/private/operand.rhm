@@ -49,6 +49,12 @@ export:
   PList
   PElem
   Indexed
+  ZTReg
+  TileDirection
+  ZA
+  ZASlice
+  TileList
+  Braced
   MemVL
   Pattern
   Mul
@@ -370,11 +376,83 @@ class PElem(reg :: PReg || PNReg, index :: Reg, offset :: Nat):
   override method to_string() :: String:
     (reg :~ Operand).to_string() ++ "[" ++ index.to_string() ++ ", " ++ str(offset) ++ "]"
 
-// An operand with an index, such as `pn8[1]` (of `pext`).
-class Indexed(base :: Operand, index :: Nat):
+// An operand with an index, such as `pn8[1]` (of `pext`) or `zt0[1]`, or
+// with `mul_vl`, an index in vector lengths, such as `zt0[2, mul vl]`.
+class Indexed(base :: Operand, index :: Nat, ~mul_vl: mul_vl :: Boolean = #false):
   implements Operand
   override method to_string() :: String:
-    base.to_string() ++ "[" ++ str(index) ++ "]"
+    base.to_string() ++ "[" ++ str(index) ++ (if mul_vl | ", mul vl]" | "]")
+
+// The SME lookup-table register, `zt0`.
+class ZTReg(number :: Int.in(0, 0) = 0):
+  implements Operand
+  override method to_string() :: String:
+    "zt" ++ str(number)
+
+// The direction of a slice of a ZA tile: horizontal or vertical.
+enum TileDirection
+| h
+| v
+
+// SME's ZA array (`za`, or with an element size, `za.s`), a tile of it
+// (`za1.s`), or a tile's horizontal or vertical slices (`za1h.s`), which an
+// index selects in a `ZASlice`.
+class ZA(
+  tile :: maybe(Nat) = #false,
+  size :: maybe(ElemSize) = #false,
+  direction :: maybe(TileDirection) = #false,
+):
+  implements Operand
+  override method to_string() :: String:
+    "za" ++ (if tile | str(tile) | "") ++ (if direction | str(direction) | "")
+      ++ maybe_elem_string(size)
+
+// Slices of ZA selected by a register and an offset (or the `count`
+// consecutive offsets from `offset`), in vector groups of `vg`, such as
+// `za0h.s[w12, 3]`, `za.d[w8, 0, vgx2]`, or `za.s[w8, 0:3, vgx4]`.
+class ZASlice(
+  array :: ZA,
+  index :: Reg,
+  offset :: Nat,
+  ~count: count :: PosInt = 1,
+  ~vg: vg :: maybe(PosInt) = #false,
+):
+  implements Operand
+  override method to_string() :: String:
+    array.to_string() ++ "[" ++ index.to_string() ++ ", " ++ str(offset)
+      ++ (if count > 1 | ":" ++ str(offset + count - 1) | "")
+      ++ (if vg | ", vgx" ++ str(vg) | "") ++ "]"
+
+// The 64-bit tiles of ZA that a mask selects (as of `zero`), which print as
+// the fewest tiles: `{za}`, `{za0.h}`, `{za0.s, za2.d}`, ....
+class TileList(mask :: Int.in(0, 255)):
+  implements Operand
+  override method to_string() :: String:
+    def parts :~ List:
+      if mask == 255
+      | ["za"]
+      | recur loop (m = mask, out :~ List = [], tiles :~ List = tile_groups):
+          match tiles
+          | []: out
+          | [[tiles_mask :~ Int, name :~ String], & rest]:
+              if (m bits.and tiles_mask) == tiles_mask
+              | loop(m bits.and (bits.not tiles_mask), out.add(name), rest)
+              | loop(m, out, rest)
+    "{" ++ String.append(& for List (p in parts, i in 0 ..): (if i == 0 | "" | ", ") ++ p) ++ "}"
+
+def tile_groups :: List:
+  [
+    [0x55, "za0.h"], [0xAA, "za1.h"],
+    [0x11, "za0.s"], [0x22, "za1.s"], [0x44, "za2.s"], [0x88, "za3.s"],
+    [0x01, "za0.d"], [0x02, "za1.d"], [0x04, "za2.d"], [0x08, "za3.d"],
+    [0x10, "za4.d"], [0x20, "za5.d"], [0x40, "za6.d"], [0x80, "za7.d"],
+  ]
+
+// An operand in braces, such as `{za0h.b[w12, 0]}` or `{zt0}`.
+class Braced(operand :: Operand):
+  implements Operand
+  override method to_string() :: String:
+    "{" ++ operand.to_string() ++ "}"
 
 // A predicate constraint (of `ptrue`, `cntd`, ...), which prints by name if it
 // has one (such as `vl8` or `all`), and otherwise as an immediate.

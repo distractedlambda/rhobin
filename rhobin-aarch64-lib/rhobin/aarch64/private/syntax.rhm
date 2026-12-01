@@ -186,6 +186,8 @@ fun base_alias_syntax(opcode :: Symbol, operands :: List, word :: Int) :: maybe(
           def s = to_string(opcode)
           syn((if s[0] == Char"s" | "sxtl" | "uxtl") ++ s.substring(5 ..), [rd, rn])
       | ~else: #false
+  // SME
+  | #'mova: syn("mov", operands)
   // Data processing (register)
   | #'sbc:
       match operands

@@ -48,6 +48,20 @@
 //   LI        a logical immediate (N:immr:imms)
 //   F8        an 8-bit floating-point immediate
 //   WI:b      a 32-bit register numbered from b (a slice index)
+//   ZA, TL, TH, TV
+//             SME's ZA array, a tile, or a tile's horizontal or vertical
+//             slices; with an index of a register, an offset, and perhaps
+//             `=vgx2` or `=vgx4`, a `ZASlice`
+//   R:n       a range of n offsets, starting at n times the field
+//   ZM:m:o    a vector register numbered m times the field plus o
+//   L:n:m:o   (with o) a list starting at m times the field plus o
+//   LS:n:s    a list of n registers s apart, starting in z0-z7 or z16-z23
+//             by the field's top bit
+//   ZT0, ZK, ML
+//             `zt0`, a vector register of z20-z23 and z28-z31, and a list of
+//             ZA tiles by mask
+//
+// An operand in braces, `{<operand>}`, is printed in braces.
 
 import:
   "operand.rhm" open
@@ -95,6 +109,17 @@ def k_wi = 28
 def k_mem = 30
 def k_lit = 31
 def k_mulvl = 32
+def k_za = 33
+def k_tl = 34
+def k_th = 35
+def k_tv = 36
+def k_r = 37
+def k_zm = 38
+def k_ls = 39
+def k_zt0 = 40
+def k_zk = 41
+def k_ml = 42
+def k_braced = 43
 
 def kind_codes :: Map:
   {
@@ -102,7 +127,8 @@ def kind_codes :: Map:
     "W": k_w, "Wsp": k_wsp, "XS": k_xs, "ZX": k_zx, "F": k_f, "V": k_v, "I": k_i,
     "PAT": k_pat, "VLX": k_vlx, "PRF": k_prf, "MUL": k_mul, "S": k_s, "U": k_u,
     "SHR": k_shr, "SHL": k_shl, "ROT": k_rot, "FC": k_fc, "AI": k_ai, "CI": k_ci,
-    "LI": k_li, "F8": k_f8, "WI": k_wi,
+    "LI": k_li, "F8": k_f8, "WI": k_wi, "ZA": k_za, "TL": k_tl, "TH": k_th, "TV": k_tv,
+    "R": k_r, "ZM": k_zm, "LS": k_ls, "ZT0": k_zt0, "ZK": k_zk, "ML": k_ml,
   }
 
 // An operand's specification: its kind, field (as pairs of low bit and
@@ -119,6 +145,7 @@ class Spec(
   p1 :: Any,
   p2 :: Any,
   sub :: Any,
+  p3 :: Any = #false,
 )
 
 def no_sizes :: Array = Array(#false, #false, #false, #false)
@@ -174,6 +201,9 @@ fun parse_spec(tok0 :~ String) :~ Spec:
       def items = for Array (t in split_top(tok.substring(1, tok.length() - 1), Char",")):
         parse_spec(t)
       Spec(k_mem, Array(), 0, no_sizes, #false, #false, #false, items)
+  | tok.starts_with("{"):
+      def inner = parse_spec(tok.substring(1, tok.length() - 1))
+      Spec(k_braced, Array(), 0, no_sizes, #false, #false, #false, inner)
   | tok == "=mul vl":
       Spec(k_mulvl, Array(), 0, no_sizes, #false, #false, #false, #false)
   | tok.starts_with("="):
@@ -218,7 +248,8 @@ fun parse_spec(tok0 :~ String) :~ Spec:
           if Char.is_numeric(p[0]) | String.to_number(p) | p
       def p1 = if kind == k_v | lanes | (if ps.length() > 0 | ps[0] | #false)
       def p2 = if ps.length() > 1 | ps[1] | #false
-      Spec(kind, segs, width, sizes, qualifier, p1, p2, sub)
+      def p3 = if ps.length() > 2 | ps[2] | #false
+      Spec(kind, segs, width, sizes, qualifier, p1, p2, sub, p3)
 
 //==============================================================================
 // Rows and tables
@@ -338,7 +369,11 @@ fun eval_spec(sp :~ Spec, w :~ Int, ss :~ Int) :~ Any:
           | sub :: Array:
               ZElem(v, size, field(w, (sub[0] :~ Spec).segs))
           | ~else: zreg(v, size)
-      | 1: ZList(v * (sp.p2 :~ Int), sp.p1, size)
+      | 1:
+          def l = ZList(v * (sp.p2 :~ Int) + (sp.p3 || 0), sp.p1, size)
+          match sp.sub
+          | sub :: Array: Indexed(l, index_value(sub[0], w))
+          | ~else: l
       | 2:
           def p = PReg(v, size, sp.qualifier)
           match sp.sub
@@ -382,7 +417,57 @@ fun eval_spec(sp :~ Spec, w :~ Int, ss :~ Int) :~ Any:
           | ~else: #false
       | 27: FImm(fp_imm(v))
       | 28: W((sp.p1 :~ Int) + v)
+      | 33 || 34 || 35 || 36:
+          def base:
+            match kind
+            | 33: ZA(#false, size)
+            | 34: ZA(v, size)
+            | 35: ZA(v, size, #'h)
+            | ~else: ZA(v, size, #'v)
+          match sp.sub
+          | sub :: Array: za_slice(base, sub, w)
+          | ~else: base
+      | 38: zreg(v * (sp.p1 :~ Int) + (sp.p2 :~ Int), size)
+      | 39:
+          def low = sp.width - 1
+          def first = ((v bits.(>>) low) * 16) + (v bits.and ((1 bits.(<<) low) - 1))
+          ZList(first, sp.p1, size, sp.p2)
+      | 40:
+          match sp.sub
+          | sub :: Array:
+              Indexed(ZTReg(), index_value(sub[0], w), ~mul_vl: sub.length() > 1)
+          | ~else: ZTReg()
+      | 41:
+          def n = 20 + v + (if v >= 4 | 4 | 0)
+          match sp.sub
+          | sub :: Array: ZElem(n, #false, field(w, (sub[0] :~ Spec).segs))
+          | ~else: zreg(n, #false)
+      | 42: TileList(v)
+      | 43:
+          match eval_spec(sp.sub, w, ss)
+          | #false: #false
+          | op: Braced(op)
       | ~else: #false
+
+// The value of an index (a field, scaled for `U:k`).
+fun index_value(sp :~ Spec, w :~ Int) :~ Int:
+  def v = field(w, sp.segs)
+  if sp.kind == k_u | v * (sp.p1 :~ Int) | v
+
+// A slice of ZA from an index's items: a register, an offset (or range),
+// and perhaps a vector group.
+fun za_slice(base :~ ZA, sub :~ Array, w :~ Int) :~ ZASlice:
+  def reg :~ Spec = sub[0]
+  def off :~ Spec = sub[1]
+  def v = field(w, off.segs)
+  def vg:
+    sub.length() > 2 && (match (sub[2] :~ Spec).sub
+                         | Name("vgx2"): 2
+                         | ~else: 4)
+  def index = W((reg.p1 :~ Int) + field(w, reg.segs))
+  if off.kind == k_r
+  | ZASlice(base, index, v * (off.p1 :~ Int), ~count: off.p1, ~vg: vg)
+  | ZASlice(base, index, v, ~vg: vg)
 
 // A memory operand from its items: a base, then an offset or an index.
 fun eval_mem(items :~ Array, w :~ Int, ss :~ Int) :~ Any:

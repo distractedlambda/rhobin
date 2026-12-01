@@ -49,6 +49,12 @@ export:
   PList
   PElem
   Indexed
+  ZTReg
+  TileDirection
+  ZA
+  ZASlice
+  TileList
+  Braced
   Pattern
   Mul
   SVEPrefetch

@@ -1,13 +1,11 @@
 #lang rhombus/static
 
 // Randomized round trips through LLVM: random words (some uniform, most
-// constrained to the encoding groups that the decoder implements) are
-// decoded, printed with aliases on and off and with `~exact` on and off,
-// and assembled by `llvm-mc`, which must give back the original words (or,
-// without `~exact`, for an encoding with a non-canonical field, a word with
-// the same text). The words that LLVM's disassembler accepts must also be
-// the ones that the decoder knows, outside the groups that are left out
-// (SME).
+// constrained to encoding groups) are decoded, printed with aliases on and
+// off and with `~exact` on and off, and assembled by `llvm-mc`, which must
+// give back the original words (or, without `~exact`, for an encoding with a
+// non-canonical field, a word with the same text). The words that LLVM's
+// disassembler accepts must also be the ones that the decoder knows.
 //
 // A failure reports the base seed; replay it with
 //   RHOBIN_TEST_SEED=<seed> raco test <this file>
@@ -42,13 +40,8 @@ def templates :: List:
     ["sve", 0x1E000000, 0x04000000],
     ["sve-int", 0xFF000000, 0x04000000],
     ["sve-ldst", 0x9E000000, 0x84000000],
+    ["sme", 0x9E000000, 0x80000000],
   ]
-
-// The groups that the decoder leaves out.
-fun is_unimplemented(w :: Int) :: Boolean:
-  match bits.field(w, 25, 29)
-  | 0: w bits.(?) 31
-  | ~else: #false
 
 def words :: List:
   def rnd = seeded(base_seed)
@@ -102,13 +95,12 @@ when llvm_mc
           ++ to_string(exact) ++ ")",
         first(bad))
 
-// The decoder knows the words that LLVM does, in the groups it implements,
-// and no others.
+// The decoder knows the words that LLVM does, and no others.
 when llvm_mc
 | def accepted = llvm_decodes(words)
   def only_llvm:
     for List (w in words, i in insns, ok in accepted):
-      skip_when !ok || !(i is_a aarch64.Unknown) || is_unimplemented(w)
+      skip_when !ok || !(i is_a aarch64.Unknown)
       hex(w)
   def only_ours:
     for List (w in words, i :: aarch64.Instruction in insns, ok in accepted):

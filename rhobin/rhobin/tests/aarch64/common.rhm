@@ -85,34 +85,38 @@ fun assemble(lines :: List.of(String)) :: List:
   fun attempt(lines :: List.of(String)) :: values(Boolean, Bytes, String):
     def src = String.append(& for List (l in lines): l ++ "\n").utf8_bytes()
     run(mc, ["-triple=aarch64", "-mattr=+all", "-filetype=obj", "-o", "-"], src)
-  def values(ok, out, err) = attempt(lines)
-  if ok
-  | words(elf.Object.from_bytes(out), lines.length())
-  | // Find the bad lines, and assemble the others in their place.
-    def errors = diagnostics(err, "error")
-    when errors.length() == 0
-    | error(~who: "assemble", "llvm-mc failed", error.text(~label: "stderr", err))
-    def prefixes:
-      for Set:
-        each (i, msg :~ String): errors
-        skip_when !msg.contains("following a movprfx")
-        i - 1
-    def bad:
-      for Map:
-        each (i, msg :~ String): errors
-        skip_when msg.contains("following a movprfx")
-        values(i, msg)
+  // Each round replaces the lines that failed with `.inst 0`, until the rest
+  // assemble.
+  recur loop (bad :~ Map = {}, prefixes :~ Set = Set{}, rounds = 0):
     def lines2:
       for List (l in lines, i in 1 ..):
         if bad.has_key(i) || prefixes.contains(i) | ".inst 0" | l
-    def values(ok2, out2, err2) = attempt(lines2)
-    unless ok2
-    | error(~who: "assemble", "llvm-mc failed again", error.text(~label: "stderr", err2))
-    def ws = words(elf.Object.from_bytes(out2), lines.length())
-    for List (w in ws, l in lines, i in 1 ..):
-      cond
-      | prefixes.contains(i): assemble([l])[0]
-      | ~else: bad.get(i, w)
+    def values(ok, out, err) = attempt(lines2)
+    cond
+    | ok:
+        def ws = words(elf.Object.from_bytes(out), lines.length())
+        for List (w in ws, l in lines, i in 1 ..):
+          cond
+          | prefixes.contains(i): assemble([l])[0]
+          | ~else: bad.get(i, w)
+    | ~else:
+        def errors = diagnostics(err, "error")
+        when errors.length() == 0 || rounds > 10
+        | error(~who: "assemble", "llvm-mc failed", error.text(~label: "stderr", err))
+        // (The `movprfx` is the closest before the line, since `.inst`
+        // doesn't end its effect.)
+        def more_prefixes:
+          for Set:
+            each (i, msg :~ String): errors
+            skip_when !msg.contains("movprfx")
+            recur back (j = i - 1):
+              if j <= 1 || (lines2[j - 1] :~ String).starts_with("movprfx") | j | back(j - 1)
+        def more_bad:
+          for Map:
+            each (i, msg :~ String): errors
+            skip_when msg.contains("movprfx")
+            values(i, msg)
+        loop(bad ++ more_bad, prefixes ++ more_prefixes, rounds + 1)
 
 fun words(obj :: elf.Object, n :: Nat) :: List:
   def text = text_section(obj)
