@@ -1,0 +1,111 @@
+#lang rhombus/static
+
+// Decoded instructions.
+
+import:
+  "registers.rhm" open
+  "operands.rhm" open
+  "spec.rhm" open
+  "encoding.rhm" open
+  "syntax.rhm" open
+  "att.rhm" open
+
+export:
+  Instruction
+  Unknown
+
+// An instruction at `address`, encoded as `bytes`: its (Intel) mnemonic, its
+// operands in Intel order, and its encoding's details (`#false` for an
+// `Unknown`).
+class Instruction(
+  address :: Nat,
+  bytes :: ImmutableBytes,
+  mnemonic :: Symbol,
+  operands :: List,
+  encoding :: maybe(Encoding),
+):
+  nonfinal
+
+  property size :: Nat:
+    bytes.length()
+
+  // The fields of the encoding that a relocation can apply to.
+  method fields() :: List.of(Field):
+    match encoding
+    | enc :: Encoding:
+        def rel = for any (op in operands): op is_a Relative
+        [& (if enc.disp_size > 0
+            | [Field(#'displacement, enc.disp_offset, enc.disp_size)]
+            | []),
+         & (if enc.imm_size > 0
+            | [Field(if rel | #'relative | #'immediate, enc.imm_offset, enc.imm_size)]
+            | []),
+         & (if enc.imm2_size > 0
+            | [Field(#'immediate2, enc.imm2_offset, enc.imm2_size)]
+            | [])]
+    | ~else: []
+
+  // Replaces the value of a field, given by kind or offset, with a symbolic
+  // expression.
+  method symbolize(which :: FieldKind || Nat, sym :: Symbolic) :: Instruction:
+    def field:
+      for values(f = #false) (fld :: Field in fields()):
+        if !f && (match which
+                  | n :: Nat: fld.offset == n
+                  | k: fld.kind == k)
+        | fld
+        | f
+    match field
+    | f :: Field:
+        def kind = f.kind
+        def specs :~ Array = (encoding :~ Encoding).entry.ops
+        def mutable seen_imm = 0
+        def new_operands:
+          for List (op in operands, i in 0 ..):
+            match op
+            | m :: Memory when kind == #'displacement && (specs[i] :~ OpSpec).kind != #'X
+                                 && (specs[i] :~ OpSpec).kind != #'Y:
+                Memory(~segment: m.segment, ~base: m.base, ~index: m.index, ~scale: m.scale,
+                       ~disp: sym, ~size: m.size)
+            | i :: Immediate when kind == #'immediate || kind == #'immediate2:
+                seen_imm := seen_imm + 1
+                if (kind == #'immediate && seen_imm == 1) || (kind == #'immediate2 && seen_imm == 2)
+                | Immediate(sym, i.size)
+                | i
+            | _ :: Relative when kind == #'relative: Relative(sym)
+            | ~else: op
+        Instruction(address, bytes, mnemonic, new_operands, encoding)
+    | ~else:
+        error(~who: "x86.Instruction.symbolize", "instruction has no such field",
+              error.val(~label: "field", which),
+              error.val(~label: "instruction", to_string()))
+
+  // The absolute address that a RIP-relative memory operand refers to, if
+  // there is one.
+  property rip_target :: maybe(Nat):
+    for values(t = #false) (op in operands):
+      match op
+      | Memory(~base: b, ~disp: d :: Int) when b === rip:
+          (address + size + d) bits.and 0xFFFFFFFFFFFFFFFF
+      | ~else: t
+
+  method syntax(~syntax: style :: Any.of(#'att, #'intel) = #'att,
+                ~aliases: aliases :: Boolean = #true,
+                ~exact: exact :: Boolean = #false) :: Syntax:
+    att_syntax(address, bytes, operands, encoding, ~aliases: aliases, ~exact: exact)
+
+  method to_string(~syntax: style :: Any.of(#'att, #'intel) = #'att,
+                   ~aliases: aliases :: Boolean = #true,
+                   ~exact: exact :: Boolean = #false) :: String:
+    syntax(~syntax: style, ~aliases: aliases, ~exact: exact).to_string()
+
+  private implements Printable
+  private override describe(mode, recur):
+    "#<x86.Instruction " +& hex_unsigned(address) +& ": " +& to_string() +& ">"
+
+// Bytes that don't decode as an instruction: an undefined opcode, or an
+// instruction cut short by the end of the bytes. It prints as `.byte`.
+class Unknown():
+  extends Instruction
+  constructor (address :: Nat, bytes :: ImmutableBytes):
+    super(address, bytes, #'unknown, [], #false)()

@@ -1,0 +1,275 @@
+#lang rhombus/static
+
+// The AT&T printer, in LLVM's dialect (what `llvm-objdump -d` prints), and
+// its exact mode, whose text LLVM's assembler turns back into the same bytes.
+//
+// Exact mode starts from the natural text and adds what LLVM needs to pick
+// the same encoding: pseudo-prefixes (`{disp8}`, `{disp32}`, `{rex}`), the
+// `.s` suffix of reversed moves, and prefixes that the instruction doesn't
+// imply, as separate prefix instructions (`data16`, `cs`, `lock;`, ...).
+// LLVM's assembler emits an instruction's own prefixes in a fixed order
+// (see `implied_prefixes`), so the prefixes in the encoding must end with
+// those, and the rest are printed separately before them. Encodings that
+// LLVM can't be made to produce are printed as `.byte` directives.
+
+import:
+  "registers.rhm" open
+  "operands.rhm" open
+  "spec.rhm" open
+  "encoding.rhm" open
+  "syntax.rhm" open
+
+export:
+  att_syntax
+  byte_syntax
+
+fun suffix_char(size :~ Int) :~ String:
+  match size
+  | 8: "b"
+  | 16: "w"
+  | 32: "l"
+  | ~else: "q"
+
+def cmp_predicates = ["eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"]
+def cmp_mnemonics = { "cmpps", "cmppd", "cmpss", "cmpsd" }
+
+// A `.byte` directive with all of an instruction's bytes.
+fun byte_syntax(bytes :~ Bytes) :~ Syntax:
+  Syntax(~mnemonic: ".byte", ~operands: for List (b in bytes): b)
+
+fun is_low_byte_base(r) :~ Boolean:
+  match r
+  | r :: Register: r.kind == #'gpr && (r.number bits.and 7) == 5
+  | ~else: #false
+
+// The prefix instruction for a single prefix byte.
+fun separate_prefix(b :~ Int, mode :~ Int) :~ String:
+  match b
+  | 0x26: "es"
+  | 0x2E: "cs"
+  | 0x36: "ss"
+  | 0x3E: "ds"
+  | 0x64: "fs"
+  | 0x65: "gs"
+  | 0x66: "data16"
+  | 0x67: (if mode == 64 | "addr32" | "addr16")
+  | 0xF0: "lock;"
+  | 0xF2: "repne;"
+  | 0xF3: "rep;"
+  | 0x48: "rex64"
+  | ~else: ".byte " ++ hex_unsigned(b) ++ ";"
+
+// The prefixes that LLVM's assembler emits for an instruction, in order:
+// a ModRM memory operand's segment override, the `rep` flag, 0x67, the
+// segment of a string source or a memory offset, 0x66, `lock`, `notrack`,
+// and the mandatory prefix. (The REX prefix follows, and is handled
+// separately.)
+fun implied_prefixes(enc :~ Encoding, late_seg :~ Boolean, seg :~ Boolean,
+                     lock :~ Boolean, rep :~ Int, notrack :~ Boolean) :~ List:
+  def mutable l :~ List = []
+  when seg && !late_seg | l := l.add(enc.segment)
+  when rep != 0 | l := l.add(rep)
+  when enc.has(enc_asize_used) | l := l.add(0x67)
+  when seg && late_seg | l := l.add(enc.segment)
+  when enc.has(enc_osize_used) | l := l.add(0x66)
+  when lock | l := l.add(0xF0)
+  when notrack | l := l.add(0x3E)
+  when enc.mandatory != 0 | l := l.add(enc.mandatory)
+  l
+
+fun ends_with(l :~ List, suffix :~ List) :~ Boolean:
+  def n = l.length()
+  def k = suffix.length()
+  k <= n && (for all (i in 0 .. k): l[n - k + i] == suffix[i])
+
+// Converts operands to AT&T order, with `*` on indirect branch targets and
+// without segments that a separate prefix supplies.
+fun att_operands(e :~ Entry, operands :~ List, osize :~ Int, keep_segment :~ Boolean) :~ List:
+  def specs :~ Array = e.ops
+  def ops:
+    for List (op in operands, spec :~ OpSpec in specs):
+      def op2:
+        match op
+        | m :: Memory when !keep_segment && m.segment && spec.kind != #'Y:
+            Memory(~base: m.base, ~index: m.index, ~scale: m.scale, ~disp: m.disp, ~size: m.size)
+        // LLVM shows a 16- or 32-bit immediate as unsigned if it's as wide
+        // as the operand.
+        | Immediate(v :: Int, n) when (v < 0 && n * 8 == osize && osize <= 32 && osize >= 16
+                                         && spec.kind == #'I && spec.size != 8):
+            Immediate(v + (1 bits.(<<) osize), n)
+        | ~else: op
+      skip_when spec.kind == #'one
+      match op2
+      | _ :: (Register || Memory) when e.has(flag_indirect): Indirect(op2)
+      // LLVM shows the implicit top of the x87 stack as `%st`.
+      | _ :: Register when spec.kind == #'fixed && spec.size == 80: Symbolic("%st")
+      | ~else: op2
+  if e.has(flag_keep_order) | ops | ops.reverse()
+
+// The mnemonic, with its AT&T suffix and `.s` (in exact mode); `#false` if
+// a predicate alias applies and drops the immediate.
+fun att_mnemonic(e :~ Entry, enc :~ Encoding, operands :~ List, aliases :~ Boolean)
+  :~ values(String, Boolean):
+  def base:
+    match e.suffix_op
+    | n :: Int when !e.has(flag_mem_suffix) || (n > 0 && operands[n - 1] is_a Memory):
+        e.att ++ suffix_char(suffix_size(e, n, enc.operand_size))
+    | ~else: e.att
+  if aliases && cmp_mnemonics.contains(e.intel)
+  | match operands.last
+    | Immediate(v :: Int, _) when v < 8:
+        values("cmp" ++ cmp_predicates[v] ++ e.intel.substring(3, 5), #true)
+    | ~else: values(base, #false)
+  | values(base, #false)
+
+fun att_syntax(address :~ Int, bytes :~ Bytes, operands :~ List, enc :~ maybe(Encoding),
+               ~aliases: aliases :~ Boolean = #true,
+               ~exact: exact :~ Boolean = #false) :~ Syntax:
+  match enc
+  | enc :: Encoding:
+      if exact
+      | exact_syntax(bytes, operands, enc, aliases) || byte_syntax(bytes)
+      | natural_syntax(bytes, operands, enc, aliases)
+  | ~else: byte_syntax(bytes)
+
+// Facts about the legacy prefixes.
+fun has_prefix(bytes :~ Bytes, enc :~ Encoding, b :~ Int) :~ Boolean:
+  for any (i in 0 .. enc.prefix_end): bytes[i] == b
+
+fun last_rep(bytes :~ Bytes, enc :~ Encoding) :~ Int:
+  for values(r = 0) (i in 0 .. enc.prefix_end):
+    def b = bytes[i]
+    if b == 0xF2 || b == 0xF3 | b | r
+
+fun is_string(e :~ Entry) :~ Boolean:
+  e.has(flag_rep) || e.has(flag_repe)
+
+fun core(operands :~ List, enc :~ Encoding, aliases :~ Boolean, keep_segment :~ Boolean)
+  :~ values(String, List):
+  def e = enc.entry
+  def (mnemonic, drop_imm) = att_mnemonic(e, enc, operands, aliases)
+  def ops = if drop_imm | operands.drop_last(1) | operands
+  values(mnemonic, att_operands(e, ops, enc.operand_size, keep_segment))
+
+fun natural_syntax(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~ Boolean)
+  :~ Syntax:
+  def e = enc.entry
+  // Like LLVM, show prefixes that may matter: `lock`, `notrack`, `rep`
+  // (unless it's a mandatory prefix), and an unneeded 0x67.
+  def rep = if enc.mandatory == 0 && enc.map == map_legacy | last_rep(bytes, enc) | 0
+  def addr32 = has_prefix(bytes, enc, 0x67) && !enc.has(enc_asize_used)
+  def lock = has_prefix(bytes, enc, 0xF0)
+  // LLVM doesn't recognize predicate aliases after a prefix.
+  def (mnemonic, ops) = core(operands, enc, aliases && !lock && !enc.has(enc_notrack) && rep == 0, #true)
+  // (A separate prefix must come first, or LLVM takes it for the mnemonic
+  // that `lock` or `rep` applies to.)
+  def prefixes:
+    [& (if addr32 | [separate_prefix(0x67, enc.mode)] | []),
+     & (if lock | ["lock"] | []),
+     & (if enc.has(enc_notrack) | ["notrack"] | []),
+     & (match rep
+        | 0xF3: ["rep"]
+        | 0xF2: ["repne"]
+        | ~else: [])]
+  Syntax(~prefixes: prefixes, ~mnemonic: mnemonic, ~operands: ops)
+
+fun exact_syntax(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~ Boolean)
+  :~ maybe(Syntax):
+  def e = enc.entry
+  def mod3 = enc.mod == 3
+  def imm_value:
+    for values(v = #false) (op in operands):
+      match op
+      | Immediate(n :: Int, _) when !v: n
+      | ~else: v
+  def rm_acc = mod3 && (enc.modrm bits.and 0x07) == 0 && (enc.rex bits.and 1) == 0
+  def reg_acc = mod3 && (enc.modrm bits.and 0x38) == 0 && (enc.rex bits.and 4) == 0
+  def ok:
+    !(e.has(flag_no_exact)
+        || (e.has(flag_rr_alt) && mod3)
+        || (e.has(flag_imm8_alt) && imm_value && -128 <= imm_value && imm_value <= 127)
+        // Nor 16-bit indirect branches.
+        || (enc.mode == 64 && enc.operand_size == 16 && e.has(flag_indirect))
+        || (e.has(flag_acc_alt) && rm_acc)
+        || (e.has(flag_imm1_alt) && imm_value == 1)
+        || (e.has(flag_int3_alt) && imm_value == 3)
+        || (e.has(flag_xchg_alt) && rm_acc != reg_acc)
+        || (enc.modrm >= 0 && !mod3
+              && for any (spec :~ OpSpec in e.ops): spec.kind == #'R)
+        // LLVM assembles no 16-bit relative branches in 64-bit mode.
+        || (enc.mode == 64 && enc.operand_size == 16
+              && for any (op in operands): op is_a Relative))
+  ok && exact_prefixes(bytes, operands, enc, aliases)
+
+fun exact_prefixes(bytes :~ Bytes, operands :~ List, enc :~ Encoding, aliases :~ Boolean)
+  :~ maybe(Syntax):
+  def e = enc.entry
+  def mode = enc.mode
+  def mod = enc.mod
+  // Pseudo-prefixes for the displacement and the branch offset.
+  def hints :~ List:
+    def mem :~ maybe(Memory):
+      for values(m = #false) (op in operands):
+        match op
+        | mm :: Memory when !m && mm.base: mm
+        | ~else: m
+    def disp_hint:
+      match mem
+      | m :: Memory when enc.modrm >= 0 && (mod == 1 || mod == 2):
+          match m.disp
+          | _ :: Symbolic: mod == 1 && "{disp8}"
+          | d :: Int:
+              if mod == 1
+              | d == 0 && !is_low_byte_base(m.base) && "{disp8}"
+              | -128 <= d && d <= 127 && "{disp32}"
+      | ~else: #false
+    [& (if disp_hint | [disp_hint] | []),
+     & (if e.has(flag_short_alt) | ["{disp32}"] | [])]
+
+  // The REX prefix: LLVM emits one if the instruction needs one of its bits
+  // or uses spl, bpl, sil, or dil; `{rex}` forces one otherwise.
+  def rex = enc.rex
+  def rex_bits = rex bits.and 0xF
+  def used = rex_bits bits.and enc.rex_used
+  def implied_rex = used != 0 || enc.has(enc_rex_low8)
+  def stray_rex = rex_bits != used
+  def rex_hint = rex != 0 && !implied_rex && !stray_rex
+  // A REX prefix with bits that the instruction ignores can still be
+  // emitted separately, if the instruction has no other prefixes.
+  def separate_rex = rex != 0 && stray_rex && !implied_rex
+
+  def legacy :~ List = for List (i in 0 .. enc.prefix_end): bytes[i]
+  def late_seg = for any (spec :~ OpSpec in e.ops): spec.kind == #'X || spec.kind == #'O
+  def seg_used = enc.has(enc_seg_used)
+  def lock = has_prefix(bytes, enc, 0xF0)
+  def notrack = enc.has(enc_notrack)
+  def rep = if enc.mandatory == 0 | last_rep(bytes, enc) | 0
+
+  // Tries to print the instruction with the given prefixes attached.
+  fun attempt(attach :~ Boolean, attach_seg :~ Boolean) :~ maybe(Syntax):
+    // LLVM doesn't recognize predicate aliases after a prefix.
+    def plain = attach && (lock || notrack || rep != 0)
+    def (mnemonic0, ops) = core(operands, enc, aliases && !plain, attach_seg)
+    def mnemonic = if e.has(flag_rev) && mod == 3 | mnemonic0 ++ ".s" | mnemonic0
+    def implied = implied_prefixes(enc, late_seg, seg_used && attach_seg, lock && attach,
+                                   if attach | rep | 0, notrack && attach)
+    cond
+    | stray_rex && (!separate_rex || implied.length() > 0): #false
+    | ends_with(legacy, implied):
+        def separate:
+          for List (b in legacy.take(legacy.length() - implied.length())):
+            separate_prefix(b, mode)
+        def rex_separate = if separate_rex | [separate_prefix(rex, mode)] | []
+        def attached:
+          [& (if lock && attach | ["lock"] | []),
+           & (if notrack && attach | ["notrack"] | []),
+           & (match attach && rep
+              | 0xF3: ["rep"]
+              | 0xF2: ["repne"]
+              | ~else: [])]
+        Syntax(
+          ~prefixes: separate ++ rex_separate ++ hints ++ (if rex_hint | ["{rex}"] | []) ++ attached,
+          ~mnemonic: mnemonic,
+          ~operands: ops)
+    | ~else: #false
+  attempt(#true, #true) || attempt(#false, #true) || (seg_used && attempt(#false, #false))

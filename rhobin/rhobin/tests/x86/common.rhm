@@ -1,0 +1,153 @@
+#lang rhombus/static
+
+// Helpers for the x86 tests: running LLVM's assembler on many instructions
+// at once, and comparing instructions.
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/system.rkt") as system
+  rhombus/meta open
+  rhombus/runtime_path
+  rhobin/elf
+  rhobin/x86
+
+export:
+  fixture_path
+  fixture_bytes
+  llvm_mc
+  assemble
+  Assembled
+  equivalent
+  label_for
+  symbolize_targets
+
+runtime_path.def fixtures: "fixtures"
+
+fun fixture_path(name :: String) :: Path:
+  Path.add(fixtures, name)
+
+fun fixture_bytes(name :: String) :: Bytes:
+  def in = Port.Input.open_file(fixture_path(name))
+  def out = Port.Output.open_bytes()
+  in.copy_to(out)
+  in.close()
+  out.get_bytes()
+
+// LLVM's assembler, if it's on PATH; the tests that need it are skipped
+// otherwise.
+def llvm_mc :: maybe(Path) = rkt.#{find-executable-path}("llvm-mc")
+
+// Runs `exe`, and returns whether it succeeded, its standard output, and
+// its standard error.
+fun run(exe :: Path, args :: List, input :: Bytes) :: values(Boolean, Bytes, String):
+  def out = Port.Output.open_bytes()
+  def err = Port.Output.open_bytes()
+  def ok:
+    parameterize {
+      Port.Input.current: Port.Input.open_bytes(input),
+      Port.Output.current: out,
+      Port.Output.current_error: err,
+    }:
+      system.#{system*}(exe, & args)
+  values(ok, out.get_bytes(), err.get_bytes().utf8_string())
+
+// The label of line `i` in `assemble`'s input, which an instruction's
+// relative targets can refer to.
+fun label_for(i :: Nat) :: String:
+  "i" +& i
+
+// The result of assembling lines: for each line, its bytes, or `#false` if
+// the assembler rejected it (with its message in `errors`).
+class Assembled(codes :: List, errors :: Map)
+
+// Assembles each line (AT&T syntax, for x86-64) after its own label, and
+// returns each line's bytes. Lines that the assembler rejects are dropped
+// and the rest assembled again.
+fun assemble(lines :: List.of(String)) :: Assembled:
+  def exe :: Path = llvm_mc
+  recur attempt(active :: List = for List (i in 0 .. lines.length()): i,
+                errors :: Map = {},
+                tries :: Int = 0):
+    def text :~ String:
+      def out = Port.Output.open_string()
+      for (i in active):
+        out.write_string(label_for(i) ++ ":\n" ++ lines[i] ++ "\n")
+      out.get_string()
+    def (ok, obj, err) = run(exe, ["-triple=x86_64", "-filetype=obj", "-o", "-"], text.utf8_bytes())
+    if ok
+    | Assembled(split_object(obj, active, lines.length()), errors)
+    | // Each line of input is a label or an instruction, so line `2k + 2`
+      // is the instruction of `active[k]`.
+      def bad:
+        for Map (line in String.split(err, "\n")):
+          skip_when !line.starts_with("<stdin>:") || !String.contains(line, ": error:")
+          def parts = String.split(line, ":")
+          def n = String.to_int(parts[1])
+          skip_when !n || n < 2
+          def k = (n - 2) div 2
+          skip_when k >= active.length()
+          values(active[k], line)
+      if bad.length() == 0 || tries > 20
+      | error(~who: "assemble", "llvm-mc failed", error.val(~label: "stderr", err))
+      | attempt(for List (i in active): skip_when bad.has_key(i); i,
+                errors ++ bad,
+                tries + 1)
+
+// Slices the `.text` section of an object at its `i<n>` labels.
+fun split_object(obj :: Bytes, active :: List, n :: Nat) :: List:
+  def o = elf.Object.from_bytes(obj)
+  def text :: Bytes:
+    for values(t = #false) (s in o.sections):
+      match s
+      | r :: elf.RawSection when r.name == #"text" || r.name == #".text": r.content
+      | ~else: t
+  def offsets :: Map:
+    for values(m :: Map = {}) (s in o.sections):
+      match s
+      | st :: elf.SymbolTableSection:
+          for values(m :: Map = m) (sym :: elf.Symbol in st.symbols):
+            def name = (sym.name :~ Bytes).utf8_string()
+            if name.starts_with("i")
+            | match String.to_int(name.substring(1, name.length()))
+              | k :: Int: m ++ { k: sym.value }
+              | ~else: m
+            | m
+      | ~else: m
+  def starts :: List = for List (i in active): offsets[i]
+  def codes :: Map:
+    for Map (i in active, k in 0 ..):
+      def from = starts[k]
+      def to = if k + 1 < starts.length() | starts[k + 1] | text.length()
+      values(i, text.subbytes(from, to).snapshot())
+  for List (i in 0 .. n): codes.get(i, #false)
+
+// Replaces relative targets with expressions relative to the instruction's
+// label, so that its text assembles to the same target wherever it is.
+fun symbolize_targets(insn :: x86.Instruction, i :: Nat) :: x86.Instruction:
+  for values(insn :: x86.Instruction = insn) (f :: x86.Field in insn.fields()):
+    match f.kind
+    | #'relative:
+        def target:
+          for values(t = #false) (op in insn.operands):
+            match op
+            | x86.Relative(n :: Int): n
+            | ~else: t
+        def delta = target - insn.address
+        insn.symbolize(#'relative,
+                       x86.Symbolic(label_for(i) ++ (if delta < 0 | "-" | "+") +& math.abs(delta)))
+    | ~else: insn
+
+// Whether two instructions are the same apart from their encodings: the
+// same mnemonic and operands (ignoring the sizes of immediates' fields).
+fun equivalent(a :: x86.Instruction, b :: x86.Instruction) :: Boolean:
+  fun norm(op):
+    match op
+    | x86.Immediate(v, _): x86.Immediate(v, 0)
+    | ~else: op
+  // `xchg`'s operands can be in either order.
+  fun ops(i :: x86.Instruction) :: List:
+    def l = for List (op in i.operands): norm(op)
+    if i.mnemonic == #'xchg
+    | l.sort(fun (x, y): to_string(x) < to_string(y))
+    | l
+  a.mnemonic == b.mnemonic && ops(a) == ops(b)

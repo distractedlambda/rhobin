@@ -1,0 +1,93 @@
+#lang rhombus/static
+
+// Syntax: what a printer prints for an instruction, after choosing its
+// mnemonic, prefixes, and operand order, but before rendering it as text.
+
+import:
+  lib("racket/base.rkt") as rkt
+  "registers.rhm" open
+  "operands.rhm" open
+
+export:
+  Syntax
+  Indirect
+  hex
+  hex_unsigned
+
+// An operand that AT&T syntax marks with `*` (that of an indirect branch).
+class Indirect(operand)
+
+// `prefixes` are printed before the mnemonic, separated by spaces: prefix
+// mnemonics (`lock`, `rep`, ...), separate prefix instructions (`data16`,
+// `rex64`, `lock;`, `.byte 0x44;`, ...), and LLVM's pseudo-prefixes
+// (`{disp32}`, ...). `operands` are in printing order; besides operand
+// values, they can be an `Indirect` operand, or plain integers (the bytes of
+// a `.byte` directive).
+class Syntax(
+  ~style: style :: Any.of(#'att, #'intel) = #'att,
+  ~prefixes: prefixes :: List.of(String) = [],
+  ~mnemonic: mnemonic :: String,
+  ~operands: operands :: List = [],
+):
+  method to_string() :~ String:
+    def out = Port.Output.open_string()
+    for (p in prefixes):
+      out.write_string(p)
+      out.write_string(" ")
+    out.write_string(mnemonic)
+    for (op in operands, i in 0 ..):
+      out.write_string(if i == 0 | "\t" | ", ")
+      write_att_operand(out, op)
+    out.get_string()
+
+// Signed hexadecimal, as LLVM prints numbers: `0x10`, `-0x8`.
+fun hex(n :~ Int) :~ String:
+  if n < 0
+  | "-0x" ++ rkt.#{number->string}(-n, 16)
+  | "0x" ++ rkt.#{number->string}(n, 16)
+
+fun hex_unsigned(n :~ Int) :~ String:
+  "0x" ++ rkt.#{number->string}(n, 16)
+
+fun att_register(r :~ Register) :~ String:
+  "%" ++ r.name
+
+fun write_value(out :~ Port.Output, v) :~ Void:
+  match v
+  | s :: Symbolic: out.write_string(s.text)
+  | n :: Int: out.write_string(hex(n))
+
+fun write_att_operand(out :~ Port.Output, op) :~ Void:
+  match op
+  | r :: Register: out.write_string(att_register(r))
+  | i :: Immediate:
+      out.write_string("$")
+      write_value(out, i.value)
+  | m :: Memory:
+      when m.segment
+      | out.write_string(att_register(m.segment))
+        out.write_string(":")
+      def has_regs = m.base || m.index
+      match m.disp
+      | 0 when has_regs: #void
+      | d: write_value(out, d)
+      when has_regs
+      | out.write_string("(")
+        when m.base
+        | out.write_string(att_register(m.base))
+        when m.index
+        | out.write_string(",")
+          out.write_string(att_register(m.index))
+          unless m.scale == 1
+          | out.write_string(",")
+            out.write_string(to_string(m.scale))
+        out.write_string(")")
+  | r :: Relative:
+      match r.target
+      | s :: Symbolic: out.write_string(s.text)
+      | n :: Int: out.write_string(hex_unsigned(n))
+  | ind :: Indirect:
+      out.write_string("*")
+      write_att_operand(out, ind.operand)
+  | n :: Int: out.write_string(hex_unsigned(n))
+  | s :: Symbolic: out.write_string(s.text)

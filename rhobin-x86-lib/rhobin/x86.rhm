@@ -1,3 +1,35 @@
 #lang rhombus/static
 
-// Placeholder; see the design brief.
+// x86 instructions: decoding machine code (64-bit mode, for now) into
+// `Instruction`s, and printing them in AT&T syntax as LLVM does, optionally
+// exactly enough that LLVM's assembler reproduces the original bytes.
+//
+// The decoder is in `x86/private/decode.rhm`, driven by the opcode maps of
+// `x86/private/tables.rhm`; the printer is in `x86/private/att.rhm`.
+
+import:
+  "x86/private/registers.rhm" open
+  "x86/private/operands.rhm" open
+  "x86/private/encoding.rhm" open
+  "x86/private/syntax.rhm" open
+  "x86/private/instruction.rhm" open
+  "x86/private/decode.rhm" open
+
+export:
+  decode
+  decode_all
+  Instruction
+  Unknown
+  Encoding
+  Syntax
+  Indirect
+  Register
+  RegisterKind
+  register_by_name
+  Symbolic
+  Immediate
+  Memory
+  Relative
+  Operand
+  Field
+  FieldKind

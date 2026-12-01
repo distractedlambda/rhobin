@@ -1,0 +1,196 @@
+#lang rhombus/static
+
+// Randomized round trips through LLVM's assembler: instructions decoded from
+// random bytes must print, in exact mode, as text that `llvm-mc` assembles
+// back into the same bytes, and in the natural mode, as text that assembles
+// into an equivalent instruction.
+//
+// Each trial decodes one instruction, from either uniformly random bytes or
+// bytes built to be likely to decode (random prefixes, an opcode that the
+// tables define, and random ModRM, SIB, displacement, and immediate bytes).
+// All trials go to `llvm-mc` at once. The base seed is chosen afresh on
+// every run; replay a run with
+//   RHOBIN_TEST_SEED=<seed> raco test <this file>
+// RHOBIN_TEST_TRIALS sets the number of trials, and RHOBIN_TEST_VERBOSE=1
+// prints the rate of `.byte` fallbacks and every failure.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhombus/envvar
+  rhombus/random open
+  rhobin/x86
+  rhobin/x86/private/tables
+  "common.rhm" open
+
+def seed_limit = 1 bits.(<<) 31
+
+fun env_nat(name :: String, default :: Nat) :: Nat:
+  match envvar.getenv(name)
+  | s :: String:
+      match String.to_int(s)
+      | n :: Nat: n
+      | ~else: error(~who: "random.rhm", "expected a natural number", error.val(~label: name, s))
+  | ~else: default
+
+def base_seed = env_nat("RHOBIN_TEST_SEED", Random().random(seed_limit))
+def trials = env_nat("RHOBIN_TEST_TRIALS", 4000)
+def verbose = env_nat("RHOBIN_TEST_VERBOSE", 0) > 0
+
+def rnd :: Random:
+  def r = Random()
+  parameterize { Random.current: r }:
+    rkt.#{random-seed}(base_seed)
+  r
+
+fun pick(items :: List):
+  items[rnd.random(items.length())]
+
+fun chance(p :: Real) :: Boolean:
+  rnd.random() < p
+
+//==============================================================================
+// Generators
+
+fun random_bytes(n :: Nat) :: Bytes:
+  def b = Bytes.make(n)
+  for (i in 0 .. n): b[i] := rnd.random(256)
+  b
+
+def legacy_prefixes = [0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x66, 0x67,
+                       0xF0, 0xF2, 0xF2, 0xF3, 0xF3]
+
+fun defined(m :: Array) :: List:
+  for List (i in 0 .. 256):
+    skip_when !m[i]
+    i
+
+def one_byte_ops = defined(tables.one_byte_map)
+def two_byte_ops = defined(tables.two_byte_map)
+def ops_38 = defined(tables.map_38)
+def ops_3a = defined(tables.map_3a)
+
+// A displacement or immediate byte string, favoring small values.
+fun field_bytes(n :: Nat) :: Bytes:
+  def b = random_bytes(n)
+  match rnd.random(4)
+  | 0:
+      // A small value, positive or negative.
+      def fill = if chance(0.5) | 0 | 0xFF
+      for (i in 1 .. n): b[i] := fill
+  | 1:
+      for (i in 0 .. n): b[i] := 0
+  | ~else: #void
+  b
+
+fun biased() :: Bytes:
+  def out = Port.Output.open_bytes()
+  def n_prefixes:
+    match rnd.random(20)
+    | (0 || 1 || 2 || 3 || 4 || 5 || 6 || 7 || 8 || 9): 0
+    | (10 || 11 || 12 || 13 || 14 || 15): 1
+    | (16 || 17 || 18): 2
+    | ~else: 3
+  for (i in 0 .. n_prefixes):
+    out.write_bytes(Bytes.make(1, pick(legacy_prefixes)))
+  when chance(0.4)
+  | out.write_bytes(Bytes.make(1, 0x40 + rnd.random(16)))
+  match rnd.random(20)
+  | (0 || 1 || 2 || 3 || 4 || 5 || 6 || 7 || 8):
+      out.write_bytes(Bytes.make(1, pick(one_byte_ops)))
+  | (9 || 10 || 11 || 12 || 13 || 14 || 15):
+      out.write_bytes(Bytes.make(1, 0x0F))
+      out.write_bytes(Bytes.make(1, pick(two_byte_ops)))
+  | (16 || 17):
+      out.write_bytes(#"\x0F\x38")
+      out.write_bytes(Bytes.make(1, pick(ops_38)))
+  | ~else:
+      out.write_bytes(#"\x0F\x3A")
+      out.write_bytes(Bytes.make(1, pick(ops_3a)))
+  out.write_bytes(random_bytes(2))
+  out.write_bytes(field_bytes(4))
+  out.write_bytes(field_bytes(8))
+  out.get_bytes()
+
+//==============================================================================
+// Trials
+
+// Far enough from 0 that no relative target wraps around.
+def base_address = 0x100000000
+
+def insns :: List:
+  for List (i in 0 .. trials):
+    def bstr = if i mod 4 == 0 | random_bytes(15) | biased()
+    x86.decode(bstr, ~address: base_address)
+
+class Failure(what :: String, insn :: x86.Instruction, text :: String, detail)
+
+fun show_bytes(b :: Bytes) :: String:
+  String.join(for List (x in b): (if x < 16 | "0" | "") ++ rkt.#{number->string}(x, 16), " ")
+
+fun report(failures :: List, what :: String):
+  when verbose || failures.length() > 0
+  | for (f :: Failure in failures.take(math.min(failures.length(), if verbose | 1000 | 20))):
+      println(f.what +& ": [" +& show_bytes(f.insn.bytes) +& "] " +& f.text +& "  =>  "
+                +& (match f.detail
+                    | b :: Bytes: "[" ++ show_bytes(b) ++ "]"
+                    | d: to_string(d)))
+  check failures.length() ~is 0
+
+// Exact mode: the same bytes.
+when llvm_mc
+| def texts:
+    for List (insn :: x86.Instruction in insns, i in 0 ..):
+      symbolize_targets(insn, i).to_string(~exact: #true)
+  def result = assemble(texts)
+  def failures:
+    for List (insn :: x86.Instruction in insns, text in texts, code in result.codes, i in 0 ..):
+      skip_when code == insn.bytes
+      Failure("exact", insn, text, code || result.errors.get(i, #false))
+  def unknown = for values(n = 0) (insn in insns): if insn is_a x86.Unknown | n + 1 | n
+  def full:
+    for values(n = 0) (insn :: x86.Instruction in insns):
+      if !(insn is_a x86.Unknown) && insn.syntax(~exact: #true).mnemonic == ".byte" | n + 1 | n
+  def partial:
+    for values(n = 0) (insn :: x86.Instruction in insns):
+      def syn = insn.syntax(~exact: #true)
+      if syn.mnemonic != ".byte" && (for any (p :: String in syn.prefixes): p.starts_with(".byte"))
+      | n + 1
+      | n
+  when verbose
+  | println("seed " +& base_seed +& ": " +& trials +& " instructions, "
+              +& unknown +& " undecoded, " +& full +& " printed as .byte, "
+              +& partial +& " with a .byte prefix")
+  report(failures, "exact")
+
+// Natural mode: equivalent instructions.
+when llvm_mc
+| def texts:
+    for List (insn :: x86.Instruction in insns, i in 0 ..):
+      symbolize_targets(insn, i).to_string()
+  def exact_texts:
+    for List (insn :: x86.Instruction in insns, i in 0 ..):
+      symbolize_targets(insn, i).to_string(~exact: #true)
+  def result = assemble(texts)
+  def failures:
+    for List (insn :: x86.Instruction in insns, text in texts, exact :: String in exact_texts,
+              code in result.codes, i in 0 ..):
+      // Encodings that LLVM can't produce may have no natural text that
+      // it accepts, or one that it assembles as another form (such as
+      // `fdivr %st, %st(0)`, which 0xDC and 0xD8 can both encode).
+      skip_when insn is_a x86.Unknown || exact.starts_with(".byte")
+      def failure:
+        match code
+        | b :: Bytes:
+            def again = x86.decode(b, ~address: base_address)
+            !(again.size == b.length() && equivalent(insn, again))
+              && Failure("natural", insn, text, again.to_string() +& " [" +& show_bytes(b) +& "]")
+        | ~else:
+            // Without the prefixes that the natural text leaves out, a
+            // short branch can be out of range.
+            !(insn.fields().length() > 0
+                && (insn.fields()[0] :: x86.Field).kind == #'relative
+                && (insn.fields()[0] :: x86.Field).size == 1)
+              && Failure("natural", insn, text, result.errors.get(i, #false))
+      skip_when !failure
+      failure
+  report(failures, "natural")

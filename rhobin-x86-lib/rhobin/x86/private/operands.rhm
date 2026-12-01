@@ -1,0 +1,56 @@
+#lang rhombus/static/and_meta
+
+// Operands of decoded instructions, besides registers (see
+// `registers.rhm`), and the relocatable fields of an instruction's encoding.
+
+import:
+  "registers.rhm" open
+
+export:
+  Symbolic
+  Immediate
+  Memory
+  Relative
+  Operand
+  Field
+  FieldKind
+
+// An expression that a printer emits verbatim where a number would otherwise
+// go, such as a symbol name in place of a relocated field.
+class Symbolic(text :: String)
+
+// An immediate operand. `value` is the number as the instruction uses it:
+// sign-extended where the instruction sign-extends it, and otherwise
+// unsigned. `size` is the size of its field in bytes.
+class Immediate(value :: Int || Symbolic, size :: Int)
+
+// A memory operand: `segment` is an explicit segment (an override prefix,
+// or the fixed `%es` of string instructions' destinations), and `base` is a
+// general-purpose register, `rip` or `eip` (for which `disp` is relative to
+// the end of the instruction), or `#false`. `index` is a general-purpose
+// register, `riz` or `eiz` (a SIB byte with no index, but which isn't implied
+// by the other fields), or `#false`. `size` is the size of the access in
+// bits, or `#false` if it has none (as for `lea`) or isn't fixed.
+class Memory(
+  ~segment: segment :: maybe(Register) = #false,
+  ~base: base :: maybe(Register) = #false,
+  ~index: index :: maybe(Register) = #false,
+  ~scale: scale :: Int.in(1, 8) = 1,
+  ~disp: disp :: Int || Symbolic = 0,
+  ~size: size :: maybe(Int) = #false,
+)
+
+// The target of a relative branch, as an absolute address.
+class Relative(target :: Int || Symbolic)
+
+annot.macro 'Operand': 'Register || Immediate || Memory || Relative'
+
+enum FieldKind
+| displacement
+| immediate
+| immediate2
+| relative
+
+// A field of an instruction's encoding that a relocation can apply to:
+// its kind, and its offset and size in bytes within the instruction.
+class Field(kind :: FieldKind, offset :: Nat, size :: Nat)

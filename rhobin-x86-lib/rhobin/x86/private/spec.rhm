@@ -1,0 +1,419 @@
+#lang rhombus/static/and_meta
+
+import:
+  "registers.rhm" open
+
+// The vocabulary of the opcode tables: operand specifiers, table entries,
+// and the nodes that select an entry by the parts of an encoding (the ModRM
+// byte's fields, mandatory prefixes, operand size, ...).
+//
+// Entries are written as strings, in a notation close to that of the opcode
+// maps in Intel's manual, and parsed once, when the tables are built:
+//
+//   "<mnemonic>[/<att>] [<operand>,<operand>,...] [<flag> ...]"
+//
+// The mnemonic is Intel's, and `<att>` is the AT&T mnemonic if it differs.
+// A `~` at the end of either one stands for an AT&T size suffix (`b`, `w`,
+// `l`, or `q`), taken from the size of the first general-purpose operand (or
+// the operand size, if there is none), or with `~<n>`, from operand `n`
+// (counting from 1, in Intel order). Operands are written in Intel order;
+// see `parse_operand` for their notation, and `flag_names` for the flags.
+
+export:
+  OpSpec
+  Entry
+  Group
+  ModSplit
+  RmSplit
+  PfxSplit
+  OszSplit
+  AszSplit
+  WSplit
+  ModeSplit
+  Node
+  entry
+  grp
+  mod
+  rm
+  pfx
+  osz
+  asz
+  wsplit
+  modes
+  node_needs_modrm
+  resolve_size
+  suffix_size
+  size_v
+  size_y
+  size_z
+  size_p
+  flag_d64
+  flag_f64
+  flag_i64
+  flag_o64
+  flag_rep
+  flag_repe
+  flag_rev
+  flag_rr_alt
+  flag_imm8_alt
+  flag_acc_alt
+  flag_no_exact
+  flag_keep_order
+  flag_indirect
+  flag_short_alt
+  flag_notrack
+  flag_w_ignored
+  flag_mem_alt
+  flag_imm1_alt
+  flag_xchg_alt
+  flag_mem_suffix
+  flag_int3_alt
+
+//==============================================================================
+// Operand specifiers
+
+// Sizes are in bits, or one of these codes for sizes that depend on the
+// operand size: `v` is 16, 32, or 64; `y` is 32 or 64; `z` is 16 or 32
+// (immediates and relative offsets, which are never 64 bits); `p` is a far
+// pointer (16 bits of selector and 16, 32, or 64 of offset).
+def size_v = -1
+def size_y = -2
+def size_z = -3
+def size_p = -4
+
+// `kind` is a symbol:
+// - #'E, #'G: a general-purpose register or memory operand (ModRM r/m), or
+//   register (ModRM reg); #'R: a general-purpose register in r/m.
+// - #'M: memory only (r/m); `size` 0 means unsized.
+// - #'I: an immediate; `signed` says whether it's sign-extended.
+// - #'J: a relative branch target; #'O: a memory offset (`moffs`).
+// - #'Z: a general-purpose register in the opcode's low bits.
+// - #'S, #'C, #'D: segment, control, or debug register (ModRM reg).
+// - #'V, #'U: an XMM register in ModRM reg or r/m; #'W: XMM or memory.
+// - #'P, #'N: an MMX register in ModRM reg or r/m; #'Q: MMX or memory.
+// - #'STi: x87 register in r/m.
+// - #'X, #'Y: string source (`ds:rsi`) and destination (`es:rdi`).
+// - #'one: the implicit 1 of shifts by 1 (which has no field, and which
+//   AT&T syntax doesn't show).
+// - #'A: a far pointer immediate (only outside 64-bit mode).
+// - #'fixed: a fixed register, `reg`; #'acc: the accumulator (rax, eax,
+//   or ax) of `size` `v` or `z`.
+class OpSpec(kind :: Symbol, size :: Int, ~signed: signed :: Boolean = #false,
+             ~reg: reg :: maybe(Register) = #false)
+
+fun parse_size(s :~ String, what :~ String) :~ Int:
+  match s
+  | "b": 8
+  | "w": 16
+  | "d": 32
+  | "q": 64
+  | "t": 80
+  | "x": 128
+  | "v": size_v
+  | "y": size_y
+  | "z": size_z
+  | "p": size_p
+  | "": 0
+  | ~else: error(~who: "x86 tables", "bad operand size", error.val(~label: "operand", what))
+
+// Operand notation: a letter (or two) for the kind, then a size letter:
+// `b`, `w`, `d`, `q`, `t` (80 bits), `x` (128 bits), `v`, `y`, `z`, or `p`.
+// `Ibs` is a sign-extended 8-bit immediate. Fixed registers are written by
+// name in uppercase (`AL`, `CL`, `DX`, `ST`, `XMM0`, `FS`, ...), and `eAX`
+// and `eAXz` are the accumulator of size `v` and `z`.
+fun parse_operand(s :~ String) :~ OpSpec:
+  fun sized(kind, rest :~ String) :~ OpSpec:
+    OpSpec(kind, parse_size(rest, s))
+  match s
+  | "Ibs": OpSpec(#'I, 8, ~signed: #true)
+  | "1": OpSpec(#'one, 8)
+  | "Iz": OpSpec(#'I, size_z, ~signed: #true)
+  | "Iv": OpSpec(#'I, size_v)
+  | "STi": OpSpec(#'STi, 80)
+  | "eAX": OpSpec(#'acc, size_v)
+  | "eAXz": OpSpec(#'acc, size_z)
+  | ("ST" || "XMM0" || "AL" || "CL" || "AX" || "DX" || "ES" || "CS" || "SS" || "DS" || "FS" || "GS"):
+      def r :~ Register = register_by_name(if s == "ST" | "st(0)" | s.downcase())
+      OpSpec(#'fixed, r.size, ~reg: r)
+  | ~else:
+      def k = s.substring(0, 1)
+      def rest = s.substring(1, s.length())
+      match k
+      | "E": sized(#'E, rest)
+      | "G": sized(#'G, rest)
+      | "R": sized(#'R, rest)
+      | "M": sized(#'M, rest)
+      | "I": sized(#'I, rest)
+      | "J": sized(#'J, rest)
+      | "O": sized(#'O, rest)
+      | "Z": sized(#'Z, rest)
+      | "S": sized(#'S, rest)
+      | "C": sized(#'C, rest)
+      | "D": sized(#'D, rest)
+      | "V": sized(#'V, rest)
+      | "U": sized(#'U, rest)
+      | "W": sized(#'W, rest)
+      | "P": sized(#'P, rest)
+      | "N": sized(#'N, rest)
+      | "Q": sized(#'Q, rest)
+      | "X": sized(#'X, rest)
+      | "Y": sized(#'Y, rest)
+      | "A": sized(#'A, rest)
+      | ~else: error(~who: "x86 tables", "bad operand", error.val(~label: "operand", s))
+
+// The size, in bits, of an operand whose size depends on the operand size.
+fun resolve_size(code :~ Int, osize :~ Int) :~ Int:
+  cond
+  | code >= 0: code
+  | code == size_v: osize
+  | code == size_y: (if osize == 64 | 64 | 32)
+  | code == size_z: (if osize == 16 | 16 | 32)
+  | ~else: osize
+
+//==============================================================================
+// Flags
+
+// Operand size: default 64 bits in 64-bit mode (but 16 with 0x66), or
+// always 64 bits (the 0x66 prefix is ignored).
+def flag_d64 = 1 bits.(<<) 0
+def flag_f64 = 1 bits.(<<) 1
+// Invalid in 64-bit mode, or valid only in 64-bit mode.
+def flag_i64 = 1 bits.(<<) 2
+def flag_o64 = 1 bits.(<<) 3
+// A string instruction that repeats with 0xF3 (`rep`), or with 0xF3 and
+// 0xF2 (`repe` and `repne`, which also test the flags).
+def flag_rep = 1 bits.(<<) 4
+def flag_repe = 1 bits.(<<) 5
+// Exact printing: the register-register form is the reverse of the one
+// that LLVM assembles by default, and can be chosen with a `.s` suffix.
+def flag_rev = 1 bits.(<<) 6
+// Exact printing: the register-register form is the reverse of the one
+// that LLVM assembles, and can't be chosen.
+def flag_rr_alt = 1 bits.(<<) 7
+// Exact printing: the immediate is 16 or 32 bits, but LLVM assembles a
+// sign-extended 8-bit immediate when the value fits.
+def flag_imm8_alt = 1 bits.(<<) 8
+// Exact printing: with the accumulator as the r/m register, LLVM assembles
+// a shorter form.
+def flag_acc_alt = 1 bits.(<<) 9
+// Exact printing: LLVM never assembles this encoding.
+def flag_no_exact = 1 bits.(<<) 10
+// AT&T operands are in Intel's order (as for `enter`).
+def flag_keep_order = 1 bits.(<<) 11
+// An indirect branch: AT&T marks its operand with `*`.
+def flag_indirect = 1 bits.(<<) 12
+// A relative branch with a 32-bit offset, which LLVM would shorten to 8
+// bits where it can, unless told otherwise with `{disp32}`.
+def flag_short_alt = 1 bits.(<<) 13
+// An indirect branch that 0x3E marks as `notrack`.
+def flag_notrack = 1 bits.(<<) 14
+// REX.W doesn't affect the instruction (so LLVM never sets it).
+def flag_w_ignored = 1 bits.(<<) 15
+// Exact printing: the memory form has another encoding that LLVM prefers
+// (as for the `movlps`/`movhps` stores).
+def flag_mem_alt = 1 bits.(<<) 16
+
+// Exact printing: LLVM assembles a shift by an immediate 1 as a shift by 1
+// without an immediate.
+def flag_imm1_alt = 1 bits.(<<) 17
+
+// Exact printing: with the accumulator as either register (but not both),
+// LLVM assembles the one-byte form of `xchg`.
+def flag_xchg_alt = 1 bits.(<<) 18
+
+// AT&T: the suffix appears only with a memory operand (`cvtsi2ss`).
+def flag_mem_suffix = 1 bits.(<<) 19
+
+// Exact printing: LLVM assembles `int $3` as `int3`.
+def flag_int3_alt = 1 bits.(<<) 20
+
+def flag_names :~ Map:
+  { "d64": flag_d64,
+    "f64": flag_f64,
+    "i64": flag_i64,
+    "o64": flag_o64,
+    "rep": flag_rep,
+    "repe": flag_repe,
+    "rev": flag_rev,
+    "rralt": flag_rr_alt,
+    "imm8alt": flag_imm8_alt,
+    "accalt": flag_acc_alt,
+    "noexact": flag_no_exact,
+    "keeporder": flag_keep_order,
+    "indirect": flag_indirect,
+    "shortalt": flag_short_alt,
+    "notrack": flag_notrack,
+    "wig": flag_w_ignored,
+    "memalt": flag_mem_alt,
+    "imm1alt": flag_imm1_alt,
+    "xchgalt": flag_xchg_alt,
+    "memsuffix": flag_mem_suffix,
+    "int3alt": flag_int3_alt }
+
+//==============================================================================
+// Entries and selection nodes
+
+// An instruction encoding. `att` is the AT&T mnemonic without its suffix,
+// and `suffix_op` says where its suffix comes from: #false for none, 0 for
+// the first general-purpose operand (or the operand size), or `n` for
+// operand `n` (counting from 1).
+//
+// Likewise, `intel` is the Intel mnemonic, and `intel_suffix_op` says where
+// its suffix (`b`, `w`, `d`, or `q`) comes from, for string instructions;
+// `mnemonics` are their symbols, unsuffixed, or with each suffix in order.
+class Entry(
+  mnemonics :: Array,
+  intel :: String,
+  intel_suffix_op :: maybe(Int),
+  att :: String,
+  suffix_op :: maybe(Int),
+  ops :: Array,
+  flags :: Int,
+  needs_modrm :: Boolean,
+  suffix_osize :: Boolean,
+):
+  method has(flag :~ Int) :~ Boolean:
+    (flags bits.and flag) != 0
+
+// Selects by ModRM.reg.
+class Group(nodes :: Array)
+// Selects by whether ModRM.mod is 3 (a register operand).
+class ModSplit(mem, reg)
+// Selects by ModRM.rm (only below the register side of a `ModSplit`).
+class RmSplit(nodes :: Array)
+// Selects by mandatory prefix: none, 0x66, 0xF3, 0xF2.
+class PfxSplit(none, p66, pf3, pf2)
+// Selects by operand size, or address size.
+class OszSplit(o16, o32, o64)
+class AszSplit(a16, a32, a64)
+// Selects by REX.W.
+class WSplit(w0, w1)
+// Selects by mode (64-bit or not).
+class ModeSplit(m64, m32)
+
+annot.macro 'Node':
+  'False || Entry || Group || ModSplit || RmSplit || PfxSplit
+     || OszSplit || AszSplit || WSplit || ModeSplit'
+
+def modrm_kinds :~ Set = { #'E, #'G, #'R, #'M, #'S, #'C, #'D, #'V, #'U, #'W, #'P, #'N, #'Q, #'STi }
+
+fun split_suffix(name :~ String) :~ values(String, maybe(Int)):
+  def len = name.length()
+  cond
+  | len > 0 && name[len - 1] == Char"~":
+      values(name.substring(0, len - 1), 0)
+  | len > 1 && name[len - 2] == Char"~":
+      values(name.substring(0, len - 2), String.to_int(name.substring(len - 1, len)))
+  | ~else:
+      values(name, #false)
+
+// Parses an entry's notation (see the top of this file).
+fun entry(spec :: String) :: Entry:
+  def tokens :~ List = String.split(spec, " ")
+  def name :~ String = tokens[0]
+  def (intel_name, att_name):
+    match String.split(name, "/")
+    | [i]: values(i, i)
+    | [i, a]: values(i, a)
+  def (intel, intel_suffix_op):
+    def (i, op) = split_suffix(intel_name)
+    if name.contains("/") | values(i, op) | values(i, #false)
+  def (att, suffix_op) = split_suffix(att_name)
+  def rest = tokens.rest
+  def (ops :~ Array, flag_tokens :~ List):
+    match rest
+    | [op_str :~ String, & more] when (op_str.length() > 0
+                                         && (Char.is_uppercase(op_str[0]) || op_str[0] == Char"e")):
+        values(
+          for Array (s in String.split(op_str, ",")): parse_operand(s),
+          more)
+    | ~else: values(Array(), rest)
+  def flags:
+    for values(acc = 0) (f in flag_tokens):
+      acc bits.or (flag_names.get(f, #false)
+                     || error(~who: "x86 tables", "bad flag", error.val(~label: "entry", spec)))
+  Entry(
+    if intel_suffix_op
+    | for Array (sfx in ["b", "w", "d", "q"]): Symbol.from_string(intel +& sfx)
+    | Array(Symbol.from_string(intel)),
+    intel,
+    intel_suffix_op,
+    att,
+    suffix_op,
+    ops,
+    flags,
+    for any (op :~ OpSpec in ops): modrm_kinds.contains(op.kind),
+    (suffix_op == 0 || intel_suffix_op == 0) && !(for any (op :~ OpSpec in ops): suffix_candidate(op)))
+
+// Node constructors, which accept entries' notation in place of entries.
+fun to_node(n) :~ Node:
+  match n
+  | s :: String: entry(s)
+  | ~else: n
+
+fun grp(a, b, c, d, e, f, g, h) :~ Group:
+  Group(for Array (n in [a, b, c, d, e, f, g, h]): to_node(n))
+
+fun mod(mem, reg) :~ ModSplit:
+  ModSplit(to_node(mem), to_node(reg))
+
+fun rm(a, b, c, d, e, f, g, h) :~ RmSplit:
+  RmSplit(for Array (n in [a, b, c, d, e, f, g, h]): to_node(n))
+
+fun pfx(~none: none = #false, ~p66: p66 = #false, ~f3: pf3 = #false, ~f2: pf2 = #false) :~ PfxSplit:
+  PfxSplit(to_node(none), to_node(p66), to_node(pf3), to_node(pf2))
+
+fun osz(o16, o32, o64) :~ OszSplit:
+  OszSplit(to_node(o16), to_node(o32), to_node(o64))
+
+fun asz(a16, a32, a64) :~ AszSplit:
+  AszSplit(to_node(a16), to_node(a32), to_node(a64))
+
+fun wsplit(w0, w1) :~ WSplit:
+  WSplit(to_node(w0), to_node(w1))
+
+fun modes(m64, m32) :~ ModeSplit:
+  ModeSplit(to_node(m64), to_node(m32))
+
+fun node_needs_modrm(n :~ Node) :~ Boolean:
+  match n
+  | e :: Entry: e.needs_modrm
+  | _ :: Group: #true
+  | _ :: ModSplit: #true
+  | _ :: RmSplit: #true
+  | p :: PfxSplit:
+      node_needs_modrm(p.none) || node_needs_modrm(p.p66)
+        || node_needs_modrm(p.pf3) || node_needs_modrm(p.pf2)
+  | o :: OszSplit: node_needs_modrm(o.o16) || node_needs_modrm(o.o32) || node_needs_modrm(o.o64)
+  | a :: AszSplit: node_needs_modrm(a.a16) || node_needs_modrm(a.a32) || node_needs_modrm(a.a64)
+  | w :: WSplit: node_needs_modrm(w.w0) || node_needs_modrm(w.w1)
+  | m :: ModeSplit: node_needs_modrm(m.m64) || node_needs_modrm(m.m32)
+  | ~else: #false
+
+// Whether an operand can determine a suffix: the first general-purpose
+// operand does, but not a port in `dx` or a shift count in `cl`.
+fun suffix_candidate(spec :~ OpSpec) :~ Boolean:
+  match spec.kind
+  | (#'E || #'G || #'R || #'Z || #'X || #'Y || #'O || #'acc): #true
+  | #'M: spec.size != 0
+  | #'fixed:
+      def r :~ Register = spec.reg
+      r.kind == #'gpr && r.name != "dx" && r.name != "cl"
+  | ~else: #false
+
+// The size that a mnemonic's suffix stands for, given where it comes from
+// (see `Entry`).
+fun suffix_size(e :~ Entry, which :~ Int, osize :~ Int) :~ Int:
+  def ops :~ Array = e.ops
+  fun size_of(spec :~ OpSpec) :~ Int:
+    match spec.kind
+    | #'fixed: (spec.reg :~ Register).size
+    | ~else: resolve_size(spec.size, osize)
+  if which > 0
+  | size_of(ops[which - 1])
+  | def found:
+      for any (spec :~ OpSpec in ops):
+        suffix_candidate(spec) && spec
+    match found
+    | spec :: OpSpec: size_of(spec)
+    | ~else: osize

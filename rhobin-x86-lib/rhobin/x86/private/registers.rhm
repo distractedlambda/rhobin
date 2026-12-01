@@ -1,0 +1,141 @@
+#lang rhombus/static
+
+// Registers. Every register is a single, preallocated `Register` value, so
+// that decoding allocates none, and registers can be compared with `==`.
+//
+// A register's `number` is its encoding (0-15 for general-purpose, control,
+// and debug registers; 0-31 for vector registers, leaving room for EVEX), and
+// its `size` is its width in bits.
+
+import:
+  lib("racket/base.rkt") as rkt
+
+export:
+  Register
+  RegisterKind
+  gpr
+  gpr8
+  gpr8_high
+  segment_reg
+  control_reg
+  debug_reg
+  x87_reg
+  mmx_reg
+  xmm_reg
+  ymm_reg
+  zmm_reg
+  mask_reg
+  rip
+  eip
+  riz
+  eiz
+  register_by_name
+
+enum RegisterKind
+| gpr        // rax, eax, ax, al (and spl, r8b, ...)
+| gpr_high   // ah, ch, dh, bh (numbers 4-7, as encoded)
+| segment    // es, cs, ss, ds, fs, gs
+| control    // cr0-cr15
+| debug      // dr0-dr15
+| x87        // st(0)-st(7)
+| mmx        // mm0-mm7
+| xmm        // xmm0-xmm31
+| ymm        // ymm0-ymm31
+| zmm        // zmm0-zmm31
+| mask       // k0-k7
+| ip         // rip, eip
+| no_index   // riz, eiz: a SIB byte without an index register
+
+class Register(name :: String, kind :: RegisterKind, number :: Int, size :: Int):
+  method to_string() :~ String:
+    name
+  private implements Printable
+  private override describe(mode, recur):
+    "%" ++ name
+
+fun make_all(names :~ List, kind, size) :~ Array:
+  for Array (name in names, i in 0 ..):
+    Register(name, kind, i, size)
+
+def gpr64 = make_all(
+  ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+   "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"],
+  #'gpr, 64)
+def gpr32 = make_all(
+  ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+   "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"],
+  #'gpr, 32)
+def gpr16 = make_all(
+  ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di",
+   "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"],
+  #'gpr, 16)
+def gpr8_rex = make_all(
+  ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil",
+   "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"],
+  #'gpr, 8)
+def gpr8_legacy :~ Array:
+  def a = Array.make(8, #false)
+  for (i in 0 .. 4): a[i] := gpr8_rex[i]
+  for (name in ["ah", "ch", "dh", "bh"], i in 4 ..):
+    a[i] := Register(name, #'gpr_high, i, 8)
+  a
+
+def segments = make_all(["es", "cs", "ss", "ds", "fs", "gs"], #'segment, 16)
+def controls = make_all(for List (i in 0 .. 16): "cr" +& i, #'control, 64)
+def debugs = make_all(for List (i in 0 .. 16): "dr" +& i, #'debug, 64)
+def x87s = make_all(for List (i in 0 .. 8): "st(" +& i +& ")", #'x87, 80)
+def mmxs = make_all(for List (i in 0 .. 8): "mm" +& i, #'mmx, 64)
+def xmms = make_all(for List (i in 0 .. 32): "xmm" +& i, #'xmm, 128)
+def ymms = make_all(for List (i in 0 .. 32): "ymm" +& i, #'ymm, 256)
+def zmms = make_all(for List (i in 0 .. 32): "zmm" +& i, #'zmm, 512)
+def masks = make_all(for List (i in 0 .. 8): "k" +& i, #'mask, 64)
+
+def rip = Register("rip", #'ip, 0, 64)
+def eip = Register("eip", #'ip, 0, 32)
+def riz = Register("riz", #'no_index, 4, 64)
+def eiz = Register("eiz", #'no_index, 4, 32)
+
+// A general-purpose register of `size` bits; for 8 bits, the registers
+// available with a REX prefix (so 4-7 are spl, bpl, sil, and dil).
+fun gpr(size :~ Int, n :~ Int) :~ Register:
+  match size
+  | 64: gpr64[n]
+  | 32: gpr32[n]
+  | 16: gpr16[n]
+  | 8: gpr8_rex[n]
+
+// An 8-bit register as encoded with (`rex`) or without a REX prefix (so 4-7
+// are ah, ch, dh, and bh).
+fun gpr8(n :~ Int, rex :~ Boolean) :~ Register:
+  if rex || n >= 8 | gpr8_rex[n] | gpr8_legacy[n]
+
+fun gpr8_high(n :~ Int) :~ Register:
+  gpr8_legacy[n + 4]
+
+// `#false` for the encodings 6 and 7, which name no segment register.
+fun segment_reg(n :~ Int) :~ maybe(Register):
+  n < 6 && segments[n]
+
+fun control_reg(n :~ Int) :~ Register: controls[n]
+fun debug_reg(n :~ Int) :~ Register: debugs[n]
+fun x87_reg(n :~ Int) :~ Register: x87s[n]
+fun mmx_reg(n :~ Int) :~ Register: mmxs[n]
+fun xmm_reg(n :~ Int) :~ Register: xmms[n]
+fun ymm_reg(n :~ Int) :~ Register: ymms[n]
+fun zmm_reg(n :~ Int) :~ Register: zmms[n]
+fun mask_reg(n :~ Int) :~ Register: masks[n]
+
+def by_name :~ Map:
+  def all:
+    for List:
+      each a in [gpr64, gpr32, gpr16, gpr8_legacy, gpr8_rex, segments, controls,
+                 debugs, x87s, mmxs, xmms, ymms, zmms, masks,
+                 Array(rip, eip, riz, eiz)]
+      each r in (a :~ Array)
+      r
+  for Map (r :~ Register in all):
+    values(r.name, r)
+
+// The register with the given name (without `%`), such as "rax" or "st(1)".
+fun register_by_name(name :: String) :: maybe(Register):
+  by_name.get(name, #false)
