@@ -97,23 +97,48 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     | [_, #'aarch64]: #'after_addend
     | ~else: #'after_symbol
 
+  // (Racket's `write-string`, which is faster than `Port.Output.write_string`
+  // for many short strings.)
   method emit(s :: String) :: Void:
-    out.write_string(s)
-    out.write_string("\n")
+    rkt.#{write-string}(s, out)
+    rkt.#{write-char}(Char"\n", out)
+    #void
 
   method directive(s :: String) :: Void:
-    out.write_string("\t")
+    rkt.#{write-char}(Char"\t", out)
     emit(s)
 
+  // Names as assembly spells them, by name.
+  field names :: MutableMap = MutableMap()
+
   method name(n :: Bytes) :: String:
-    quote_name(n, ~is_register: if l.arch == #'aarch64 | a64_is_register | fun (s): #false)
+    match names.get(n, #false)
+    | s :: String: s
+    | ~else:
+        def s:
+          quote_name(n, ~is_register: if l.arch == #'aarch64 | a64_is_register | fun (s): #false)
+        names[n.snapshot()] := s
+        s
+
+  // The directives of each code section's instructions (see `code_lines`),
+  // in order, by section index, from the first pass of `run`.
+  field code_cache :: MutableMap = MutableMap()
 
   //============================================================================
   // Labels and locations
 
   method label_name(loc :: Location) :: String:
-    (if format == #'macho | "Ldis" | ".Ldis") ++ to_string(loc.section) ++ "_"
-      ++ hex_digits(loc.offset)
+    label_prefix(loc.section) ++ hex_digits(loc.offset)
+
+  // `.Ldis1_` (or `Ldis1_` for Mach-O), by section index.
+  field label_prefixes :: MutableMap = MutableMap()
+  method label_prefix(section :: Nat) :: String:
+    match label_prefixes.get(section, #false)
+    | p :: String: p
+    | ~else:
+        def p = (if format == #'macho | "Ldis" | ".Ldis") ++ to_string(section) ++ "_"
+        label_prefixes[section] := p
+        p
 
   method want(loc :: Location) :: Void:
     def set :: MutableSet:
@@ -167,7 +192,15 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     for (s :: Section in l.sections):
       for (line in s.lines):
         match line
-        | c :: Code: code_wants(s, c)
+        | c :: Code:
+            def cache :: MutableList:
+              match code_cache.get(s.index, #false)
+              | m :: MutableList: m
+              | ~else:
+                  def m = MutableList()
+                  code_cache[s.index] := m
+                  m
+            cache.add(code_lines(s, c))
         | d :: Data:
             for (r :: Relocation in d.relocations):
               data_reloc(s, d, r, r.offset, math.min(r.size, d.offset + d.size - r.offset))
@@ -202,6 +235,8 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
       when extra.contains(off) && !done.contains(off)
       | done.add(off)
         emit(label_name(Location(s.index, off)) ++ ":")
+    def cached :: MutableList = code_cache.get(s.index, MutableList())
+    def mutable next_code = 0
     for (line in s.lines):
       match line
       | lab :: Label:
@@ -209,7 +244,12 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           symbol_label(s, lab)
       | c :: Code:
           labels_at(c.offset)
-          for (t in code_lines(s, c)):
+          def lines :~ List:
+            if next_code < cached.length()
+            | cached[next_code]
+            | code_lines(s, c)
+          next_code := next_code + 1
+          for (t in lines):
             directive(t)
       | d :: Data:
           fun data(d :: Data):
@@ -262,15 +302,19 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
   method code_lines(s :: Section, c :: Code) :: List.of(String):
     def text = instruction_text(s, c)
     // A reference is lost if the instruction can only be printed as bytes.
-    def covered:
-      for Set (r :: Ref in kept_refs(c)):
-        skip_when text.starts_with(".inst ") || !text.contains(expr(r.expr))
-        r.relocation
-    def relocs:
-      for List (r :: Relocation in c.relocations):
-        skip_when covered.contains(r)
-        reloc_directive(r, r.offset - c.offset)
-    relocs ++ [text]
+    def covered :: List:
+      if text.starts_with(".inst ")
+      | []
+      | for List (r :: Ref in kept_refs(c)):
+          skip_when !text.contains(expr(r.expr))
+          r.relocation
+    if c.relocations == []
+    | [text]
+    | def relocs:
+        for List (r :: Relocation in c.relocations):
+          skip_when (for any (k in covered): k === r)
+          reloc_directive(r, r.offset - c.offset)
+      relocs ++ [text]
 
   method reloc_directive(r :: Relocation, delta :: Int) :: String:
     match format
@@ -372,16 +416,6 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         match x64_branch_target(i)
         | t :: Int when !relative_ref: local_target(branch_location(s, c, t), s, c)
         | ~else: #false
-
-  // Resolves the references of an instruction as `instruction_text` does,
-  // without printing it.
-  method code_wants(s :: Section, c :: Code) :: Void:
-    def refs = kept_refs(c)
-    for (r :: Ref in refs):
-      expr(r.expr)
-    target_text(s, c, refs)
-    for (r :: Relocation in c.relocations):
-      reloc_directive(r, 0)
 
   method instruction_text(s :: Section, c :: Code) :: String:
     def refs = kept_refs(c)
