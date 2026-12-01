@@ -156,8 +156,10 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     for (s :: Section in l.sections):
       for (line in s.lines):
         match line
-        | c :: Code: code_lines(s, c)
-        | d :: Data: data_items(s, d)
+        | c :: Code: code_wants(s, c)
+        | d :: Data:
+            for (r :: Relocation in d.relocations):
+              data_reloc(s, d, r, r.offset, math.min(r.size, d.offset + d.size - r.offset))
         | ~else: #void
     match format
     | #'elf: elf_prologue()
@@ -238,6 +240,23 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         "// unsupported relocation: " ++ r.type_name ++ " "
           ++ (match r.symbol | n :: Bytes: name_string(n) | ~else: "")
 
+  // Resolves the references of an instruction as `instruction_text` does,
+  // without printing it.
+  method code_wants(s :: Section, c :: Code) :: Void:
+    for (r :: Ref in c.refs):
+      expr(r.expr)
+    match c.target
+    | loc :: Location:
+        match c.instruction
+        | i :: aarch64.Instruction when c.refs == [] && i.opcode != #'adrp:
+            local_target(loc, s, c)
+        | i :: x86.Instruction when x64_branch_target(i):
+            local_target(loc, s, c)
+        | ~else: #void
+    | ~else: #void
+    for (r :: Relocation in c.relocations):
+      reloc_directive(r, 0)
+
   method instruction_text(s :: Section, c :: Code) :: String:
     match c.instruction
     | i :: aarch64.Instruction:
@@ -302,18 +321,28 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
          ++ d.relocations.map(fun (r :: Relocation): [r.offset, r]))
         .sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0])
     def items :: MutableList = MutableList()
+    def evs = list_to_array(events)
     def last:
-      for values(pos :: Int = d.offset) (ev :: List in events):
-        def [off :: Int, r] = ev
+      for values(pos :: Int = d.offset) (k in 0 .. evs.length()):
+        def [off :: Int, r] = evs[k]
         cond
         | off < pos: pos // overlapping; the bytes are already out
         | ~else:
             bytes_items(items, s, d, pos, off)
             match r
             | rel :: Relocation:
-                def size = math.min(rel.size, end - off)
-                items.add(data_reloc(s, d, rel, off, size))
-                off + size
+                // Another relocation at the same place is emitted first, on
+                // its own.
+                def shared:
+                  k + 1 < evs.length()
+                    && ((evs[k + 1] :~ List)[0] :~ Int) == off
+                    && (evs[k + 1] :~ List)[1] is_a Relocation
+                if shared
+                | items.add(reloc_directive(rel, 0))
+                  off
+                | def size = math.min(rel.size, end - off)
+                  items.add(data_reloc(s, d, rel, off, size))
+                  off + size
             | ~else:
                 items.add(off)
                 off
@@ -556,15 +585,26 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
   // The signature and COMDAT flag of the group that a section belongs to,
   // if any.
   method elf_group(obj :: elf.Object, index :: Nat) :: maybe(List):
-    for values(g = #false) (s in obj.sections):
-      break_when g
-      match s
-      | grp :: elf.GroupSection when grp.members.contains(index):
-          match obj.sections[grp.symbol_table]
-          | t :: elf.SymbolTableSection when grp.signature < t.symbols.length():
-              [(t.symbols[grp.signature] :~ elf.Symbol).name, grp.comdat]
-          | ~else: #false
-      | ~else: #false
+    elf_groups.get(index, #false)
+
+  // Groups by member index.
+  field elf_groups :: Map:
+    match l.object
+    | obj :: elf.Object:
+        def secs = obj.sections
+        for Map:
+          each s: secs
+          skip_when !(s is_a elf.GroupSection)
+          def grp :~ elf.GroupSection = s
+          def sig:
+            match secs[grp.symbol_table]
+            | t :: elf.SymbolTableSection when grp.signature < t.symbols.length():
+                (t.symbols[grp.signature] :~ elf.Symbol).name
+            | ~else: #false
+          skip_when !sig
+          each m: grp.members
+          values(m, [sig, grp.comdat])
+    | ~else: {}
 
   //============================================================================
   // Mach-O
