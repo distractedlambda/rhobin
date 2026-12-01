@@ -300,6 +300,32 @@ check:
     [aarch64.Target(0xffc)], "b 0xffc",
     [aarch64.Reg(#'x, 0), aarch64.Target(0x2000)], "adrp x0, 0x2000"]
 
+// Targets are modulo 2^64, like the addresses of `decode_bytes`, and print
+// as `llvm-objdump` prints them (which `llvm-mc` reads back).
+check:
+  def b = aarch64.decode(0x17ffffff)
+  def adrp = aarch64.decode(0xd0ffffe0, ~address: 0x10)
+  def fwd = aarch64.decode(0x14000004, ~address: 0xfffffffffffffffc)
+  [b.operands, b.to_string(), adrp.operands, fwd.operands]
+  ~is [
+    [aarch64.Target(0xfffffffffffffffc)], "b 0xfffffffffffffffc",
+    [aarch64.Reg(#'x, 0), aarch64.Target(0xffffffffffffe000)],
+    [aarch64.Target(0xc)]]
+
+check:
+  def bstr = #"\x1f\x20\x03\xd5\xc0\x03\x5f\xd6"
+  for List (i in aarch64.decode_bytes(bstr, ~address: 0xfffffffffffffffc)):
+    i.address
+  ~is [0xfffffffffffffffc, 0]
+
+check:
+  aarch64.decode(0xd503201f, ~address: 1 bits.(<<) 64)
+  ~throws "does not satisfy annotation"
+
+check:
+  aarch64.Target(-4)
+  ~throws "does not satisfy annotation"
+
 check:
   def bstr = #"\x1f\x20\x03\xd5\xc0\x03\x5f\xd6\x00\x00"
   for List (i in aarch64.decode_bytes(bstr, ~address: 0x40)):

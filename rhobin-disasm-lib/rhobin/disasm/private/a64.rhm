@@ -63,11 +63,17 @@ fun a64_kind(i :: aarch64.Instruction) :: maybe(Symbol):
       | ~else: #false
   | ~else: #false
 
-// The address of an instruction's PC-relative target, if it has one.
+// The address of an instruction's PC-relative target, if it has one. The
+// instruction's operand is modulo 2^64, like the processor's arithmetic;
+// this is the address it's an offset from the instruction to, which can be
+// negative (or 2^64 or more), so that a target beyond either end of the
+// address space isn't mistaken for one at the other end.
 fun a64_target(i :: aarch64.Instruction) :: maybe(Int):
   for values(t = #false) (op in i.operands):
     match op
-    | aarch64.Target(a): a
+    | aarch64.Target(a):
+        def half = 1 bits.(<<) 63
+        i.address + ((a - i.address + half) mod (2 * half)) - half
     | ~else: t
 
 //==============================================================================

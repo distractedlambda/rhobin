@@ -35,6 +35,7 @@ export:
   imm
   dimm
   lsl
+  target
   decode_bitmask
   bitmask_canonical
 
@@ -155,6 +156,10 @@ fun dimm(v :~ Int) :~ Imm:
 
 fun lsl(n :~ Int) :~ Shift:
   Shift(#'lsl, n)
+
+// The target `offset` bytes from `a`, modulo 2^64.
+fun target(a :~ Int, offset :~ Int) :~ Target:
+  Target((a + offset) bits.and 0xFFFFFFFFFFFFFFFF)
 
 fun mk(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List) :~ Instruction:
   Instruction(a, w, opcode, operands)

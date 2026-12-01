@@ -148,21 +148,21 @@ fun decode_pac(w :~ Int, a :~ Int) :~ maybe(Instruction):
       | mk_up(w, a, opcode, [X(t), MemPreIndex(XS(n), offset)], t != n || n == 31)
 
 fun decode_literal(w :~ Int, a :~ Int) :~ maybe(Instruction):
-  def target = Target(a + sext(fld(w, 5, 19), 19) * 4)
+  def tgt = target(a, sext(fld(w, 5, 19), 19) * 4)
   def t = rd(w)
   cond
   | fld(w, 24, 2) != 0: #false
   | bit(w, 26) == 0:
       match fld(w, 30, 2)
-      | 0: mk(w, a, #'ldr, [W(t), target])
-      | 1: mk(w, a, #'ldr, [X(t), target])
-      | 2: mk(w, a, #'ldrsw, [X(t), target])
-      | ~else: mk(w, a, #'prfm, [Prefetch(t), target])
+      | 0: mk(w, a, #'ldr, [W(t), tgt])
+      | 1: mk(w, a, #'ldr, [X(t), tgt])
+      | 2: mk(w, a, #'ldrsw, [X(t), tgt])
+      | ~else: mk(w, a, #'prfm, [Prefetch(t), tgt])
   | ~else:
       match fld(w, 30, 2)
-      | 0: mk(w, a, #'ldr, [S(t), target])
-      | 1: mk(w, a, #'ldr, [D(t), target])
-      | 2: mk(w, a, #'ldr, [Q(t), target])
+      | 0: mk(w, a, #'ldr, [S(t), tgt])
+      | 1: mk(w, a, #'ldr, [D(t), tgt])
+      | 2: mk(w, a, #'ldr, [Q(t), tgt])
       | ~else: #false
 
 //==============================================================================

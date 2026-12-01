@@ -13,8 +13,8 @@ export:
 
 fun decode_branch(w :~ Int, a :~ Int) :~ maybe(Instruction):
   match fld(w, 26, 6)
-  | 0b000101: mk(w, a, #'b, [Target(a + sext(fld(w, 0, 26), 26) * 4)])
-  | 0b100101: mk(w, a, #'bl, [Target(a + sext(fld(w, 0, 26), 26) * 4)])
+  | 0b000101: mk(w, a, #'b, [target(a, sext(fld(w, 0, 26), 26) * 4)])
+  | 0b100101: mk(w, a, #'bl, [target(a, sext(fld(w, 0, 26), 26) * 4)])
   | ~else:
       match fld(w, 25, 6)
       | 0b011010:
@@ -22,28 +22,28 @@ fun decode_branch(w :~ Int, a :~ Int) :~ maybe(Instruction):
           def sf = bit(w, 31)
           mk(
             w, a, if bit(w, 24) == 0 | #'cbz | #'cbnz,
-            [gpr(sf, rd(w)), Target(a + sext(fld(w, 5, 19), 19) * 4)])
+            [gpr(sf, rd(w)), target(a, sext(fld(w, 5, 19), 19) * 4)])
       | 0b011011:
           // Test and branch (immediate)
           def b5 = bit(w, 31)
           mk(
             w, a, if bit(w, 24) == 0 | #'tbz | #'tbnz,
             [gpr(b5, rd(w)), dimm((b5 bits.(<<) 5) bits.or fld(w, 19, 5)),
-             Target(a + sext(fld(w, 5, 14), 14) * 4)])
+             target(a, sext(fld(w, 5, 14), 14) * 4)])
       | 0b111010: decode_cmpbr(w, a)
       | ~else:
           match fld(w, 24, 8)
           | 0b01010100:
               // Conditional branch (immediate)
-              def target = Target(a + sext(fld(w, 5, 19), 19) * 4)
-              mk(w, a, if bit(w, 4) == 0 | #'#{b.cond} | #'#{bc.cond}, [Cond(fld(w, 0, 4)), target])
+              def tgt = target(a, sext(fld(w, 5, 19), 19) * 4)
+              mk(w, a, if bit(w, 4) == 0 | #'#{b.cond} | #'#{bc.cond}, [Cond(fld(w, 0, 4)), tgt])
           | 0b01010101:
               // The PAuth_LR `retaasppc` and `retabsppc`
               cond
               | fld(w, 22, 2) == 0 && rd(w) == 31:
                   mk(
                     w, a, if bit(w, 21) == 0 | #'retaasppc | #'retabsppc,
-                    [Target(a - (fld(w, 5, 16) bits.(<<) 2))])
+                    [target(a, -(fld(w, 5, 16) bits.(<<) 2))])
               | ~else: #false
           | 0b11010100:
               if fld(w, 21, 3) == 7
@@ -76,7 +76,7 @@ def cmpbr_imm :: Array:
 fun decode_cmpbr(w :~ Int, a :~ Int) :~ maybe(Instruction):
   def sf = bit(w, 31)
   def cc = fld(w, 21, 3)
-  def target = Target(a + sext(fld(w, 5, 9), 9) * 4)
+  def tgt = target(a, sext(fld(w, 5, 9), 9) * 4)
   cond
   | bit(w, 30) == 0 || bit(w, 29) == 0: #false
   | bit(w, 24) == 0:
@@ -88,11 +88,11 @@ fun decode_cmpbr(w :~ Int, a :~ Int) :~ maybe(Instruction):
         | 3: (if sf == 0 | cmpbr_half[cc] | #false)
         | ~else: #false
       match opcode
-      | op :: Symbol: mk(w, a, op, [gpr(sf, rd(w)), gpr(sf, rm(w)), target])
+      | op :: Symbol: mk(w, a, op, [gpr(sf, rd(w)), gpr(sf, rm(w)), tgt])
       | ~else: #false
   | bit(w, 14) == 0:
       match cmpbr_imm[cc]
-      | op :: Symbol: mk(w, a, op, [gpr(sf, rd(w)), imm(fld(w, 15, 6)), target])
+      | op :: Symbol: mk(w, a, op, [gpr(sf, rd(w)), imm(fld(w, 15, 6)), tgt])
       | ~else: #false
   | ~else: #false
 

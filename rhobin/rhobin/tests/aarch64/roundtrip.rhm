@@ -137,7 +137,8 @@ when llvm_mc
         for values(t = #false) (op in i.operands):
           t || (op is_a aarch64.Target && (op :~ aarch64.Target).address)
       skip_when !target
-      def off = target
+      // (A target before address 0 wraps around.)
+      def off = if target bits.(?) 63 | target - (1 bits.(<<) 64) | target
       def expr = if off < 0 | "base-" ++ hex(-off) | "base+" ++ hex(off)
       i.symbolize(aarch64.Symbolic(expr))
   // Lines in order of address, with other words as `.inst`, and the label

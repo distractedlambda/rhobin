@@ -87,13 +87,16 @@ prints as an @tt{.inst} directive with the word itself.
 @doc(
   fun aarch64.decode(
     word :: Int.in(0, 0xFFFFFFFF),
-    ~address: address :: Nat = 0,
+    ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
   ) :: aarch64.Instruction
 ){
   Decodes the instruction that @rhombus(word) encodes, as if
   it were at @rhombus(address), which is what the
   instruction's PC-relative operands (if any) are relative
-  to.
+  to. Like the processor, the decoder computes their targets
+  modulo 2@superscript{64}; a branch backward from address
+  @rhombus(0), for instance, targets
+  @rhombus(0xFFFFFFFFFFFFFFFC).
 
   Decoding never fails: a @rhombus(word) that is
   unallocated, or that encodes an instruction which this
@@ -113,6 +116,7 @@ prints as an @tt{.inst} directive with the word itself.
       def b = aarch64.decode(0x17FFFFFF, ~address: 0x1000)
       b.operands
       b.to_string()
+      aarch64.decode(0x17FFFFFF).to_string()
       aarch64.decode(0x00010000)
   )
 
@@ -127,17 +131,17 @@ prints as an @tt{.inst} directive with the word itself.
     bstr :: Bytes,
     ~start: start :: Nat = 0,
     ~end: end :: Nat = bstr.length(),
-    ~address: address :: Nat = 0,
+    ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
   ) :: List.of(aarch64.Instruction)
 ){
   Decodes the little-endian @tech{words} of @rhombus(bstr)
   from @rhombus(start) up to @rhombus(end), as by
   @rhombus(aarch64.decode), where the first word is at
   @rhombus(address) and each subsequent word is 4 bytes
-  further on. A partial word at the end of the range (i.e.,
-  when the length of the range is not a multiple of 4) is
-  left out, so that a caller can present the remaining bytes
-  as data.
+  further on (modulo 2@superscript{64}). A partial word at
+  the end of the range (i.e., when the length of the range
+  is not a multiple of 4) is left out, so that a caller can
+  present the remaining bytes as data.
 
   It is an error for @rhombus(start) to exceed
   @rhombus(end), or for @rhombus(end) to exceed the length
@@ -155,7 +159,7 @@ prints as an @tt{.inst} directive with the word itself.
 
 @doc(
   class aarch64.Instruction(
-    address :: Int,
+    address :: Int.in(0, 0xFFFFFFFFFFFFFFFF),
     word :: Int.in(0, 0xFFFFFFFF),
     opcode :: Symbol,
     operands :: List,
@@ -216,7 +220,10 @@ prints as an @tt{.inst} directive with the word itself.
 @doc(
   class aarch64.Unknown():
     extends aarch64.Instruction
-    constructor (address :: Int, word :: Int.in(0, 0xFFFFFFFF))
+    constructor (
+      address :: Int.in(0, 0xFFFFFFFFFFFFFFFF),
+      word :: Int.in(0, 0xFFFFFFFF),
+    )
 ){
   An instruction for a @rhombus(word) that does not encode
   one that this library knows, whose
@@ -330,7 +337,9 @@ branch, @tt{adr}, @tt{adrp}, or literal load as an offset
 from the instruction (for @tt{adrp}, from its page) instead.
 Text therefore reassembles to the original word only if the
 instruction was decoded at address @rhombus(0), where the
-two coincide; at other addresses, a client that wants text
+two coincide (modulo 2@superscript{64}, so that a backward
+target such as @tt{0xfffffffffffffffc} is read as
+@rhombus(-4)); at other addresses, a client that wants text
 that reassembles should replace targets with labels or with
 @tt{.}-relative expressions, using
 @rhombus(aarch64.Instruction.symbolize).
@@ -715,21 +724,25 @@ in @rhombus(==).
 }
 
 @doc(
-  class aarch64.Target(address :: Int):
+  class aarch64.Target(
+    address :: Int.in(0, 0xFFFFFFFFFFFFFFFF),
+  ):
     implements aarch64.Operand
 ){
   The absolute @rhombus(address) that a PC-relative operand
   refers to (i.e., the address of the instruction plus its
-  offset), or for @tt{adrp}, the address of the 4 KiB page
-  that it refers to. It prints as the address in
+  offset, modulo 2@superscript{64}, as the processor
+  computes it), or for @tt{adrp}, the address of the 4 KiB
+  page that it refers to. It prints as the address in
   hexadecimal, without a @tt{#}, as @tt{llvm-objdump} prints
   it; see @secref("aarch64-printing") for why such text
   reassembles only for an instruction at address
   @rhombus(0).
 
-  The address is not reduced modulo 2@superscript{64}, so an
-  instruction near address @rhombus(0) can have a negative
-  target.
+  A client that wants the offset from the instruction
+  instead can compute it modulo 2@superscript{64}, as a
+  signed number, so that a target beyond either end of the
+  address space is not mistaken for one near the other end.
 }
 
 @//-----------------------------------------------------------------------------

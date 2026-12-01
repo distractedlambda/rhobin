@@ -23,8 +23,8 @@ fun decode_dp_imm(w :~ Int, a :~ Int) :~ maybe(Instruction):
       // PC-relative addressing
       def off = sext((fld(w, 5, 19) bits.(<<) 2) bits.or fld(w, 29, 2), 21)
       if sf == 0
-      | mk(w, a, #'adr, [X(rd(w)), Target(a + off)])
-      | mk(w, a, #'adrp, [X(rd(w)), Target((a bits.and (bits.not 0xFFF)) + (off bits.(<<) 12))])
+      | mk(w, a, #'adr, [X(rd(w)), target(a, off)])
+      | mk(w, a, #'adrp, [X(rd(w)), target(a bits.and (bits.not 0xFFF), off bits.(<<) 12)])
   | 2:
       // Add/subtract (immediate)
       def opc = fld(w, 29, 2)
@@ -94,7 +94,7 @@ fun decode_dp_imm(w :~ Int, a :~ Int) :~ maybe(Instruction):
       | fld(w, 22, 10) == 0b1111001110 && rd(w) == 31:
           mk(
             w, a, if bit(w, 21) == 0 | #'autiasppc | #'autibsppc,
-            [Target(a - (fld(w, 5, 16) bits.(<<) 2))])
+            [target(a, -(fld(w, 5, 16) bits.(<<) 2))])
       | ~else: #false
 
 //==============================================================================

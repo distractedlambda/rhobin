@@ -66,18 +66,22 @@ export:
   Name
 
 // Decodes the instruction that `word` encodes, at `address` (which
-// PC-relative operands are relative to). Every word decodes, to an `Unknown`
-// if it doesn't encode an instruction that this library knows.
-fun decode(word :: Int.in(0, 0xFFFFFFFF), ~address: address :: Nat = 0) :: Instruction:
+// PC-relative operands are relative to, modulo 2^64). Every word decodes, to
+// an `Unknown` if it doesn't encode an instruction that this library knows.
+fun decode(
+  word :: Int.in(0, 0xFFFFFFFF),
+  ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
+) :: Instruction:
   decode_word(word, address)
 
 // Decodes the little-endian words of `bstr` from `start` to `end`, the first
-// at `address`. A partial word at the end is left out.
+// at `address` (and the rest after it, modulo 2^64). A partial word at the
+// end is left out.
 fun decode_bytes(
   bstr :: Bytes,
   ~start: start :: Nat = 0,
   ~end: end :: Nat = bstr.length(),
-  ~address: address :: Nat = 0,
+  ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
 ) :: List.of(Instruction):
   unless start <= end && end <= bstr.length()
   | error(
@@ -87,4 +91,5 @@ fun decode_bytes(
       error.val(~label: "end", end),
       error.val(~label: "length", bstr.length()))
   for List (i in 0 .. (end - start) div 4):
-    decode_word(u32_ref(bstr, start + 4 * i, #false), address + 4 * i)
+    def a = (address + 4 * i) bits.and 0xFFFFFFFFFFFFFFFF
+    decode_word(u32_ref(bstr, start + 4 * i, #false), a)
