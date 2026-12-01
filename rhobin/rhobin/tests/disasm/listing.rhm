@@ -363,6 +363,24 @@ check:
    (l.sections[0] :~ disasm.Section).lines.length() > code.length() div 4]
   ~is [#true, #true, #true, #true, #true]
 
+// The bytes of raw code, from its lines.
+fun raw_bytes(l :: disasm.Listing) :: Bytes:
+  def out = Port.Output.open_bytes()
+  for (line in (l.sections[0] :~ disasm.Section).lines):
+    match line
+    | c :: disasm.Code:
+        match c.instruction
+        | i :: aarch64.Instruction:
+            out.write_bytes(
+              Bytes.make(1, i.word bits.and 0xFF)
+                ++ Bytes.make(1, (i.word bits.(>>) 8) bits.and 0xFF)
+                ++ Bytes.make(1, (i.word bits.(>>) 16) bits.and 0xFF)
+                ++ Bytes.make(1, (i.word bits.(>>) 24) bits.and 0xFF))
+        | i :: x86.Instruction: out.write_bytes(i.bytes)
+    | d :: disasm.Data: out.write_bytes(d.bytes || Bytes.make(d.size, 0))
+    | ~else: #void
+  out.get_bytes()
+
 // Raw code reassembles to the same bytes.
 when llvm_mc
 | check:
@@ -381,6 +399,65 @@ when llvm_mc
           s
       skip_when text.content == code
       name
+    ~is []
+
+// The assembly of raw code names targets with its symbols: those inside
+// as their labels, and those outside as symbols set to their addresses;
+// it still reassembles to the same bytes.
+def raw_aarch64:
+  disasm.disassemble_bytes(
+    #"\xFD\x7B\xBF\xA9" // stp x29, x30, [sp, #-0x10]!
+      ++ #"\x04\x00\x00\x94" // bl .+0x10 (helper)
+      ++ #"\xFD\x7B\xC1\xA8" // ldp x29, x30, [sp], #0x10
+      ++ #"\x00\x3C\x00\x14" // b .+0xf000 (log+0x18)
+      ++ #"\xFF\xFF\xFF\x97" // bl .-0x4 (a label)
+      ++ #"\x00\x05\x80\x52" // mov w0, #0x28 (helper)
+      ++ #"\xC0\x03\x5F\xD6" // ret
+      ++ #"\x00\xE0\xFF\x97", // bl .-0x8000 (start+0x1c)
+    ~arch: #'aarch64,
+    ~address: 0x10000,
+    ~symbols: {"entry": 0x10000, "helper": 0x10014, "log": 0x1EFF4, "start": 0x8000})
+
+def raw_x86_64:
+  disasm.disassemble_bytes(
+    #"\xE8\x00\x10\x00\x00" // call .+0x1005 (g+0x5)
+      ++ #"\x74\x02" // je .+4
+      ++ #"\xEB\x01" // jmp .+3 (h)
+      ++ #"\x90" // nop
+      ++ #"\xE9\xF0\xFF\xFF\xFF" // jmp .-0xb (f-0x1)
+      ++ #"\x0F\x84\x00\x00\x00\x00" // je .+6
+      ++ #"\xE9\x00\xF0\xFF\xFF" // jmp .-0xffb
+      ++ #"\xC3", // ret
+    ~arch: #'x86_64,
+    ~address: 0x400000,
+    ~symbols: {"f": 0x400000, "g": 0x401000, "h": 0x40000A})
+
+check:
+  def a = raw_aarch64.to_assembly()
+  [a.contains("\tbl helper\n"), a.contains("\tb log+0x18\n"), a.contains("\tbl start+0x1c\n"),
+   a.contains("\t.set log, . "), a.contains("\t.set start, . ")]
+  ~is [#true, #true, #true, #true, #true]
+
+check:
+  def a = raw_x86_64.to_assembly()
+  [a.contains("\tcallq\tg+0x5\n"), a.contains("\tjmp\th\n"), a.contains("jmp\th-0xb\n"),
+   a.contains("\t.set g, . ")]
+  ~is [#true, #true, #true, #true]
+
+when llvm_mc
+| check:
+    for List:
+      each l :~ disasm.Listing: [raw_aarch64, raw_x86_64]
+      each syntax: if l.arch == #'aarch64 | [#'att] | [#'att, #'intel]
+      def obj :~ elf.Object:
+        assemble(l.to_assembly(~syntax: syntax), l.triple ++ "-linux-gnu")
+      def [text :: elf.RawSection, _, ...]:
+        for List (s in obj.sections):
+          skip_when !(s.name is_now #".text")
+          s
+      def code = raw_bytes(l).snapshot()
+      skip_when text.content == code
+      [l.arch, syntax]
     ~is []
 
 //==============================================================================

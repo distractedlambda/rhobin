@@ -45,17 +45,23 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         for Set (line in s.lines):
           (line :~ Line).offset
       values(s.index, set ++ {s.size})
-  // Local ELF symbols, by `[section, offset]`, which branches to the same
-  // section can name without making a relocation.
+  // Local ELF symbols and the symbols of raw code, by `[section, offset]`
+  // (the first at each place), which branches to the same section can name
+  // without making a relocation.
   field local_symbols :: Map:
-    for Map:
+    for values(m :: Map = {}):
       each s :: Section: l.sections
       each line: s.lines
       skip_when !(line is_a Label)
       def lab :~ Label = line
-      skip_when !(lab.symbol is_a elf.Symbol
-                    && (lab.symbol :~ elf.Symbol).binding == #'local)
-      values([s.index, lab.offset], lab.name)
+      skip_when !(l.format == #'raw
+                    || (lab.symbol is_a elf.Symbol
+                          && (lab.symbol :~ elf.Symbol).binding == #'local))
+      skip_when m.has_key([s.index, lab.offset])
+      m ++ {[s.index, lab.offset]: lab.name}
+  // The symbols of raw code outside it that targets refer to, as the
+  // addresses that their names are set to.
+  field outside_symbols :: MutableMap = MutableMap()
   // Offsets of the labels to make, by section index.
   field wanted :: MutableMap = MutableMap()
   // ELF section names that more than one section has.
@@ -210,11 +216,17 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
             | off :: Int: labels_at(off)
             | t :: String: directive(t)
     labels_at(s.size)
-    // Labels outside the section (from references beyond its end).
+    // Labels outside the section (from references beyond its end), and the
+    // symbols of raw code outside it.
     for (off in extra):
       unless done.contains(off)
       | directive(".set " ++ label_name(Location(s.index, off)) ++ ", . + "
                     ++ hex((off :~ Int) - s.size))
+    when l.format == #'raw
+    | for (sym :: List in l.symbols):
+        def [a :: Int, n :: Bytes] = sym
+        when outside_symbols.has_key(n)
+        | directive(".set " ++ name(n) ++ ", . " ++ signed_term(a - (s.address + s.size)))
 
   //============================================================================
   // Instructions
@@ -369,21 +381,42 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           | ~else: with_refs
         with_target.to_string(~syntax: syntax, ~aliases: aliases, ~exact: #true)
 
-  // A target without a relocation: a label, if one can be placed there, or
-  // an offset from the instruction.
+  // A target without a relocation: a symbol there, a label, if one can be
+  // placed there, or, in raw code, an offset from the nearest symbol before
+  // it (which is set to its address, if it's outside the code); otherwise,
+  // an offset from the instruction (or from a symbol there).
   // (Not `.` plus an offset, since exact x86 text may start with prefixes
   // as separate statements, which move `.`.)
   method local_target(loc :: Location, s :: Section, c :: Code) :: String:
+    def target_sec :~ Section = sections[loc.section]
+    def address = target_sec.address + loc.offset
     match local_symbols.get([loc.section, loc.offset], #false)
     | n :: Bytes: name(n)
     | ~else:
-        if placeable(loc)
-        | want(loc)
-          label_name(loc)
-        | def here = Location(s.index, c.offset)
-          want(here)
-          def target_sec :~ Section = sections[loc.section]
-          label_name(here) ++ hex_signed(target_sec.address + loc.offset - c.address)
+        cond
+        | placeable(loc):
+            want(loc)
+            label_name(loc)
+        | raw_symbol_before(address) is_a List:
+            def [a :: Int, n :: Bytes] = raw_symbol_before(address)
+            when a < target_sec.address || a > target_sec.address + target_sec.size
+            | outside_symbols[n] := a
+            name(n) ++ hex_signed(address - a)
+        | ~else:
+            def here_name :: String:
+              match local_symbols.get([s.index, c.offset], #false)
+              | n :: Bytes: name(n)
+              | ~else:
+                  def here = Location(s.index, c.offset)
+                  want(here)
+                  label_name(here)
+            here_name ++ hex_signed(address - c.address)
+
+  // The symbol of raw code (as `[address, name]`) nearest before an
+  // address, or `#false` if there is none or the listing isn't of raw code.
+  method raw_symbol_before(address :: Int) :: maybe(List):
+    for values(best = #false) (sym :: List in l.symbols):
+      if (sym[0] :~ Int) <= address && !(best && (best :~ List)[0] == sym[0]) | sym | best
 
   //============================================================================
   // Data
@@ -798,6 +831,10 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
 
 //==============================================================================
 // Helpers
+
+// `+ 0x10` or `- 0x10`.
+fun signed_term(n :: Int) :: String:
+  if n < 0 | "- " ++ hex(-n) | "+ " ++ hex(n)
 
 fun inst_text(word :: Int) :: String:
   ".inst 0x" ++ hex_padded(word, 8)

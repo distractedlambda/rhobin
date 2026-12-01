@@ -266,10 +266,15 @@ object, and the names of whatever addresses a client knows
 in place of the object's symbols. Without relocations, no
 field is replaced by an expression; PC-relative targets are
 still named, however, after the nearest symbol at or before
-them (whether inside the code or outside it), and the
-assembly of raw code still reassembles to the same bytes,
-since its PC-relative targets become labels or offsets from
-labels.
+them (whether inside the code or outside it). The assembly
+of raw code names them in the same way, as a symbol's label
+(such as @tt{bl helper}) or as an offset from a symbol
+(such as @tt{b log+0x10}), where a symbol outside the code
+is set to its address relative to the code (as by @tt{.set
+log, . + 0xefe4} after the code); since the assembler then
+resolves every target, the assembly still reassembles to
+the same bytes, whatever address the code is assembled
+at.
 
 For example, a client of @rhombusmodname(rhobin/jitlink) can
 disassemble a function where the linker loaded it, given
@@ -558,10 +563,12 @@ More specifically, the assembly reproduces:
   @rhombus(~exact: #true)), so that it assembles to the same
   bytes, with expressions in place of relocated fields, and
   with labels in place of PC-relative targets (a local ELF
-  symbol at the target if there is one, and otherwise a
-  synthesized label, such as @tt{.Ldis1_118} at offset
-  @tt{0x118} of section @rhombus(1), or @tt{Ldis1_118} for
-  Mach-O);},
+  symbol or a symbol of raw code at the target if there is
+  one, and otherwise a synthesized label, such as
+  @tt{.Ldis1_118} at offset @tt{0x118} of section
+  @rhombus(1), or @tt{Ldis1_118} for Mach-O; or, for a
+  target outside raw code, an offset from the nearest symbol
+  before it, as described in @secref("disasm-raw"));},
 
   @item{data as @tt{.byte} directives, except where a
   relocation applies, which becomes a directive such as
