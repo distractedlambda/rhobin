@@ -221,10 +221,11 @@ prints as an @tt{.inst} directive with the word itself.
   An instruction for a @rhombus(word) that does not encode
   one that this library knows, whose
   @rhombus(aarch64.Instruction.opcode) is
-  @rhombus(#'unknown) and which has no operands. It always
-  prints as @tt{.inst} followed by the @rhombus(word) in
+  @rhombus(#'unknown) and which has no operands. Its text is
+  always @tt{.inst} followed by the @rhombus(word) in
   hexadecimal, which reassembles to exactly the
-  @rhombus(word).
+  @rhombus(word); as a value, it prints as a call of its
+  constructor, such as @tt{Unknown(0, 65536)}.
 }
 
 @doc(

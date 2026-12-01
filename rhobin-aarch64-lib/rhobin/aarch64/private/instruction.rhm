@@ -68,11 +68,15 @@ class Instruction(
     | ~else: #false
 
 // A word that doesn't encode an instruction (that is decoded), which prints as
-// `.inst`.
+// `.inst`. It prints as a call of its constructor.
 class Unknown():
   extends Instruction
   constructor (address :: Int, word :: Int.in(0, 0xFFFFFFFF)):
     super(address, word, #'unknown, [], #false)()
+
+  private implements Printable
+  private override describe(mode, recur):
+    PrintDesc.list("Unknown(", [recur(address, ~mode: mode), recur(word, ~mode: mode)], ")")
 
 fun symbolized_operands(opcode :: Symbol, operands :: List, sym :: Symbolic) :: maybe(List):
   match opcode

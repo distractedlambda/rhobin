@@ -271,6 +271,12 @@ check:
   [i is_a aarch64.Unknown, i.opcode, i.to_string(), i.syntax().mnemonic]
   ~is [#true, #'unknown, ".inst 0x00010000", ".inst"]
 
+// An `Unknown` prints as its constructor call, and is equal to one.
+check:
+  def i = aarch64.decode(0x00010000, ~address: 0x40)
+  [repr(i), i == aarch64.Unknown(0x40, 0x00010000)]
+  ~is ["Unknown(64, 65536)", #true]
+
 //==============================================================================
 // Operands and the decoding API
 
