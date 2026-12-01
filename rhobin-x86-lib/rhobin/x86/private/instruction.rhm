@@ -92,7 +92,9 @@ class Instruction(
   method syntax(~syntax: style :: Any.of(#'att, #'intel) = #'att,
                 ~aliases: aliases :: Boolean = #true,
                 ~exact: exact :: Boolean = #false) :: Syntax:
-    att_syntax(bytes, operands, encoding, ~aliases: aliases, ~exact: exact)
+    match style
+    | #'att: att_syntax(bytes, operands, encoding, ~aliases: aliases, ~exact: exact)
+    | #'intel: error(~who: "x86.Instruction.syntax", "Intel syntax is not implemented yet")
 
   method to_string(~syntax: style :: Any.of(#'att, #'intel) = #'att,
                    ~aliases: aliases :: Boolean = #true,

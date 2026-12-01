@@ -202,3 +202,6 @@ check x86.register_by_name("st(3)") ~is reg("st(3)")
 check (reg("r13d") :: x86.Register).number ~is 13
 check (reg("ah") :: x86.Register).kind ~is #'gpr_high
 check x86.register_by_name("nope") ~is #false
+
+// (Intel syntax comes later.)
+check dec("90").to_string(~syntax: #'intel) ~throws "not implemented"
