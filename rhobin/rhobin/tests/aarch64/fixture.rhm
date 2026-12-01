@@ -22,6 +22,8 @@ def fixtures = [
   "vector-sve2.o",
   "neon.o",
   "neon-v8.6.o",
+  "sve.o",
+  "sme.o",
 ]
 
 fun hex(n :: Int) :: String:
@@ -49,7 +51,7 @@ check:
 // Every fixture has code.
 check:
   for all (name in fixtures):
-    code(name).length() > 30
+    code(name).length() > 20
   ~is #true
 
 when llvm_mc

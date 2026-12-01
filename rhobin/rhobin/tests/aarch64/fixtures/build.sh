@@ -15,3 +15,5 @@ $CC -march=armv8.2-a+dotprod+fp16 vector.c -o vector-v8.2.o
 $CC -march=armv9-a+sve2 vector.c -o vector-sve2.o
 $CC -march=armv8-a+crypto neon.c -o neon.o
 $CC -march=armv8.6-a+fp16+fp16fml+sha3+sm4+crypto neon-v8.6.c -o neon-v8.6.o
+$CC -march=armv9-a+sve2+sve2-aes+sve2-sha3+sve2-bitperm sve.c -o sve.o
+$CC -march=armv9.2-a+sme2+sme-i16i64+sme-f64f64 sme.c -o sme.o

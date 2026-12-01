@@ -43,13 +43,20 @@ def templates :: List:
     ["sme", 0x9E000000, 0x80000000],
   ]
 
+// Words of small encoding spaces, all of which are tested: the masks of
+// SME's `zero` (whose tiles print in one size).
+def exhaustive :: List:
+  for List (m in 0 .. 256): 0xC0080000 bits.or m
+
 def words :: List:
   def rnd = seeded(base_seed)
   def per = math.max(1, trials div templates.length())
-  for List:
-    each [_, mask :: Int, value :: Int]: templates
-    each i: 0 .. per
-    (rnd.random(1 bits.(<<) 32) bits.and (bits.not mask)) bits.or value
+  def random:
+    for List:
+      each [_, mask :: Int, value :: Int]: templates
+      each i: 0 .. per
+      (rnd.random(1 bits.(<<) 32) bits.and (bits.not mask)) bits.or value
+  random ++ exhaustive
 
 def insns :: List.of(aarch64.Instruction):
   for List (w in words): aarch64.decode(w)

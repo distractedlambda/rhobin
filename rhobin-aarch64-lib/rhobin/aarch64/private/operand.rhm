@@ -424,29 +424,28 @@ class ZASlice(
       ++ (if vg | ", vgx" ++ str(vg) | "") ++ "]"
 
 // The 64-bit tiles of ZA that a mask selects (as of `zero`), which print as
-// the fewest tiles: `{za}`, `{za0.h}`, `{za0.s, za2.d}`, ....
+// tiles of one size, the widest that makes up the mask: `{za}`, `{za0.h}`,
+// `{za0.s, za2.s}`, `{za0.d, za3.d}`, ....
 class TileList(mask :: Int.in(0, 255)):
   implements Operand
   override method to_string() :: String:
     def parts :~ List:
-      if mask == 255
-      | ["za"]
-      | recur loop (m = mask, out :~ List = [], tiles :~ List = tile_groups):
-          match tiles
-          | []: out
-          | [[tiles_mask :~ Int, name :~ String], & rest]:
-              if (m bits.and tiles_mask) == tiles_mask
-              | loop(m bits.and (bits.not tiles_mask), out.add(name), rest)
-              | loop(m, out, rest)
+      cond
+      | mask == 255: ["za"]
+      | ~else:
+          // The tiles of each size, as masks of 64-bit tiles
+          fun pick(tiles :~ List, size :~ String) :~ maybe(List):
+            def picked:
+              for List (t :~ Int in tiles, i in 0 ..):
+                skip_when (mask bits.and t) != t
+                [t, i]
+            def covered = for values(m = 0) ([t :~ Int, _] in picked): m bits.or t
+            covered == mask
+              && for List ([_, i] in picked): "za" ++ str(i) ++ "." ++ size
+          pick([0x55, 0xAA], "h")
+            || pick([0x11, 0x22, 0x44, 0x88], "s")
+            || pick([0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80], "d")
     "{" ++ String.append(& for List (p in parts, i in 0 ..): (if i == 0 | "" | ", ") ++ p) ++ "}"
-
-def tile_groups :: List:
-  [
-    [0x55, "za0.h"], [0xAA, "za1.h"],
-    [0x11, "za0.s"], [0x22, "za1.s"], [0x44, "za2.s"], [0x88, "za3.s"],
-    [0x01, "za0.d"], [0x02, "za1.d"], [0x04, "za2.d"], [0x08, "za3.d"],
-    [0x10, "za4.d"], [0x20, "za5.d"], [0x40, "za6.d"], [0x80, "za7.d"],
-  ]
 
 // An operand in braces, such as `{za0h.b[w12, 0]}` or `{zt0}`.
 class Braced(operand :: Operand):
