@@ -313,7 +313,9 @@ decoder deliberately differs from LLVM, are as follows:
   2@superscript{64}), or @rhombus(#false) if it has none, or
   if the displacement is an
   @rhombus(x86.Symbolic, ~class). A memory operand relative
-  to @tt{%eip} (with an address-size prefix) does not count.
+  to @tt{%eip} (with an address-size prefix in 64-bit mode)
+  counts as well, with the address modulo
+  2@superscript{32}, as the processor computes it.
 
   An instruction can be constructed directly, but nothing
   then checks that its @rhombus(mnemonic),

@@ -266,6 +266,7 @@ check dec("4088f0").operands ~is [reg("al"), reg("sil")]
 check dec("88f0").operands ~is [reg("al"), reg("dh")]
 
 check dec("488b0510000000", ~address: 0x1000).rip_target ~is 0x1017
+check dec("678b0510000000", ~address: 0xFFFFFFF0).rip_target ~is 0x7
 check dec("8b00").rip_target ~is #false
 
 // Undecodable and truncated bytes.

@@ -81,16 +81,22 @@ class Instruction(
               error.val(~label: "field", which),
               error.val(~label: "instruction", to_string()))
 
-  // The absolute address that a RIP-relative memory operand refers to, if
-  // there is one.
+  // The absolute address that a RIP-relative (or EIP-relative) memory
+  // operand refers to, if there is one.
   property rip_target :: maybe(Nat):
+    fun target(m :~ Memory) :~ maybe(Nat):
+      match m.disp
+      | d :: Int:
+          cond
+          | m.base === rip: (address + size + d) bits.and 0xFFFFFFFFFFFFFFFF
+          | m.base === eip: (address + size + d) bits.and 0xFFFFFFFF
+          | ~else: #false
+      | ~else: #false
     for values(t = #false) (op in operands):
-      match op
-      | Memory(~base: b, ~disp: d :: Int) when b === rip:
-          (address + size + d) bits.and 0xFFFFFFFFFFFFFFFF
-      | Masked(Memory(~base: b, ~disp: d :: Int), _, _) when b === rip:
-          (address + size + d) bits.and 0xFFFFFFFFFFFFFFFF
-      | ~else: t
+      t || (match op
+            | m :: Memory: target(m)
+            | Masked(m :: Memory, _, _): target(m)
+            | ~else: #false)
 
   method syntax(~syntax: style :: Any.of(#'att, #'intel) = #'att,
                 ~aliases: aliases :: Boolean = #true,
