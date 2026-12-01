@@ -120,7 +120,7 @@ class Names(l :: ListingData):
         // A target outside raw code, named by the nearest symbol before it.
         def a = (sec :~ Section).address + loc.offset
         def best:
-          for values(best = #false) (s :: List in (l.object :~ List)):
+          for values(best = #false) (s :: List in l.symbols):
             if (s[0] :~ Int) <= a | s | best
         match best
         | [b :: Int, n :: Bytes]: display(n) ++ hex_signed(a - b)

@@ -313,11 +313,12 @@ instance), by copying its bytes with @rhombusmodname(ffi):
   gives a @rhombus(disasm.Label, ~class), and is therefore a
   @tech{boundary} of decoding, while the others serve only
   to name targets outside the code. The listing's
-  @rhombus(disasm.Listing.object) is the list of all of the
-  symbols, each as a list of its address and its name (as an
-  @rhombus(ImmutableBytes, ~annot)), sorted by address. The
-  @rhombus(demangle) function, if any, becomes the listing's
-  @tech{demangler}.
+  @rhombus(disasm.Listing.symbols) are all of the symbols,
+  each as a list of its address and its name (as an
+  @rhombus(ImmutableBytes, ~annot)), sorted by address and
+  then by name, and its @rhombus(disasm.Listing.object) is
+  @rhombus(#false). The @rhombus(demangle) function, if any,
+  becomes the listing's @tech{demangler}.
 
   @examples(
     ~eval: disasm_eval
@@ -350,7 +351,8 @@ instance), by copying its bytes with @rhombusmodname(ffi):
     ~format: format :: disasm.Format,
     ~arch: arch :: disasm.Arch,
     ~sections: sections :: List.of(disasm.Section),
-    ~object: object :: Any = #false,
+    ~object: object :: maybe(elf.Object || macho.Object) = #false,
+    ~symbols: symbols :: List.of(List) = [],
     ~demangle: demangle :: maybe(Function.of_arity(1)) = #false,
   )
 ){
@@ -362,18 +364,23 @@ instance), by copying its bytes with @rhombusmodname(ffi):
   was disassembled, and the @rhombus(sections) are its
   sections with contents, in the object's order. The
   @rhombus(object) is the @rhombus(elf.Object, ~class) or
-  @rhombus(macho.Object, ~class) itself, or, for raw code,
-  the sorted list of symbols that
-  @rhombus(disasm.disassemble_bytes) describes. The
-  @rhombus(demangle) function is the listing's
+  @rhombus(macho.Object, ~class) itself, or
+  @rhombus(#false) for raw code. The @rhombus(symbols) are
+  the symbols of raw code, as
+  @rhombus(disasm.disassemble_bytes) describes them, and are
+  empty for an object, whose symbols are in its
+  @rhombus(object) (and in its @rhombus(disasm.Label, ~class)
+  lines). The @rhombus(demangle) function is the listing's
   @tech{demangler}, if any.
 
   The renderings consult the @rhombus(object) for what the
   @tech{lines} do not record, such as the attributes of
-  symbols and sections; the @rhombus(object) of a listing
-  that a client constructs (perhaps from the parts of
-  another listing) should therefore be the object that its
-  @rhombus(sections) came from.
+  symbols and sections, and the @rhombus(symbols) for the
+  names of targets outside raw code; the @rhombus(object) or
+  @rhombus(symbols) of a listing that a client constructs
+  (perhaps from the parts of another listing) should
+  therefore be those that its @rhombus(sections) came
+  from.
 }
 
 @doc(

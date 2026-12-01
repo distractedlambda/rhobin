@@ -52,6 +52,7 @@ class Listing():
       ~arch: arch,
       ~sections: sections,
       ~object: object,
+      ~symbols: symbols,
       ~demangle: demangle)
 
   // The names that the listing's text can show (as the object has them):

@@ -11,9 +11,9 @@ export:
   raw_listing
 
 // The listing of code in `bstr` at `address`, with labels for the symbols
-// (pairs of a name and an address) that lie in it. The listing's `object` is
-// the list of all symbols, as `[address, name]` sorted by address, which
-// names targets outside the code.
+// (as `[address, name]`) that lie in it. The listing's `symbols` are all of
+// them, sorted by address and then by name, which also name targets outside
+// the code.
 fun raw_listing(
   bstr :: Bytes,
   arch :: Arch,
@@ -22,7 +22,10 @@ fun raw_listing(
   demangle :: maybe(Function.of_arity(1)),
 ) :: ListingData:
   def size = bstr.length()
-  def sorted = symbols.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0])
+  def sorted:
+    symbols.sort(
+      fun (a :: List, b :: List):
+        (a[0] :~ Int) < b[0] || (a[0] == b[0] && (a[1] :~ Bytes) < b[1]))
   def labels:
     for List (s :: List in sorted):
       def [a :: Int, name] = s
@@ -48,5 +51,5 @@ fun raw_listing(
     ~format: #'raw,
     ~arch: arch,
     ~sections: [section],
-    ~object: sorted,
+    ~symbols: sorted,
     ~demangle: demangle)

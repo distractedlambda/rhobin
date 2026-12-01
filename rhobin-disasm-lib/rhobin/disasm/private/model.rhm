@@ -7,6 +7,10 @@
 // Names are kept as the object has them (immutable byte strings, without
 // demangling); renderers demangle and quote them as they print.
 
+import:
+  rhobin/elf
+  rhobin/macho
+
 export:
   Arch
   Format
@@ -133,12 +137,14 @@ class Section(
 //==============================================================================
 // The contents of a listing: the object's format and architecture, its
 // sections (with contents, in the object's order), the object itself (or
-// `#false` for raw bytes), and the demangler for names in text.
+// `#false` for raw bytes), the symbols of raw bytes (as `[address, name]`,
+// sorted by address and then by name), and the demangler for names in text.
 class ListingData(
   ~format: format :: Format,
   ~arch: arch :: Arch,
   ~sections: sections :: List.of(Section),
-  ~object: object :: Any = #false,
+  ~object: object :: maybe(elf.Object || macho.Object) = #false,
+  ~symbols: symbols :: List.of(List) = [],
   ~demangle: demangle :: maybe(Function.of_arity(1)) = #false,
 ):
   nonfinal

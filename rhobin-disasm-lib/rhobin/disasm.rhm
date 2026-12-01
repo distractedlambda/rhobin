@@ -38,6 +38,7 @@ fun to_listing(d :: ListingData) :: Listing:
     ~arch: d.arch,
     ~sections: d.sections,
     ~object: d.object,
+    ~symbols: d.symbols,
     ~demangle: d.demangle)
 
 // A predicate on section names from a list of names (strings or byte
