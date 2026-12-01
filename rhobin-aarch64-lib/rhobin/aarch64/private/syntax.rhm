@@ -6,7 +6,8 @@
 //
 // An alias must assemble to the same word as the instruction it stands for,
 // so the conditions here never treat a `Symbolic` value as known: e.g.,
-// `add x0, sp, #0` is `mov x0, sp` only when the `#0` is a number.
+// `add x0, sp, #0` is `mov x0, sp` only when the `#0` is a number. A
+// `Symbolic` value gets a `#` where LLVM's assembler wants one.
 
 import:
   lib("racket/base.rkt") as rkt
@@ -34,9 +35,31 @@ fun instruction_syntax(
   | opcode == #'unknown || quirk == #'unpredictable || (exact && quirk == #'noncanonical):
       inst_syntax(word)
   | aliases:
-      alias_syntax(opcode, operands, word) || plain_syntax(opcode, operands)
+      def ops = with_hashes(opcode, operands)
+      alias_syntax(opcode, ops, word) || plain_syntax(opcode, ops)
   | ~else:
-      plain_syntax(opcode, operands)
+      plain_syntax(opcode, with_hashes(opcode, operands))
+
+// The operands with a `#` before a `Symbolic` immediate where LLVM's
+// assembler wants one: in a move (`movz`, `movn`, and `movk`, as LLVM prints
+// them), and in an `add` or `sub` (immediate) with a shift, where it's
+// required (`add x0, x0, #:tprel_hi12:foo, lsl #12`).
+fun with_hashes(opcode :: Symbol, operands :: List) :: List:
+  match opcode
+  | #'movz || #'movn || #'movk:
+      match operands
+      | [rd, s :: Symbolic, & rest]: [rd, hashed(s), & rest]
+      | ~else: operands
+  | #'add || #'adds || #'sub || #'subs:
+      match operands
+      | [rd, rn, s :: Symbolic, sh :: Shift]: [rd, rn, hashed(s), sh]
+      | ~else: operands
+  | ~else: operands
+
+fun hashed(s :: Symbolic) :: Symbolic:
+  if s.text.starts_with("#")
+  | s
+  | Symbolic("#" ++ s.text)
 
 fun plain_syntax(opcode :: Symbol, operands :: List) :: Syntax:
   match opcode

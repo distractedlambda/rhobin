@@ -416,20 +416,27 @@ check:
   ]
 
 // The immediate of `add` (no `mov` alias, even with `sp`, but keeping a
-// shift, after which LLVM wants a `#`), the offset of an unsigned-offset
-// load or store, and the immediate of a move (without its shift).
+// shift, after which the printer adds the `#` that LLVM requires), the
+// offset of an unsigned-offset load or store, and the immediate of a move
+// (without its shift, and with a `#`, as LLVM prints it). A `#` already in
+// the expression is kept as it is.
 check:
   [
     symbolized(0x91000000, ":lo12:foo"),
     symbolized(0x910003e0, ":lo12:foo"),
     symbolized(0x910003e0, ":lo12:foo", ~aliases: #false),
+    symbolized(0x91400000, ":tprel_hi12:foo"),
     symbolized(0x91400000, "#:tprel_hi12:foo"),
+    symbolized(0xf140001f, "foo@PAGEOFF"),
+    symbolized(0xf140001f, "foo@PAGEOFF", ~aliases: #false),
     symbolized(0xf1000000, "foo"),
     symbolized(0xf9400001, ":got_lo12:foo"),
     symbolized(0xf9400001, "_foo@GOTPAGEOFF"),
     symbolized(0x3d800000, ":lo12:foo"),
-    symbolized(0xd2a00000, "#:abs_g1:foo"),
-    symbolized(0xf2800000, "#:abs_g0_nc:foo"),
+    symbolized(0xd2a00000, ":abs_g1:foo"),
+    symbolized(0xd2a00000, ":abs_g1:foo", ~aliases: #false),
+    symbolized(0xf2800000, ":abs_g0_nc:foo"),
+    symbolized(0x92800000, ":abs_g0_s:foo"),
     symbolized(0x92800000, "#:abs_g0_s:foo"),
   ]
   ~is [
@@ -437,14 +444,29 @@ check:
     "add x0, sp, :lo12:foo",
     "add x0, sp, :lo12:foo",
     "add x0, x0, #:tprel_hi12:foo, lsl #12",
+    "add x0, x0, #:tprel_hi12:foo, lsl #12",
+    "cmp x0, #foo@PAGEOFF, lsl #12",
+    "subs xzr, x0, #foo@PAGEOFF, lsl #12",
     "subs x0, x0, foo",
     "ldr x1, [x0, :got_lo12:foo]",
     "ldr x1, [x0, _foo@GOTPAGEOFF]",
     "str q0, [x0, :lo12:foo]",
     "movz x0, #:abs_g1:foo",
+    "movz x0, #:abs_g1:foo",
     "movk x0, #:abs_g0_nc:foo",
     "movn x0, #:abs_g0_s:foo",
+    "movn x0, #:abs_g0_s:foo",
   ]
+
+// The operands keep the expression as given; only the printed syntax has
+// the `#`.
+check:
+  def i :: aarch64.Instruction:
+    aarch64.decode(0xd2a00000).symbolize(aarch64.Symbolic(":abs_g1:foo"))
+  [i.operands, i.syntax(~aliases: #false).operands]
+  ~is [
+    [aarch64.Reg(#'x, 0), aarch64.Symbolic(":abs_g1:foo")],
+    [aarch64.Reg(#'x, 0), aarch64.Symbolic("#:abs_g1:foo")]]
 
 // Instructions without a relocatable value.
 check:

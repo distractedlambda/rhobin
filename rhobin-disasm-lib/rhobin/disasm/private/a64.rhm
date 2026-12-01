@@ -209,16 +209,7 @@ fun a64_text(
 ) :: String:
   def sym:
     match field
-    | text :: String:
-        // An `add` with `lsl #12` needs `#` before a specifier.
-        def text2:
-          match i.operands
-          | [_, _, _ :: aarch64.Imm, _ :: aarch64.Shift]: "#" ++ text
-          | ~else:
-              if i.opcode == #'movz || i.opcode == #'movk || i.opcode == #'movn
-              | "#" ++ text
-              | text
-        i.symbolize(aarch64.Symbolic(text2))
+    | text :: String: i.symbolize(aarch64.Symbolic(text))
     | ~else: #false
   match sym
   | s :: aarch64.Instruction:

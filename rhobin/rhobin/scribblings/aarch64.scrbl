@@ -503,15 +503,20 @@ instruction has at most one relocatable value.
   @rhombus(#'noncanonical) and is printed with
   @rhombus(~exact: #true).
 
-  The text of @rhombus(sym) is printed verbatim, so it must
+  The text of @rhombus(sym) is printed as it is, so it must
   be whatever LLVM's assembler expects in that position,
   including any relocation operator (such as @tt{:lo12:} or
   @tt{:got_lo12:} for ELF, or the @tt{@"@"PAGE} and
-  @tt{@"@"PAGEOFF} suffixes for Mach-O) and any @tt{#} that
-  the operator needs; LLVM requires a @tt{#} before an
-  operator in a @tt{movz}, @tt{movn}, or @tt{movk}, and in
-  an @tt{add} or @tt{sub} that has a shift, but not
-  elsewhere.
+  @tt{@"@"PAGEOFF} suffixes for Mach-O), except that the
+  printer adds a @tt{#} before it where LLVM wants one: in
+  an @tt{add} or @tt{sub} (or @tt{adds} or @tt{subs}) with
+  a shift, where LLVM's assembler requires it (as in
+  @tt{add x0, x0, #:tprel_hi12:foo, lsl #12}), and in a
+  @tt{movz}, @tt{movn}, or @tt{movk}, as LLVM prints them.
+  (A @tt{#} that @rhombus(sym) already starts with is left
+  alone.) The @tt{#} appears only in the
+  @rhombus(aarch64.Instruction.syntax), not in the
+  @rhombus(aarch64.Instruction.operands) of the result.
 
   @examples(
     ~eval: aarch64_eval
@@ -522,7 +527,8 @@ instruction has at most one relocatable value.
       symbolized(0x90000000, "foo").to_string()
       symbolized(0x91000000, ":lo12:foo").to_string()
       symbolized(0xF9400001, ":got_lo12:foo").to_string()
-      symbolized(0xD2A00000, "#:abs_g1:foo").to_string()
+      symbolized(0x91400000, ":tprel_hi12:foo").to_string()
+      symbolized(0xD2A00000, ":abs_g1:foo").to_string()
       symbolized(0x94000000, "_foo").to_string()
       symbolized(0xD65F03C0, "foo")
   )
@@ -535,7 +541,9 @@ instruction has at most one relocatable value.
   An expression in place of a number (an immediate, a
   target, or an offset), which prints as the @rhombus(text)
   itself, such as @rhombus("foo"), @rhombus(":lo12:foo"), or
-  @rhombus(".+8").
+  @rhombus(".+8"). In the syntax of an instruction, it can
+  get a @tt{#} in front, as described for
+  @rhombus(aarch64.Instruction.symbolize).
 
   The printer treats a symbolic value as unknown; that is,
   no alias is chosen whose conditions depend on a value that
