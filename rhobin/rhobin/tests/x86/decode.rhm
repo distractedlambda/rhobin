@@ -71,6 +71,11 @@ check att("ffd0") ~is "callq\t*%rax"
 check att("ff2425f0000000") ~is "jmpq\t*0xf0"
 check att("3effe0") ~is "notrack jmpq\t*%rax"
 check att("c8100001") ~is "enter\t$0x10, $0x1"
+// Zero-extended immediates are unsigned.
+check att("c2ffff") ~is "retq\t$0xffff"
+check att("c8ffffff") ~is "enter\t$0xffff, $0xff"
+check att("c6f8ff") ~is "xabort\t$0xff"
+check dec("c8ffffff").operands ~is [x86.Immediate(0xffff, 2), x86.Immediate(0xff, 1)]
 check att("f30f1efa") ~is "endbr64"
 check att("0f1f440000") ~is "nopl\t(%rax,%rax)"
 check att("662e0f1f840000000000") ~is "nopw\t%cs:(%rax,%rax)"
@@ -191,7 +196,7 @@ check intel("0f01f8") ~is "swapgs"
 // Unlike LLVM, show what Intel syntax would otherwise leave out (a 16-bit
 // operand size, a far jump), so that the text means the same instruction.
 check intel("669d") ~is "popfw"
-check intel("66c2ffff") ~is "data16 ret\t-0x1"
+check intel("66c2ffff") ~is "data16 ret\t0xffff"
 check intel("ff28") ~is "jmp\tfword ptr [rax]"
 check intel_exact("8b4000") ~is "{disp8} mov\teax, dword ptr [rax]"
 check intel_exact("8bc8") ~is "mov.s\tecx, eax"

@@ -737,10 +737,11 @@ fun decode_operands(
           memory(if code == size_p | 0 | size)
       | #'I:
           // Immediates are sign-extended, except for 8-bit ones that the
-          // instruction doesn't sign-extend (such as shift counts).
+          // instruction doesn't sign-extend (such as shift counts), and the
+          // 16-bit ones of `ret` and `enter`, which are zero-extended.
           match code
           | 8: Immediate(imm(1, spec.signed), 1)
-          | 16: Immediate(imm(2, #true), 2)
+          | 16: Immediate(imm(2, #false), 2)
           | ~else:
               def n = (if code == size_v | osize | size) div 8
               Immediate(imm(n, #true), n)

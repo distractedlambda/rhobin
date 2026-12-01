@@ -248,14 +248,14 @@ def one_byte_map :~ Array:
     grp(
       mod("mov~ Eb,Ibs", "mov~ Eb,Ibs noexact"),
       #false, #false, #false, #false, #false, #false,
-      mod(#false, rm0("xabort Ibs"))))
+      mod(#false, rm0("xabort Ib"))))
   put(
     m, 0xC7,
     grp(
       mod("mov~ Ev,Iz", osz("mov~ Ev,Iz noexact", "mov~ Ev,Iz noexact", "mov~ Ev,Iz")),
       #false, #false, #false, #false, #false, #false,
       mod(#false, rm0("xbegin Jz"))))
-  put(m, 0xC8, "enter Iw,Ibs d64 keeporder")
+  put(m, 0xC8, "enter Iw,Ib d64 keeporder")
   put(m, 0xC9, "leave d64")
   put(m, 0xCA, "retf/lret~ Iw")
   put(m, 0xCB, "retf/lret~")

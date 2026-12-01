@@ -1084,11 +1084,14 @@ without a SIB byte.
   @rhombus(size) is the size of its field in bytes (or
   @rhombus(0) for the implicit 1 of a shift, which is not
   printed). The number is sign-extended from the field,
-  except for an 8-bit immediate that the instruction does
-  not sign-extend (such as a shift count), which is
-  unsigned; the immediates that an instruction zero-extends
-  otherwise (such as those of @tt{ret} and @tt{enter}) are
-  therefore negative when their top bits are set.
+  except for an immediate that the instruction does not
+  sign-extend, which is unsigned: an 8-bit immediate such as
+  a shift count, a port, or the abort code of @tt{xabort},
+  and the immediates that the instruction zero-extends (the
+  16-bit ones of @tt{ret} and @tt{lret}, and both of
+  @tt{enter}). Unlike this library, LLVM shows the latter as
+  negative when their top bits are set (as in
+  @tt{retq $-1}), but its assembler accepts either.
 
   A negative value usually prints as such (such as
   @tt{$-0x8}), but like LLVM, the printer shows a 16- or
