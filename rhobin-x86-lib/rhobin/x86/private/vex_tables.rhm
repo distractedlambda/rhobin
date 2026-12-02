@@ -25,11 +25,6 @@ fun make_map() :~ Array:
 def vex_maps :~ Array:
   for Array (i in 0 .. 12): make_map()
 
-def p_none = 0
-def p_66 = 1
-def p_f3 = 2
-def p_f2 = 3
-
 fun put(map :~ Int, pp :~ Int, op :~ Int, n) :~ Void:
   def m :~ Array = vex_maps[(map - 1) * 4 + pp]
   when m[op]

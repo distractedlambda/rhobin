@@ -88,6 +88,10 @@ export:
   flag_mask_required
   flag_sym_wide
   flag_sym_alt
+  p_none
+  p_66
+  p_f3
+  p_f2
 
 //==============================================================================
 // Operand specifiers
@@ -366,6 +370,16 @@ def flag_names :~ Map:
     "kreq": flag_mask_required,
     "symwide": flag_sym_wide,
     "symalt": flag_sym_alt }
+
+//==============================================================================
+// Mandatory prefixes of VEX and EVEX
+
+// The values of VEX.pp and EVEX.pp, which stand for a mandatory prefix of
+// none, 0x66, 0xF3, or 0xF2, and index each map's arrays of nodes.
+def p_none = 0
+def p_66 = 1
+def p_f3 = 2
+def p_f2 = 3
 
 //==============================================================================
 // Entries and selection nodes

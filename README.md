@@ -31,7 +31,7 @@ Rhobin is distributed under the MIT license; see [LICENSE](LICENSE).
 
 A few modules are derived from the LLVM Project's sources, and so are also under LLVM's license (the Apache License v2.0 with LLVM Exceptions; see [LICENSE-LLVM.txt](LICENSE-LLVM.txt)). Each says so in its header comment (with `SPDX-License-Identifier: MIT AND Apache-2.0 WITH LLVM-exception`). They are:
 
-- the decoding tables generated from LLVM: AArch64's SVE and SME tables (`rhobin-aarch64-lib/rhobin/aarch64/private/{sve,sme}_table.rhm`), from its TableGen records, and x86's EVEX tables (`rhobin-x86-lib/rhobin/x86/private/evex_tables.rhm`), from what its disassembler decodes;
+- the decoding tables generated from LLVM: AArch64's SVE and SME tables (`rhobin-aarch64-lib/rhobin/aarch64/private/{sve,sme}_table.rhm`), from its TableGen records, and most of x86's EVEX tables (`rhobin-x86-lib/rhobin/x86/private/evex_generated.rhm`), from what its disassembler decodes;
 - the codes and names taken from LLVM's headers: those of bitcode and IR attributes (`rhobin-llvm-lib/rhobin/llvm/private/codes.rhm`), of DWARF (`rhobin-llvm-lib/rhobin/llvm/private/dwarf.rhm`), and of relocation types (`rhobin-disasm-lib/rhobin/disasm/private/reloc_names.rhm`).
 
 Each package carries its own copy of the licenses that apply to it, and declares them in its `info.rkt`: `rhobin-aarch64-lib`, `rhobin-disasm-lib`, `rhobin-llvm-lib`, and `rhobin-x86-lib` are under `MIT AND (Apache-2.0 WITH LLVM-exception)`, and the others under `MIT`.

@@ -99,8 +99,9 @@ result files out of the repository: timings are particular to a machine.
   script that regenerates them; tests check properties that survive regeneration, not exact bytes.
 - Some decoding tables are generated from LLVM, with their generators kept in a `gen/`
   directory beside them: AArch64's SVE and SME tables (`rhobin-aarch64-lib/rhobin/aarch64/
-  private/gen/regen-tables.sh`, from LLVM's TableGen records) and part of x86's EVEX tables
-  (`rhobin-x86-lib/rhobin/x86/private/gen/regen-evex.sh`, from what LLVM's disassembler decodes).
+  private/gen/regen-tables.sh`, from LLVM's TableGen records) and most of x86's EVEX tables
+  (`rhobin-x86-lib/rhobin/x86/private/gen/regen-evex.sh`, from what LLVM's disassembler decodes,
+  in a module of their own that the hand-written `evex_tables.rhm` adds to).
   Fix their rows by changing the generator and regenerating, not by hand, and regenerate them
   when moving to a new LLVM release.
 - Licensed MIT (`LICENSE`), except the modules derived from LLVM's sources (the generated tables,
