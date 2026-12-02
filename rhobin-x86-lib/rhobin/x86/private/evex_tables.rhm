@@ -17,6 +17,11 @@
 // LLVM's disassembler defines (less a few of its aliases, and the
 // instructions that APX's EVEX promotes), except gathers and scatters (after
 // the generated part), whose VSIB operands that enumeration doesn't reach.
+//
+// Derived from the LLVM Project, which is under the Apache License v2.0 with
+// LLVM Exceptions; see `LICENSE-LLVM.txt`, at the root of Rhobin's
+// repository, or https://llvm.org/LICENSE.txt.
+// SPDX-License-Identifier: MIT AND Apache-2.0 WITH LLVM-exception
 
 import:
   "spec.rhm" open

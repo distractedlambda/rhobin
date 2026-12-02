@@ -102,4 +102,10 @@ result files out of the repository: timings are particular to a machine.
   (`rhobin-x86-lib/rhobin/x86/private/gen/regen-evex.sh`, from what LLVM's disassembler decodes).
   Fix their rows by changing the generator and regenerating, not by hand, and regenerate them
   when moving to a new LLVM release.
-- Licensed MIT (`LICENSE`).
+- Licensed MIT (`LICENSE`), except the modules derived from LLVM's sources (the generated tables,
+  and codes or names taken from its headers), which are also under LLVM's license
+  (`LICENSE-LLVM.txt`). Each of those ends its header comment with the paragraph that says so
+  (`Derived from the LLVM Project, ...` and its `SPDX-License-Identifier` line), and the README
+  lists them. A new module derived from LLVM gets the same paragraph (in its generator's template,
+  if it's generated) and a place in that list. Code written by reading LLVM, or tested against
+  it, isn't derived in this sense, but don't copy LLVM's comments, docs, or tests into it.

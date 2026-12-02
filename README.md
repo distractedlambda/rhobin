@@ -29,5 +29,10 @@ The code is organized into subdirectories that are each Racket packages:
 ## License
 Rhobin is distributed under the MIT license; see [LICENSE](LICENSE).
 
+A few modules are derived from the LLVM Project's sources, and so are also under LLVM's license (the Apache License v2.0 with LLVM Exceptions; see [LICENSE-LLVM.txt](LICENSE-LLVM.txt)). Each says so in its header comment (with `SPDX-License-Identifier: MIT AND Apache-2.0 WITH LLVM-exception`). They are:
+
+- the decoding tables generated from LLVM: AArch64's SVE and SME tables (`rhobin-aarch64-lib/rhobin/aarch64/private/{sve,sme}_table.rhm`), from its TableGen records, and x86's EVEX tables (`rhobin-x86-lib/rhobin/x86/private/evex_tables.rhm`), from what its disassembler decodes;
+- the codes and names taken from LLVM's headers: those of bitcode and IR attributes (`rhobin-llvm-lib/rhobin/llvm/private/codes.rhm`), of DWARF (`rhobin-llvm-lib/rhobin/llvm/private/dwarf.rhm`), and of relocation types (`rhobin-disasm-lib/rhobin/disasm/private/reloc_names.rhm`).
+
 [1]: https://rhombus-lang.org
 [2]: https://samth.github.io/rackup

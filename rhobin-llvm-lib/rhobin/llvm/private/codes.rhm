@@ -12,6 +12,11 @@
 // constructed their arguments, so their annotations are static only (`:~`).
 // Decoding functions of closed enumerations return `#false` for an unknown
 // number, which a decoder reports as an error.
+//
+// Derived from the LLVM Project, which is under the Apache License v2.0 with
+// LLVM Exceptions; see `LICENSE-LLVM.txt`, at the root of Rhobin's
+// repository, or https://llvm.org/LICENSE.txt.
+// SPDX-License-Identifier: MIT AND Apache-2.0 WITH LLVM-exception
 
 import:
   rhobin/common/coded_enum open
