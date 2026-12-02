@@ -42,8 +42,8 @@ if [ "$which" = sve ]; then
 // round-trip tests.
 //
 // Derived from the LLVM Project, which is under the Apache License v2.0 with
-// LLVM Exceptions; see `LICENSE-LLVM.txt`, at the root of Rhobin's
-// repository, or https://llvm.org/LICENSE.txt.
+// LLVM Exceptions; see `LICENSE-LLVM.txt`, at the root of this package, or
+// https://llvm.org/LICENSE.txt.
 // SPDX-License-Identifier: MIT AND Apache-2.0 WITH LLVM-exception
 EOF
 else
@@ -55,8 +55,8 @@ else
 // against LLVM's assembler and disassembler by the round-trip tests.
 //
 // Derived from the LLVM Project, which is under the Apache License v2.0 with
-// LLVM Exceptions; see `LICENSE-LLVM.txt`, at the root of Rhobin's
-// repository, or https://llvm.org/LICENSE.txt.
+// LLVM Exceptions; see `LICENSE-LLVM.txt`, at the root of this package, or
+// https://llvm.org/LICENSE.txt.
 // SPDX-License-Identifier: MIT AND Apache-2.0 WITH LLVM-exception
 EOF
 fi

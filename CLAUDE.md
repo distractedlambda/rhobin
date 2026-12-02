@@ -35,7 +35,8 @@ rhobin-<name>-lib/
 
 ### Adding a library
 
-1. Create `rhobin-<name>-lib/info.rkt` with `(define collection 'multi)` and its runtime `deps`.
+1. Create `rhobin-<name>-lib/info.rkt` with `(define collection 'multi)`, `(define license 'MIT)`,
+   and its runtime `deps`, and copy `LICENSE` into the package (see the licensing convention below).
 2. Put its modules under `rhobin-<name>-lib/rhobin/`.
 3. Add `"rhobin-<name>-lib"` to `deps` in `rhobin/info.rkt`.
 4. Document it in a section under `rhobin/rhobin/scribblings/`, included from `rhobin.scrbl`.
@@ -107,5 +108,11 @@ result files out of the repository: timings are particular to a machine.
   (`LICENSE-LLVM.txt`). Each of those ends its header comment with the paragraph that says so
   (`Derived from the LLVM Project, ...` and its `SPDX-License-Identifier` line), and the README
   lists them. A new module derived from LLVM gets the same paragraph (in its generator's template,
-  if it's generated) and a place in that list. Code written by reading LLVM, or tested against
-  it, isn't derived in this sense, but don't copy LLVM's comments, docs, or tests into it.
+  if it's generated) and a place in that list.
+  - Packages are distributed separately, so each one holds copies of the license files that apply
+    to it (`LICENSE`, and `LICENSE-LLVM.txt` if it has a module derived from LLVM), identical to
+    those at the repository's root, and declares them in `info.rkt`: `(define license 'MIT)`, or
+    `(define license '(MIT AND (Apache-2.0 WITH LLVM-exception)))`. A package's first module
+    derived from LLVM changes both, and the README's list of packages under each.
+  - Code written by reading LLVM, or tested against it, isn't derived in this sense, but don't
+    copy LLVM's comments, docs, or tests into it.

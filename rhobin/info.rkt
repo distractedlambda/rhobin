@@ -2,6 +2,8 @@
 
 (define collection 'multi)
 
+(define license 'MIT)
+
 ;; The benchmarks are ordinary modules, so what they use is a runtime
 ;; dependency.
 (define deps
