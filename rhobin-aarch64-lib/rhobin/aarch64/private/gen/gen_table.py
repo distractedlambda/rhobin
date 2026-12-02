@@ -1,8 +1,8 @@
 # Drafts the rows of rhobin-aarch64-lib's SVE or SME encoding table from
 # LLVM's TableGen records (see gen_common.py), in the notation of
-# rhobin/aarch64/private/decode_table.rhm. Prints the rows to stdout, and a
-# count of them and of skipped records to stderr. Usually run through
-# regen-tables.sh, which wraps the rows in their module.
+# ../decode_table.rhm. Prints the rows to stdout, and a count of them and of
+# skipped records to stderr. Usually run through regen-tables.sh, which wraps
+# the rows in their module.
 # Usage: python3 gen_table.py sve|sme <records.json>
 import sys, re, collections
 from gen_common import *

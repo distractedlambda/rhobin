@@ -13,11 +13,10 @@
 //
 // The generated entries were derived from what LLVM's disassembler
 // decodes, over all values of the fields that select an instruction (by
-// `rhobin/tests/x86/tools/regen-evex.sh`, in the `rhobin` package), and
-// then checked against it; so they define what LLVM's disassembler defines
-// (less a few of its aliases, and the instructions that APX's EVEX
-// promotes), except gathers and scatters (after the generated part), whose
-// VSIB operands that enumeration doesn't reach.
+// `gen/regen-evex.sh`), and then checked against it; so they define what
+// LLVM's disassembler defines (less a few of its aliases, and the
+// instructions that APX's EVEX promotes), except gathers and scatters (after
+// the generated part), whose VSIB operands that enumeration doesn't reach.
 
 import:
   "spec.rhm" open

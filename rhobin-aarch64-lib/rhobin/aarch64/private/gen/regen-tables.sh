@@ -1,10 +1,10 @@
 #!/bin/sh
 # Regenerates one of rhobin-aarch64-lib's encoding tables,
-# rhobin/aarch64/private/sve_table.rhm or sme_table.rhm, from LLVM's TableGen
-# records, printing the whole module to stdout:
+# sve_table.rhm or sme_table.rhm (in this directory's parent), from LLVM's
+# TableGen records, printing the whole module to stdout; from that parent:
 #
-#   tools/regen-tables.sh <llvm-project> sve > .../private/sve_table.rhm
-#   tools/regen-tables.sh <llvm-project> sme > .../private/sme_table.rhm
+#   gen/regen-tables.sh <llvm-project> sve > sve_table.rhm
+#   gen/regen-tables.sh <llvm-project> sme > sme_table.rhm
 #
 # <llvm-project> is a checkout of LLVM's sources (only `llvm/include` and
 # `llvm/lib/Target/AArch64` are read) at the release that the tests use, and
@@ -37,18 +37,17 @@ if [ "$which" = sve ]; then
   cat <<'EOF'
 // The encodings of SVE and SVE2 instructions, as rows of `decode_table.rhm`.
 // The rows follow the Arm ARM's encodings; they were drafted from LLVM's
-// TableGen records by `rhobin/rhobin/tests/aarch64/tools/regen-tables.sh`
-// (which regenerates this module), and are checked against LLVM's assembler
-// and disassembler by the round-trip tests.
+// TableGen records by `gen/regen-tables.sh` (which regenerates this
+// module), and are checked against LLVM's assembler and disassembler by the
+// round-trip tests.
 EOF
 else
   cat <<'EOF'
 // The encodings of SME and SME2 instructions (and of SVE2.1 instructions in
 // the SME encoding space), as rows of `decode_table.rhm`. The rows follow the
 // Arm ARM's encodings; they were drafted from LLVM's TableGen records by
-// `rhobin/rhobin/tests/aarch64/tools/regen-tables.sh` (which regenerates
-// this module), and are checked against LLVM's assembler and disassembler by
-// the round-trip tests.
+// `gen/regen-tables.sh` (which regenerates this module), and are checked
+// against LLVM's assembler and disassembler by the round-trip tests.
 EOF
 fi
 echo

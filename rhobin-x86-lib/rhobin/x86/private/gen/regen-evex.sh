@@ -1,6 +1,6 @@
 #!/bin/sh
 # Regenerates the generated part of rhobin-x86-lib's EVEX tables
-# (rhobin/x86/private/evex_tables.rhm) from what LLVM's disassembler decodes,
+# (evex_tables.rhm, in this directory's parent) from what LLVM's disassembler decodes,
 # printing it to stdout, to be pasted in place of the entries there (after
 # "Generated entries"). Needs llvm-mc and llvm-objdump on PATH, of the LLVM
 # release that the tests use. Takes a minute or so.
