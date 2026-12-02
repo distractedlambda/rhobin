@@ -52,7 +52,7 @@ fun sym(
 check att("4889e5") ~is "movq %rsp, %rbp"
 check dec("4889e5").to_string(~separator: "\t") ~is "movq\t%rsp, %rbp"
 check dec("f0480fb10a").to_string(~separator: "\t") ~is "lock cmpxchgq\t%rcx, (%rdx)"
-check dec("4889e5").syntax().to_string(~separator: "\t") ~is "movq\t%rsp, %rbp"
+check dec("4889e5").notation().to_string(~separator: "\t") ~is "movq\t%rsp, %rbp"
 check dec("0f04").to_string(~separator: "\t") ~is ".byte\t0x0f"
 check att("55") ~is "pushq %rbp"
 check att("4155") ~is "pushq %r13"
@@ -367,22 +367,22 @@ check dec("c4e3714ac230").fields() ~is []
 check dec("4889e5").symbolize(#'immediate, x86.Symbolic("x")) ~throws "no such field"
 
 //==============================================================================
-// Syntax
+// Notation
 
 block:
-  def s = dec("f0480fb10a").syntax()
+  def s = dec("f0480fb10a").notation()
   check s.prefixes ~is ["lock"]
   check s.mnemonic ~is "cmpxchgq"
   check s.operands ~is [reg("rcx"), x86.Memory(~base: reg("rdx"), ~size: 64)]
 
 // LLVM's `%st` for the implicit top of the x87 stack is literal text.
-check dec("dbe9").syntax().operands ~is [reg("st(1)"), x86.Literal("%st")]
-check dec("dbe9").syntax(~syntax: #'intel).operands ~is [x86.Literal("st"), reg("st(1)")]
-check dec("ffd0").syntax().operands ~is [x86.Indirect(reg("rax"))]
+check dec("dbe9").notation().operands ~is [reg("st(1)"), x86.Literal("%st")]
+check dec("dbe9").notation(~syntax: #'intel).operands ~is [x86.Literal("st"), reg("st(1)")]
+check dec("ffd0").notation().operands ~is [x86.Indirect(reg("rax"))]
 
 check x86.register_by_name("st(3)") ~is reg("st(3)")
 check (reg("r13d") :: x86.Register).number ~is 13
 check (reg("ah") :: x86.Register).kind ~is #'gpr_high
 check x86.register_by_name("nope") ~is #false
 
-check dec("c4e27918c1").syntax(~syntax: #'intel).style ~is #'intel
+check dec("c4e27918c1").notation(~syntax: #'intel).style ~is #'intel

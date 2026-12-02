@@ -1,6 +1,6 @@
 #lang rhombus/static
 
-// The printed syntax of instructions: preferred aliases (with `~aliases` on)
+// The printed notation of instructions: preferred aliases (with `~aliases` on)
 // and architectural mnemonics (with it off), `~exact`, symbolic operands,
 // and the decoding API.
 
@@ -268,7 +268,7 @@ check:
 // An unallocated word.
 check:
   def i = aarch64.decode(0x00010000)
-  [i is_a aarch64.Unknown, i.opcode, i.to_string(), i.syntax().mnemonic]
+  [i is_a aarch64.Unknown, i.opcode, i.to_string(), i.notation().mnemonic]
   ~is [#true, #'unknown, ".inst 0x00010000", ".inst"]
 
 // An `Unknown` prints as its constructor call, and is equal to one.
@@ -333,8 +333,8 @@ check:
   ~is [[0x40, "nop", #"\x1f\x20\x03\xd5"], [0x44, "ret", #"\xc0\x03\x5f\xd6"]]
 
 check:
-  aarch64.decode(0x9a82e420).syntax(~aliases: #false)
-  ~is aarch64.Syntax(
+  aarch64.decode(0x9a82e420).notation(~aliases: #false)
+  ~is aarch64.Notation(
     "csinc", [aarch64.Reg(#'x, 0), aarch64.Reg(#'x, 1), aarch64.Reg(#'x, 2), aarch64.Cond(14)])
 
 check:
@@ -458,12 +458,12 @@ check:
     "movn x0, #:abs_g0_s:foo",
   ]
 
-// The operands keep the expression as given; only the printed syntax has
+// The operands keep the expression as given; only the printed notation has
 // the `#`.
 check:
   def i :: aarch64.Instruction:
     aarch64.decode(0xd2a00000).symbolize(aarch64.Symbolic(":abs_g1:foo"))
-  [i.operands, i.syntax(~aliases: #false).operands]
+  [i.operands, i.notation(~aliases: #false).operands]
   ~is [
     [aarch64.Reg(#'x, 0), aarch64.Symbolic(":abs_g1:foo")],
     [aarch64.Reg(#'x, 0), aarch64.Symbolic("#:abs_g1:foo")]]

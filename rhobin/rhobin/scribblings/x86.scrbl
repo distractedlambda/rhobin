@@ -49,8 +49,8 @@ way to text:
   and offsets of the displacement and immediates, and so
   on).},
 
-  @item{An @rhombus(x86.Syntax, ~class), which
-  @rhombus(x86.Instruction.syntax) produces from an
+  @item{An @rhombus(x86.Notation, ~class), which
+  @rhombus(x86.Instruction.notation) produces from an
   instruction: the prefixes, mnemonic, and operands to
   print, in AT&T or Intel syntax (as chosen by
   @rhombus(~syntax)), after choosing the mnemonic's suffix,
@@ -58,8 +58,8 @@ way to text:
   the exact mode of @secref("x86-printing")) the hints that
   make an assembler reproduce the original bytes.},
 
-  @item{Text, which @rhombus(x86.Syntax.to_string) produces
-  from a syntax object (and
+  @item{Text, which @rhombus(x86.Notation.to_string)
+  produces from a notation (and
   @rhombus(x86.Instruction.to_string) from an instruction),
   and whose spelling follows LLVM's, so that LLVM's
   assembler accepts it.})
@@ -71,7 +71,7 @@ way to text:
     insn.mnemonic
     insn.operands
     insn.size
-    insn.syntax()
+    insn.notation()
     insn.to_string()
     insn.to_string(~syntax: #'intel)
 )
@@ -554,7 +554,7 @@ cannot assemble) is not shown at all.
 
 An instruction prints in one of two modes, as selected by
 the @rhombus(~exact) argument of
-@rhombus(x86.Instruction.syntax) and
+@rhombus(x86.Instruction.notation) and
 @rhombus(x86.Instruction.to_string):
 @itemlist(
   @item{In the @deftech{natural} mode (the default), the
@@ -671,13 +671,13 @@ a label (such as @tt{.L1+5}), using
 @secref("x86-symbolization").
 
 @doc(
-  method (insn :: x86.Instruction).syntax(
+  method (insn :: x86.Instruction).notation(
     ~syntax: style :: Any.of(#'att, #'intel) = #'att,
     ~aliases: aliases :: Boolean = #true,
     ~exact: exact :: Boolean = #false,
-  ) :: x86.Syntax
+  ) :: x86.Notation
 ){
-  Produces the syntax to print for @rhombus(insn), in AT&T
+  Produces the notation to print for @rhombus(insn), in AT&T
   syntax (if @rhombus(style) is @rhombus(#'att)) or Intel
   syntax (if it is @rhombus(#'intel)), and in the
   @tech{exact} mode if @rhombus(exact) is true, and in the
@@ -701,10 +701,10 @@ a label (such as @tt{.L1+5}), using
     ~eval: x86_eval
     ~repl:
       def cmp = x86.decode(#"\x0F\xC2\xC1\x01")
-      cmp.syntax()
-      cmp.syntax(~aliases: #false)
-      cmp.syntax(~syntax: #'intel)
-      cmp.syntax(~syntax: #'intel, ~aliases: #false)
+      cmp.notation()
+      cmp.notation(~aliases: #false)
+      cmp.notation(~syntax: #'intel)
+      cmp.notation(~syntax: #'intel, ~aliases: #false)
   )
 }
 
@@ -718,26 +718,26 @@ a label (such as @tt{.L1+5}), using
 ){
   Equivalent to:
   @rhombusblock(
-    insn.syntax(~syntax: style, ~aliases: aliases, ~exact: exact)
+    insn.notation(~syntax: style, ~aliases: aliases, ~exact: exact)
       .to_string(~separator: separator)
   )
 }
 
 @doc(
-  class x86.Syntax(
+  class x86.Notation(
     ~style: style :: Any.of(#'att, #'intel) = #'att,
     ~prefixes: prefixes :: List.of(String) = [],
     ~mnemonic: mnemonic :: String,
     ~operands: operands :: List = [],
   )
-  method (syn :: x86.Syntax).to_string(
+  method (notation :: x86.Notation).to_string(
     ~separator: separator :: String = " ",
   ) :: String
 ){
-  The syntax of an instruction, in AT&T or Intel syntax (as
-  given by @rhombus(style)): the @rhombus(prefixes) to print
-  before the mnemonic, the @rhombus(mnemonic) itself (such
-  as @rhombus("movl"), @rhombus("mov"), or
+  The notation of an instruction, in AT&T or Intel syntax
+  (as given by @rhombus(style)): the @rhombus(prefixes) to
+  print before the mnemonic, the @rhombus(mnemonic) itself
+  (such as @rhombus("movl"), @rhombus("mov"), or
   @rhombus(".byte")), and the @rhombus(operands) to print
   after it, in the order in which they are printed.
 
@@ -756,10 +756,10 @@ a label (such as @tt{.L1+5}), using
   stack), and plain integers are the bytes of a @tt{.byte}
   directive.
 
-  The @rhombus(x86.Syntax.to_string) method produces the
-  text of the syntax: the @rhombus(prefixes), each followed
-  by a space; then the @rhombus(mnemonic); and then the
-  @rhombus(separator) and the text of the
+  The @rhombus(x86.Notation.to_string) method produces the
+  text of the notation: the @rhombus(prefixes), each
+  followed by a space; then the @rhombus(mnemonic); and
+  then the @rhombus(separator) and the text of the
   @rhombus(operands), separated by commas, if there are any.
   With a tab as the @rhombus(separator), this is the layout
   of @tt{llvm-objdump}.
@@ -767,20 +767,20 @@ a label (such as @tt{.L1+5}), using
   @examples(
     ~eval: x86_eval
     ~repl:
-      def syn = x86.decode(#"\xF0\x48\x0F\xC1\x07").syntax()
-      syn.prefixes
-      syn.mnemonic
-      syn.operands
-      syn.to_string()
-      syn.to_string(~separator: "\t")
+      def notation = x86.decode(#"\xF0\x48\x0F\xC1\x07").notation()
+      notation.prefixes
+      notation.mnemonic
+      notation.operands
+      notation.to_string()
+      notation.to_string(~separator: "\t")
   )
 }
 
 @doc(
   class x86.Indirect(operand :: x86.Operand)
 ){
-  The @rhombus(operand) of an indirect branch in a syntax
-  object, which AT&T syntax marks with a @tt{*} (as in
+  The @rhombus(operand) of an indirect branch in a notation,
+  which AT&T syntax marks with a @tt{*} (as in
   @tt{callq *%rax} or @tt{jmpq *0x8(%rax)}), and which Intel
   syntax prints as it is.
 }
@@ -788,7 +788,7 @@ a label (such as @tt{.L1+5}), using
 @doc(
   class x86.Literal(text :: String)
 ){
-  An operand of a syntax object that prints as the
+  An operand of a notation that prints as the
   @rhombus(text) itself, in either syntax. The printer uses
   it for the @tt{%st} (or @tt{st}, in Intel syntax) that
   LLVM shows for the implicit top of the x87 stack, in place
@@ -798,7 +798,7 @@ a label (such as @tt{.L1+5}), using
   @examples(
     ~eval: x86_eval
     ~repl:
-      x86.decode(#"\xDB\xE9").syntax().operands
+      x86.decode(#"\xDB\xE9").notation().operands
   )
 }
 

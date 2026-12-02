@@ -18,11 +18,11 @@ import:
   "operands.rhm" open
   "spec.rhm" open
   "encoding.rhm" open
-  "syntax.rhm" open
+  "notation.rhm" open
 
 export:
-  print_syntax
-  byte_syntax
+  print_notation
+  byte_notation
 
 fun suffix_char(size :~ Int) :~ String:
   match size
@@ -42,8 +42,8 @@ def cmp_mnemonics = { "cmpps", "cmppd", "cmpss", "cmpsd" }
 def vcmp_mnemonics = { "vcmpps", "vcmppd", "vcmpss", "vcmpsd" }
 
 // A `.byte` directive with all of an instruction's bytes.
-fun byte_syntax(bytes :~ Bytes, style :~ Symbol = #'att) :~ Syntax:
-  Syntax(~style: style, ~mnemonic: ".byte", ~operands: for List (b in bytes): b)
+fun byte_notation(bytes :~ Bytes, style :~ Symbol = #'att) :~ Notation:
+  Notation(~style: style, ~mnemonic: ".byte", ~operands: for List (b in bytes): b)
 
 fun is_low_byte_base(r) :~ Boolean:
   match r
@@ -251,20 +251,20 @@ fun cmp_alias(
       values((prefix :~ String) ++ cmp_predicates[v] ++ intel.substring(n - 2, n), #true)
   | ~else: values(base, #false)
 
-fun print_syntax(
+fun print_notation(
   style :~ Symbol,
   bytes :~ Bytes,
   operands :~ List,
   enc :~ maybe(_Encoding),
   ~aliases: aliases :~ Boolean = #true,
   ~exact: exact :~ Boolean = #false,
-) :~ Syntax:
+) :~ Notation:
   match enc
   | enc :: _Encoding:
       if exact
-      | exact_syntax(style, bytes, operands, enc, aliases) || byte_syntax(bytes, style)
-      | natural_syntax(style, bytes, operands, enc, aliases)
-  | ~else: byte_syntax(bytes, style)
+      | exact_notation(style, bytes, operands, enc, aliases) || byte_notation(bytes, style)
+      | natural_notation(style, bytes, operands, enc, aliases)
+  | ~else: byte_notation(bytes, style)
 
 // Facts about the legacy prefixes.
 fun has_prefix(bytes :~ Bytes, enc :~ _Encoding, b :~ Int) :~ Boolean:
@@ -331,13 +331,13 @@ fun can_widen(e :~ Entry) :~ Boolean:
     && !(for any (spec :~ OpSpec in e.ops):
            (spec.kind == #'I || spec.kind == #'J) && (spec.size == size_v || spec.size == size_z))
 
-fun natural_syntax(
+fun natural_notation(
   style :~ Symbol,
   bytes :~ Bytes,
   operands :~ List,
   enc :~ _Encoding,
   aliases :~ Boolean,
-) :~ Syntax:
+) :~ Notation:
   def e = enc.entry
   // Like LLVM, show prefixes that may matter: `lock`, `notrack`, `rep`
   // (unless it's a mandatory prefix), and an unneeded 0x67.
@@ -369,15 +369,15 @@ fun natural_syntax(
         | 0xF3: ["rep"]
         | 0xF2: ["repne"]
         | ~else: [])]
-  Syntax(~style: style, ~prefixes: prefixes, ~mnemonic: mnemonic, ~operands: ops)
+  Notation(~style: style, ~prefixes: prefixes, ~mnemonic: mnemonic, ~operands: ops)
 
-fun exact_syntax(
+fun exact_notation(
   style :~ Symbol,
   bytes :~ Bytes,
   operands :~ List,
   enc :~ _Encoding,
   aliases :~ Boolean,
-) :~ maybe(Syntax):
+) :~ maybe(Notation):
   def e = enc.entry
   def mod3 = enc.mod == 3
   def imm_value:
@@ -457,7 +457,7 @@ fun exact_prefixes(
   operands :~ List,
   enc :~ _Encoding,
   aliases :~ Boolean,
-) :~ maybe(Syntax):
+) :~ maybe(Notation):
   def e = enc.entry
   def mode = enc.mode
   def mod = enc.mod
@@ -516,7 +516,7 @@ fun exact_prefixes(
 
   // Tries to print the instruction with the given prefixes attached, and
   // with or without its operand-size prefix (`wide`).
-  fun attempt(attach :~ Boolean, attach_seg :~ Boolean, ~wide: wide :~ Boolean = #false) :~ maybe(Syntax):
+  fun attempt(attach :~ Boolean, attach_seg :~ Boolean, ~wide: wide :~ Boolean = #false) :~ maybe(Notation):
     // LLVM doesn't recognize predicate aliases after a prefix.
     def plain = attach && (lock || notrack || rep != 0)
     def (mnemonic0, ops) = core(style, operands, enc, aliases && !plain, attach_seg, ~wide: wide)
@@ -539,7 +539,7 @@ fun exact_prefixes(
               | 0xF3: ["rep"]
               | 0xF2: ["repne"]
               | ~else: [])]
-        Syntax(
+        Notation(
           ~style: style,
           ~prefixes: separate ++ rex_separate ++ hints ++ (if rex_hint | ["{rex}"] | []) ++ attached,
           ~mnemonic: mnemonic,

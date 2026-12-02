@@ -7,7 +7,7 @@ import:
   "operands.rhm" open
   "spec.rhm" open
   "encoding.rhm" open
-  "syntax.rhm" open
+  "notation.rhm" open
   "printer.rhm" open
 
 export:
@@ -135,12 +135,12 @@ class Instruction(
             | Masked(m :: Memory, _, _): target(m)
             | ~else: #false)
 
-  method syntax(
+  method notation(
     ~syntax: style :: Any.of(#'att, #'intel) = #'att,
     ~aliases: aliases :: Boolean = #true,
     ~exact: exact :: Boolean = #false,
-  ) :: Syntax:
-    print_syntax(style, bytes, operands, encoding, ~aliases: aliases, ~exact: exact)
+  ) :: Notation:
+    print_notation(style, bytes, operands, encoding, ~aliases: aliases, ~exact: exact)
 
   method to_string(
     ~syntax: style :: Any.of(#'att, #'intel) = #'att,
@@ -148,8 +148,8 @@ class Instruction(
     ~exact: exact :: Boolean = #false,
     ~separator: separator :: String = " ",
   ) :: String:
-    syntax_text(
-      print_syntax(style, bytes, operands, encoding, ~aliases: aliases, ~exact: exact),
+    notation_text(
+      print_notation(style, bytes, operands, encoding, ~aliases: aliases, ~exact: exact),
       separator)
 
   private implements Printable

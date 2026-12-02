@@ -1,6 +1,6 @@
 #lang rhombus/static
 
-// Syntax: what a printer prints for an instruction, after choosing its
+// Notation: what a printer prints for an instruction, after choosing its
 // mnemonic, prefixes, and operand order, but before rendering it as text.
 
 import:
@@ -9,17 +9,17 @@ import:
   "operands.rhm" open
 
 export:
-  Syntax
+  Notation
   Indirect
   Literal
-  syntax_text
+  notation_text
   hex
   hex_unsigned
 
 // An operand that AT&T syntax marks with `*` (that of an indirect branch).
 class Indirect(operand :: Operand)
 
-// Text that a syntax object prints as it is, such as LLVM's `%st` for the
+// Text that a notation prints as it is, such as LLVM's `%st` for the
 // top of the x87 stack.
 class Literal(text :: String)
 
@@ -29,27 +29,27 @@ class Literal(text :: String)
 // (`{disp32}`, ...). `operands` are in printing order; besides operand
 // values, they can be an `Indirect` operand, a `Literal`, or plain integers
 // (the bytes of a `.byte` directive).
-class Syntax(
+class Notation(
   ~style: style :: Any.of(#'att, #'intel) = #'att,
   ~prefixes: prefixes :: List.of(String) = [],
   ~mnemonic: mnemonic :: String,
   ~operands: operands :: List = [],
 ):
   method to_string(~separator: separator :: String = " ") :~ String:
-    syntax_text(this, separator)
+    notation_text(this, separator)
 
-// The text of a syntax object: the prefixes, each followed by a space, the
+// The text of a notation: the prefixes, each followed by a space, the
 // mnemonic, and the operands after `separator`, separated by commas. (A
 // function, which `Instruction.to_string` calls directly, since a method
 // call with a keyword argument is slower.)
-fun syntax_text(syn :~ Syntax, separator :~ String) :~ String:
+fun notation_text(notation :~ Notation, separator :~ String) :~ String:
   def out = Port.Output.open_string()
-  for (p in syn.prefixes):
+  for (p in notation.prefixes):
     out.write_string(p)
     out.write_string(" ")
-  out.write_string(syn.mnemonic)
-  def att = syn.style == #'att
-  for (op in syn.operands, i in 0 ..):
+  out.write_string(notation.mnemonic)
+  def att = notation.style == #'att
+  for (op in notation.operands, i in 0 ..):
     out.write_string(if i == 0 | separator | ", ")
     if att
     | write_att_operand(out, op)

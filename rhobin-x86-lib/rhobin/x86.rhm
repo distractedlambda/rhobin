@@ -13,7 +13,7 @@ import:
   "x86/private/registers.rhm" open
   "x86/private/operands.rhm" open
   "x86/private/encoding.rhm" open
-  "x86/private/syntax.rhm" open
+  "x86/private/notation.rhm" open
   "x86/private/instruction.rhm" open
   "x86/private/decode.rhm" open
 
@@ -25,7 +25,7 @@ export:
   Encoding
   VexKind
   EncodingFlag
-  Syntax
+  Notation
   Indirect
   Literal
   Register

@@ -1,7 +1,7 @@
 #lang rhombus/static
 
-// Benchmarks for `rhobin/x86`: decoding x86 code and printing it (as syntax
-// objects, and as text in AT&T syntax, in Intel syntax, and in AT&T syntax
+// Benchmarks for `rhobin/x86`: decoding x86 code and printing it (as
+// notations, and as text in AT&T syntax, in Intel syntax, and in AT&T syntax
 // exactly), over the code of the compiler-output fixtures in the tests,
 // grouped by the instructions they use, and over pseudo-random bytes in
 // 64-bit and 32-bit mode. Run directly with
@@ -87,7 +87,7 @@ def inputs :: List.of(Input):
    Input("random-64-64k", 64, memo(fun (): random_code(1, 65536))),
    Input("random-32-64k", 32, memo(fun (): random_code(2, 65536)))]
 
-def ops = [#'decode, #'syntax, #'#{print-att}, #'#{print-intel}, #'#{print-exact}]
+def ops = [#'decode, #'notation, #'#{print-att}, #'#{print-intel}, #'#{print-exact}]
 
 def benchmarks :: List.of(Benchmark):
   for List:
@@ -103,10 +103,10 @@ def benchmarks :: List.of(Benchmark):
           match op
           | #'decode:
               fun (): x86.decode_all(bstr, ~mode: mode)
-          | #'syntax:
+          | #'notation:
               fun ():
                 for (i :~ x86.Instruction in insns):
-                  i.syntax()
+                  i.notation()
           | #'#{print-att}:
               fun ():
                 for (i :~ x86.Instruction in insns):

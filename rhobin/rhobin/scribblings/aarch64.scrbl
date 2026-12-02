@@ -44,15 +44,15 @@ way to text:
   on), along with the word itself and the address that it
   was decoded at.},
 
-  @item{A @rhombus(aarch64.Syntax, ~class), which
-  @rhombus(aarch64.Instruction.syntax) produces from an
+  @item{A @rhombus(aarch64.Notation, ~class), which
+  @rhombus(aarch64.Instruction.notation) produces from an
   instruction: the mnemonic and operands to print, after
   choosing the instruction's preferred alias (such as
   @tt{mov} for an @tt{orr}, or @tt{cset} for a @tt{csinc}),
   if any.},
 
-  @item{Text, which @rhombus(aarch64.Syntax.to_string)
-  produces from a syntax object (and
+  @item{Text, which @rhombus(aarch64.Notation.to_string)
+  produces from a notation (and
   @rhombus(aarch64.Instruction.to_string) from an
   instruction), and whose spelling follows LLVM's, so that
   LLVM's assembler accepts it.})
@@ -63,7 +63,7 @@ way to text:
     def insn = aarch64.decode(0x910003E0)
     insn.opcode
     insn.operands
-    insn.syntax()
+    insn.notation()
     insn.to_string()
     insn.to_string(~aliases: #false)
 )
@@ -353,12 +353,12 @@ that reassembles should replace targets with labels or with
 )
 
 @doc(
-  method (insn :: aarch64.Instruction).syntax(
+  method (insn :: aarch64.Instruction).notation(
     ~aliases: aliases :: Any.to_boolean = #true,
     ~exact: exact :: Any.to_boolean = #false,
-  ) :: aarch64.Syntax
+  ) :: aarch64.Notation
 ){
-  Produces the syntax to print for @rhombus(insn).
+  Produces the notation to print for @rhombus(insn).
 
   If @rhombus(aliases) is true, the mnemonic and operands
   are those of the instruction's preferred alias, as chosen
@@ -382,7 +382,7 @@ that reassembles should replace targets with labels or with
 
   If @rhombus(exact) is true and the
   @rhombus(aarch64.Instruction.quirk) of @rhombus(insn) is
-  @rhombus(#'noncanonical), the syntax is instead an
+  @rhombus(#'noncanonical), the notation is instead an
   @tt{.inst} directive with the instruction's
   @rhombus(aarch64.Instruction.word), as it always is for an
   instruction whose quirk is @rhombus(#'unpredictable) and
@@ -399,8 +399,8 @@ that reassembles should replace targets with labels or with
     ~eval: aarch64_eval
     ~repl:
       def csinc = aarch64.decode(0x1A9F17E0)
-      csinc.syntax()
-      csinc.syntax(~aliases: #false)
+      csinc.notation()
+      csinc.notation(~aliases: #false)
   )
 }
 
@@ -413,32 +413,32 @@ that reassembles should replace targets with labels or with
 ){
   Equivalent to:
   @rhombusblock(
-    insn.syntax(~aliases: aliases, ~exact: exact)
+    insn.notation(~aliases: aliases, ~exact: exact)
       .to_string(~separator: separator)
   )
 }
 
 @doc(
-  class aarch64.Syntax(
+  class aarch64.Notation(
     mnemonic :: String,
     operands :: List.of(aarch64.Operand) = [],
   )
-  method (syn :: aarch64.Syntax).to_string(
+  method (notation :: aarch64.Notation).to_string(
     ~separator: separator :: String = " ",
   ) :: String
 ){
-  The syntax of an instruction: the @rhombus(mnemonic) to
+  The notation of an instruction: the @rhombus(mnemonic) to
   print (such as @rhombus("mov"), @rhombus("b.eq"), or
   @rhombus(".inst")) and the @rhombus(operands) to print
   after it. The operands are
   @rhombus(aarch64.Operand, ~class)s, even those (such as
   the @tt{c} of @tt{bti c}, or the word of an @tt{.inst}
-  directive) that are merely keywords of the syntax, which
+  directive) that are merely keywords of the notation, which
   are @rhombus(aarch64.Name, ~class)s.
 
-  The @rhombus(aarch64.Syntax.to_string) method produces the
-  text of the syntax: the @rhombus(mnemonic), followed by
-  the @rhombus(separator) and the text of the
+  The @rhombus(aarch64.Notation.to_string) method produces
+  the text of the notation: the @rhombus(mnemonic), followed
+  by the @rhombus(separator) and the text of the
   @rhombus(operands), separated by commas, if there are any.
   A @rhombus(separator) of @rhombus("\t") gives the layout
   of @tt{llvm-objdump}.
@@ -446,9 +446,9 @@ that reassembles should replace targets with labels or with
   @examples(
     ~eval: aarch64_eval
     ~repl:
-      def syn = aarch64.decode(0xF8627820).syntax()
-      syn.to_string()
-      syn.to_string(~separator: "\t")
+      def notation = aarch64.decode(0xF8627820).notation()
+      notation.to_string()
+      notation.to_string(~separator: "\t")
   )
 }
 
@@ -520,7 +520,7 @@ instruction has at most one relocatable value.
   @tt{movz}, @tt{movn}, or @tt{movk}, as LLVM prints them.
   (A @tt{#} that @rhombus(sym) already starts with is left
   alone.) The @tt{#} appears only in the
-  @rhombus(aarch64.Instruction.syntax), not in the
+  @rhombus(aarch64.Instruction.notation), not in the
   @rhombus(aarch64.Instruction.operands) of the result.
 
   @examples(
@@ -546,7 +546,7 @@ instruction has at most one relocatable value.
   An expression in place of a number (an immediate, a
   target, or an offset), which prints as the @rhombus(text)
   itself, such as @rhombus("foo"), @rhombus(":lo12:foo"), or
-  @rhombus(".+8"). In the syntax of an instruction, it can
+  @rhombus(".+8"). In the notation of an instruction, it can
   get a @tt{#} in front, as described for
   @rhombus(aarch64.Instruction.symbolize).
 
@@ -558,7 +558,7 @@ instruction has at most one relocatable value.
 @//=============================================================================
 @section(~tag: "aarch64-operands"){Operands}
 
-The operands of instructions (and of their syntax) are
+The operands of instructions (and of their notation) are
 represented by the classes of this section and the ones that
 follow it, each of which implements
 @rhombus(aarch64.Operand, ~class). Every operand is
@@ -579,7 +579,7 @@ in @rhombus(==).
   interface aarch64.Operand
   method (op :: aarch64.Operand).to_string() :: String
 ){
-  An operand of an instruction, or of its syntax, whose
+  An operand of an instruction, or of its notation, whose
   @rhombus(aarch64.Operand.to_string) method produces its
   assembly text.
 }
@@ -949,8 +949,8 @@ The base of an address is a 64-bit general-purpose register
   class aarch64.Name(text :: String):
     implements aarch64.Operand
 ){
-  A keyword of the syntax that has no meaning as an operand
-  of the instruction itself, which prints as its
+  A keyword of the notation that has no meaning as an
+  operand of the instruction itself, which prints as its
   @rhombus(text); examples include the operations of the
   aliases of @tt{sys} (the @tt{civac} of @tt{dc civac, x1}),
   the target of @tt{bti}, the @tt{csync} of @tt{psb csync},
@@ -1203,7 +1203,7 @@ means that no size is printed.
   @rhombus(#'b), @rhombus(1) for @rhombus(#'h), @rhombus(3)
   for @rhombus(#'s), @rhombus(7) for @rhombus(#'d), and
   @rhombus(15) for @rhombus(#'q)), since none of these
-  combinations has a syntax.
+  combinations can be written in assembly.
 }
 
 @doc(

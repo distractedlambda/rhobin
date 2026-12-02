@@ -12,7 +12,7 @@ import:
 
 export:
   is_sve_alias_opcode
-  sve_alias_syntax
+  sve_alias_notation
 
 // (These are `match`es rather than sets, since `match` on symbols is faster
 // than a lookup, and every instruction to print is checked.)
@@ -30,7 +30,7 @@ fun is_count_opcode(opcode :: Symbol) :: Boolean:
       #true
   | ~else: #false
 
-// Whether `sve_alias_syntax` has rules for an opcode.
+// Whether `sve_alias_notation` has rules for an opcode.
 fun is_sve_alias_opcode(opcode :: Symbol) :: Boolean:
   match opcode
   | #'orr || #'orrs || #'and || #'ands || #'eor || #'eors || #'sel || #'dup || #'dupm
@@ -38,8 +38,8 @@ fun is_sve_alias_opcode(opcode :: Symbol) :: Boolean:
       #true
   | ~else: is_count_opcode(opcode)
 
-fun syn(mnemonic :: String, operands :: List) :: Syntax:
-  Syntax(mnemonic, operands)
+fun nt(mnemonic :: String, operands :: List) :: Notation:
+  Notation(mnemonic, operands)
 
 fun same_z(a, b) :: Boolean:
   match [a, b]
@@ -95,62 +95,62 @@ fun shrink(operands :: List) :: maybe(List):
 
 //==============================================================================
 
-fun sve_alias_syntax(opcode :: Symbol, operands :: List) :: maybe(Syntax):
+fun sve_alias_notation(opcode :: Symbol, operands :: List) :: maybe(Notation):
   cond
   | is_count_opcode(opcode):
       def n = operands.length()
       cond
       | n < 2 || operands[n - 1] != Mul(1): #false
-      | operands[n - 2] == Pattern(31): syn(to_string(opcode), operands.take(n - 2))
-      | ~else: syn(to_string(opcode), operands.take(n - 1))
+      | operands[n - 2] == Pattern(31): nt(to_string(opcode), operands.take(n - 2))
+      | ~else: nt(to_string(opcode), operands.take(n - 1))
   | ~else:
       match opcode
       | #'ptrue || #'ptrues:
           match operands
-          | [pd, Pattern(31)]: syn(to_string(opcode), [pd])
+          | [pd, Pattern(31)]: nt(to_string(opcode), [pd])
           | ~else: #false
       | #'orr || #'orrs:
           match operands
-          | [zd :: ZReg, zn, zm] when same_z(zn, zm) && opcode == #'orr: syn("mov", [zd, zn])
+          | [zd :: ZReg, zn, zm] when same_z(zn, zm) && opcode == #'orr: nt("mov", [zd, zn])
           | [pd :: PReg, pg :: PReg, pn, pm] when same_p(pg, pn) && same_p(pn, pm):
-              syn(if opcode == #'orr | "mov" | "movs", [pd, pn])
+              nt(if opcode == #'orr | "mov" | "movs", [pd, pn])
           | [_ :: ZReg, _ :: ZReg, _ :: Imm]: logical(opcode, operands)
           | ~else: #false
       | #'and || #'ands:
           match operands
           | [pd :: PReg, pg, pn, pm] when same_p(pn, pm):
-              syn(if opcode == #'and | "mov" | "movs", [pd, pg, pn])
+              nt(if opcode == #'and | "mov" | "movs", [pd, pg, pn])
           | [_ :: ZReg, _ :: ZReg, _ :: Imm]: logical(opcode, operands)
           | ~else: #false
       | #'eor || #'eors:
           match operands
           | [pd :: PReg, pg, pn, pm] when same_p(pm, pg):
-              syn(if opcode == #'eor | "not" | "nots", [pd, pg, pn])
+              nt(if opcode == #'eor | "not" | "nots", [pd, pg, pn])
           | [_ :: ZReg, _ :: ZReg, _ :: Imm]: logical(opcode, operands)
           | ~else: #false
       | #'sel:
           match operands
           | [zd :: ZReg, pg :: PReg, zn, zm] when same_z(zd, zm):
-              syn("mov", [zd, PReg(pg.number, #false, #'m), zn])
+              nt("mov", [zd, PReg(pg.number, #false, #'m), zn])
           | [pd :: PReg, pg :: PReg, pn, pm] when same_p(pd, pm):
-              syn("mov", [pd, PReg(pg.number, #false, #'m), pn])
+              nt("mov", [pd, PReg(pg.number, #false, #'m), pn])
           | ~else: #false
       | #'dup:
           match operands
           | [zd :: ZReg, ZElem(n, size, 0)] when size:
-              syn("mov", [zd, Reg(size, n)])
-          | [_ :: ZReg, & _]: syn("mov", operands)
+              nt("mov", [zd, Reg(size, n)])
+          | [_ :: ZReg, & _]: nt("mov", operands)
           | ~else: #false
       | #'dupm:
           match shrink(operands)
           | [ops, elem, e]:
-              syn(if dup_encodable(elem, e) | "dupm" | "mov", ops)
+              nt(if dup_encodable(elem, e) | "dupm" | "mov", ops)
           | ~else: #false
-      | #'cpy: syn("mov", operands)
-      | #'fcpy || #'fdup: syn("fmov", operands)
+      | #'cpy: nt("mov", operands)
+      | #'fcpy || #'fdup: nt("fmov", operands)
       | ~else: #false
 
-fun logical(opcode :: Symbol, operands :: List) :: maybe(Syntax):
+fun logical(opcode :: Symbol, operands :: List) :: maybe(Notation):
   match shrink(operands)
-  | [ops, _, _]: syn(to_string(opcode), ops)
+  | [ops, _, _]: nt(to_string(opcode), ops)
   | ~else: #false

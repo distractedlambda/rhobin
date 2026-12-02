@@ -1,7 +1,7 @@
 #lang rhombus/static
 
 // A64 instructions: a model of their operands, a decoder, and a printer
-// whose syntax follows LLVM's.
+// whose notation follows LLVM's.
 
 import:
   rhobin/common/binary open
@@ -15,7 +15,7 @@ export:
   Instruction
   Unknown
   Quirk
-  Syntax
+  Notation
   Operand
   RegKind
   Reg

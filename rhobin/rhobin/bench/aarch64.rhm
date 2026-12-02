@@ -1,7 +1,7 @@
 #lang rhombus/static
 
 // Benchmarks for `rhobin/aarch64`: decoding A64 code and printing it (as
-// syntax objects, and as text with and without aliases), over the code of the
+// notations, and as text with and without aliases), over the code of the
 // compiler-output fixtures in the tests and over pseudo-random words, both
 // uniform and confined to the AdvSIMD, SVE, and SME parts of the encoding
 // space. Run directly with
@@ -85,7 +85,7 @@ def inputs :: List:
    ["random-sve-16k", memo(fun (): random_code(3, 16384, 0x1E000000, 0x04000000))],
    ["random-sme-16k", memo(fun (): random_code(4, 16384, 0x9E000000, 0x80000000))]]
 
-def ops = [#'decode, #'syntax, #'print, #'#{print-no-aliases}]
+def ops = [#'decode, #'notation, #'print, #'#{print-no-aliases}]
 
 def benchmarks :: List.of(Benchmark):
   for List:
@@ -101,10 +101,10 @@ def benchmarks :: List.of(Benchmark):
           match op
           | #'decode:
               fun (): aarch64.decode_bytes(bstr)
-          | #'syntax:
+          | #'notation:
               fun ():
                 for (i :~ aarch64.Instruction in insns):
-                  i.syntax()
+                  i.notation()
           | #'print:
               fun ():
                 for (i :~ aarch64.Instruction in insns):

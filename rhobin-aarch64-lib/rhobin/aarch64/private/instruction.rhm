@@ -7,7 +7,7 @@
 import:
   lib("racket/base.rkt") as rkt
   "operand.rhm" open
-  "syntax.rhm" open
+  "notation.rhm" open
 
 export:
   Quirk
@@ -39,22 +39,22 @@ class Instruction(
   property bytes :: ImmutableBytes:
     (rkt.#{integer->integer-bytes}(word, 4, #false, #false) :~ Bytes).snapshot()
 
-  // The syntax to print: with the preferred alias (if `aliases`) or the
+  // The notation to print: with the preferred alias (if `aliases`) or the
   // architectural mnemonic otherwise, and `.inst` if the instruction can't be
   // printed so as to assemble to `word` (if `exact`) or at all.
-  method syntax(
+  method notation(
     ~aliases: aliases :: Any.to_boolean = #true,
     ~exact: exact :: Any.to_boolean = #false,
-  ) :: Syntax:
-    instruction_syntax(opcode, operands, word, quirk, aliases, exact)
+  ) :: Notation:
+    instruction_notation(opcode, operands, word, quirk, aliases, exact)
 
   method to_string(
     ~aliases: aliases :: Any.to_boolean = #true,
     ~exact: exact :: Any.to_boolean = #false,
     ~separator: separator :: String = " ",
   ) :: String:
-    def syntax = instruction_syntax(opcode, operands, word, quirk, aliases, exact)
-    syntax.to_string(~separator: separator)
+    def notation = instruction_notation(opcode, operands, word, quirk, aliases, exact)
+    notation.to_string(~separator: separator)
 
   // The instruction with `sym` in place of its relocatable value: the target
   // of a branch, `adr`, `adrp`, or literal load; the immediate of `add`,

@@ -1,6 +1,6 @@
 #lang rhombus/static
 
-// The operands of instructions and of their syntax: registers, immediates,
+// The operands of instructions and of their notation: registers, immediates,
 // shifts and extends, memory addressing modes, conditions, PC-relative
 // targets, and system operands. Every class is immutable and compares
 // structurally with `==`, and every one implements `Operand`, whose
@@ -59,7 +59,7 @@ export:
   Pattern
   Mul
   SVEPrefetch
-  Syntax
+  Notation
   hex
   elem_string
 
@@ -722,7 +722,7 @@ class Prefetch(op :: Int.in(0, 31)):
   override method to_string() :: String:
     prefetch_name(op) || imm_string(op)
 
-// A keyword of syntax that has no meaning as an operand of the instruction
+// A keyword of notation that has no meaning as an operand of the instruction
 // itself, such as the operation of `dc` (`civac`) or the target of `bti`.
 class Name(text :: String):
   implements Operand
@@ -737,9 +737,9 @@ class Writeback(operand :: Reg || MemOffset):
     (operand :~ Operand).to_string() ++ "!"
 
 //==============================================================================
-// The syntax of an instruction: a mnemonic and operands, after choosing an
+// The notation of an instruction: a mnemonic and operands, after choosing an
 // alias.
-class Syntax(mnemonic :: String, operands :: List.of(Operand) = []):
+class Notation(mnemonic :: String, operands :: List.of(Operand) = []):
   method to_string(~separator: separator :: String = " ") :: String:
     // (Appending all the pieces at once, for the common numbers of
     // operands, since each append copies.)
