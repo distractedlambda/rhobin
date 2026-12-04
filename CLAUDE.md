@@ -51,7 +51,9 @@ rhobin-<name>-lib/
 - Rebuild after edits, including docs: `raco setup --pkgs rhobin`
 - Tests: `raco test -j 8 rhobin/rhobin/tests` from the repo root.
   - The llvm tests also check the encoder against LLVM itself (`opt -passes=verify` and
-    `llvm-dis`) when those tools are on `PATH`, and silently skip those checks otherwise.
+    `llvm-dis`), and the textual IR printer too (reassembling its text with `llvm-as` and
+    comparing what `llvm-dis` prints), when those tools are on `PATH`, and silently skip
+    those checks otherwise.
     `rhobin-llvm-lib` follows the bitcode of one LLVM release (currently 23, whose
     `LLVMBitCodes.h` its `codes.rhm` mirrors), so use tools of that release.
   - The aarch64, x86, and disasm tests are round trips through an assembler: they print
