@@ -1,15 +1,19 @@
 #lang rhombus/static/and_meta
 
-// The module, whose methods call the decoder and encoder; see `llvm.rhm`.
+// The module, whose methods call the decoder, the encoder, and the printer of
+// textual IR; see `llvm.rhm`. The printer's entry point for other objects,
+// `object_to_text`, is here too, since it takes a module for context.
 
 import:
   rhobin/common/bytes_like open
   "decode.rhm" open
   "encode.rhm" open
   "model.rhm" open
+  "text.rhm" open
 
 export:
   Module
+  object_to_text
 
 annot.delayed_declare AModule
 
@@ -50,4 +54,49 @@ class Module(
       ~aliases: aliases, ~ifuncs: ifuncs, ~metadata: metadata,
       ~named_metadata: named_metadata)
 
+  method to_text(~demangle: demangle :: Demangler = #false) :: String:
+    def out = Port.Output.open_string()
+    write_text_to(out, demangle, "llvm.Module.to_text")
+    out.get_string()
+
+  method write_text(
+    out :: Port.Output = Port.Output.current(),
+    ~demangle: demangle :: Demangler = #false,
+  ) :: Void:
+    write_text_to(out, demangle, "llvm.Module.write_text")
+
+  private method write_text_to(out :: Port.Output, demangle, who :: String) :: Void:
+    write_module(
+      out,
+      ~source_filename: source_filename, ~triple: triple, ~datalayout: datalayout, ~asm: asm,
+      ~structs: structs, ~comdats: comdats, ~globals: globals, ~functions: functions,
+      ~aliases: aliases, ~ifuncs: ifuncs, ~metadata: metadata,
+      ~named_metadata: named_metadata, ~demangle: demangle, ~who: who)
+
+  // A printer with the context of the module, which writes function
+  // attributes inline (since there are no attribute groups to refer to).
+  method text_printer(demangle, who :: String) :~ Printer:
+    module_printer(
+      who,
+      ~triple: triple, ~datalayout: datalayout, ~structs: structs, ~globals: globals,
+      ~functions: functions, ~aliases: aliases, ~ifuncs: ifuncs, ~demangle: demangle,
+      ~use_groups: #false)
+
 annot.delayed_complete AModule: Module
+
+// The text of a model object other than a module.
+fun object_to_text(
+  v,
+  ~module: mod :: maybe(Module) = #false,
+  ~function: fn :: maybe(Function) = #false,
+  ~demangle: demangle :: Demangler = #false,
+) :: String:
+  def who = "llvm.to_text"
+  def p:
+    match mod
+    | m :: Module: m.text_printer(demangle, who)
+    | ~else: standalone_printer(who, demangle)
+  match v
+  | m :: Module: m.to_text(~demangle: demangle)
+  | ~else: object_text(p, v, fn)
+

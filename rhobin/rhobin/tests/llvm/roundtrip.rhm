@@ -15,6 +15,10 @@
 // non-void instructions are named, `dso_local` is set where LLVM implies it,
 // structs are listed in the order of their first uses, and each fragment of
 // module asm ends with a newline.
+//
+// The text of each verified module is also checked (see `check_text`);
+// LLVM's parser rejects the text of the one that isn't, since it rejects
+// debug records whose locations aren't `DILocation`s.
 
 import:
   rhombus/meta open
@@ -32,6 +36,7 @@ fun check_round_trip(m :: llvm.Module, ~verify: verify = #true):
   | check verifies(out) ~is #true
   check llvm.Module.from_bytes(out) ~is m
   check encode(m) ~is out
+  if verify | check_text(m, out) | m.to_text()
 
 //==============================================================================
 // Files

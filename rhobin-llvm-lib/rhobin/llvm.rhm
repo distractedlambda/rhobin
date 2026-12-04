@@ -1,13 +1,16 @@
 #lang rhombus/static/and_meta
 
-// LLVM IR as Rhombus data, with bitcode reading and writing.
+// LLVM IR as Rhombus data, with bitcode reading and writing, and printing as
+// textual IR.
 //
 // The model is in `llvm/private/model.rhm`, and its enumerations in
 // `llvm/private/codes.rhm`. `Module` is in `llvm/private/module.rhm`, apart
 // from the rest of the model, so that its methods can call the decoder and
 // encoder, which build modules through the constructor passed to them and
 // take modules apart by their fields; that way, neither depends on it. The
-// builders, in `llvm/private/builder.rhm`, construct modules and functions.
+// printer of textual IR, in `llvm/private/text.rhm`, likewise takes the
+// fields of a module. The builders, in `llvm/private/builder.rhm`, construct
+// modules and functions.
 
 import:
   "llvm/private/builder.rhm" open
@@ -18,6 +21,8 @@ import:
 
 export:
   Module
+  rename:
+    object_to_text as to_text
   // Builders
   ModuleBuilder
   FunctionBuilder
