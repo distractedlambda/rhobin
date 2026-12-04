@@ -29,9 +29,10 @@ LLVM's textual IR (as @tt{llvm-dis} prints it and
 lists of global variables, functions, and the like; a
 function holds a list of blocks, and a block a list of
 instructions, whose operands refer to other values by name.
-The textual format itself is not supported, however; the
-library handles only bitcode, in the format that LLVM 23
-reads and writes. Moreover, only opaque pointers are
+The library can also print a module (or any part of one)
+as textual IR (see @secref("llvm-text")), but it cannot
+parse textual IR; it reads only bitcode, in the format that
+LLVM 23 reads and writes. Moreover, only opaque pointers are
 supported (i.e., the single @tt{ptr} type of each address
 space), so bitcode that uses typed pointers (as LLVM wrote
 by default before version 15) cannot be decoded.
@@ -4492,4 +4493,257 @@ is invalid, as described for
   Infers the type of a @tech{constant}, as
   @rhombus(llvm.FunctionBuilder.type_of) does; a reference
   to a global value must refer to one that the module has.
+}
+
+@//=============================================================================
+@section(~tag: "llvm-text"){Textual IR}
+
+A module can be printed as textual IR (that is, as the
+contents of an @filepath{.ll} file), in the syntax that
+LLVM 23's parser (as in @tt{llvm-as} or @tt{opt}) reads;
+so can each of the objects that make up a module, such as a
+type, a constant, an instruction, or a metadata node. The
+text of a module is meant to be read by LLVM as well as by
+people, but it is @italic{not} meant to match what
+@tt{llvm-dis} prints, from which it differs in several
+ways:
+@itemlist(
+  @item{Unnamed values are renumbered, since textual IR
+  requires them to be numbered consecutively in the order
+  in which they are defined (as @secref("llvm-names")
+  describes for decoding), whereas the model requires only
+  that their numbers be distinct; an unnamed value's number
+  in the text may therefore differ from its name in the
+  model. An instruction with a result but no name is
+  numbered, too, and unnamed identified structs are
+  numbered in the order of @rhombus(llvm.Module.structs).
+  Metadata nodes, however, keep their
+  @tech(~key: "metadata index"){metadata indices}, which
+  need only be distinct.},
+
+  @item{The function attributes of global variables,
+  functions, and calls are written as attribute groups
+  (such as @tt{#0}), numbered in the order in which they
+  are first used, when a whole module is printed, and
+  inline otherwise.},
+
+  @item{A debug location is written inline (as
+  @tt{!dbg !DILocation(...)}), since the model does not
+  keep it as a node (see @rhombus(llvm.DebugLoc, ~class)).},
+
+  @item{A floating-point constant is written in decimal if
+  its type is @tt{half}, @tt{bfloat}, @tt{float}, or
+  @tt{double} and it is finite, and in hexadecimal (such as
+  @tt{f0x7FC00000}) otherwise; a name is quoted (with
+  escapes) iff it is not an identifier; and the module's
+  source file name is written even if it is empty.},
+
+  @item{There are no comments.})
+
+The text of a module assembles to the same module as its
+bitcode, up to what textual IR cannot distinguish: the
+widths of the integers in debug information (such as the
+value of a @rhombus(llvm.DIEnumerator, ~class)), which
+LLVM's parser chooses for itself, and the boundaries
+between adjacent fragments of module assembly (see
+@rhombus(llvm.AsmFragment, ~class)) with the same target
+CPU and features, which it merges. (LLVM's parser also
+changes a module in the same ways that its bitcode reader
+does, such as by upgrading the data layout or the
+attributes of intrinsics.)
+
+Otherwise, printing checks a module only as far as it needs
+to in order to write it; for instance, an operand's type is
+inferred where the text needs it (as for an
+@rhombus(llvm.Binary, ~class)'s first operand), but not
+compared with what its context requires. The text of a
+module that is not valid IR may therefore be rejected by
+LLVM's parser (or verifier), just as its bitcode would be;
+in particular, the parser rejects a debug record whose
+location is not a @tt{DILocation}, which bitcode can
+represent.
+
+Printing fails with an error in the following cases, which
+are those in which textual IR cannot represent the model,
+or the text cannot be determined:
+@itemlist(
+  @item{a name refers to an undefined global value,
+  identified struct, local, or block, a local is defined
+  twice, or the type of a local depends on itself;},
+
+  @item{the name of a global value, identified struct,
+  local, or block is empty or contains a NUL byte (which
+  LLVM's parser would take to be no name, and the end of
+  the name, respectively), or the name of named metadata
+  is empty;},
+
+  @item{an attribute has an unknown kind or an invalid
+  encoding, or a type attribute (such as @tt{byval}) has no
+  type, which textual IR requires;},
+
+  @item{an alias's aliasee or an ifunc's resolver is not a
+  pointer in the alias's (or ifunc's) address space, since
+  textual IR takes the latter from the former; a
+  @rhombus(llvm.CallBr, ~class)'s callee is not in the
+  program address space (see below), since textual IR
+  gives a @tt{callbr} no other; or a scalable
+  @rhombus(llvm.ShuffleVector, ~class)'s mask is neither
+  all zeros nor all poison;},
+
+  @item{a @tech{specialized node} lacks a field that
+  textual IR requires, such as the scope of a
+  @tt{DILocation} or the file of a @tt{DICompileUnit};
+  or},
+
+  @item{an object given to @rhombus(llvm.to_text) is not
+  part of the model, or needs a context that is not given.})
+
+Address spaces follow the module's data layout: the
+program address space (@tt{P}) is the default for
+functions and calls, the global address space (@tt{G})
+for global variables, and the alloca address space
+(@tt{A}) for @rhombus(llvm.Alloca, ~class), and
+@tt{addrspace(}...@tt{)} is written wherever an address
+space differs from its default.
+
+A @tech{demangler} (see @secref("disasm-demangling")) can be
+given to make the text easier to read. It receives the name
+of each global value and comdat that the text mentions
+(whether by definition or by reference), exactly as the
+model has it, and whatever string it returns is written in
+place of the name (after the @litchar{@"@"} or
+@litchar{$}) exactly as it is, without quotes or escapes;
+it is called at most once for each name each time
+something is printed. Text with
+demangled names is therefore for people, not for LLVM: a
+demangled C++ name (such as @tt{shapes::area(int)}) is not
+an identifier. When the demangler returns a non-string,
+the name is written as usual, so text printed with a
+demangler that returns only non-strings is still valid
+IR. Unnamed values, locals, blocks, structs, and metadata
+are never demangled.
+
+@doc(
+  method (mod :: llvm.Module).to_text(
+    ~demangle: demangle :: maybe(Function.of_arity(1)) = #false
+  ) :: String
+  method (mod :: llvm.Module).write_text(
+    out :: Port.Output = Port.Output.current(),
+    ~demangle: demangle :: maybe(Function.of_arity(1)) = #false
+  ) :: Void
+){
+  Prints @rhombus(mod) as textual IR, as described above,
+  either returning the text or writing it to
+  @rhombus(out). The text ends with a newline. The
+  @rhombus(demangle) function, if any, is a
+  @tech{demangler} for the names of global values and
+  comdats.
+
+  @examples(
+    ~eval: llvm_eval
+    ~defn:
+      def adder:
+        llvm.Module(
+          ~triple: "aarch64-unknown-linux-gnu",
+          ~functions: [
+            llvm.Function(
+              "_Z3addii",
+              llvm.FunctionType(llvm.i32, [llvm.i32, llvm.i32]),
+              ~param_names: ["a", "b"],
+              ~attributes: llvm.AttributeList(~function: {#'nounwind}),
+              ~blocks: [
+                llvm.Block(
+                  "entry",
+                  [
+                    llvm.Binary(
+                      #'add, llvm.LocalRef("a"), llvm.LocalRef("b"),
+                      ~name: 5),
+                    llvm.Ret(llvm.LocalRef(5))])])])
+      fun demangle(name :: ImmutableBytes):
+        name == #"_Z3addii" && "add(int, int)"
+    ~repl:
+      print(adder.to_text())
+      print(adder.to_text(~demangle: demangle))
+  )
+}
+
+@doc(
+  fun llvm.to_text(
+    v :: Any,
+    ~module: mod :: maybe(llvm.Module) = #false,
+    ~function: fn :: maybe(llvm.Function) = #false,
+    ~demangle: demangle :: maybe(Function.of_arity(1)) = #false
+  ) :: String
+){
+  Prints an object of the model as textual IR, which is
+  equivalent to @rhombus(llvm.Module.to_text) for an
+  @rhombus(llvm.Module, ~class), and otherwise prints
+  @rhombus(v) as it would appear in the text of a module,
+  without indentation or a final newline. More
+  specifically, @rhombus(v) can be any of the following:
+  @itemlist(
+    @item{an @rhombus(llvm.Type, ~annot), which is printed
+    as a type (such as @tt{ptr addrspace(1)});},
+
+    @item{an @rhombus(llvm.NamedStruct, ~class), an
+    @rhombus(llvm.GlobalVariable, ~class), an
+    @rhombus(llvm.Function, ~class), an
+    @rhombus(llvm.Alias, ~class), an
+    @rhombus(llvm.IFunc, ~class), an
+    @rhombus(llvm.Comdat, ~class), an
+    @rhombus(llvm.AsmFragment, ~class), or an
+    @rhombus(llvm.NamedMetadata, ~class), which is printed
+    as its definition (or declaration);},
+
+    @item{an @rhombus(llvm.Value, ~annot), which is printed
+    with its type, as an operand (such as @tt{i32 7});},
+
+    @item{an @rhombus(llvm.Instruction, ~class) or an
+    @rhombus(llvm.DebugRecord, ~annot), which is printed as
+    a line of a block, or an @rhombus(llvm.Block, ~class),
+    which is printed as its label followed by its
+    instructions;},
+
+    @item{an @rhombus(llvm.AnyMDNode, ~annot), which is
+    printed as it would follow @tt{!}@italic{N}@tt{ = }, or
+    an @rhombus(llvm.DIArgList, ~class) or
+    @rhombus(llvm.DebugLoc, ~class), which is printed as it
+    would appear inline; or},
+
+    @item{an @rhombus(llvm.Attribute, ~annot), which is
+    printed as it would appear inline (such as
+    @tt{align 8}).})
+
+  The @rhombus(mod) and @rhombus(fn) are the context in
+  which @rhombus(v) is printed. The module determines the
+  types (and address spaces) of references to global
+  values, the numbers of unnamed global values and structs,
+  and the default address spaces; without one, a global
+  value is taken to be in address space 0, unnamed global
+  values and structs are printed with the numbers that are
+  their names in the model, and address spaces are written
+  whenever they are not 0. Similarly, the function
+  determines the types of its locals and the numbers of its
+  unnamed locals and blocks, which are printed as they
+  would be in its definition if @rhombus(v) is one of its
+  blocks or instructions (i.e., the same object, by
+  @rhombus(===), as one of them). Without a function,
+  unnamed locals and blocks are printed with their numbers
+  in the model, and printing fails with an error if it
+  needs the type of a local (as for an operand). Function
+  attributes are always printed inline, there being no
+  attribute groups to refer to.
+
+  @examples(
+    ~eval: llvm_eval
+    ~repl:
+      llvm.to_text(llvm.VectorType(4, llvm.i32, ~scalable: #true))
+      llvm.to_text(llvm.IntConstant(llvm.i8, -1))
+      def add = adder.functions[0]
+      llvm.to_text(
+        add.blocks[0].instructions[0],
+        ~module: adder, ~function: add)
+      print(llvm.to_text(add, ~module: adder))
+      llvm.to_text(llvm.LocalRef("a"), ~module: adder, ~function: add)
+  )
 }

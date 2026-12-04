@@ -520,15 +520,14 @@ class Printer(
     match demangle
     | #false: #false
     | d :: Function:
-        match demangled.get(b, #false)
-        | s :: String: s
-        | #false:
-            def s:
-              match d(b)
-              | s :: String: s
-              | ~else: ""
-            demangled[b] := s
-            s != "" && s
+        if demangled.has_key(b)
+        | demangled[b]
+        | def s:
+            match d(b)
+            | s :: String: s
+            | ~else: #false
+          demangled[b] := s
+          s
     | ~else: #false
 
   // A parser takes an empty name for no name, and ends a name at a NUL.
