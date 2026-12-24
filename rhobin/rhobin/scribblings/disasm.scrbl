@@ -693,7 +693,8 @@ The following are known not to round-trip:
   is absolute, or that is local without a local symbol at
   the address in its entry; and a local symbol whose name
   starts with @tt{L}, which the assembler leaves out of the
-  symbol table.})
+  symbol table, or is like @tt{ltmp0}, which is taken for
+  one that the assembler makes itself.})
 
 For 32-bit x86, a Mach-O object's relocations refer to
 addresses as well as to symbols and sections: a scattered
