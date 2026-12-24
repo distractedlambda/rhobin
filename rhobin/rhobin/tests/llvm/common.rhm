@@ -13,6 +13,8 @@ export:
   find_tool
   run_tool
   verifies
+  assemble
+  disassemble
   check_text
 
 runtime_path.def fixtures: "fixtures"
@@ -60,10 +62,11 @@ def llvm_dis = find_tool("llvm-dis")
 fun utf8(s :: String) :: Bytes:
   rkt.#{string->bytes/utf-8}(s)
 
-// The bitcode that `llvm-as` assembles (and verifies) from `text`, or
-// `#false` if it fails or there is no `llvm-as`.
-fun assemble(text :: String) :: maybe(Bytes):
-  llvm_as && run_tool(llvm_as, ["-", "-o", "-"], ~input: utf8(text))
+// The bitcode that `llvm-as` assembles from `text`, and verifies unless
+// `verify` is `#false`; or `#false` if it fails or there is no `llvm-as`.
+fun assemble(text :: String, ~verify: verify :: Boolean = #true) :: maybe(Bytes):
+  def flags = if verify | [] | ["-disable-verify"]
+  llvm_as && run_tool(llvm_as, flags ++ ["-", "-o", "-"], ~input: utf8(text))
 
 // The text that `llvm-dis` disassembles from bitcode, without its comments
 // (which include its input's name, and blocks' predecessors in the order of

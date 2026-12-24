@@ -1,0 +1,740 @@
+#lang rhombus/static
+
+// The text of the parts of modules that have many values: every named member
+// of each enumeration, every kind of attribute, numbers of every type, names
+// that need quoting, debug-info nodes with all combinations of fields, and
+// functions that mix named and unnamed values. Each must assemble to what its
+// bitcode is, when `llvm-as` and `llvm-dis` are on PATH; these modules only have
+// to satisfy LLVM's parser, not its verifier.
+//
+// Numbers, nodes, and functions are partly random. Each trial has its own
+// seed, derived from a base seed that is chosen afresh on every run. A failure
+// reports the failing trial's seed; replay it with
+//   RHOBIN_TEST_SEED=<seed> RHOBIN_TEST_TRIALS=1 raco test <this file>
+// RHOBIN_TEST_TRIALS also sets the number of trials for a longer run.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhobin/llvm
+  rhobin/llvm/private/codes open
+  rhobin/llvm/private/dwarf open
+  rhombus/envvar
+  rhombus/random open
+  "common.rhm" open
+
+def i8 = llvm.i8
+def i32 = llvm.i32
+def i64 = llvm.i64
+def ptr = llvm.ptr
+def void_fn = llvm.FunctionType(#'void, [])
+
+fun int(t, v) :: llvm.IntConstant:
+  llvm.IntConstant(t, v)
+
+def have_tools = find_tool("llvm-as") && find_tool("llvm-dis") && #true
+
+// How the text of `m`, once assembled, differs from its bitcode, comparing
+// what `llvm-dis` prints for both as `check_text` does: `#false` if it doesn't
+// (or without the tools), and otherwise the text, if it doesn't assemble, or
+// the pairs of lines that differ.
+fun difference(m :: llvm.Module) :: maybe(String || List):
+  def text = m.to_text()
+  def bstr = m.to_bytes()
+  match have_tools && assemble(text, ~verify: #false)
+  | ours :: Bytes:
+      match [disassemble(ours), disassemble(bstr)]
+      | [a :: String, b :: String]:
+          def lines_a = a.split("\n", ~trim: #false)
+          def lines_b = b.split("\n", ~trim: #false)
+          def differing:
+            for List (la in lines_a, lb in lines_b):
+              skip_when la == lb
+              [la, lb]
+          cond
+          | a == b: #false
+          | differing == []: "one is a prefix of the other"
+          | ~else: differing
+      | ~else: "does not disassemble"
+  | ~else: have_tools && "does not assemble:\n" ++ text
+
+// The named members of an enumeration, with codes less than `n`, whose decoder
+// maps other codes to themselves or to `#false`.
+fun members(decode :: Function, n :: Nat) :: List:
+  def ms:
+    for Set (i in 0 .. n):
+      def v = decode(i)
+      skip_when v !is_a Symbol
+      v
+  ms.to_list()
+
+// A module of metadata nodes, which are all named, since LLVM drops the ones
+// that nothing refers to.
+fun nodes_module(nodes :: List) :: llvm.Module:
+  llvm.Module(
+    ~metadata: nodes,
+    ~named_metadata: [llvm.NamedMetadata("all", (0 .. nodes.length()).to_list())])
+
+//==============================================================================
+// Enumerations
+
+// Debug-info nodes: DWARF's constants, as names and as numbers, and flags.
+check:
+  difference(
+    nodes_module([
+      // The file and type that the nodes below refer to.
+      llvm.DIFile("a", "b"),
+      llvm.DISubroutineType(#false),
+      & for List (t in members(decode_dwarf_tag, 0x10000) ++ [0xFFFF]):
+          llvm.GenericDINode(t, ~header: "h"),
+      & for List (e in members(decode_dwarf_encoding, 0x100) ++ [0xFF]):
+          llvm.DIBasicType(~encoding: e),
+      & for List (c in members(decode_dwarf_cc, 0x100) ++ [0xFE]):
+          llvm.DISubroutineType(#false, ~cc: c),
+      & for List (t in members(decode_dwarf_macinfo, 0x100) ++ [0xFE]):
+          llvm.DIMacro(t, "m"),
+      & for List (t in members(decode_dwarf_macinfo, 0x100) ++ [0xFE]):
+          llvm.DIMacroFile(0, ~type: t),
+      & for List (l in members(decode_dwarf_lang, 0x10000) ++ [0xFFFE]):
+          llvm.DICompositeType(#'structure_type, ~runtime_lang: l),
+      & for List (k in members(decode_dwarf_enum_kind, 0x100)):
+          llvm.DICompositeType(#'enumeration_type, ~enum_kind: k),
+      & for List (l in members(decode_dwarf_lang, 0x10000)):
+          llvm.DICompileUnit(0, ~language: l),
+      & for List (l in members(decode_dwarf_lname, 0x10000)):
+          llvm.DICompileUnit(0, ~source_language_name: l, ~source_language_version: 5),
+      & for List (d in members(decode_dwarf_dialect, 0x100)):
+          llvm.DICompileUnit(0, ~language: #'C, ~dialect: d),
+      & for List (k in members(decode_emission_kind, 0x100)):
+          llvm.DICompileUnit(0, ~language: #'C, ~emission_kind: k),
+      & for List (k in members(decode_name_table_kind, 0x100)):
+          llvm.DICompileUnit(0, ~language: #'C, ~name_table_kind: k),
+      & for List (k in members(decode_checksum_kind, 0x100)):
+          llvm.DIFile("a", "b", ~checksum_kind: k, ~checksum: "00"),
+      // Bit 21 has no meaning.
+      & for List (i in 0 .. 32):
+          skip_when i == 21
+          llvm.DIDerivedType(#'member, #false, ~flags: decode_di_flags(1 bits.(<<) i)),
+      & for List (n in [3, 0x30000, 0xFFDFFFFF]):
+          llvm.DIDerivedType(#'member, #false, ~flags: decode_di_flags(n)),
+      & for List (i in 0 .. 32):
+          llvm.DISubprogram(1, ~distinct: #true, ~sp_flags: decode_sp_flags(1 bits.(<<) i)),
+    ]))
+  ~is #false
+
+// Global values. Local linkage and most visibilities imply `dso_local`.
+block:
+  def zero = int(i32, 0)
+  def linkages = members(decode_linkage, 32)
+  fun is_local(l): l == #'private || l == #'internal
+  check:
+    for List (l in [#'external, #'private, #'internal, #'weak, #'weak_odr, #'linkonce,
+                    #'linkonce_odr, #'common, #'available_externally, #'extern_weak, #'appending]):
+      l in linkages
+    ~is for List (_ in 0 .. 11): #true
+  check:
+    difference(
+      llvm.Module(
+        ~comdats:
+          for List (s in members(decode_comdat_selection, 32)):
+            llvm.Comdat("comdat." +& s, s),
+        ~globals: [
+          & for List (l in linkages):
+              skip_when l == #'appending
+              llvm.GlobalVariable(
+                "linkage." +& l, i32,
+                ~linkage: l, ~dso_local: is_local(l),
+                ~initializer: l != #'extern_weak && zero),
+          & for List (v in members(decode_visibility, 32)):
+              llvm.GlobalVariable(
+                "visibility." +& v, i32, ~visibility: v, ~dso_local: v != #'default),
+          & for List (t in members(decode_thread_local, 32)):
+              llvm.GlobalVariable("tls." +& t, i32, ~thread_local: t),
+          & for List (u in members(decode_unnamed_addr, 32)):
+              llvm.GlobalVariable("unnamed." +& u, i32, ~unnamed_addr: u),
+          & for List (c in members(decode_code_model, 32)):
+              llvm.GlobalVariable("model." +& c, i32, ~code_model: c),
+          & for List (s in members(decode_comdat_selection, 32)):
+              llvm.GlobalVariable("comdat." +& s, i32, ~initializer: zero, ~comdat: "comdat." +& s),
+          llvm.GlobalVariable("dllimport", i32, ~dll_storage: #'dllimport),
+          llvm.GlobalVariable("dllexport", i32, ~dll_storage: #'dllexport, ~initializer: zero),
+        ],
+        ~functions: [
+          & for List (c in members(decode_calling_conv, 1024) ++ [1023]):
+              llvm.Function("cc." +& c, void_fn, ~cc: c),
+          & for List (u in members(decode_unnamed_addr, 32)):
+              llvm.Function("fn.unnamed." +& u, void_fn, ~unnamed_addr: u),
+        ],
+        ~aliases:
+          for List (l in [#'external, #'private, #'internal, #'weak_odr, #'linkonce]):
+            llvm.Alias(
+              "alias." +& l, i32, llvm.GlobalRef("linkage.external"),
+              ~linkage: l, ~dso_local: is_local(l))))
+    ~is #false
+
+//==============================================================================
+// Attributes
+
+// The kinds that have a value, or can.
+def with_value:
+  {
+    #'align, #'alignstack, #'allockind, #'allocsize, #'byref, #'byval, #'captures,
+    #'dead_on_return, #'denormal_fpenv, #'dereferenceable, #'dereferenceable_or_null,
+    #'elementtype, #'inalloca, #'initializes, #'memory, #'nofpclass, #'preallocated, #'range,
+    #'sret, #'uwtable, #'vscale_range}
+def on_params:
+  {
+    #'allocalign, #'allocptr, #'dead_on_unwind, #'immarg, #'inreg, #'nest, #'noalias,
+    #'nocapture, #'noext, #'nofree, #'nonnull, #'noundef, #'readnone, #'readonly, #'returned,
+    #'signext, #'swiftasync, #'swifterror, #'swiftself, #'writable, #'writeonly, #'zeroext}
+def on_functions_too = {#'nofree, #'readnone, #'readonly, #'writeonly}
+
+// A declaration with one attribute, of itself or of its parameter.
+fun with_attribute(name, a, ~param: param = #false) :: llvm.Function:
+  llvm.Function(
+    name,
+    // `nofpclass` is for floating-point values, and the rest are for pointers.
+    llvm.FunctionType(
+      if param == #'sret | #'void | ptr,
+      [if param == #'nofpclass | #'float | ptr, i64, i64]),
+    ~attributes: if param | llvm.AttributeList(~params: [{a}]) | llvm.AttributeList(~function: {a}))
+
+block:
+  fun number_functions(fs :: List) :: List:
+    for List (make :~ Function in fs, i in 0 ..): make(i)
+  fun of_function(kind, v): fun (i): with_attribute(i, llvm.IntAttr(kind, v))
+  fun of_param(kind, v): fun (i): with_attribute(i, llvm.IntAttr(kind, v), ~param: kind)
+  // Memory effects have a version in their top bits.
+  def v1 = 1 bits.(<<) 56
+  def v2 = 2 bits.(<<) 56
+  def all_ones = (1 bits.(<<) 64) - 1
+  check:
+    difference(
+      llvm.Module(
+        ~triple: "aarch64-unknown-linux-gnu",
+        ~functions: number_functions([
+          & for List (k in members(decode_attr_kind, 200)):
+              // LLVM 23's reader rejects the bitcode of `hybrid_patchable`.
+              skip_when any(
+                k in with_value, k == #'hybrid_patchable, k in on_params && k !in on_functions_too)
+              fun (i): with_attribute(i, k),
+          & for List (k in on_params): fun (i): with_attribute(i, k, ~param: k),
+          & for List (v in [1, 2]): of_function(#'uwtable, v),
+          & for List (v in [1, 256]): of_function(#'alignstack, v),
+          & for List (v in [1, (1 bits.(<<) 32) + 2, (1 bits.(<<) 32) + 0xFFFFFFFF]):
+              of_function(#'allocsize, v),
+          & for List (v in [(1 bits.(<<) 32) + 16, 2 bits.(<<) 32]): of_function(#'vscale_range, v),
+          & for List (v in [1, 2, 4, 8, 16, 32, 57]): of_function(#'allockind, v),
+          & for List (i in 0 .. 12): of_function(#'memory, v2 + (1 bits.(<<) i)),
+          & for List (i in 0 .. 12): of_function(#'memory, v2 + 0xFFF - (1 bits.(<<) i)),
+          & for List (v in [0, 1, 0x15, 0x2A, 0x3F, 0xFF]): of_function(#'memory, v),
+          & for List (v in [0, 1, 0x15, 0x2A, 0x3F, 0xFF]): of_function(#'memory, v1 + v),
+          & for List (v in [0, 1, 5, 0x10, 0x3A, 0x54, 0xFF]): of_function(#'denormal_fpenv, v),
+          & for List (i in 0 .. 10): of_param(#'nofpclass, 1 bits.(<<) i),
+          & for List (i in 0 .. 10): of_param(#'nofpclass, 1023 - (1 bits.(<<) i)),
+          & for List (v in [1, 4, 1 bits.(<<) 32]): of_param(#'align, v),
+          & for List (v in [0, 1, 3, 4, 12, 15, 0x10, 0x1F, 0x30, 0x33, 0x40, 0x5D, 0xC0, 0xFF]):
+              of_param(#'captures, v),
+          & for List (v in [8, all_ones]): of_param(#'dead_on_return, v),
+          & for List (v in [1, all_ones]): of_param(#'dereferenceable, v),
+          & for List (v in [1, all_ones]): of_param(#'dereferenceable_or_null, v),
+          & for List (k in [#'byref, #'byval, #'elementtype, #'inalloca, #'preallocated, #'sret]):
+              fun (i): with_attribute(i, llvm.TypeAttr(k, llvm.StructType([i32, ptr])), ~param: k),
+          fun (i):
+            with_attribute(
+              i, llvm.RangeListAttr(#'initializes, 64, [Pair(-8, 0), Pair(4, 8)]),
+              ~param: #'initializes),
+        ])))
+    ~is #false
+
+//==============================================================================
+// Randomness, as in the other libraries' tests.
+
+def seed_limit = 1 bits.(<<) 31
+
+fun env_nat(name :: String, default :: Nat) :: Nat:
+  match envvar.getenv(name)
+  | s :: String:
+      match String.to_int(s)
+      | n :: Nat: n
+      | ~else:
+          error(~who: "text_values.rhm", "expected a natural number", error.val(~label: name, s))
+  | ~else: default
+
+def base_seed = env_nat("RHOBIN_TEST_SEED", Random().random(seed_limit))
+def trials = env_nat("RHOBIN_TEST_TRIALS", 4)
+
+fun seeded(seed :: Nat) :: Random:
+  def rnd = Random()
+  parameterize { Random.current: rnd }:
+    rkt.#{random-seed}(seed)
+  rnd
+
+fun pick(rnd :: Random, items :: List):
+  items[rnd.random(items.length())]
+
+fun random_bits(rnd :: Random, width :: Nat) :: Nat:
+  for values(n = 0) (_ in 0 .. (width + 15) div 16):
+    (n * 0x10000 + rnd.random(0x10000)) mod (1 bits.(<<) width)
+
+// The seeds of the trials that fail, with how they do.
+fun failures(make_module :: Function) :: List:
+  for List (i in 0 .. trials):
+    def seed = (base_seed + i) mod seed_limit
+    def d = difference(make_module(seeded(seed)))
+    skip_when !d
+    ["seed", seed, d]
+
+//==============================================================================
+// Names
+
+// Names that need quotes or escapes, or that could be taken for something
+// else: a number, a keyword, a type, a comment, another escape.
+def names :: List.of(String):
+  [
+    "a b", "7", "-1", "-x", "$", ".", "_", "a-b", "\"", "\\", "\\41", "\\\"", "a\"b\\c\n\t\r",
+    "caf\u00E9", "x:", "!", "@", "%", "#0", "true", "null", "i32", "define", "label", ";c", "/*",
+    "\x01", "\x7F", "0x1"]
+
+fun global_named(n :: String) :: llvm.GlobalVariable:
+  llvm.GlobalVariable(
+    n, llvm.NamedType(n),
+    ~initializer: llvm.NullConstant(llvm.NamedType(n)),
+    ~comdat: n,
+    ~section: n,
+    ~partition: n,
+    ~metadata: {n: 0})
+
+fun string_global(n :: String, i :: Nat) :: llvm.GlobalVariable:
+  def bstr :~ Bytes = rkt.#{string->bytes/utf-8}(n)
+  llvm.GlobalVariable(
+    i, llvm.ArrayType(bstr.length(), i8),
+    ~initializer: llvm.StringConstant(bstr),
+    ~comdat: "")
+
+// The names of the parameter, the block, and the results are distinct.
+fun function_using(n :: String, i :: Nat) :: llvm.Function:
+  llvm.Function(
+    "f" +& i, llvm.FunctionType(#'void, [i32, llvm.TargetExtType(n, [i32], [3])]),
+    ~param_names: [n, "p"],
+    ~blocks: [
+      llvm.Block(
+        n ++ "b",
+        [
+          llvm.Freeze(llvm.LocalRef(n), ~name: n ++ "r"),
+          llvm.Freeze(llvm.LocalRef(n ++ "r"), ~metadata: {n: 0}, ~name: 0),
+          llvm.Fence(#'seq_cst, ~syncscope: n),
+          llvm.Call(
+            void_fn, llvm.InlineAsm(void_fn, n, "~{memory}", ~side_effects: #true), [],
+            ~bundles: [llvm.OperandBundle(n, [int(i32, 0)])]),
+          llvm.Br(n ++ "b"),
+        ])],
+    ~gc: n,
+    ~section: n,
+    ~partition: n,
+    ~attributes:
+      llvm.AttributeList(
+        ~function: {llvm.StringAttr(n, n), llvm.StringAttr(n ++ "x")},
+        ~params: [{llvm.StringAttr("x", n)}]))
+
+check:
+  difference(
+    llvm.Module(
+      ~source_filename: "a\"b\\",
+      ~asm:
+        for List (n in names): llvm.AsmFragment(n ++ "\n", ~target_cpu: n, ~target_features: n),
+      ~comdats: [llvm.Comdat(""), & for List (n in names): llvm.Comdat(n)],
+      ~structs: for List (n in names): llvm.NamedStruct(n, ~body: [i32]),
+      ~globals: [
+        // A name doesn't have to be UTF-8.
+        llvm.GlobalVariable(#"\377\200", i32),
+        & for List (n in names): global_named(n),
+        & for List (n in names, i in 0 ..): string_global(n, i),
+      ],
+      ~functions: for List (n in names, i in 0 ..): function_using(n, i),
+      ~metadata: [llvm.MDNode(names), & for List (n in names): llvm.DIFile(n, n, ~source: n)],
+      ~named_metadata: for List (n in names): llvm.NamedMetadata(n, [0])))
+  ~is #false
+
+//==============================================================================
+// Numbers
+
+// Globals initialized with constants.
+fun constants(cs :: List) :: llvm.Module:
+  llvm.Module(
+    ~globals:
+      for List (c in cs, i in 0 ..):
+        llvm.GlobalVariable(i, llvm.ModuleBuilder().type_of(c), ~initializer: c))
+
+// Every value of the 16-bit formats, as the elements of an array.
+for (t in [#'half, #'bfloat]):
+  check:
+    difference(
+      constants([llvm.DataConstant(llvm.ArrayType(0x10000, t), (0 .. 0x10000).to_list())]))
+    ~is #false
+
+// Of the other formats, zeros, the least and greatest denormals and normals,
+// infinities, NaNs (quiet and signaling, of both signs), and random values.
+fun special_floats(exponent_bits :: Nat, fraction_bits :: Nat) :: List:
+  def sign = 1 bits.(<<) (exponent_bits + fraction_bits)
+  def inf = ((1 bits.(<<) exponent_bits) - 1) bits.(<<) fraction_bits
+  def one_ulp = 1 bits.(<<) fraction_bits
+  def quiet = 1 bits.(<<) (fraction_bits - 1)
+  for List:
+    each s in [0, sign]
+    each v in [0, 1, one_ulp - 1, one_ulp, inf - 1, inf, inf + 1, inf + quiet, inf + quiet + 1]
+    s + v
+
+check:
+  failures(
+    fun (rnd :: Random):
+      fun scalars(t, width :: Nat, special :: List) :: List:
+        for List (v in special ++ (for List (_ in 0 .. 100): random_bits(rnd, width))):
+          llvm.FloatConstant(t, v)
+      constants(
+        scalars(#'half, 16, [])
+          ++ scalars(#'float, 32, special_floats(8, 23))
+          ++ scalars(#'double, 64, special_floats(11, 52))
+          ++ scalars(#'fp128, 128, special_floats(15, 112))
+          // The integer bit is explicit, so there are more kinds of values
+          // (with the exponent and fraction's leading bit as given here).
+          ++ scalars(
+            #'x86_fp80, 80,
+            for List (v in [0, 1, 0x3FFF0, 0x3FFF8, 0x7FFF0, 0x7FFF8, 0x7FFFC, 0xFFFF8]):
+              v bits.(<<) 60)
+          ++ scalars(#'ppc_fp128, 128, special_floats(11, 52))))
+  ~is []
+
+// Integers and bytes of every kind of width, as scalars, vectors, and splats.
+check:
+  failures(
+    fun (rnd :: Random):
+      constants(
+        for List:
+          each w in [1, 2, 7, 8, 16, 31, 32, 33, 64, 65, 127, 128, 129, 1000]
+          def limit = 1 bits.(<<) w
+          each:
+            t in [llvm.IntType(w), llvm.ByteType(w)]
+            v in [0, 1, limit - 1, limit div 2, limit div 2 - 1, random_bits(rnd, w)]
+          def make:
+            match t
+            | _ :: llvm.IntType: llvm.IntConstant
+            | ~else: llvm.ByteConstant
+          each c in [make(t, v), make(llvm.VectorType(4, t), math.max(v, 1))]
+          c))
+  ~is []
+
+//==============================================================================
+// Debug-info nodes, with random fields
+
+// Nodes that others refer to, by their indices.
+def base_nodes = [
+  llvm.MDNode([]),
+  llvm.DIFile("f", "d"),
+  llvm.DIExpression([0x10, 5]),
+  llvm.DILocalVariable(5, ~name: "v", ~type: 4),
+  llvm.DIBasicType(~name: "int", ~size: int(i64, 32)),
+  llvm.DISubprogram(6, ~name: "sp", ~distinct: #true),
+  llvm.DISubroutineType(0),
+]
+
+// Functions that make a node of each class. Fields that the text can't
+// represent (because LLVM's parser rejects what its printer writes, or gives
+// it another meaning) are left out.
+fun node_makers(rnd :: Random) :: List.of(Function):
+  fun one_of(& items): pick(rnd, items)
+  fun flag(): one_of(#true, #false)
+  fun type(): one_of(#false, 4)
+  fun file(): one_of(#false, 1)
+  fun scope(): one_of(#false, 1, 5)
+  fun tuple(): one_of(#false, 0)
+  fun name(): one_of("", "x", "a\"b", "\0")
+  fun u16(): one_of(0, 1, 0xFFFF)
+  fun u32(): one_of(0, 1, 7, 0xFFFFFFFF)
+  fun s32(): one_of(0, 1, -1, -0x80000000, 0x7FFFFFFF)
+  fun size(): one_of(#false, int(i64, 0), int(i64, 64), int(i64, -1), 2, 3)
+  fun bound(): one_of(#false, int(i64, 0), int(i64, 64), int(i64, -1), int(i64, -7), 2, 3)
+  fun expression(): one_of(#false, 2, 3)
+  fun di_flags(): decode_di_flags(one_of(0, 1, 2, 3, 0x40, 0x30000, 0xFFDFFFFF))
+  fun apint():
+    int(
+      one_of(i8, i32, i64, llvm.IntType(128)),
+      one_of(
+        0, 1, -1, 5, 127, 128, 255, -128, 1 bits.(<<) 31, 1 bits.(<<) 63, 1 bits.(<<) 64,
+        1 bits.(<<) 127))
+  [
+    fun ():
+      llvm.DISubrange(
+        ~count: bound(), ~lower_bound: bound(), ~upper_bound: bound(), ~stride: bound(),
+        ~distinct: flag()),
+    fun ():
+      llvm.DIGenericSubrange(
+        ~count: bound(), ~lower_bound: bound(), ~upper_bound: bound(), ~stride: bound(),
+        ~distinct: flag()),
+    fun ():
+      llvm.DISubrangeType(
+        ~name: name(), ~file: file(), ~line: u32(), ~scope: scope(), ~base_type: type(),
+        ~size: size(), ~align: u32(), ~flags: di_flags(), ~lower_bound: bound(),
+        ~upper_bound: bound(), ~stride: bound(), ~bias: bound(), ~distinct: flag()),
+    // The text doesn't have the widths of values, so without different names,
+    // LLVM could merge enumerators that differ in them.
+    fun ():
+      llvm.DIEnumerator(
+        to_string(rnd.random(seed_limit)), apint(), ~is_unsigned: flag(), ~distinct: flag()),
+    fun ():
+      llvm.DIBasicType(
+        ~name: name(), ~tag: one_of(#'base_type, #'unspecified_type, 5), ~file: file(),
+        ~line: u32(), ~scope: scope(), ~size: size(), ~align: u32(), ~data_size: u32(),
+        ~encoding: one_of(0, #'float), ~num_extra_inhabitants: u32(), ~flags: di_flags(),
+        ~distinct: flag()),
+    // LLVM's parser gives a positive signed ratio the wrong width.
+    fun ():
+      llvm.DIFixedPointType(
+        ~name: name(), ~tag: one_of(#'base_type, 5), ~file: file(), ~line: u32(),
+        ~scope: scope(), ~size: size(), ~align: u32(), ~encoding: #'unsigned_fixed,
+        ~flags: di_flags(), ~kind: one_of(#'binary, #'decimal, #'rational), ~factor: s32(),
+        ~numerator: apint(), ~denominator: apint(), ~distinct: flag()),
+    fun ():
+      llvm.DIStringType(
+        ~tag: one_of(#'string_type, 5), ~name: name(), ~string_length: one_of(#false, 3),
+        ~string_length_expression: one_of(#false, 2),
+        ~string_location_expression: one_of(#false, 2), ~size: size(), ~align: u32(),
+        ~encoding: one_of(0, #'ASCII), ~distinct: flag()),
+    fun ():
+      llvm.DIDerivedType(
+        one_of(#'member, #'pointer_type, 7), type(),
+        ~name: name(), ~file: file(), ~line: u32(), ~scope: scope(), ~size: size(),
+        ~align: u32(), ~offset: size(), ~flags: di_flags(),
+        ~extra_data: one_of(#false, 0, int(i32, 5)), ~dwarf_address_space: one_of(#false, 0, 5),
+        ~annotations: tuple(), ~distinct: flag()),
+    // LLVM's parser drops the data of the key 0.
+    fun ():
+      llvm.DIDerivedType(
+        #'LLVM_ptrauth_type, type(),
+        ~ptr_auth:
+          llvm.DIPtrAuthData(
+            1 + rnd.random(7),
+            ~is_address_discriminated: flag(), ~extra_discriminator: u16(), ~isa_pointer: flag(),
+            ~authenticates_null_values: flag()),
+        ~distinct: flag()),
+    fun ():
+      llvm.DICompositeType(
+        one_of(#'structure_type, #'array_type, #'enumeration_type),
+        ~name: name(), ~file: file(), ~line: u32(), ~scope: scope(), ~base_type: type(),
+        ~size: size(), ~align: u32(), ~offset: size(), ~flags: di_flags(), ~elements: tuple(),
+        ~runtime_lang: one_of(0, #'C99, 0x1234), ~enum_kind: one_of(#false, 0, 1),
+        ~vtable_holder: type(), ~template_params: tuple(), ~discriminator: one_of(#false, 4),
+        ~data_location: expression(), ~associated: expression(), ~allocated: expression(),
+        ~rank: one_of(#false, 2, int(i64, 5), int(i64, -5), int(i64, 0)), ~annotations: tuple(),
+        ~num_extra_inhabitants: u32(), ~specification: type(),
+        ~bit_stride: one_of(#false, int(i64, 5), 2, 3), ~distinct: flag()),
+    fun ():
+      llvm.DISubroutineType(
+        tuple(), ~flags: di_flags(), ~cc: one_of(0, #'normal, 0xFE), ~distinct: flag()),
+    fun ():
+      def summed = flag()
+      llvm.DIFile(
+        name(), name(),
+        ~checksum_kind: summed && #'md5, ~checksum: if summed | "00" | "",
+        ~source: one_of(#false, "", "src\n"), ~distinct: flag()),
+    fun ():
+      llvm.DISubprogram(
+        6,
+        ~scope: scope(), ~name: name(), ~linkage_name: name(), ~file: file(), ~line: u32(),
+        ~scope_line: u32(), ~containing_type: type(), ~virtual_index: u32(),
+        ~this_adjustment: s32(), ~flags: di_flags(),
+        ~sp_flags: decode_sp_flags(one_of(0, 1, 2, 0xBFF, 0xFFFFFFFF)), ~template_params: tuple(),
+        ~declaration: one_of(#false, 5), ~retained_nodes: tuple(), ~thrown_types: tuple(),
+        ~annotations: tuple(), ~target_func_name: name(), ~key_instructions: flag(),
+        ~distinct: #true),
+    fun ():
+      llvm.DICompileUnit(
+        1,
+        ~language: #'C11, ~producer: name(), ~is_optimized: flag(), ~flags: name(),
+        ~runtime_version: u32(), ~split_debug_filename: name(), ~enums: tuple(),
+        ~retained_types: tuple(), ~globals: tuple(), ~imports: tuple(), ~macros: tuple(),
+        ~dwo_id: one_of(0, 1, (1 bits.(<<) 64) - 1), ~split_debug_inlining: flag(),
+        ~debug_info_for_profiling: flag(), ~ranges_base_address: flag(), ~sysroot: name(),
+        ~sdk: name()),
+    fun ():
+      llvm.DILexicalBlock(5, ~file: file(), ~line: u32(), ~column: u16(), ~distinct: flag()),
+    fun (): llvm.DILexicalBlockFile(5, u32(), ~file: file(), ~distinct: flag()),
+    fun ():
+      llvm.DICommonBlock(scope(), ~name: name(), ~file: file(), ~line: u32(), ~distinct: flag()),
+    fun ():
+      llvm.DINamespace(scope(), ~name: name(), ~export_symbols: flag(), ~distinct: flag()),
+    fun ():
+      llvm.DIMacro(
+        one_of(#'define, #'undef, 7), name(), ~line: u32(), ~value: name(), ~distinct: flag()),
+    fun ():
+      llvm.DIMacroFile(
+        file(),
+        ~type: one_of(#'start_file, #'end_file, 9), ~line: u32(), ~nodes: tuple(),
+        ~distinct: flag()),
+    fun ():
+      llvm.DIModule(
+        scope(), name(),
+        ~config_macros: name(), ~include_path: name(), ~apinotes: name(), ~file: file(),
+        ~line: u32(), ~is_decl: flag(), ~distinct: flag()),
+    fun ():
+      llvm.DITemplateTypeParameter(type(), ~name: name(), ~defaulted: flag(), ~distinct: flag()),
+    fun ():
+      llvm.DITemplateValueParameter(
+        one_of(#false, int(i32, 5), "str", 0),
+        ~tag: one_of(#'template_value_parameter, #'GNU_template_template_param), ~name: name(),
+        ~type: type(), ~defaulted: flag(), ~distinct: flag()),
+    fun ():
+      llvm.DIGlobalVariable(
+        ~name: name(), ~scope: scope(), ~linkage_name: name(), ~file: file(), ~line: u32(),
+        ~type: type(), ~is_local: flag(), ~is_definition: flag(), ~template_params: tuple(),
+        ~align: u32(), ~annotations: tuple(), ~distinct: flag()),
+    fun (): llvm.DIGlobalVariableExpression(3, 2, ~distinct: flag()),
+    fun ():
+      llvm.DILocalVariable(
+        5,
+        ~name: name(), ~arg: u16(), ~file: file(), ~line: u32(), ~type: type(),
+        ~flags: di_flags(), ~align: u32(), ~annotations: tuple(), ~distinct: flag()),
+    fun ():
+      llvm.DILabel(
+        5, name(), file(), u32(),
+        ~column: u16(), ~is_artificial: flag(), ~coro_suspend_idx: one_of(#false, 0, 5),
+        ~distinct: flag()),
+    fun ():
+      llvm.DIExpression(
+        one_of([], [6], [0x10, (1 bits.(<<) 64) - 1], [0x1000, 1, 2], [77777]),
+        ~distinct: flag()),
+    fun ():
+      llvm.DIObjCProperty(
+        ~name: name(), ~file: file(), ~line: u32(), ~setter: name(), ~getter: name(),
+        ~attributes: u32(), ~type: type(), ~distinct: flag()),
+    fun ():
+      llvm.DIImportedEntity(
+        one_of(#'imported_module, #'imported_declaration), scope(),
+        ~entity: one_of(#false, 4, 5), ~file: file(), ~line: u32(), ~name: name(),
+        ~elements: tuple(), ~distinct: flag()),
+    fun ():
+      llvm.DILocation(
+        5,
+        ~line: u32(), ~column: u16(), ~is_implicit_code: flag(),
+        ~atom_group: one_of(0, 5, (1 bits.(<<) 61) - 1), ~atom_rank: rnd.random(8),
+        ~distinct: flag()),
+    fun ():
+      llvm.GenericDINode(
+        one_of(#'member, 0xABCD),
+        ~header: name(), ~operands: one_of([], [#false, "a", 0, int(i32, 1)]), ~distinct: flag()),
+    fun ():
+      llvm.MDNode(
+        one_of([], [#false, "a", 0, int(i32, 1)], ["", llvm.NullConstant(ptr)]),
+        ~distinct: flag()),
+  ]
+
+check:
+  failures(
+    fun (rnd :: Random):
+      def nodes:
+        for values(ns :: List = base_nodes) (make in node_makers(rnd), _ in 0 .. 12):
+          def n = make()
+          // LLVM merges equal nodes.
+          if n in ns | ns | ns.add(n)
+      nodes_module(nodes))
+  ~is []
+
+//==============================================================================
+// Numbering, in functions and modules that mix named and unnamed values
+
+// A module whose structs, globals, functions, aliases, ifuncs, parameters,
+// blocks, and results have names or arbitrary numbers, and refer to each other
+// both ways, also through block addresses.
+fun random_module(rnd :: Random) :: llvm.Module:
+  def used = MutableSet{}
+  // A new name in a namespace.
+  fun fresh(space):
+    def n = rnd.random(100000)
+    cond
+    | [space, n] in used: fresh(space)
+    | ~else:
+        used.add([space, n])
+        if rnd.random(3) == 0 | pick(rnd, ["x", "a b", "7."]) +& n | n
+  fun fresh_names(space, n :: Nat) :: List:
+    for List (_ in 0 .. n): fresh(space)
+  def [opaque, empty, scalars, nested] = fresh_names(#'struct, 4)
+  def globals = fresh_names(#'global, 4)
+  def aliases = fresh_names(#'global, 3)
+  def ifuncs = fresh_names(#'global, 2)
+  def functions = fresh_names(#'global, 5)
+  def types :: List.of(llvm.FunctionType):
+    for List (_ in functions):
+      llvm.FunctionType(
+        pick(rnd, [i32, #'void]), for List (_ in 0 .. rnd.random(4)): i32)
+  // The names of each function's parameters and blocks, where the first
+  // function is only declared.
+  def params :: List.of(List):
+    for List (t in types, k in 0 ..):
+      if k == 0 | [] | fresh_names(k, t.params.length())
+  def blocks :: List.of(List):
+    for List (_ in functions, k in 0 ..):
+      if k == 0 | [] | fresh_names(k, 2 + rnd.random(3))
+  fun global():
+    llvm.GlobalRef(pick(rnd, globals ++ functions ++ aliases ++ ifuncs))
+  // The address of a block other than the entry, from the function `k` (or a
+  // global, for 0). LLVM's parser doesn't take that of an unnamed block of an
+  // earlier function.
+  fun block_address(k :: Nat):
+    def f = 1 + rnd.random(functions.length() - 1)
+    def b = pick(rnd, blocks[f].rest)
+    if k > f && b is_a Int
+    | global()
+    | llvm.BlockAddressConstant(llvm.GlobalRef(functions[f]), b)
+  fun body(k :: Nat) :: List:
+    def names = blocks[k]
+    def mutable values :: List = for List (p in params[k]): llvm.LocalRef(p)
+    fun value():
+      if values == [] || rnd.random(4) == 0
+      | int(i32, rnd.random(100) - 50)
+      | pick(rnd, values)
+    fun instruction() :: llvm.Instruction:
+      match rnd.random(5)
+      | 0: llvm.Binary(#'add, value(), value(), ~name: fresh(k))
+      | 1:
+          def f = rnd.random(functions.length())
+          def t = types[f]
+          llvm.Call(
+            t, llvm.GlobalRef(functions[f]), for List (_ in t.params): value(),
+            ~name: t.ret != #'void && fresh(k))
+      | 2: llvm.Alloca(pick(rnd, [i32, llvm.NamedType(nested)]), ~name: fresh(k))
+      | 3: llvm.Store(pick(rnd, [value(), global(), block_address(k)]), global())
+      | ~else: llvm.Freeze(value(), ~name: fresh(k))
+    fun terminator() :: llvm.Instruction:
+      def dests = names.rest
+      match rnd.random(3)
+      | 0: llvm.Br(pick(rnd, dests))
+      | 1: llvm.CondBr(int(llvm.i1, 1), pick(rnd, dests), pick(rnd, dests))
+      | ~else:
+          if types[k].ret == #'void
+          | llvm.Ret()
+          | llvm.Ret(value())
+    for List (b in names):
+      def insts:
+        for List (_ in 0 .. rnd.random(6)):
+          def i = instruction()
+          when i is_a (llvm.Binary || llvm.Freeze) || (i is_a llvm.Call && i.name)
+          | values := values.add(llvm.LocalRef(i.name))
+          i
+      llvm.Block(b, insts ++ [terminator()])
+  llvm.Module(
+    ~structs: [
+      llvm.NamedStruct(opaque),
+      llvm.NamedStruct(nested, ~body: [i32, llvm.NamedType(scalars), llvm.NamedType(empty)]),
+      llvm.NamedStruct(empty, ~body: []),
+      llvm.NamedStruct(scalars, ~body: [ptr, i8], ~packed: #true),
+    ],
+    ~globals:
+      for List (g in globals):
+        llvm.GlobalVariable(
+          g, ptr, ~initializer: pick(rnd, [llvm.NullConstant(ptr), global(), block_address(0)])),
+    ~functions:
+      for List (f in functions, t in types, ps in params, k in 0 ..):
+        llvm.Function(f, t, ~param_names: ps, ~blocks: if k == 0 | [] | body(k)),
+    ~aliases: for List (a in aliases): llvm.Alias(a, i32, llvm.GlobalRef(pick(rnd, globals))),
+    ~ifuncs: for List (i in ifuncs): llvm.IFunc(i, types[0], llvm.GlobalRef(functions[1])))
+
+check failures(random_module) ~is []
