@@ -32,6 +32,9 @@ fun globals(gs :: List, ~structs: structs :: List = []) :: llvm.Module:
 fun global(type, init) :: llvm.GlobalVariable:
   llvm.GlobalVariable("x", type, ~initializer: init)
 
+// A reference to that global in its own initializer.
+def this_global = llvm.GlobalRef("x")
+
 // A module with a function `f` of type `i32 (i32)` (with parameter `x`),
 // whose body is the given blocks, and some globals: `g` (an `i32`) and the
 // `void ()` function `h`.
@@ -172,6 +175,19 @@ check:
   def one = llvm.FloatConstant(#'float, 0x3F800000)
   encode(globals([global(#'float, llvm.BinaryConstant(#'sub, one, one))]))
   ~throws "binary constant's operation does not fit its type"
+check:
+  encode(globals([global(ptr, llvm.BinaryConstant(#'add, this_global, this_global))]))
+  ~throws "binary constant's operation does not fit its type"
+check:
+  encode(globals([global(i64, llvm.CastConstant(#'trunc, int(i32, 1), i64))]))
+  ~throws values("invalid cast", "op: #'trunc")
+check:
+  def s = llvm.StructType([i8, i8])
+  encode(globals([global(ptr, llvm.GepConstant(s, this_global, [int(i64, 0), int(i32, 2)]))]))
+  ~throws "GEP index is not valid for the type"
+check:
+  encode(globals([global(ptr, llvm.GepConstant(i8, this_global, [this_global]))]))
+  ~throws "GEP index is not an integer"
 
 //==============================================================================
 // Attributes
@@ -230,7 +246,10 @@ check encode(y_module([llvm.FNeg(x, ~name: "y")])) ~throws "of values that are n
 check:
   def f = llvm.FloatConstant(#'float, 0)
   encode(y_module([llvm.ICmp(#'eq, f, f, ~name: "c")], ~ret: [llvm.Ret(x)]))
-  ~throws "of floating-point values"
+  ~throws "icmp of values that are not integers or pointers"
+check:
+  encode(y_module([llvm.Binary(#'add, g, g, ~name: "p")], ~ret: [llvm.Ret(x)]))
+  ~throws "binary operation does not fit its operands' type"
 check:
   encode(y_module([llvm.FCmp(#'oeq, x, x, ~name: "c")], ~ret: [llvm.Ret(x)]))
   ~throws "of values that are not floating-point"
@@ -281,6 +300,107 @@ check:
   encode(y_module([llvm.ExtractValue(x, [0], ~name: "y")]))
   ~throws "llvm.Module.to_bytes"
 
+// Casts between types that their operations don't convert, with a valid one
+// that differs only slightly.
+block:
+  def i16 = llvm.IntType(16)
+  def ptr1 = llvm.PtrType(1)
+  fun vec(n, t, ~scalable: scalable = #false) :: llvm.VectorType:
+    llvm.VectorType(n, t, ~scalable: scalable)
+  fun cast(op, from, to) :: Bytes:
+    encode(y_module([llvm.Cast(op, llvm.UndefConstant(from), to, ~name: "c")],
+                    ~ret: [llvm.Ret(x)]))
+  for ([op, from, to, valid_to] in [
+         [#'trunc, i32, i32, i16],
+         [#'trunc, vec(2, i32), vec(4, i8), vec(2, i8)],
+         [#'zext, i32, i32, i64],
+         [#'sext, vec(2, i32), vec(2, i64, ~scalable: #true), vec(2, i64)],
+         [#'fptrunc, #'float, #'double, #'half],
+         [#'fpext, #'float, i64, #'double],
+         [#'uitofp, i32, ptr, #'float],
+         [#'sitofp, vec(2, i32), #'float, vec(2, #'float)],
+         [#'fptoui, #'float, ptr, i8],
+         [#'fptosi, #'half, #'float, i64],
+         [#'ptrtoint, ptr, vec(1, i64), i64],
+         [#'ptrtoaddr, ptr, #'double, i64],
+         [#'inttoptr, i64, i64, ptr],
+         [#'addrspacecast, ptr, ptr, ptr1],
+         [#'bitcast, i32, i64, #'float],
+         [#'bitcast, i64, ptr, vec(2, i32)],
+         [#'bitcast, ptr, ptr1, vec(1, ptr)],
+         [#'bitcast, vec(2, ptr), vec(1, ptr), vec(2, ptr)],
+         [#'bitcast, vec(2, i32, ~scalable: #true), i64, vec(1, i64, ~scalable: #true)],
+         [#'bitcast, i32, llvm.StructType([i32]), llvm.ByteType(32)]]):
+    check cast(op, from, to) ~throws "llvm.Module.to_bytes: invalid cast"
+    check cast(op, from, valid_to) ~is_a Bytes
+
+// The indices of a GEP, which must lead to an element. LLVM's reader would
+// crash on some of these.
+block:
+  def s = llvm.StructType([i8, llvm.ArrayType(0, llvm.StructType([ptr, i32]))])
+  def v2 = llvm.VectorType(2, i32)
+  fun gep(source, indices :: List) :: Bytes:
+    encode(
+      llvm.Module(
+        ~structs: [llvm.NamedStruct("s", ~body: [s]), llvm.NamedStruct("opaque")],
+        ~functions: [
+          llvm.Function(
+            "f", llvm.FunctionType(#'void, [ptr, i32]),
+            ~param_names: ["p", "x"],
+            ~blocks: [
+              llvm.Block(
+                "entry",
+                [llvm.Gep(source, local("p"), indices, ~name: "y"), llvm.Ret()])])]))
+  def zero = int(i32, 0)
+  def one = int(i32, 1)
+  for ([source, indices] in [
+         [i8, []],
+         [i8, [int(i8, 1)]],
+         [llvm.NamedType("opaque"), [x]],
+         [s, [x, one, x, one]],
+         [llvm.NamedType("s"), [int(i64, 7), zero, one, int(i64, 5), zero]],
+         [s, [zero, llvm.NullConstant(v2)]],
+         [s, [zero, llvm.IntConstant(v2, 1), x]],
+         [s, [zero, llvm.DataConstant(v2, [1, 1])]],
+         [s, [zero, llvm.AggregateConstant(v2, [one, one])]]]):
+    check gep(source, indices) ~is_a Bytes
+  for ([source, indices] in [
+         [i8, [zero, zero]],
+         [llvm.NamedType("opaque"), [zero, zero]],
+         [s, [zero, int(i32, 2)]],
+         [s, [zero, int(i64, 1)]],
+         [s, [zero, x]],
+         [s, [zero, llvm.DataConstant(v2, [0, 1])]],
+         [s, [zero, llvm.NullConstant(llvm.VectorType(2, i32, ~scalable: #true))]],
+         [s, [zero, one, zero, zero, zero]]]):
+    check gep(source, indices) ~throws "GEP index is not valid for the type"
+  check gep(i8, [local("p")]) ~throws "GEP index is not an integer"
+
+// LLVM's reader needs the size of a type accessed in memory if there's no
+// alignment.
+block:
+  def opaque = llvm.NamedType("opaque")
+  def scalable = llvm.VectorType(4, i32, ~scalable: #true)
+  fun access(inst :: llvm.Instruction):
+    encode(
+      llvm.Module(
+        ~structs: [llvm.NamedStruct("opaque")],
+        ~functions: [
+          llvm.Function(
+            "f", void_fn, ~blocks: [llvm.Block("entry", [inst, llvm.Ret()])])]))
+  for (t in [opaque, void_fn, #'token, llvm.ArrayType(2, opaque), llvm.StructType([i32, opaque]),
+             llvm.StructType([i32, scalable])]):
+    check access(llvm.Alloca(t, ~name: "a")) ~throws "alloca of a type without a size"
+    check access(llvm.Alloca(t, ~align: 8, ~name: "a")) ~is_a Bytes
+  for (t in [scalable, llvm.StructType([]), llvm.StructType([scalable, scalable]), i1]):
+    check access(llvm.Alloca(t, ~name: "a")) ~is_a Bytes
+  check:
+    access(llvm.Load(opaque, llvm.NullConstant(ptr), ~name: "y"))
+    ~throws "load of a type without a size"
+  check:
+    access(llvm.Store(llvm.UndefConstant(opaque), llvm.NullConstant(ptr)))
+    ~throws "store of a type without a size"
+
 // Aggregate and vector operations.
 check:
   encode(
@@ -305,6 +425,17 @@ check:
       [llvm.InsertValue(llvm.UndefConstant(llvm.VectorType(2, i32)), x, [0], ~name: "s")],
       ~ret: [llvm.Ret(x)]))
   ~throws "insertvalue operand is a vector"
+check:
+  def big = llvm.UndefConstant(llvm.ArrayType(1 bits.(<<) 33, i32))
+  encode(y_module([llvm.ExtractValue(big, [1 bits.(<<) 32], ~name: "y")]))
+  ~throws "extractvalue index is too large"
+check:
+  encode(y_module([llvm.ExtractElement(llvm.UndefConstant(llvm.VectorType(2, i32)), g, ~name: "y")]))
+  ~throws "extractelement index is not an integer"
+check:
+  def v = llvm.UndefConstant(llvm.VectorType(2, i32))
+  encode(y_module([llvm.InsertElement(v, x, g, ~name: "v")], ~ret: [llvm.Ret(x)]))
+  ~throws "insertelement index is not an integer"
 block:
   def v = llvm.UndefConstant(llvm.VectorType(2, i32))
   def sv = llvm.UndefConstant(llvm.VectorType(2, i32, ~scalable: #true))

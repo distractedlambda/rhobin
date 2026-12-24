@@ -685,6 +685,131 @@ fun check_same_type(a :~ Type, b :~ Type, what :~ String) :~ Void:
 fun is_fp(t :~ Type) :~ Boolean:
   float_width(t) && #true
 
+// Whether a binary operation takes operands of a type.
+fun binary_op_fits(op, t :~ Type) :~ Boolean:
+  if is_fp_binary_op(op) | is_fp(t) | int_width(t) && #true
+
+// Whether a cast can convert between two types, as LLVM's
+// `CastInst::castIsValid` says.
+fun cast_fits(op, from :~ Type, to :~ Type) :~ Boolean:
+  def same_shape:
+    match from
+    | v :: VectorType:
+        match to
+        | w :: VectorType: v.length == w.length && v.scalable == w.scalable
+        | ~else: #false
+    | ~else: !(to is_a VectorType)
+  fun is_one(t :~ Type) :~ Boolean:
+    match t
+    | v :: VectorType: v.length == 1 && !v.scalable
+    | ~else: #true
+  // The bits of a value as LLVM's `Type::getPrimitiveSizeInBits` counts them
+  // (those of a scalable vector being a multiple of this).
+  fun bits(t :~ Type) :~ Int:
+    def w = int_width(t) || float_width(t) || byte_width(t) || (if t == #'x86_amx | 8192 | 0)
+    match t
+    | v :: VectorType: v.length * w
+    | ~else: w
+  fun is_scalable_vector(t :~ Type) :~ Boolean:
+    t is_a VectorType && (t :~ VectorType).scalable
+  def from_ptr = scalar_type(from) is_a PtrType && (scalar_type(from) :~ PtrType)
+  def to_ptr = scalar_type(to) is_a PtrType && (scalar_type(to) :~ PtrType)
+  fun compare(width :~ Function, less :~ Boolean) :~ Boolean:
+    def a = width(from)
+    def b = width(to)
+    a && b && same_shape && (if less | (a :~ Int) < (b :~ Int) | (a :~ Int) > (b :~ Int))
+  match op
+  | #'trunc: compare(int_width, #false)
+  | #'zext || #'sext: compare(int_width, #true)
+  | #'fptrunc: compare(float_width, #false)
+  | #'fpext: compare(float_width, #true)
+  | #'uitofp || #'sitofp: int_width(from) && is_fp(to) && same_shape
+  | #'fptoui || #'fptosi: is_fp(from) && int_width(to) && same_shape
+  | #'ptrtoint || #'ptrtoaddr: from_ptr && int_width(to) && same_shape
+  | #'inttoptr: int_width(from) && to_ptr && same_shape
+  | #'addrspacecast:
+      from_ptr && to_ptr && same_shape
+        && (from_ptr :~ PtrType).addrspace != (to_ptr :~ PtrType).addrspace
+  | #'bitcast:
+      cond
+      | from_ptr && to_ptr:
+          (from_ptr :~ PtrType).addrspace == (to_ptr :~ PtrType).addrspace
+            && (same_shape
+                  || (!(from is_a VectorType && to is_a VectorType) && is_one(from) && is_one(to)))
+      | from_ptr: byte_width(to) && #true
+      | to_ptr: byte_width(from) && #true
+      | from is_a (StructType || NamedType || ArrayType) || to is_a (StructType || NamedType || ArrayType):
+          #false
+      | ~else:
+          bits(from) == bits(to) && is_scalable_vector(from) == is_scalable_vector(to)
+
+fun check_cast(op, from :~ Type, to :~ Type) :~ Void:
+  unless cast_fits(op, from, to)
+  | fail("invalid cast", val("op", op), val("from", from), val("to", to))
+
+// Checks that the indices of a GEP lead to an element of its source type.
+// LLVM's reader doesn't check, but goes wrong if they don't.
+fun check_gep_indices(en :~ En, source :~ Type, indices :~ List, type_of :~ Function) :~ Void:
+  for values(t :~ Type = source) (v :~ Value in indices, i in 0 ..):
+    def vt :~ Type = type_of(v)
+    unless int_width(vt)
+    | fail("GEP index is not an integer", val("index", v), val("type", vt))
+    match t
+    | _ when i == 0: t
+    | a :: ArrayType: a.element
+    | v :: VectorType: v.element
+    | ~else:
+        def n = struct_index(v, vt)
+        (n && aggregate_element_type(t, n, en.struct_tab))
+          || fail("GEP index is not valid for the type", val("index", v), val("type", t))
+
+// The value of an index into a struct, which must be a constant `i32` or a
+// splat of one, or `#false`.
+fun struct_index(v :~ Value, t :~ Type) :~ maybe(Int):
+  fun splat(elements :~ List):
+    elements != [] && (for all (e in elements): e == elements[0]) && elements[0]
+  int_width(t) == 32
+    && !(t is_a VectorType && (t :~ VectorType).scalable)
+    && (match v
+        | c :: IntConstant: c.value
+        | _ :: NullConstant: 0
+        | c :: DataConstant: splat(c.elements)
+        | c :: AggregateConstant:
+            match splat(c.elements)
+            | e :: IntConstant: e.value
+            | ~else: #false
+        | ~else: #false)
+
+// Checks what LLVM's reader requires of the indices of an extractvalue or
+// insertvalue, other than being valid for the type.
+fun check_value_indices(indices :~ List, what :~ String) :~ Void:
+  when indices == []
+  | fail(what +& " has no indices")
+  for (index :~ Int in indices):
+    unless index <= mask32
+    | fail(what +& " index is too large", val("index", index))
+
+// Whether a type has a size, as LLVM's `Type::isSized` says (except of
+// target extension types).
+fun is_sized(en :~ En, t :~ Type) :~ Boolean:
+  match t
+  | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
+  | a :: ArrayType: is_sized(en, a.element)
+  | _ :: (StructType || NamedType):
+      match struct_body(t, en.struct_tab)
+      | [e :: VectorType, & rest] when e.scalable && (for all (r in rest): r == e): #true
+      | elements :: List:
+          for all (e in elements):
+            !is_scalable(e, fun (nt): struct_body(nt, en.struct_tab)) && is_sized(en, e)
+      | ~else: #false
+  | ~else: #true
+
+// LLVM's reader needs the size of a type accessed in memory if there's no
+// alignment, which then defaults to the type's.
+fun check_sized(en :~ En, t :~ Type, align :~ maybe(Alignment), what :~ String) :~ Void:
+  unless align || is_sized(en, t)
+  | fail(what +& " of a type without a size, and without an alignment", val("type", t))
+
 // Adds a constant to a table (the module's, or a function's), after its
 // operands, unless it's already there or in the module's table. Only a
 // callee may be inline asm.
@@ -710,11 +835,13 @@ fun add_constant(en :~ En, tab :~ Consts, c :~ Constant, callee :~ Boolean) :~ V
             unless data_element_type(elt)
             | fail("data constant has an unsupported element type", val("type", k.type))
         | k :: CastConstant:
-            type_id(en, operand(k.value))
+            def from = operand(k.value)
+            check_cast(k.op, from, k.type)
+            type_id(en, from)
         | k :: BinaryConstant:
             def lt = operand(k.lhs)
             check_same_type(lt, operand(k.rhs), "operands of a binary constant")
-            unless is_fp_binary_op(k.op) == is_fp(lt)
+            unless binary_op_fits(k.op, lt)
             | fail(
                 "binary constant's operation does not fit its type",
                 val("op", k.op), val("type", lt))
@@ -725,6 +852,7 @@ fun add_constant(en :~ En, tab :~ Consts, c :~ Constant, callee :~ Boolean) :~ V
             type_id(en, operand(k.base))
             for (idx in k.indices):
               type_id(en, operand(idx))
+            check_gep_indices(en, k.source_type, k.indices, fun (idx): const_type(en, idx))
         | k :: InlineAsm:
             unless callee
             | fail("inline asm that is not a callee", val("inline asm", k))
@@ -1624,15 +1752,19 @@ fun analyze_instruction(en :~ En, info :~ FnInfo, inst :~ Instruction, t :~ Type
       check_fast_math(i.fast_math, t, "phi")
   | i :: Alloca:
       type_id(en, i.type)
+      check_sized(en, i.type, i.align, "alloca")
       use(i.count)
   | i :: Load:
       check_loadable(i.type, "load")
       type_id(en, i.type)
+      check_sized(en, i.type, i.align, "load")
       use(i.ptr)
       check_memory_access(en, i.ordering, i.syncscope, i.align, [#'release, #'acq_rel], "load")
   | i :: Store:
       uses([i.value, i.ptr])
-      check_loadable(operand_type(en, info, i.value), "store")
+      def vt = operand_type(en, info, i.value)
+      check_loadable(vt, "store")
+      check_sized(en, vt, i.align, "store")
       check_memory_access(en, i.ordering, i.syncscope, i.align, [#'acquire, #'acq_rel], "store")
   | i :: Fence:
       check_ordering(i.ordering, [#'not_atomic, #'unordered, #'monotonic], "a fence")
@@ -1651,6 +1783,7 @@ fun analyze_instruction(en :~ En, info :~ FnInfo, inst :~ Instruction, t :~ Type
       type_id(en, i.source_type)
       use(i.base)
       uses(i.indices)
+      check_gep_indices(en, i.source_type, i.indices, fun (v): operand_type(en, info, v))
   | i :: Call:
       call(i.type, i.callee, i.args, i.attributes, i.bundles)
       check_fast_math(i.fast_math, t, "call")
@@ -1660,11 +1793,12 @@ fun analyze_instruction(en :~ En, info :~ FnInfo, inst :~ Instruction, t :~ Type
         match c
         | c :: CatchClause: use(c.value)
         | c :: FilterClause: use(c.value)
-  | i :: ExtractValue: use(i.agg)
+  | i :: ExtractValue:
+      check_value_indices(i.indices, "extractvalue")
+      use(i.agg)
   | i :: InsertValue:
       uses([i.agg, i.value])
-      when i.indices == []
-      | fail("insertvalue has no indices")
+      check_value_indices(i.indices, "insertvalue")
       def et:
         for values(et :~ Type = t) (index in i.indices):
           when et is_a VectorType
@@ -1697,8 +1831,6 @@ fun analyze_instruction(en :~ En, info :~ FnInfo, inst :~ Instruction, t :~ Type
   | i :: CleanupRet: use(i.pad)
   | i :: CallBr: call(i.type, i.callee, i.args, i.attributes, i.bundles)
   | ~else: #void
-  when inst is_a ExtractValue && (inst :~ ExtractValue).indices == []
-  | fail("extractvalue has no indices")
   attachment_fields(en, Fields(), inst.metadata)
   match inst.debug_loc
   | dl :: DebugLoc:
@@ -1923,21 +2055,20 @@ fun bool(b :~ Boolean) :~ Int:
 
 fun write_instruction(iw :~ IW, inst :~ Instruction) :~ Void:
   def en = iw.en
-  fun not_fp(t :~ Type, what :~ String) :~ Void:
-    when is_fp(t)
-    | fail(what +& " of floating-point values", val("type", t), val("function", iw.info.fn.name))
   fun need_fp(t :~ Type, what :~ String) :~ Void:
     unless is_fp(t)
     | fail(
         what +& " of values that are not floating-point",
         val("type", t), val("function", iw.info.fn.name))
-  // Operands of particular kinds of types, which LLVM's reader requires.
+  // Operands of particular kinds of types.
   fun need(v :~ Value, ok, what :~ String) :~ Void:
     def t = iw.type_of(v)
     unless ok(t)
     | fail(what, val("operand", v), val("type", t), val("function", iw.info.fn.name))
   fun is_ptr(t) :~ Boolean:
     t is_a PtrType
+  fun is_int(t) :~ Boolean:
+    t is_a IntType
   match inst
   | i :: Ret:
       when i.value
@@ -1952,7 +2083,7 @@ fun write_instruction(iw :~ IW, inst :~ Instruction) :~ Void:
       iw.value(i.cond, i1, "a conditional branch")
       iw.emit(func_code_inst_br)
   | i :: Switch:
-      need(i.value, fun (t): t is_a IntType, "switch condition is not an integer")
+      need(i.value, is_int, "switch condition is not an integer")
       def t = iw.type_of(i.value)
       iw.add(type_id(en, t))
       iw.value(i.value, t, "a switch")
@@ -1987,7 +2118,7 @@ fun write_instruction(iw :~ IW, inst :~ Instruction) :~ Void:
       iw.emit(func_code_inst_unreachable)
   | i :: Binary:
       def t = iw.type_of(i.lhs)
-      unless is_fp_binary_op(i.op) == is_fp(t)
+      unless binary_op_fits(i.op, t)
       | fail(
           "binary operation does not fit its operands' type",
           val("op", i.op), val("type", t), val("function", iw.info.fn.name))
@@ -2007,6 +2138,7 @@ fun write_instruction(iw :~ IW, inst :~ Instruction) :~ Void:
       | iw.add(fl)
       iw.emit(func_code_inst_unop)
   | i :: Cast:
+      check_cast(i.op, iw.type_of(i.value), i.type)
       iw.value_and_type(i.value)
       iw.add(type_id(en, i.type))
       iw.add(encode_cast_op(i.op))
@@ -2016,7 +2148,10 @@ fun write_instruction(iw :~ IW, inst :~ Instruction) :~ Void:
       iw.emit(func_code_inst_cast)
   | i :: ICmp:
       def t = iw.type_of(i.lhs)
-      not_fp(t, "icmp")
+      unless int_width(t) || scalar_type(t) is_a PtrType
+      | fail(
+          "icmp of values that are not integers or pointers",
+          val("type", t), val("function", iw.info.fn.name))
       iw.value_and_type(i.lhs)
       iw.value(i.rhs, t, "an icmp")
       iw.add(encode_icmp_predicate(i.pred))
@@ -2171,11 +2306,13 @@ fun write_instruction(iw :~ IW, inst :~ Instruction) :~ Void:
       for (n in i.indices): iw.add(n)
       iw.emit(func_code_inst_insertval)
   | i :: ExtractElement:
+      need(i.index, is_int, "extractelement index is not an integer")
       iw.value_and_type(i.vec)
       iw.value_and_type(i.index)
       iw.emit(func_code_inst_extractelt)
   | i :: InsertElement:
       def vt :~ VectorType = iw.type_of(i.vec)
+      need(i.index, is_int, "insertelement index is not an integer")
       iw.value_and_type(i.vec)
       iw.value(i.value, vt.element, "an insertelement")
       iw.value_and_type(i.index)

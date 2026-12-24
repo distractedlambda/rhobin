@@ -1343,8 +1343,8 @@ begins with ``unsupported'', unless noted otherwise:
   for the instructions @rhombus(llvm.Cast, ~class) and
   @rhombus(llvm.Binary, ~class) (without fast-math flags).
   The type of an @rhombus(llvm.BinaryConstant, ~class) is
-  that of its operands, which must be the same, and not
-  floating-point.
+  that of its operands, which must be the same integer type
+  or vector of integers.
 
   The @rhombus(op) must be one that LLVM 23 still has as a
   constant expression, and the constructor fails with an
@@ -3128,8 +3128,9 @@ name is a symbol in @tech{normal form}.
   result has the type of its operands. The operands of an
   @rhombus(llvm.Binary, ~class) must have the same type,
   which must be floating-point (or a vector of
-  floating-point numbers) iff the @rhombus(op) is a
-  floating-point operation; the operand of an
+  floating-point numbers) if the @rhombus(op) is a
+  floating-point operation, and an integer (or a vector of
+  integers) otherwise; the operand of an
   @rhombus(llvm.FNeg, ~class) must be floating-point.
 
   The constructor of @rhombus(llvm.Binary, ~class) fails
@@ -3164,9 +3165,9 @@ name is a symbol in @tech{normal form}.
   @rhombus(#'nneg) only on @rhombus(#'zext) and
   @rhombus(#'uitofp), and fast-math flags only on
   @rhombus(#'uitofp), @rhombus(#'sitofp),
-  @rhombus(#'fptrunc), and @rhombus(#'fpext). Whether the
-  cast is otherwise valid (for the types it converts
-  between) is not checked.
+  @rhombus(#'fptrunc), and @rhombus(#'fpext). Encoding fails
+  with an error if the @rhombus(op) cannot convert between
+  the types (such as a @rhombus(#'zext) to a narrower type).
 }
 
 @doc(
@@ -3188,11 +3189,11 @@ name is a symbol in @tech{normal form}.
   A comparison of integers (or pointers) and of
   floating-point numbers, respectively, by the predicate
   @rhombus(pred). The operands must have the same type,
-  which must not be floating-point for an
-  @rhombus(llvm.ICmp, ~class), and must be floating-point
-  for an @rhombus(llvm.FCmp, ~class). The result is an
-  @rhombus(llvm.i1), or a vector of them if the operands are
-  vectors.
+  which must be an integer or pointer for an
+  @rhombus(llvm.ICmp, ~class), and floating-point for an
+  @rhombus(llvm.FCmp, ~class) (or a vector of them). The
+  result is an @rhombus(llvm.i1), or a vector of them if the
+  operands are vectors.
 }
 
 @doc(
@@ -3261,7 +3262,10 @@ name is a symbol in @tech{normal form}.
   An allocation of space on the stack for @rhombus(count)
   values of the @rhombus(type), which produces a pointer in
   the @rhombus(addrspace). The @rhombus(count) must be an
-  integer.
+  integer. Without an @rhombus(align)ment, which then
+  defaults to that of the @rhombus(type), the type must have
+  a size (i.e., it cannot be or contain an opaque struct,
+  for instance). Encoding fails with an error otherwise.
 }
 
 @doc(
@@ -3296,12 +3300,15 @@ name is a symbol in @tech{normal form}.
   The type of the value that is loaded or stored cannot be
   @rhombus(#'void), @rhombus(#'label), @rhombus(#'metadata),
   @rhombus(#'token), @rhombus(#'x86_amx), or a function
-  type. An atomic access must have an @rhombus(align)ment,
-  and its @rhombus(ordering) cannot be @rhombus(#'release)
-  or @rhombus(#'acq_rel) for a load, nor @rhombus(#'acquire)
-  or @rhombus(#'acq_rel) for a store; a non-atomic access
-  must have the @rhombus(syncscope) @rhombus(""). Encoding
-  fails with an error otherwise.
+  type, and it must have a size unless there is an
+  @rhombus(align)ment, as for an
+  @rhombus(llvm.Alloca, ~class). An atomic access must have
+  an @rhombus(align)ment, and its @rhombus(ordering) cannot
+  be @rhombus(#'release) or @rhombus(#'acq_rel) for a load,
+  nor @rhombus(#'acquire) or @rhombus(#'acq_rel) for a
+  store; a non-atomic access must have the
+  @rhombus(syncscope) @rhombus(""). Encoding fails with an
+  error otherwise.
 }
 
 @doc(
@@ -3385,6 +3392,13 @@ name is a symbol in @tech{normal form}.
   @rhombus(source_type). The result is a pointer in the
   address space of the @rhombus(base), or a vector of such
   pointers if the @rhombus(base) or any index is a vector.
+
+  The @rhombus(indices) must be integers (or vectors of
+  them), and those after the first must lead to an element
+  of the @rhombus(source_type), where an index into a struct
+  must be a constant @tt{i32} (or a vector of equal ones)
+  that is less than the number of its elements; encoding
+  fails with an error otherwise.
 }
 
 @//=============================================================================
@@ -3606,7 +3620,7 @@ kind of instruction, for instance).
   at the @rhombus(index), and a copy of @rhombus(vec) in
   which that element is replaced by the @rhombus(value)
   (which must be of the vector's element type),
-  respectively.
+  respectively. The @rhombus(index) must be an integer.
 }
 
 @doc(
