@@ -1,0 +1,14 @@
+#lang rhombus/static
+
+// Memory addressing modes.
+
+import:
+  "private/operand.rhm" open
+
+export:
+  MemOffset
+  MemPreIndex
+  MemPostIndex
+  MemIndex
+  MemVL
+  Writeback

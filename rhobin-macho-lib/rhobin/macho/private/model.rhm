@@ -2,7 +2,13 @@
 
 import:
   rhobin/common/bytes_like open
-  "codes.rhm" open
+  rhobin/macho/command open:
+    only:
+      BuildTool
+      Version
+      VersionMinPlatform
+  rhobin/macho/symbol.Alias
+  rhobin/macho/private/codes open
 
 export:
   Version
@@ -36,13 +42,6 @@ export:
 // Mach-O itself.
 
 //==============================================================================
-// A version number, packed into 32 bits as xxxx.yy.zz.
-class Version(major :: Int.in(0, 0xFFFF), minor :: Byte = 0, patch :: Byte = 0)
-
-//==============================================================================
-// The target of an N_INDR symbol.
-class Alias(name :: bytes_like)
-
 enum SymbolSection
 | undefined
 | absolute
@@ -153,8 +152,6 @@ class SymbolTableCommand(~symbols: symbols :: List.of(SymbolEntry) = []):
 class DynamicSymbolTableCommand():
   extends Command
 
-class BuildTool(~tool: tool :: Tool, ~version: version :: Version)
-
 class BuildVersionCommand(
   ~platform: platform :: Platform,
   ~min_os: min_os :: Version,
@@ -162,12 +159,6 @@ class BuildVersionCommand(
   ~tools: tools :: List.of(BuildTool) = [],
 ):
   extends Command
-
-enum VersionMinPlatform
-| macos
-| ios
-| tvos
-| watchos
 
 class VersionMinCommand(
   ~platform: platform :: VersionMinPlatform,

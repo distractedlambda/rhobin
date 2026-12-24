@@ -1,0 +1,11 @@
+#lang rhombus/static
+
+// The details of an instruction's encoding that its operands don't capture.
+
+import:
+  "private/encoding.rhm" open
+
+export:
+  Encoding
+  VexKind
+  EncodingFlag

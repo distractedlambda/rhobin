@@ -1,0 +1,156 @@
+#lang rhombus/static
+
+// The preferred aliases of SVE instructions, as LLVM prints them: `mov`
+// (for `orr`, `sel`, `dup`, `dupm`, `cpy`, and the predicate `and` and
+// `orr`), `movs`, `not`, `nots`, and `fmov` (for `fdup` and `fcpy`), and the
+// forms that leave out a default predicate constraint (`all`) and
+// multiplier (`mul #1`). Logical immediates print at their smallest element
+// size.
+
+import:
+  rhobin/aarch64/private/operand open
+
+export:
+  is_sve_alias_opcode
+  sve_alias_notation
+
+// (These are `match`es rather than sets, since `match` on symbols is faster
+// than a lookup, and every instruction to print is checked.)
+
+// The element counts and the increments and decrements by them.
+fun is_count_opcode(opcode :: Symbol) :: Boolean:
+  match opcode
+  | #'cntb || #'cnth || #'cntw || #'cntd
+      || #'incb || #'inch || #'incw || #'incd
+      || #'decb || #'dech || #'decw || #'decd
+      || #'sqincb || #'sqinch || #'sqincw || #'sqincd
+      || #'sqdecb || #'sqdech || #'sqdecw || #'sqdecd
+      || #'uqincb || #'uqinch || #'uqincw || #'uqincd
+      || #'uqdecb || #'uqdech || #'uqdecw || #'uqdecd:
+      #true
+  | ~else: #false
+
+// Whether `sve_alias_notation` has rules for an opcode.
+fun is_sve_alias_opcode(opcode :: Symbol) :: Boolean:
+  match opcode
+  | #'orr || #'orrs || #'and || #'ands || #'eor || #'eors || #'sel || #'dup || #'dupm
+      || #'cpy || #'fcpy || #'fdup || #'ptrue || #'ptrues:
+      #true
+  | ~else: is_count_opcode(opcode)
+
+fun nt(mnemonic :: String, operands :: List) :: Notation:
+  Notation(mnemonic, operands)
+
+fun same_z(a, b) :: Boolean:
+  match [a, b]
+  | [ZReg(n, _), ZReg(m, _)]: n == m
+  | ~else: #false
+
+fun same_p(a, b) :: Boolean:
+  match [a, b]
+  | [PReg(n, _, _), PReg(m, _, _)]: n == m
+  | ~else: #false
+
+fun unqualified(p :: PReg) :: PReg:
+  PReg(p.number, p.size)
+
+//==============================================================================
+// Logical immediates
+
+// The smallest element size (8, 16, 32, or 64 bits) whose replication is
+// `v`, a 64-bit pattern.
+fun element_bits(v :: Int) :: Int:
+  recur loop (e = 8):
+    def mask = (1 bits.(<<) e) - 1
+    def elem = v bits.and mask
+    def rep:
+      for values(r = 0) (i in 0 .. 64 div e):
+        r bits.or (elem bits.(<<) (i * e))
+    if rep == v || e == 64 | e | loop(e * 2)
+
+def size_of_bits :: Map = {8: #'b, 16: #'h, 32: #'s, 64: #'d}
+
+// Whether `dup` (immediate) can make the `e`-bit elements `elem`: a signed
+// 8-bit immediate, shifted left by 8 for elements wider than a byte.
+fun dup_encodable(elem :: Int, e :: Int) :: Boolean:
+  def s = if elem bits.(?) (e - 1) | elem - (1 bits.(<<) e) | elem
+  (s >= -128 && s <= 127) || (e > 8 && (s bits.and 255) == 0 && s >= -32768 && s <= 32512)
+
+// The operands of an instruction with a logical immediate, at the smallest
+// element size, and that size's elements.
+fun shrink(operands :: List) :: maybe(List):
+  match operands[operands.length() - 1]
+  | Imm(v, _):
+      def e = element_bits(v)
+      def size = size_of_bits[e]
+      def elem = v bits.and ((1 bits.(<<) e) - 1)
+      def ops:
+        for List (op in operands):
+          match op
+          | ZReg(n, _): ZReg(n, size)
+          | Imm(_, _): Imm(elem)
+          | ~else: op
+      [ops, elem, e]
+  | ~else: #false
+
+//==============================================================================
+
+fun sve_alias_notation(opcode :: Symbol, operands :: List) :: maybe(Notation):
+  cond
+  | is_count_opcode(opcode):
+      def n = operands.length()
+      cond
+      | n < 2 || operands[n - 1] != Mul(1): #false
+      | operands[n - 2] == Pattern(31): nt(to_string(opcode), operands.take(n - 2))
+      | ~else: nt(to_string(opcode), operands.take(n - 1))
+  | ~else:
+      match opcode
+      | #'ptrue || #'ptrues:
+          match operands
+          | [pd, Pattern(31)]: nt(to_string(opcode), [pd])
+          | ~else: #false
+      | #'orr || #'orrs:
+          match operands
+          | [zd :: ZReg, zn, zm] when same_z(zn, zm) && opcode == #'orr: nt("mov", [zd, zn])
+          | [pd :: PReg, pg :: PReg, pn, pm] when same_p(pg, pn) && same_p(pn, pm):
+              nt(if opcode == #'orr | "mov" | "movs", [pd, pn])
+          | [_ :: ZReg, _ :: ZReg, _ :: Imm]: logical(opcode, operands)
+          | ~else: #false
+      | #'and || #'ands:
+          match operands
+          | [pd :: PReg, pg, pn, pm] when same_p(pn, pm):
+              nt(if opcode == #'and | "mov" | "movs", [pd, pg, pn])
+          | [_ :: ZReg, _ :: ZReg, _ :: Imm]: logical(opcode, operands)
+          | ~else: #false
+      | #'eor || #'eors:
+          match operands
+          | [pd :: PReg, pg, pn, pm] when same_p(pm, pg):
+              nt(if opcode == #'eor | "not" | "nots", [pd, pg, pn])
+          | [_ :: ZReg, _ :: ZReg, _ :: Imm]: logical(opcode, operands)
+          | ~else: #false
+      | #'sel:
+          match operands
+          | [zd :: ZReg, pg :: PReg, zn, zm] when same_z(zd, zm):
+              nt("mov", [zd, PReg(pg.number, #false, #'m), zn])
+          | [pd :: PReg, pg :: PReg, pn, pm] when same_p(pd, pm):
+              nt("mov", [pd, PReg(pg.number, #false, #'m), pn])
+          | ~else: #false
+      | #'dup:
+          match operands
+          | [zd :: ZReg, ZElem(n, size, 0)] when size:
+              nt("mov", [zd, Reg(size, n)])
+          | [_ :: ZReg, & _]: nt("mov", operands)
+          | ~else: #false
+      | #'dupm:
+          match shrink(operands)
+          | [ops, elem, e]:
+              nt(if dup_encodable(elem, e) | "dupm" | "mov", ops)
+          | ~else: #false
+      | #'cpy: nt("mov", operands)
+      | #'fcpy || #'fdup: nt("fmov", operands)
+      | ~else: #false
+
+fun logical(opcode :: Symbol, operands :: List) :: maybe(Notation):
+  match shrink(operands)
+  | [ops, _, _]: nt(to_string(opcode), ops)
+  | ~else: #false

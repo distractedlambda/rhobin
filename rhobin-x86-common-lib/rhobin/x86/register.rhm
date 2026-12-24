@@ -1,0 +1,11 @@
+#lang rhombus/static
+
+// Registers.
+
+import:
+  "private/registers.rhm" open
+
+export:
+  Register
+  RegisterKind
+  register_by_name

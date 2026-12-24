@@ -3,10 +3,10 @@
 // Decoded instructions.
 
 import:
-  "registers.rhm" open
-  "operands.rhm" open
-  "spec.rhm" open
-  "encoding.rhm" open
+  rhobin/x86/private/registers open
+  rhobin/x86/private/operands open
+  rhobin/x86/private/spec open
+  rhobin/x86/private/encoding open
   "notation.rhm" open
   "printer.rhm" open
 

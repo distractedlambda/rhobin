@@ -1,0 +1,14 @@
+#lang rhombus/static
+
+// Handles: what the methods of an `ObjectBuilder` return, to stand for the
+// sections and symbols that they added.
+
+export:
+  Section
+  Symbol
+
+interface Section:
+  property name :: ImmutableBytes
+
+interface Symbol:
+  property name :: ImmutableBytes

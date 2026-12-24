@@ -1,0 +1,12 @@
+#lang rhombus/static
+
+// The properties of an object in its ELF header.
+
+import:
+  "private/codes.rhm" open
+
+export:
+  Class
+  ByteOrder
+  OsAbi
+  Machine

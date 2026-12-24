@@ -5,7 +5,7 @@
 
 import:
   rhobin/common/binary open
-  "aarch64/private/operand.rhm" open
+  rhobin/aarch64/private/operand open
   "aarch64/private/instruction.rhm" open
   "aarch64/private/decode.rhm" open
 

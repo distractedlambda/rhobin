@@ -1,0 +1,26 @@
+#lang rhombus/static
+
+// The properties of load commands.
+
+import:
+  "private/codes.rhm" open
+
+export:
+  CommandType
+  Platform
+  VersionMinPlatform
+  Tool
+  BuildTool
+  Version
+
+// A version number, packed into 32 bits as xxxx.yy.zz.
+class Version(major :: Int.in(0, 0xFFFF), minor :: Byte = 0, patch :: Byte = 0)
+
+// A tool that built an object, according to LC_BUILD_VERSION.
+class BuildTool(~tool: tool :: Tool, ~version: version :: Version)
+
+enum VersionMinPlatform
+| macos
+| ios
+| tvos
+| watchos

@@ -1,0 +1,59 @@
+#lang rhombus/static
+
+// Relocations in a form that doesn't depend on the object's format, and the
+// symbolic expressions that they put in place of the fields of instructions.
+
+export:
+  Location
+  Expr
+  Ref
+  Relocation
+
+// A position in a section: the section's index in the object (or 0 for raw
+// bytes) and an offset from its start, which may lie outside the section.
+class Location(section :: Nat, offset :: Int)
+
+// A symbolic expression: `symbol + addend`, with a relocation specifier
+// (such as "lo12" for ELF AArch64, or "PAGEOFF" or "GOTPCREL"), and less
+// another symbol or the expression's own position (`#'here`, which prints
+// as `.`). A symbol is a name or a location.
+class Expr(
+  ~symbol: symbol :: ImmutableBytes || Location,
+  ~addend: addend :: Int = 0,
+  ~specifier: specifier :: maybe(String) = #false,
+  ~minus: minus :: maybe(ImmutableBytes || Location || Any.of(#'here)) = #false,
+)
+
+// A relocation in a format-neutral form. The `symbol` is the target symbol's
+// name; for a section-relative relocation (against an ELF section symbol, or
+// a Mach-O relocation that isn't external), it's the target section's name,
+// and `section` is that section's index. The `addend` is what the format
+// records: an ELF relocation's addend, the addend of a Mach-O arm64
+// relocation (from its ARM64_RELOC_ADDEND), or else the value in place
+// (Mach-O x86 and data). A Mach-O SUBTRACTOR pair is one relocation, with
+// the subtracted symbol as `minus`. A Mach-O scattered relocation (of
+// 32-bit x86) refers to an `address` (its `r_value`), in the section that
+// is its `section`; a SECTDIFF or LOCAL_SECTDIFF pair is one relocation,
+// with the address of its PAIR as `minus_address`.
+class Relocation(
+  ~offset: offset :: Nat,
+  ~size: size :: Nat,
+  ~type: type :: Int,
+  ~type_name: type_name :: String,
+  ~symbol: symbol :: maybe(ImmutableBytes) = #false,
+  ~section: section :: maybe(Nat) = #false,
+  ~addend: addend :: Int = 0,
+  ~pc_relative: pc_relative :: Boolean = #false,
+  ~minus: minus :: maybe(ImmutableBytes) = #false,
+  ~address: address :: maybe(Nat) = #false,
+  ~minus_address: minus_address :: maybe(Nat) = #false,
+)
+
+// What replaces a field of an instruction: an expression, for the field of
+// a relocation (`field` is #false for AArch64, whose instructions have one
+// relocatable field, and a byte offset in the instruction for x86).
+class Ref(
+  ~field: field :: maybe(Nat) = #false,
+  ~expr: expr :: Expr,
+  ~relocation: relocation :: maybe(Relocation) = #false,
+)

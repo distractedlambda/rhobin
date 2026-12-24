@@ -1,0 +1,214 @@
+#lang rhombus/static
+
+// Helpers for the decoders: fields of instruction words, shared register
+// operands, and instruction construction.
+
+import:
+  rhobin/aarch64/private/operand open
+  "instruction.rhm" open
+
+export:
+  fld
+  bit
+  rd
+  rn
+  rm
+  ra
+  rt2
+  sext
+  X
+  XS
+  W
+  WS
+  gpr
+  gpr_sp
+  B
+  H
+  S
+  D
+  Q
+  fpr
+  mk
+  mk_nc
+  mk_up
+  mk_q
+  imm
+  dimm
+  lsl
+  target
+  decode_bitmask
+  bitmask_canonical
+
+//==============================================================================
+// Fields
+
+// The `n` bits of `w` from bit `lo` up.
+fun fld(w :~ Int, lo :~ Int, n :~ Int) :~ Int:
+  bits.field(w, lo, lo + n)
+
+fun bit(w :~ Int, i :~ Int) :~ Int:
+  if w bits.(?) i | 1 | 0
+
+fun rd(w :~ Int) :~ Int:
+  w bits.and 31
+
+fun rn(w :~ Int) :~ Int:
+  bits.field(w, 5, 10)
+
+fun rm(w :~ Int) :~ Int:
+  bits.field(w, 16, 21)
+
+fun ra(w :~ Int) :~ Int:
+  bits.field(w, 10, 15)
+
+fun rt2(w :~ Int) :~ Int:
+  bits.field(w, 10, 15)
+
+// `v` as a signed `n`-bit number.
+fun sext(v :~ Int, n :~ Int) :~ Int:
+  if v bits.(?) (n - 1)
+  | v - (1 bits.(<<) n)
+  | v
+
+//==============================================================================
+// Registers, which are shared rather than allocated per instruction. The
+// `S` variants read 31 as the stack pointer, and the others as the zero
+// register.
+
+def xregs :: Array:
+  for Array (i in 0 .. 32): Reg(#'x, i)
+
+def xsregs :: Array:
+  for Array (i in 0 .. 32): if i == 31 | Reg(#'sp, 31) | Reg(#'x, i)
+
+def wregs :: Array:
+  for Array (i in 0 .. 32): Reg(#'w, i)
+
+def wsregs :: Array:
+  for Array (i in 0 .. 32): if i == 31 | Reg(#'wsp, 31) | Reg(#'w, i)
+
+def bregs :: Array:
+  for Array (i in 0 .. 32): Reg(#'b, i)
+
+def hregs :: Array:
+  for Array (i in 0 .. 32): Reg(#'h, i)
+
+def sregs :: Array:
+  for Array (i in 0 .. 32): Reg(#'s, i)
+
+def dregs :: Array:
+  for Array (i in 0 .. 32): Reg(#'d, i)
+
+def qregs :: Array:
+  for Array (i in 0 .. 32): Reg(#'q, i)
+
+fun X(n :~ Int) :~ Reg:
+  xregs[n]
+
+fun XS(n :~ Int) :~ Reg:
+  xsregs[n]
+
+fun W(n :~ Int) :~ Reg:
+  wregs[n]
+
+fun WS(n :~ Int) :~ Reg:
+  wsregs[n]
+
+// A general-purpose register of 64 bits if `sf` is 1, and of 32 otherwise.
+fun gpr(sf :~ Int, n :~ Int) :~ Reg:
+  if sf == 1 | xregs[n] | wregs[n]
+
+fun gpr_sp(sf :~ Int, n :~ Int) :~ Reg:
+  if sf == 1 | xsregs[n] | wsregs[n]
+
+fun B(n :~ Int) :~ Reg:
+  bregs[n]
+
+fun H(n :~ Int) :~ Reg:
+  hregs[n]
+
+fun S(n :~ Int) :~ Reg:
+  sregs[n]
+
+fun D(n :~ Int) :~ Reg:
+  dregs[n]
+
+fun Q(n :~ Int) :~ Reg:
+  qregs[n]
+
+// A scalar FP/SIMD register of 8 << `size` bits (0 through 4).
+fun fpr(size :~ Int, n :~ Int) :~ Reg:
+  match size
+  | 0: bregs[n]
+  | 1: hregs[n]
+  | 2: sregs[n]
+  | 3: dregs[n]
+  | ~else: qregs[n]
+
+//==============================================================================
+// Operands and instructions
+
+fun imm(v :~ Int) :~ Imm:
+  Imm(v)
+
+fun dimm(v :~ Int) :~ Imm:
+  Imm(v, #true)
+
+fun lsl(n :~ Int) :~ Shift:
+  Shift(#'lsl, n)
+
+// The target `offset` bytes from `a`, modulo 2^64.
+fun target(a :~ Int, offset :~ Int) :~ Target:
+  Target((a + offset) bits.and 0xFFFFFFFFFFFFFFFF)
+
+fun mk(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List) :~ Instruction:
+  Instruction(a, w, opcode, operands)
+
+// An instruction whose encoding isn't the canonical one for its operands
+// (when `ok` is false), because of bits that should be zero or one.
+fun mk_nc(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List, ok :~ Any) :~ Instruction:
+  Instruction(a, w, opcode, operands, if ok | #false | #'noncanonical)
+
+// An instruction whose behavior is CONSTRAINED UNPREDICTABLE (when `ok` is
+// false), which LLVM may refuse to assemble.
+fun mk_up(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List, ok :~ Any) :~ Instruction:
+  Instruction(a, w, opcode, operands, if ok | #false | #'unpredictable)
+
+// An instruction with a quirk (or none, for `#false`).
+fun mk_q(
+  w :~ Int,
+  a :~ Int,
+  opcode :~ Symbol,
+  operands :~ List,
+  quirk :~ maybe(Symbol),
+) :~ Instruction:
+  Instruction(a, w, opcode, operands, quirk)
+
+//==============================================================================
+// Logical immediates (the architecture's DecodeBitMasks), as `width`-bit
+// unsigned numbers, or `#false` for a reserved encoding.
+fun decode_bitmask(n :~ Int, imms :~ Int, immr :~ Int, width :~ Int) :~ maybe(Int):
+  def combined = (n bits.(<<) 6) bits.or ((bits.not imms) bits.and 63)
+  def len = bits.length(combined) - 1
+  cond
+  | len < 1: #false
+  | ~else:
+      def esize = 1 bits.(<<) len
+      def levels = esize - 1
+      def s = imms bits.and levels
+      def r = immr bits.and levels
+      cond
+      | s == levels: #false
+      | ~else:
+          def emask = (1 bits.(<<) esize) - 1
+          def welem = (1 bits.(<<) (s + 1)) - 1
+          def elem = ((welem bits.(>>) r) bits.or (welem bits.(<<) (esize - r))) bits.and emask
+          for values(v = 0) (i in 0 .. width div esize):
+            (v bits.(<<) esize) bits.or elem
+
+// Whether `immr` has no bits beyond those that rotate an element (which
+// LLVM ignores, and wouldn't reproduce).
+fun bitmask_canonical(n :~ Int, imms :~ Int, immr :~ Int) :~ Boolean:
+  def combined = (n bits.(<<) 6) bits.or ((bits.not imms) bits.and 63)
+  def levels = (1 bits.(<<) (bits.length(combined) - 1)) - 1
+  (immr bits.and (bits.not levels)) == 0

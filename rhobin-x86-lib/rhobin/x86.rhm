@@ -10,9 +10,9 @@
 // in `x86/private/printer.rhm`.
 
 import:
-  "x86/private/registers.rhm" open
-  "x86/private/operands.rhm" open
-  "x86/private/encoding.rhm" open
+  rhobin/x86/private/registers open
+  rhobin/x86/private/operands open
+  rhobin/x86/private/encoding open
   "x86/private/notation.rhm" open
   "x86/private/instruction.rhm" open
   "x86/private/decode.rhm" open

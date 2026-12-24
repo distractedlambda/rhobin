@@ -1,0 +1,16 @@
+#lang rhombus/static
+
+// Operands, besides registers.
+
+import:
+  "private/operands.rhm" open
+
+export:
+  Operand
+  Immediate
+  Memory
+  Masked
+  Rounding
+  RoundingMode
+  Relative
+  Symbolic

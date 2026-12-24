@@ -1,0 +1,26 @@
+#lang rhombus/static
+
+// The operands of SVE and SME.
+
+import:
+  "private/operand.rhm" open
+
+export:
+  ZReg
+  ZElem
+  PredQualifier
+  PReg
+  PNReg
+  ZList
+  PList
+  PElem
+  Indexed
+  ZTReg
+  TileDirection
+  ZA
+  ZASlice
+  TileList
+  Braced
+  Pattern
+  Mul
+  SVEPrefetch

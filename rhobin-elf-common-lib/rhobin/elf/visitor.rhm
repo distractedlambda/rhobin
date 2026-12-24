@@ -1,0 +1,177 @@
+#lang rhombus/static
+
+// The visitor interface: `ObjectVisitor` has a method for each thing that a
+// relocatable object consists of, other than relocations, which
+// `RelocationVisitor` visits. The decoder calls them, and the builder, which
+// writes an object, implements them.
+//
+// What a method returns stands for the section or symbol that it visited, and
+// is passed back wherever something refers to that. By default, a method does
+// nothing and returns `#false`, so that a visitor need only override the ones
+// that matter to it.
+
+export:
+  ObjectVisitor
+  RelocationVisitor
+
+class RelocationVisitor():
+  nonfinal
+
+  // A relocation, whose `type` is a number specific to the machine, and whose
+  // `symbol` is `#false` if it has none.
+  method relocation(offset, type, symbol, addend = 0): #false
+
+  // Called after the relocations of a section.
+  method finish(): #void
+
+class ObjectVisitor():
+  nonfinal
+
+  // Visited before everything else.
+  method set_header(
+    machine,
+    ~cls: cls = #'elf64,
+    ~byte_order: byte_order = #'little,
+    ~os_abi: os_abi = #'none,
+    ~abi_version: abi_version = 0,
+    ~flags: flags = 0,
+  ):
+    #false
+
+  //----------------------------------------------------------------------------
+  // Sections, in the object's order (without the null section). All of them are
+  // visited before anything that refers to one.
+
+  // A section whose contents are uninterpreted bytes. The `info` is ELF's
+  // `sh_info`, a number whose meaning depends on the type.
+  method section(
+    name,
+    ~type: type = #'progbits,
+    ~flags: flags = Set{},
+    ~address: address = 0,
+    ~alignment: alignment = 1,
+    ~entry_size: entry_size = 0,
+    ~info: info = 0,
+    ~content: content = #"",
+  ):
+    #false
+
+  method nobits_section(
+    name,
+    size,
+    ~flags: flags = Set{},
+    ~address: address = 0,
+    ~alignment: alignment = 1,
+  ):
+    #false
+
+  // A string table whose contents are determined by the names of sections or
+  // symbols (see `set_section_names` and `set_string_table`).
+  method string_table(
+    name,
+    ~flags: flags = Set{},
+    ~address: address = 0,
+    ~alignment: alignment = 1,
+  ):
+    #false
+
+  // A symbol table, whose symbols are visited later.
+  method symbol_table(
+    name,
+    ~flags: flags = Set{},
+    ~address: address = 0,
+    ~alignment: alignment = 1,
+  ):
+    #false
+
+  // The extended section indices of a symbol table (SHT_SYMTAB_SHNDX; see
+  // `set_symbol_table`).
+  method symbol_index_table(
+    name,
+    ~flags: flags = Set{},
+    ~address: address = 0,
+    ~alignment: alignment = 1,
+  ):
+    #false
+
+  // A section of relocations, with explicit addends if `rela`, which are
+  // visited later (see `relocations`).
+  method relocation_section(
+    name,
+    ~rela: rela = #true,
+    ~flags: flags = Set{},
+    ~address: address = 0,
+    ~alignment: alignment = 1,
+  ):
+    #false
+
+  // A section group, whose signature and members are visited later (see
+  // `set_group`).
+  method group_section(
+    name,
+    ~flags: flags = Set{},
+    ~address: address = 0,
+    ~alignment: alignment = 1,
+  ):
+    #false
+
+  //----------------------------------------------------------------------------
+  // References between sections
+
+  // The string table that holds the names of sections.
+  method set_section_names(string_table): #false
+
+  // The section that one visited by `section` links to (ELF's `sh_link`).
+  method set_link(section, link): #false
+
+  // The string table that holds the names of a symbol table's symbols.
+  method set_string_table(symbol_table, string_table): #false
+
+  // The symbol table that extended section indices belong to.
+  method set_symbol_table(symbol_index_table, symbol_table): #false
+
+  //----------------------------------------------------------------------------
+  // Symbols, in the order of their table (without the null symbol)
+
+  // The `section` that defines the symbol is what a method returned for it,
+  // `#'undefined`, `#'absolute`, `#'common`, or a `ReservedSection`.
+  method symbol(
+    symbol_table,
+    name,
+    ~section: section = #'undefined,
+    ~value: value = 0,
+    ~size: size = 0,
+    ~type: type = #'notype,
+    ~binding: binding = #'local,
+    ~visibility: visibility = #'default,
+    ~other: other = 0,
+  ):
+    #false
+
+  //----------------------------------------------------------------------------
+  // Whatever refers to symbols
+
+  // The symbol that identifies a section group, and the sections in it.
+  method set_group(
+    group_section,
+    symbol_table,
+    signature,
+    members,
+    ~comdat: comdat = #true,
+  ):
+    #false
+
+  // Starts the relocations of a relocation section, which refer to symbols of
+  // `symbol_table` and apply to `target`, returning a `RelocationVisitor` for
+  // them, or `#false` to skip them.
+  method relocations(
+    relocation_section,
+    symbol_table,
+    target,
+  ) :: maybe(RelocationVisitor):
+    #false
+
+  //----------------------------------------------------------------------------
+
+  // Called after everything else; the decoder returns its result.
+  method finish(): #void

@@ -1,0 +1,10 @@
+#lang rhombus/static
+
+// The types and flags of sections.
+
+import:
+  "private/codes.rhm" open
+
+export:
+  SectionType
+  SectionFlag

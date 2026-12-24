@@ -1,0 +1,158 @@
+#lang rhombus/static
+
+// The visitor interface: `ObjectVisitor` has a method for each thing that a
+// relocatable object consists of, other than relocations, which
+// `RelocationVisitor` visits. The decoder calls them, and the builder, which
+// writes an object, implements them.
+//
+// What a method returns stands for the segment, section, or symbol that it
+// visited, and is passed back wherever something refers to that. By default, a
+// method does nothing and returns `#false`, so that a visitor need only
+// override the ones that matter to it.
+
+import:
+  "command.rhm" open
+
+export:
+  ObjectVisitor
+  RelocationVisitor
+
+// Each relocation has a `type` that is a number specific to the CPU type, and a
+// `length` that is the base-2 logarithm of its size in bytes.
+class RelocationVisitor():
+  nonfinal
+
+  // A relocation against a symbol (an external one, in Mach-O's terms).
+  method symbol_relocation(offset, type, length, symbol, pc_relative = #false): #false
+
+  // A relocation against a section.
+  method section_relocation(offset, type, length, section, pc_relative = #false): #false
+
+  // A relocation with a number in place of a symbol or section, such as the
+  // addend of ARM64_RELOC_ADDEND.
+  method number_relocation(offset, type, length, number, pc_relative = #false): #false
+
+  // A scattered relocation, which refers to an address.
+  method scattered_relocation(offset, type, length, address, pc_relative = #false): #false
+
+  // Called after the relocations of a section.
+  method finish(): #void
+
+class ObjectVisitor():
+  nonfinal
+
+  // Visited before everything else.
+  method set_header(
+    cpu_type,
+    ~cls: cls = #'macho64,
+    ~byte_order: byte_order = #'little,
+    ~cpu_subtype: cpu_subtype = 0,
+    ~flags: flags = Set{},
+  ):
+    #false
+
+  //----------------------------------------------------------------------------
+  // Load commands, in the object's order
+
+  // A segment command, followed by its sections.
+  method segment(
+    name = #"",
+    ~max_protection: max_protection = 7,
+    ~initial_protection: initial_protection = 7,
+    ~flags: flags = 0,
+  ):
+    #false
+
+  // A section with contents. The `reserved2` is the size of a stub in a section
+  // of symbol stubs.
+  method section(
+    segment,
+    segment_name,
+    name,
+    ~type: type = #'regular,
+    ~attributes: attributes = Set{},
+    ~address: address = 0,
+    ~alignment: alignment = 1,
+    ~reserved2: reserved2 = 0,
+    ~content: content = #"",
+  ):
+    #false
+
+  method zerofill_section(
+    segment,
+    segment_name,
+    name,
+    size,
+    ~type: type = #'zerofill,
+    ~attributes: attributes = Set{},
+    ~address: address = 0,
+    ~alignment: alignment = 1,
+  ):
+    #false
+
+  // The place of the symbol table's command among the others; its symbols are
+  // visited later.
+  method symbol_table(): #false
+
+  // The same, for the dynamic symbol table's command, whose contents are
+  // determined by the symbols and by the indirect symbols of sections.
+  method dynamic_symbol_table(): #false
+
+  // The `tools` are a list of `BuildTool`s.
+  method build_version(platform, min_os, ~sdk: sdk = Version(0), ~tools: tools = []): #false
+
+  method version_min(platform, min_os, ~sdk: sdk = Version(0)): #false
+
+  method linker_option(options): #false
+
+  // A command that refers to data elsewhere in the file (a
+  // linkedit_data_command), such as LC_DATA_IN_CODE.
+  method link_edit_data(type, content): #false
+
+  // Any other command, with its contents (after `cmd` and `cmdsize`) as
+  // uninterpreted bytes.
+  method raw_command(type, content): #false
+
+  //----------------------------------------------------------------------------
+  // The entries of the symbol table, in order
+
+  // The `section` that defines the symbol is what a method returned for it,
+  // `#'undefined`, `#'absolute`, `#'prebound`, or an `Alias`.
+  method symbol(
+    name,
+    ~section: section = #'undefined,
+    ~value: value = 0,
+    ~external: external = #false,
+    ~private_external: private_external = #false,
+    ~description: description = 0,
+  ):
+    #false
+
+  // A debugging symbol. The `section_number` is kept as a number, since it
+  // doesn't always refer to a section.
+  method stab(
+    name,
+    type,
+    ~section_number: section_number = 0,
+    ~value: value = 0,
+    ~description: description = 0,
+  ):
+    #false
+
+  //----------------------------------------------------------------------------
+  // Whatever refers to symbols
+
+  // The indirect symbols of a section of symbol pointers or stubs, one for each
+  // entry: what a method returned for the symbol, `#'local`, `#'absolute`, or
+  // `#'local_absolute`.
+  method set_indirect_symbols(section, symbols): #false
+
+  // Starts the relocations of a section that has any, returning a
+  // `RelocationVisitor` for them, or `#false` to skip them.
+  method relocations(section) :: maybe(RelocationVisitor):
+    #false
+
+  //----------------------------------------------------------------------------
+
+  // Called after everything else; the decoder returns its result.
+  method finish(): #void

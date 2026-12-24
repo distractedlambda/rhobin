@@ -1,0 +1,60 @@
+#lang rhombus/static
+
+// The EVEX opcode maps (AVX-512 and its extensions, in maps 0F, 0F38, and
+// 0F3A, and AVX512-FP16's maps 5 and 6): for each map and each value of
+// EVEX.pp (none, 0x66, 0xF3, and 0xF2), an array of 256 nodes, which select
+// entries by ModRM, EVEX.L'L (`vl`, for 128, 256, and 512 bits), and EVEX.W
+// (`wsplit`). See `spec.rhm` for the notation. Besides VEX's, entries have
+// EVEX's flags: `k` and `kz` for masking and zeroing (`kreq` if a mask is
+// required), `b2`, `b4`, and `b8` for a memory operand's broadcast element,
+// `e1` ... `e8` for an 8-bit displacement's scale where it isn't the memory
+// operand's size, and the `RC` or `SAE` pseudo-operand for the register
+// form with EVEX.b.
+//
+// All entries but those of gathers and scatters are generated from LLVM, in
+// `evex_generated.rhm`, which this module puts in the maps first. The
+// gathers and scatters follow, written by hand, since their VSIB operands
+// are beyond the generator's reach.
+
+import:
+  rhobin/x86/private/spec open
+  "evex_generated.rhm" open
+
+export:
+  evex_maps
+
+fun make_map() :~ Array:
+  Array.make(256, #false)
+
+// Indexed by `(map - 1) * 4 + pp`, for maps 1-3 and the FP16 maps 5 and 6
+// (and none for 4, which is APX's).
+def evex_maps :~ Array:
+  for Array (i in 0 .. 24): make_map()
+
+fun put(map :~ Int, pp :~ Int, op :~ Int, n) :~ Void:
+  def m :~ Array = evex_maps[(map - 1) * 4 + pp]
+  when m[op]
+  | error(~who: "x86 EVEX tables", "opcode defined twice", error.val(~label: "opcode", op))
+  m[op] := (match n
+            | s :: String: entry(s)
+            | ~else: n)
+
+put_generated(put)
+
+//==============================================================================
+// Gathers and scatters
+
+block:
+  // As with VEX, the index has the vector length unless the elements are
+  // wider than the indices (or narrower, for the destination).
+  def gathers = [
+    [0x90, "vpgatherdd Vl,VSld", "vpgatherdq Vl,VShq"],
+    [0x91, "vpgatherqd Vh,VSld", "vpgatherqq Vl,VSlq"],
+    [0x92, "vgatherdps Vl,VSld", "vgatherdpd Vl,VShq"],
+    [0x93, "vgatherqps Vh,VSld", "vgatherqpd Vl,VSlq"],
+    [0xA0, "vpscatterdd VSld,Vl", "vpscatterdq VShq,Vl"],
+    [0xA1, "vpscatterqd VSld,Vh", "vpscatterqq VSlq,Vl"],
+    [0xA2, "vscatterdps VSld,Vl", "vscatterdpd VShq,Vl"],
+    [0xA3, "vscatterqps VSld,Vh", "vscatterqpd VSlq,Vl"]]
+  for ([op, w0 :~ String, w1 :~ String] in gathers):
+    put(2, p_66, op, mod(wsplit(w0 ++ " k kreq", w1 ++ " k kreq"), #false))

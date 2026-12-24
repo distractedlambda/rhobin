@@ -6,7 +6,7 @@ import:
   rhobin/common/binary open
   rhobin/common/list open
   rhobin/common/string_table open
-  "codes.rhm" open
+  rhobin/elf/private/codes open
   "model.rhm" open
 
 export:

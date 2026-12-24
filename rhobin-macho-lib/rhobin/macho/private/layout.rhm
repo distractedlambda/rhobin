@@ -3,7 +3,7 @@
 // Facts about the Mach-O format that both decoding and encoding rely on.
 
 import:
-  "codes.rhm" open
+  rhobin/macho/private/codes open
   "model.rhm" open
   rhobin/common/list open
 

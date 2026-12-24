@@ -1,0 +1,30 @@
+#lang rhombus/static
+
+// The visitor interface: `InstructionVisitor` has a method for an instruction,
+// and one for a word that doesn't encode one. The decoder calls them, and
+// returns what they do; the text printer implements them.
+
+export:
+  InstructionVisitor
+  Quirk
+
+// What's unusual about an encoding:
+//  - `#'noncanonical`: bits that should be zero (or one) aren't, so that
+//    assembling the instruction's text gives a different word;
+//  - `#'unpredictable`: the behavior is CONSTRAINED UNPREDICTABLE (such as
+//    an `ldp` that loads a register twice), so LLVM often refuses to
+//    assemble it.
+enum Quirk
+| noncanonical
+| unpredictable
+
+class InstructionVisitor():
+  nonfinal
+
+  // The instruction that `word` encodes, at `address`: its architectural opcode
+  // (the mnemonic of the instruction, not of an alias), as a symbol, and its
+  // operands. The `quirk` is `#false` for a usual encoding.
+  method instruction(address, word, opcode, operands, quirk): #false
+
+  // A word that doesn't encode an instruction (that is decoded).
+  method unknown(address, word): #false

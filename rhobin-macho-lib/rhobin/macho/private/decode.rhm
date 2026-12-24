@@ -2,7 +2,7 @@
 
 import:
   lib("racket/base.rkt") as rkt
-  "codes.rhm" open
+  rhobin/macho/private/codes open
   "layout.rhm" open
   "model.rhm" open
   rhobin/common/binary open

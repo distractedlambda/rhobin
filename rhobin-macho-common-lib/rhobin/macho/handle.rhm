@@ -1,0 +1,22 @@
+#lang rhombus/static
+
+// Handles: what the methods of an `ObjectBuilder` return, to stand for the
+// segments, sections, and symbols that they added.
+
+export:
+  Segment
+  Section
+  Symbol
+
+interface Segment:
+  property name :: ImmutableBytes
+
+interface Section:
+  // The name of the segment that the section says it's in, which in a
+  // relocatable object isn't that of the segment command that has it.
+  property segment_name :: ImmutableBytes
+  property name :: ImmutableBytes
+
+// An entry of the symbol table, which is a symbol or a stab.
+interface Symbol:
+  property name :: ImmutableBytes

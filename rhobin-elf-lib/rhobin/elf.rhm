@@ -1,7 +1,7 @@
 #lang rhombus/static/and_meta
 
 import:
-  "elf/private/codes.rhm" open
+  rhobin/elf/private/codes open
   "elf/private/decode.rhm" open
   "elf/private/encode.rhm" open
   "elf/private/model.rhm" open

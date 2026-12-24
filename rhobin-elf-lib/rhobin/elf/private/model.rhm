@@ -2,7 +2,8 @@
 
 import:
   rhobin/common/bytes_like open
-  "codes.rhm" open
+  rhobin/elf/symbol.ReservedSection
+  rhobin/elf/private/codes open
 
 export:
   SymbolSection
@@ -23,18 +24,6 @@ export:
 // are indices into a symbol table's symbol list, which omits the null symbol.
 
 //==============================================================================
-// A reserved section index (SHN_LORESERVE through SHN_HIRESERVE) without a
-// symbolic name in `SymbolSection`, such as processor-specific common
-// sections.
-class ReservedSection(index :: Int.in(0xFF00, 0xFFFE)):
-  constructor (index :: Int.in(0xFF00, 0xFFFE)):
-    when index == 0xFFF1 || index == 0xFFF2
-    | error(
-        ~who: "elf.ReservedSection",
-        "index has a symbolic name; use #'absolute or #'common instead",
-        error.val(~label: "index", index))
-    super(index)
-
 enum SymbolSection
 | undefined
 | absolute

@@ -1,0 +1,16 @@
+#lang rhombus/static
+
+// General-purpose, floating-point, and vector registers.
+
+import:
+  "private/operand.rhm" open
+
+export:
+  RegKind
+  Reg
+  ElemSize
+  VReg
+  VElem
+  VSegment
+  VList
+  VListElem

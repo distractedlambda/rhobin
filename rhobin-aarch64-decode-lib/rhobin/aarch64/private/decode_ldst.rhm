@@ -1,0 +1,715 @@
+#lang rhombus/static
+
+// Decoding loads and stores (op0 = x1x0).
+
+import:
+  rhobin/aarch64/private/operand open
+  "instruction.rhm" open
+  "common.rhm" open
+
+export:
+  decode_ldst
+
+fun decode_ldst(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def v = bit(w, 26)
+  match fld(w, 28, 2)
+  | 0:
+      cond
+      | v == 1: decode_simd_struct(w, a)
+      | bit(w, 24) == 0: decode_exclusive(w, a)
+      | ~else: decode_exclusive_unpriv(w, a)
+  | 1:
+      cond
+      | bit(w, 24) == 0: decode_literal(w, a)
+      | v == 1: decode_011101(w, a)
+      | ~else: decode_011001(w, a)
+  | 2: decode_pair(w, a)
+  | ~else:
+      cond
+      | bit(w, 24) == 1: decode_uimm(w, a)
+      | bit(w, 21) == 0: decode_imm9(w, a)
+      | ~else:
+          match fld(w, 10, 2)
+          | 0: decode_atomic(w, a)
+          | 2: decode_regoff(w, a)
+          | ~else: decode_pac(w, a)
+
+//==============================================================================
+// Register loads and stores: the kinds of transfer, by V, size, and opc.
+
+class Kind(
+  opcode :: Symbol,      // with an immediate or register offset
+  unscaled :: Symbol,    // with an unscaled offset (`ldur`, ...)
+  unpriv :: maybe(Symbol),
+  reg :: Int,            // 0: W, 1: X, 2-6: B, H, S, D, Q; 7: a prefetch
+  scale :: Int,
+)
+
+def kinds :: Array:
+  def table = Array.make(32, #false)
+  fun put(v, size, opc, op, uop, top, reg, scale):
+    table[(v bits.(<<) 4) bits.or (size bits.(<<) 2) bits.or opc] := Kind(op, uop, top, reg, scale)
+  put(0, 0, 0, #'strb, #'sturb, #'sttrb, 0, 0)
+  put(0, 0, 1, #'ldrb, #'ldurb, #'ldtrb, 0, 0)
+  put(0, 0, 2, #'ldrsb, #'ldursb, #'ldtrsb, 1, 0)
+  put(0, 0, 3, #'ldrsb, #'ldursb, #'ldtrsb, 0, 0)
+  put(0, 1, 0, #'strh, #'sturh, #'sttrh, 0, 1)
+  put(0, 1, 1, #'ldrh, #'ldurh, #'ldtrh, 0, 1)
+  put(0, 1, 2, #'ldrsh, #'ldursh, #'ldtrsh, 1, 1)
+  put(0, 1, 3, #'ldrsh, #'ldursh, #'ldtrsh, 0, 1)
+  put(0, 2, 0, #'str, #'stur, #'sttr, 0, 2)
+  put(0, 2, 1, #'ldr, #'ldur, #'ldtr, 0, 2)
+  put(0, 2, 2, #'ldrsw, #'ldursw, #'ldtrsw, 1, 2)
+  put(0, 3, 0, #'str, #'stur, #'sttr, 1, 3)
+  put(0, 3, 1, #'ldr, #'ldur, #'ldtr, 1, 3)
+  put(0, 3, 2, #'prfm, #'prfum, #false, 7, 3)
+  put(1, 0, 0, #'str, #'stur, #false, 2, 0)
+  put(1, 0, 1, #'ldr, #'ldur, #false, 2, 0)
+  put(1, 0, 2, #'str, #'stur, #false, 6, 4)
+  put(1, 0, 3, #'ldr, #'ldur, #false, 6, 4)
+  put(1, 1, 0, #'str, #'stur, #false, 3, 1)
+  put(1, 1, 1, #'ldr, #'ldur, #false, 3, 1)
+  put(1, 2, 0, #'str, #'stur, #false, 4, 2)
+  put(1, 2, 1, #'ldr, #'ldur, #false, 4, 2)
+  put(1, 3, 0, #'str, #'stur, #false, 5, 3)
+  put(1, 3, 1, #'ldr, #'ldur, #false, 5, 3)
+  table
+
+fun kind_of(w :~ Int) :~ maybe(Kind):
+  kinds[(bit(w, 26) bits.(<<) 4) bits.or (fld(w, 30, 2) bits.(<<) 2) bits.or fld(w, 22, 2)]
+
+fun kind_reg(k :~ Kind, n :~ Int) :~ Operand:
+  match k.reg
+  | 0: W(n)
+  | 1: X(n)
+  | 7: Prefetch(n)
+  | r: fpr(r - 2, n)
+
+// Whether a general-purpose transfer register is also a writeback base,
+// which LLVM rejects.
+fun wb_clash(k :~ Kind, t :~ Int, n :~ Int) :~ Boolean:
+  k.reg <= 1 && t == n && n != 31
+
+fun decode_uimm(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  match kind_of(w)
+  | k :: Kind:
+      def offset = fld(w, 10, 12) bits.(<<) k.scale
+      mk(w, a, k.opcode, [kind_reg(k, rd(w)), MemOffset(XS(rn(w)), offset)])
+  | ~else: #false
+
+fun decode_imm9(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  match kind_of(w)
+  | k :: Kind:
+      def offset = sext(fld(w, 12, 9), 9)
+      def t = rd(w)
+      def n = rn(w)
+      def base = XS(n)
+      match fld(w, 10, 2)
+      | 0: mk(w, a, k.unscaled, [kind_reg(k, t), MemOffset(base, offset)])
+      | 2:
+          match k.unpriv
+          | op :: Symbol: mk(w, a, op, [kind_reg(k, t), MemOffset(base, offset)])
+          | ~else: #false
+      | idx:
+          cond
+          | k.reg == 7: #false
+          | ~else:
+              def mem = if idx == 1 | MemPostIndex(base, offset) | MemPreIndex(base, offset)
+              mk_up(w, a, k.opcode, [kind_reg(k, t), mem], !wb_clash(k, t, n))
+  | ~else: #false
+
+def extend_kinds :: Array:
+  Array(#false, #false, #'uxtw, #'lsl, #false, #false, #'sxtw, #'sxtx)
+
+fun decode_regoff(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def option = fld(w, 13, 3)
+  match (if (option bits.and 2) == 0 | #false | kind_of(w))
+  | k :: Kind:
+      def s = bit(w, 12)
+      def index = if (option bits.and 1) == 1 | X(rm(w)) | W(rm(w))
+      def modifier:
+        cond
+        | option == 3 && s == 0: #false
+        | option == 3: Shift(#'lsl, k.scale)
+        | ~else: Extend(extend_kinds[option], if s == 1 | k.scale | #false)
+      mk(w, a, k.opcode, [kind_reg(k, rd(w)), MemIndex(XS(rn(w)), index, modifier)])
+  | ~else: #false
+
+fun decode_pac(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  cond
+  | fld(w, 30, 2) != 3 || bit(w, 26) == 1: #false
+  | ~else:
+      def offset = sext((bit(w, 22) bits.(<<) 9) bits.or fld(w, 12, 9), 10) * 8
+      def t = rd(w)
+      def n = rn(w)
+      def opcode = if bit(w, 23) == 0 | #'ldraa | #'ldrab
+      if bit(w, 11) == 0
+      | mk(w, a, opcode, [X(t), MemOffset(XS(n), offset)])
+      | mk_up(w, a, opcode, [X(t), MemPreIndex(XS(n), offset)], t != n || n == 31)
+
+fun decode_literal(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def tgt = target(a, sext(fld(w, 5, 19), 19) * 4)
+  def t = rd(w)
+  cond
+  | fld(w, 24, 2) != 0: #false
+  | bit(w, 26) == 0:
+      match fld(w, 30, 2)
+      | 0: mk(w, a, #'ldr, [W(t), tgt])
+      | 1: mk(w, a, #'ldr, [X(t), tgt])
+      | 2: mk(w, a, #'ldrsw, [X(t), tgt])
+      | ~else: mk(w, a, #'prfm, [Prefetch(t), tgt])
+  | ~else:
+      match fld(w, 30, 2)
+      | 0: mk(w, a, #'ldr, [S(t), tgt])
+      | 1: mk(w, a, #'ldr, [D(t), tgt])
+      | 2: mk(w, a, #'ldr, [Q(t), tgt])
+      | ~else: #false
+
+//==============================================================================
+// Pairs
+
+fun decode_pair(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def opc = fld(w, 30, 2)
+  def v = bit(w, 26)
+  def l = bit(w, 22)
+  def mode = fld(w, 23, 2)
+  def t = rd(w)
+  def t2 = rt2(w)
+  def n = rn(w)
+  def simm = sext(fld(w, 15, 7), 7)
+  // The opcode, register class (as for `Kind`), and scale.
+  def plain = if mode == 0 | (if l == 0 | #'stnp | #'ldnp) | (if l == 0 | #'stp | #'ldp)
+  def unpriv = if mode == 0 | (if l == 0 | #'sttnp | #'ldtnp) | (if l == 0 | #'sttp | #'ldtp)
+  def [opcode, reg, scale]:
+    cond
+    | v == 0 && opc == 0: [plain, 0, 2]
+    | v == 0 && opc == 1 && l == 1 && mode != 0: [#'ldpsw, 1, 2]
+    | v == 0 && opc == 1 && l == 0 && mode != 0: [#'stgp, 1, 4]
+    | v == 0 && opc == 2: [plain, 1, 3]
+    | v == 0 && opc == 3: [unpriv, 1, 3]
+    | v == 1 && opc < 3: [plain, opc + 4, opc + 2]
+    | v == 1: [unpriv, 6, 4]
+    | ~else: [#false, 0, 0]
+  match opcode
+  | op :: Symbol:
+      def offset = simm bits.(<<) scale
+      def base = XS(n)
+      def mem:
+        match mode
+        | 1: MemPostIndex(base, offset)
+        | 3: MemPreIndex(base, offset)
+        | ~else: MemOffset(base, offset)
+      fun r(i :~ Int):
+        match reg
+        | 0: W(i)
+        | 1: X(i)
+        | ~else: fpr(reg - 2, i)
+      def ok:
+        cond
+        | l == 1 && t == t2: #false
+        | v == 0 && (mode == 1 || mode == 3) && n != 31 && (n == t || n == t2): #false
+        | ~else: #true
+      mk_up(w, a, op, [r(t), r(t2), mem], ok)
+  | ~else: #false
+
+//==============================================================================
+// Exclusives, load-acquires and store-releases, and compare-and-swap
+
+def size_suffix :: Array:
+  Array("b", "h", "", "")
+
+def order_suffix :: Array:
+  Array("", "l", "a", "al")
+
+fun sym(s :~ String) :~ Symbol:
+  Symbol.from_string(s)
+
+// Names by size and by bits that select a variant, built once.
+fun name_table(bases :~ List, sizes :~ Int) :~ Array:
+  for Array (i in 0 .. bases.length() * sizes):
+    sym((bases[i div sizes] :~ String) ++ (size_suffix[i mod sizes] :~ String))
+
+def exclusive_names :: Array:
+  // By o2:L:o0
+  name_table(["stxr", "stlxr", "ldxr", "ldaxr", "stllr", "stlr", "ldlar", "ldar"], 4)
+
+def exclusive_pair_names :: Array:
+  // By L:o0
+  Array(#'stxp, #'stlxp, #'ldxp, #'ldaxp)
+
+def cas_names :: Array:
+  // By L:o0 (acquire, release), then size
+  name_table(["cas", "casl", "casa", "casal"], 4)
+
+def casp_names :: Array:
+  Array(#'casp, #'caspl, #'caspa, #'caspal)
+
+fun decode_exclusive(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def size = fld(w, 30, 2)
+  def o2 = bit(w, 23)
+  def l = bit(w, 22)
+  def o1 = bit(w, 21)
+  def o0 = bit(w, 15)
+  def s = rm(w)
+  def t = rd(w)
+  def t2 = rt2(w)
+  def n = rn(w)
+  def sf = if size == 3 | 1 | 0
+  def mem = MemOffset(XS(n))
+  cond
+  | o1 == 0:
+      def variant = (o2 bits.(<<) 2) bits.or (l bits.(<<) 1) bits.or o0
+      def opcode = exclusive_names[variant * 4 + size]
+      cond
+      | o2 == 0 && l == 0:
+          // Store exclusive: the status register mustn't be a source.
+          mk_q(
+            w, a, opcode, [W(s), gpr(sf, t), mem],
+            cond
+            | s == t || (s == n && n != 31): #'unpredictable
+            | t2 != 31: #'noncanonical
+            | ~else: #false)
+      | ~else:
+          mk_nc(w, a, opcode, [gpr(sf, t), mem], s == 31 && t2 == 31)
+  | o2 == 0 && size >= 2:
+      def psf = size bits.and 1
+      def opcode = exclusive_pair_names[(l bits.(<<) 1) bits.or o0]
+      if l == 0
+      | mk_up(
+          w, a, opcode, [W(s), gpr(psf, t), gpr(psf, t2), mem],
+          s != t && s != t2 && (s != n || n == 31))
+      | mk_q(
+          w, a, opcode, [gpr(psf, t), gpr(psf, t2), mem],
+          cond
+          | t == t2: #'unpredictable
+          | s != 31: #'noncanonical
+          | ~else: #false)
+  | t2 != 31: #false
+  | o2 == 0:
+      // Compare and swap pair
+      def psf = size bits.and 1
+      cond
+      | (s bits.and 1) == 1 || (t bits.and 1) == 1: #false
+      | ~else:
+          mk(
+            w, a, casp_names[(l bits.(<<) 1) bits.or o0],
+            [gpr(psf, s), gpr(psf, s + 1), gpr(psf, t), gpr(psf, t + 1), mem])
+  | ~else:
+      mk(w, a, cas_names[(((l bits.(<<) 1) bits.or o0) * 4) + size], [gpr(sf, s), gpr(sf, t), mem])
+
+// The LSUI unprivileged exclusives and compare-and-swaps.
+fun decode_exclusive_unpriv(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def size = fld(w, 30, 2)
+  def o0 = bit(w, 15)
+  def s = rm(w)
+  def t = rd(w)
+  def t2 = rt2(w)
+  def n = rn(w)
+  def sf = size bits.and 1
+  def mem = MemOffset(XS(n))
+  match fld(w, 21, 3)
+  | 0 when size >= 2:
+      mk_q(
+        w, a, if o0 == 0 | #'sttxr | #'stltxr, [W(s), gpr(sf, t), mem],
+        cond
+        | s == t || (s == n && n != 31): #'unpredictable
+        | t2 != 31: #'noncanonical
+        | ~else: #false)
+  | 2 when size >= 2:
+      mk_nc(w, a, if o0 == 0 | #'ldtxr | #'ldatxr, [gpr(sf, t), mem], s == 31 && t2 == 31)
+  | op :: Int when op == 4 || op == 6:
+      def order :~ String = order_suffix[((op bits.and 2) bits.or o0)]
+      match size
+      | 3: mk_nc(w, a, sym("cas" ++ order ++ "t"), [X(s), X(t), mem], t2 == 31)
+      | 1:
+          cond
+          | (s bits.and 1) == 1 || (t bits.and 1) == 1: #false
+          | ~else:
+              mk_nc(
+                w, a, sym("casp" ++ order ++ "t"),
+                [X(s), X(s + 1), X(t), X(t + 1), mem],
+                t2 == 31)
+      | ~else: #false
+  | ~else: #false
+
+//==============================================================================
+// Atomic memory operations
+
+def atomic_names :: Array:
+  // By opc, then A:R, then size
+  def bases = ["ldadd", "ldclr", "ldeor", "ldset", "ldsmax", "ldsmin", "ldumax", "ldumin"]
+  for Array (i in 0 .. 8 * 4 * 4):
+    sym(
+      (bases[i div 16] :~ String) ++ (order_suffix[(i div 4) mod 4] :~ String)
+        ++ (size_suffix[i mod 4] :~ String))
+
+def swp_names :: Array:
+  for Array (i in 0 .. 16):
+    sym("swp" ++ (order_suffix[i div 4] :~ String) ++ (size_suffix[i mod 4] :~ String))
+
+def ldapr_names :: Array:
+  Array(#'ldaprb, #'ldaprh, #'ldapr, #'ldapr)
+
+fun decode_atomic(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def size = fld(w, 30, 2)
+  def ar = fld(w, 22, 2)
+  def o3 = bit(w, 15)
+  def opc = fld(w, 12, 3)
+  def s = rm(w)
+  def t = rd(w)
+  def n = rn(w)
+  def sf = if size == 3 | 1 | 0
+  def mem = MemOffset(XS(n))
+  cond
+  | bit(w, 26) == 1: decode_fp_atomic(w, a)
+  | o3 == 0:
+      mk(w, a, atomic_names[opc * 16 + ar * 4 + size], [gpr(sf, s), gpr(sf, t), mem])
+  | opc == 0:
+      mk(w, a, swp_names[ar * 4 + size], [gpr(sf, s), gpr(sf, t), mem])
+  | opc == 4 && ar == 2:
+      mk_nc(w, a, ldapr_names[size], [gpr(sf, t), mem], s == 31)
+  | size == 3 && ar == 0:
+      // LS64, which transfers eight registers from an even one
+      cond
+      | (t bits.and 1) == 1 || t > 22: #false
+      | ~else:
+          match opc
+          | 1 when s == 31: mk(w, a, #'st64b, [X(t), mem])
+          | 5 when s == 31: mk(w, a, #'ld64b, [X(t), mem])
+          | 2: mk(w, a, #'st64bv0, [X(s), X(t), mem])
+          | 3: mk(w, a, #'st64bv, [X(s), X(t), mem])
+          | ~else: #false
+  | size <= 1 && opc >= 1 && opc <= 3:
+      // The THE `rcwclr`, `rcwswp`, and `rcwset` (and `rcws*` for size 1)
+      def base = match opc | 1: "clr" | 2: "swp" | ~else: "set"
+      mk(
+        w, a,
+        sym((if size == 0 | "rcw" | "rcws") ++ base ++ (order_suffix[ar] :~ String)),
+        [X(s), X(t), mem])
+  | ~else: #false
+
+def fp_atomic_ops :: Array:
+  Array("add", #false, #false, #false, "max", "min", "maxnm", "minnm")
+
+// The LSFE floating-point atomics, of H (BF16 for size 0), S, and D
+// registers, and their store forms (without a result).
+fun decode_fp_atomic(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def size = fld(w, 30, 2)
+  def ar = fld(w, 22, 2)
+  def s = rm(w)
+  def t = rd(w)
+  def r = if size == 0 | 1 | size
+  def f = if size == 0 | "bf" | "f"
+  def mem = MemOffset(XS(rn(w)))
+  match fp_atomic_ops[fld(w, 12, 3)]
+  | op :: String:
+      cond
+      | bit(w, 15) == 0:
+          mk(
+            w, a, sym("ld" ++ f ++ op ++ (order_suffix[ar] :~ String)),
+            [fpr(r, s), fpr(r, t), mem])
+      | t == 31 && bit(w, 23) == 0:
+          mk(w, a, sym("st" ++ f ++ op ++ (order_suffix[ar] :~ String)), [fpr(r, s), mem])
+      | ~else: #false
+  | ~else: #false
+
+//==============================================================================
+// Bits 29-24 = 011001: RCpc unscaled, memory copy and set, LSE128, memory
+// tags, and RCpc3.
+
+fun decode_011001(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def size = fld(w, 30, 2)
+  def op4 = fld(w, 10, 2)
+  cond
+  | size == 3 && bit(w, 21) == 1: decode_tags(w, a)
+  | bit(w, 21) == 1: decode_atomic128(w, a)
+  | op4 == 0: decode_rcpc_unscaled(w, a)
+  | op4 == 1: decode_mops(w, a, #false)
+  | op4 == 2: decode_rcpc3(w, a)
+  | ~else: decode_gcs_store(w, a)
+
+// The LSUI unprivileged atomics, the LSE128 atomics on pairs, and the THE
+// read-check-write instructions.
+fun decode_atomic128(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def size = fld(w, 30, 2)
+  def ar = fld(w, 22, 2)
+  def s = rm(w)
+  def t = rd(w)
+  def mem = MemOffset(XS(rn(w)))
+  def order :~ String = order_suffix[ar]
+  fun op3(base :~ String):
+    mk(w, a, sym(base ++ order), [gpr(size, s), gpr(size, t), mem])
+  fun pair(base :~ String):
+    if t == 31 || s == 31
+    | #false
+    | mk(w, a, sym(base ++ order), [X(t), X(s), mem])
+  fun cas_pair(base :~ String):
+    cond
+    | (s bits.and 1) == 1 || (t bits.and 1) == 1: #false
+    | ~else: mk(w, a, sym(base ++ order), [X(s), X(s + 1), X(t), X(t + 1), mem])
+  match (if size <= 1 | fld(w, 10, 6) | -1)
+  | 0b000001: op3("ldtadd")
+  | 0b000101: op3("ldtclr")
+  | 0b001101: op3("ldtset")
+  | 0b100001: op3("swpt")
+  | 0b000010: mk(w, a, sym((if size == 0 | "rcwcas" | "rcwscas") ++ order), [X(s), X(t), mem])
+  | 0b000011: cas_pair(if size == 0 | "rcwcasp" | "rcwscasp")
+  | 0b000100: (if size == 0 | pair("ldclrp") | #false)
+  | 0b001100: (if size == 0 | pair("ldsetp") | #false)
+  | 0b100000: (if size == 0 | pair("swpp") | #false)
+  | 0b100100: pair(if size == 0 | "rcwclrp" | "rcwsclrp")
+  | 0b101000: pair(if size == 0 | "rcwswpp" | "rcwsswpp")
+  | 0b101100: pair(if size == 0 | "rcwsetp" | "rcwssetp")
+  | ~else: #false
+
+// The RCpc3 pairs and writeback forms, and the LSCP pairs.
+fun decode_rcpc3(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def size = fld(w, 30, 2)
+  def opc = fld(w, 22, 2)
+  def op2 = fld(w, 12, 4)
+  def t = rd(w)
+  def t2 = rm(w)
+  def n = rn(w)
+  def base = XS(n)
+  def sf = size bits.and 1
+  def bytes = if sf == 1 | 8 | 4
+  cond
+  | size < 2: #false
+  | op2 == 1 && opc <= 1:
+      mk(w, a, if opc == 0 | #'stilp | #'ldiapp, [gpr(sf, t), gpr(sf, t2), MemOffset(base)])
+  | op2 == 0 && opc == 0:
+      mk(w, a, #'stilp, [gpr(sf, t), gpr(sf, t2), MemPreIndex(base, -2 * bytes)])
+  | op2 == 0 && opc == 1:
+      mk(w, a, #'ldiapp, [gpr(sf, t), gpr(sf, t2), MemPostIndex(base, 2 * bytes)])
+  | op2 == 0 && opc == 2 && t2 == 0:
+      mk(w, a, #'stlr, [gpr(sf, t), MemPreIndex(base, -bytes)])
+  | op2 == 0 && opc == 3 && t2 == 0:
+      mk(w, a, #'ldapr, [gpr(sf, t), MemPostIndex(base, bytes)])
+  | size == 3 && op2 == 5 && opc <= 1:
+      mk(w, a, if opc == 0 | #'stlp | #'ldap, [X(t), X(t2), MemOffset(base)])
+  | size == 3 && op2 == 7 && opc == 1:
+      mk(w, a, #'ldapp, [X(t), X(t2), MemOffset(base)])
+  | ~else: #false
+
+// The GCS stores `gcsstr` and `gcssttr`.
+fun decode_gcs_store(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  cond
+  | fld(w, 30, 2) == 3 && fld(w, 21, 3) == 0 && rm(w) == 31 && bit(w, 15) == 0:
+      match fld(w, 12, 3)
+      | 0: mk(w, a, #'gcsstr, [X(rd(w)), MemOffset(XS(rn(w)))])
+      | 1: mk(w, a, #'gcssttr, [X(rd(w)), MemOffset(XS(rn(w)))])
+      | ~else: #false
+  | ~else: #false
+
+def rcpc_names :: Array:
+  // By size, then opc
+  Array(
+    #'stlurb, #'ldapurb, #'ldapursb, #'ldapursb,
+    #'stlurh, #'ldapurh, #'ldapursh, #'ldapursh,
+    #'stlur, #'ldapur, #'ldapursw, #false,
+    #'stlur, #'ldapur, #false, #false)
+
+fun decode_rcpc_unscaled(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def size = fld(w, 30, 2)
+  def opc = fld(w, 22, 2)
+  match rcpc_names[size * 4 + opc]
+  | op :: Symbol:
+      def x = size == 3 || opc == 2
+      mk(
+        w, a, op,
+        [if x | X(rd(w)) | W(rd(w)), MemOffset(XS(rn(w)), sext(fld(w, 12, 9), 9))])
+  | ~else: #false
+
+fun decode_tags(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def opc = fld(w, 22, 2)
+  def op2 = fld(w, 10, 2)
+  def imm9 = fld(w, 12, 9)
+  def offset = sext(imm9, 9) * 16
+  def t = rd(w)
+  def base = XS(fld(w, 5, 5))
+  cond
+  | op2 == 0:
+      match opc
+      | 0: (if imm9 == 0 | mk(w, a, #'stzgm, [X(t), MemOffset(base)]) | #false)
+      | 1: mk(w, a, #'ldg, [X(t), MemOffset(base, offset)])
+      | 2: (if imm9 == 0 | mk(w, a, #'stgm, [X(t), MemOffset(base)]) | #false)
+      | ~else: (if imm9 == 0 | mk(w, a, #'ldgm, [X(t), MemOffset(base)]) | #false)
+  | ~else:
+      def opcode = match opc | 0: #'stg | 1: #'stzg | 2: #'st2g | ~else: #'stz2g
+      def mem:
+        match op2
+        | 1: MemPostIndex(base, offset)
+        | 2: MemOffset(base, offset)
+        | ~else: MemPreIndex(base, offset)
+      mk(w, a, opcode, [XS(t), mem])
+
+//==============================================================================
+// Memory copy and set (MOPS)
+
+def cpy_options :: Array:
+  Array(
+    "", "wt", "rt", "t", "wn", "wtwn", "rtwn", "twn",
+    "rn", "wtrn", "rtrn", "trn", "n", "wtn", "rtn", "tn")
+
+def set_options :: Array:
+  Array("", "t", "n", "tn")
+
+// The memory copy (with `f` for the forward-only `cpyf*`) and set (with `g`
+// for the `setg*` that also set tags) instructions, whose address registers
+// can't be `xzr` and must be distinct (or LLVM doesn't decode them).
+fun decode_mops(w :~ Int, a :~ Int, g :~ Boolean) :~ maybe(Instruction):
+  def stage = fld(w, 22, 2)
+  def d = rd(w)
+  def s = rm(w)
+  def n = rn(w)
+  def op = fld(w, 12, 4)
+  cond
+  | fld(w, 30, 2) != 0 || d == 31: #false
+  | stage == 3:
+      def which = op bits.(>>) 2
+      cond
+      | which == 3: #false
+      | ~else:
+          def name:
+            String.append(
+              if g | "setg" | "set",
+              match which | 0: "p" | 1: "m" | ~else: "e",
+              set_options[op bits.and 3])
+          if d != n && d != s && n != s
+          | mk(w, a, sym(name), [Writeback(MemOffset(X(d))), Writeback(X(n)), X(s)])
+          | #false
+  | s == 31: #false
+  | ~else:
+      def name:
+        String.append(
+          if g | "cpy" | "cpyf",
+          match stage | 0: "p" | 1: "m" | ~else: "e",
+          cpy_options[op])
+      if d != n && d != s && n != s
+      | mk(
+          w, a, sym(name),
+          [Writeback(MemOffset(X(d))), Writeback(MemOffset(X(s))), Writeback(X(n))])
+      | #false
+
+//==============================================================================
+// Bits 29-24 = 011101: memory copy (non-forward), tagging set, and the RCpc3
+// FP/SIMD loads and stores.
+
+fun decode_011101(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def op4 = fld(w, 10, 2)
+  cond
+  | bit(w, 21) == 1: #false
+  | op4 == 0 && fld(w, 22, 2) == 3 && fld(w, 30, 2) == 0 && (fld(w, 12, 4) bits.(>>) 2) < 3:
+      // The MOPS_GO `setgo*`, without a value register
+      def op = fld(w, 12, 4)
+      def d = rd(w)
+      def n = rn(w)
+      def name:
+        String.append(
+          "setgo",
+          match op bits.(>>) 2 | 0: "p" | 1: "m" | ~else: "e",
+          set_options[op bits.and 3])
+      if d == 31 || d == n
+      | #false
+      | mk_nc(w, a, sym(name), [Writeback(MemOffset(X(d))), Writeback(X(n))], rm(w) == 31)
+  | op4 == 1: decode_mops(w, a, #true)
+  | op4 == 2:
+      // `stlur` and `ldapur` of B, H, S, D, and Q registers
+      def size = fld(w, 30, 2)
+      def opc = fld(w, 22, 2)
+      def [opcode, r]:
+        match opc
+        | 0: [#'stlur, size]
+        | 1: [#'ldapur, size]
+        | 2: [if size == 0 | #'stlur | #false, 4]
+        | ~else: [if size == 0 | #'ldapur | #false, 4]
+      match opcode
+      | op :: Symbol:
+          mk(w, a, op, [fpr(r, rd(w)), MemOffset(XS(rn(w)), sext(fld(w, 12, 9), 9))])
+      | ~else: #false
+  | ~else: #false
+
+//==============================================================================
+// AdvSIMD load/store structures
+
+def elem_sizes :: Array:
+  Array(#'b, #'h, #'s, #'d)
+
+// The opcode and register count of a multiple-structure load or store, by
+// opcode.
+def multiple_kinds :: Array:
+  Array(
+    [4, 4], #false, [1, 4], #false, [3, 3], #false, [1, 3], [1, 1],
+    [2, 2], #false, [1, 2], #false, #false, #false, #false, #false)
+
+fun struct_opcode(l :~ Int, selem :~ Int, suffix :~ String) :~ Symbol:
+  sym((if l == 1 | "ld" | "st") ++ to_string(selem) ++ suffix)
+
+fun decode_simd_struct(w :~ Int, a :~ Int) :~ maybe(Instruction):
+  def q = bit(w, 30)
+  def l = bit(w, 22)
+  def post = bit(w, 23) == 1
+  def t = rd(w)
+  def m = rm(w)
+  def base = XS(rn(w))
+  // The address operand, with `bytes` as the immediate post-increment.
+  fun addr(bytes :~ Int) :~ Operand:
+    cond
+    | !post: MemOffset(base)
+    | m == 31: MemPostIndex(base, bytes)
+    | ~else: MemPostIndex(base, X(m))
+  cond
+  | bit(w, 31) == 1: #false
+  | bit(w, 24) == 0:
+      // Multiple structures
+      def size = fld(w, 10, 2)
+      match multiple_kinds[fld(w, 12, 4)]
+      | [selem :: Int, regs :: Int]:
+          cond
+          | (!post && m != 0) || bit(w, 21) == 1: #false
+          | selem > 1 && size == 3 && q == 0: #false
+          | ~else:
+              def lanes = (8 bits.(<<) q) bits.(>>) size
+              mk(
+                w, a, struct_opcode(l, selem, ""),
+                [VList(t, regs, elem_sizes[size], lanes), addr(regs * (8 bits.(<<) q))])
+      | ~else: #false
+  | ~else:
+      // Single structures
+      def opcode = fld(w, 13, 3)
+      def s = bit(w, 12)
+      def size = fld(w, 10, 2)
+      def selem = (((opcode bits.and 1) bits.(<<) 1) bits.or bit(w, 21)) + 1
+      cond
+      | !post && m == 1 && opcode == 4 && s == 0 && size == 1 && bit(w, 21) == 0:
+          // RCpc3 `ldap1` and `stl1`
+          mk(w, a, if l == 1 | #'ldap1 | #'stl1, [VListElem(t, 1, #'d, q), MemOffset(base)])
+      | !post && m != 0: #false
+      | opcode >= 6:
+          // Load and replicate
+          cond
+          | l == 0 || s == 1: #false
+          | ~else:
+              def lanes = (8 bits.(<<) q) bits.(>>) size
+              mk(
+                w, a, struct_opcode(l, selem, "r"),
+                [VList(t, selem, elem_sizes[size], lanes), addr(selem bits.(<<) size)])
+      | ~else:
+          def [esize, index]:
+            match opcode bits.(>>) 1
+            | 0: [0, (q bits.(<<) 3) bits.or (s bits.(<<) 2) bits.or size]
+            | 1:
+                if (size bits.and 1) == 0
+                | [1, (q bits.(<<) 2) bits.or (s bits.(<<) 1) bits.or (size bits.(>>) 1)]
+                | [#false, 0]
+            | ~else:
+                cond
+                | size == 0: [2, (q bits.(<<) 1) bits.or s]
+                | size == 1 && s == 0: [3, q]
+                | ~else: [#false, 0]
+          match esize
+          | e :: Int:
+              mk(
+                w, a, struct_opcode(l, selem, ""),
+                [VListElem(t, selem, elem_sizes[e], index), addr(selem bits.(<<) e)])
+          | ~else: #false

@@ -1,0 +1,19 @@
+#lang rhombus/static
+
+// The visitor interface: `InstructionVisitor` has a method for an instruction,
+// and one for bytes that don't encode one. The decoder calls them, and returns
+// what they do; the text printer implements them.
+
+export:
+  InstructionVisitor
+
+class InstructionVisitor():
+  nonfinal
+
+  // The instruction at `address` that `bytes` encodes: its (Intel) mnemonic, as
+  // a symbol, its operands in Intel order, and its `Encoding`.
+  method instruction(address, bytes, mnemonic, operands, encoding): #false
+
+  // Bytes that don't decode as an instruction: an undefined opcode, or an
+  // instruction cut short by the end of the bytes.
+  method unknown(address, bytes): #false

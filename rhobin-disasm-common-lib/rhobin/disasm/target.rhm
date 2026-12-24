@@ -1,0 +1,17 @@
+#lang rhombus/static
+
+// What can be disassembled.
+
+export:
+  Arch
+  Format
+
+enum Arch
+| aarch64
+| x86_64
+| x86
+
+enum Format
+| elf
+| macho
+| raw

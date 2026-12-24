@@ -1,0 +1,15 @@
+#lang rhombus/static
+
+// The properties of symbols.
+
+import:
+  rhobin/common/bytes_like open
+  "private/codes.rhm" open
+
+export:
+  Alias
+  StabType
+
+// The target of an N_INDR symbol, in place of the section that defines the
+// symbol.
+class Alias(name :: bytes_like)

@@ -1,0 +1,24 @@
+#lang rhombus/static
+
+// The properties of symbols.
+
+import:
+  "private/codes.rhm" open
+
+export:
+  SymbolType
+  SymbolBinding
+  SymbolVisibility
+  ReservedSection
+
+// A reserved section index (SHN_LORESERVE through SHN_HIRESERVE) without a
+// symbolic name, such as that of a processor-specific common section, in place
+// of the section that defines a symbol.
+class ReservedSection(index :: Int.in(0xFF00, 0xFFFE)):
+  constructor (index :: Int.in(0xFF00, 0xFFFE)):
+    when index == 0xFFF1 || index == 0xFFF2
+    | error(
+        ~who: "elf.ReservedSection",
+        "index has a symbolic name; use #'absolute or #'common instead",
+        error.val(~label: "index", index))
+    super(index)

@@ -1,0 +1,13 @@
+#lang rhombus/static
+
+// System operands.
+
+import:
+  "private/operand.rhm" open
+
+export:
+  SysReg
+  PState
+  CReg
+  Barrier
+  Prefetch

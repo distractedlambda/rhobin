@@ -6,7 +6,7 @@
 
 import:
   lib("racket/base.rkt") as rkt
-  "operand.rhm" open
+  rhobin/aarch64/private/operand open
   "notation.rhm" open
 
 export:
