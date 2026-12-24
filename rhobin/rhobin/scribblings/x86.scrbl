@@ -98,7 +98,7 @@ specifically:
   extensions: masking and zeroing, broadcasts, static
   rounding and suppression of exceptions, compressed 8-bit
   displacements, the vector registers 16 through 31, and
-  gathers and scatters.})
+  gathers and scatters (and AVX512-ER, but not AVX512-PF).})
 
 The tables of the opcode maps were checked against LLVM's
 disassembler over every value of the fields that select an
@@ -113,8 +113,8 @@ are not decoded at all, but produce an
 @rhombus(x86.Unknown, ~class) instead: APX (the REX2 prefix,
 EVEX map 4, the extended general-purpose registers, and
 EVEX-promoted instructions), AMX, XOP and TBM, 3DNow!
-(except @tt{femms}), Key Locker, AVX512-PF and AVX512-ER
-(whose instructions LLVM still decodes), @tt{vp2intersect},
+(except @tt{femms}), Key Locker, AVX512-PF (whose
+instructions LLVM still decodes), @tt{vp2intersect},
 AVX512-BMM, @tt{vpermil2ps} and @tt{vpermil2pd}, and far
 branches with an immediate pointer (@tt{ljmp} and
 @tt{lcall} with a selector and an offset, which exist only
@@ -458,7 +458,8 @@ decoder deliberately differs from LLVM, are as follows:
     of a relative branch), each with a size of @rhombus(0)
     if there is none; likewise, @rhombus(imm2_offset) and
     @rhombus(imm2_size) locate the second immediate of
-    @tt{enter}, @tt{extrq}, and @tt{insertq}.},
+    @tt{enter}, @tt{extrq}, and @tt{insertq}. (An @tt{is4}
+    immediate, which names a register, does not count.)},
 
     @item{The @rhombus(operand_size) and
     @rhombus(address_size) are the instruction's operand and
