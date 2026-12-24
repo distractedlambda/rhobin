@@ -37,6 +37,7 @@ def shdr_fields = {
 
 def sym_fields = {
   #'name: [0, 4, 0, 4],
+  #'info: [12, 1, 4, 1],
   #'shndx: [14, 2, 6, 2],
 }
 
@@ -260,6 +261,21 @@ fun test(cls :: elf.Class, byte_order :: elf.ByteOrder):
     check image.with_shdr(group, #'type, 18).decode() ~throws "symbol table has more than one extended-index section"
     // One whose link isn't to a symbol table is kept as is.
     check is_raw(image.with_shdr(shndx, #'link, text).section(shndx), #'symtab_shndx) ~is #true
+
+  //----------------------------------------------------------------------------
+  // Problems that decoding tolerates, but not encoding.
+  block:
+    def misaligned = image.with_shdr(text, #'addralign, 3)
+    check misaligned.section(text).alignment ~is 3
+    check misaligned.decode().to_bytes() ~throws "section alignment is not a power of two"
+  block:
+    // A global section symbol, and then a local function.
+    def misordered = image.with_sym(symtab, 1, #'info, 0x13).with_sym(symtab, 2, #'info, 0x02)
+    check:
+      for List (s in (misordered.section(symtab) :~ elf.SymbolTableSection).symbols):
+        [s.binding, s.type]
+      ~is [[#'global, #'section], [#'local, #'func]]
+    check misordered.decode().to_bytes() ~throws "local symbol follows a non-local symbol"
 
   //----------------------------------------------------------------------------
   // Relocations.

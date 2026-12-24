@@ -82,9 +82,12 @@ everything this library represents, which includes all
 section contents, but @italic{not} the original file
 layout: offsets, padding, and the order of strings within
 string tables may all change. Conversely, decoding an
-encoded object always produces an equal
-@rhombus(elf.Object, ~class), and encoding is
-deterministic.
+encoded object produces an equal
+@rhombus(elf.Object, ~class), as long as the original is in
+the form that decoding produces; for example, it must use a
+symbol, not a number, for any constant that has one, and an
+@rhombus(elf.RawSection, ~class) only for a section that no
+other class represents. Encoding is deterministic.
 
 The following are not currently supported:
 @itemlist(
@@ -182,7 +185,11 @@ The following are not currently supported:
   Decoding fails with an error if the input is not a
   well-formed ELF relocatable object file, including when a
   table's entry size is nonstandard, or when a reference to
-  a section, symbol, or string is out of range.
+  a section, symbol, or string is out of range. However,
+  decoding tolerates a section alignment that is not a power
+  of two and a local symbol that follows a non-local one,
+  even though such an object can't be encoded again until
+  they are corrected.
 
   A string table is decoded as an
   @rhombus(elf.StringTableSection, ~class) only if it holds
