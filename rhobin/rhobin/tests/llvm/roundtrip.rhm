@@ -38,6 +38,12 @@ fun check_round_trip(m :: llvm.Module, ~verify: verify = #true):
   check encode(m) ~is out
   if verify | check_text(m, out) | m.to_text()
 
+// The blocks with an ID among a block's items (or a file's).
+fun blocks_of(items :: List, id :: Int) :: List.of(bs.Block):
+  for List (b in items):
+    skip_when !(b is_a bs.Block && (b :~ bs.Block).id == id)
+    b
+
 //==============================================================================
 // Files
 
@@ -548,6 +554,38 @@ check_round_trip(
             llvm.Ret(local("va"), ~metadata: {"custom": 1, "other": 0})])])],
     ~metadata: [llvm.MDNode(["call"]), llvm.MDNode([], ~distinct: #true)]))
 
+// Fast-math flags on calls that return aggregates of floating-point numbers.
+block:
+  def pair = llvm.StructType([#'double, #'double])
+  def pairs = llvm.ArrayType(3, llvm.VectorType(2, #'float))
+  check_round_trip(
+    llvm.Module(
+      ~triple: triple,
+      ~datalayout: datalayout,
+      ~functions: [
+        llvm.Function("sincos", fn(pair, [#'double])),
+        llvm.Function("many", fn(pairs, [])),
+        define(
+          "f", fn(pairs, [#'double]),
+          ["x"],
+          [bb(
+             "entry",
+             [llvm.Call(
+                fn(pair, [#'double]), global("sincos"), [local("x")],
+                ~fast_math: {#'nnan, #'ninf}, ~name: "p"),
+              llvm.Call(fn(pairs, []), global("many"), [], ~fast_math: {#'nsz}, ~name: "m"),
+              llvm.Ret(local("m"))])])]))
+
+// A type attribute without a type, which textual IR can't express.
+block:
+  def m:
+    llvm.Module(
+      ~functions: [
+        llvm.Function(
+          "f", fn(#'void, [ptr]),
+          ~attributes: llvm.AttributeList(~params: [{llvm.TypeAttr(#'byval)}]))])
+  check llvm.Module.from_bytes(encode(m)) ~is m
+
 // Exceptions: a personality, invokes (with attributes and a bundle),
 // landing pads with catch, filter, and cleanup clauses, and resume.
 check_round_trip(
@@ -693,10 +731,7 @@ block:
   check_round_trip(m, ~verify: #false)
   // The function block's records, as LLVM's writer would write them.
   def fn_block :: bs.Block:
-    for any (b in bs.read_bitcode(encode(m))):
-      b is_a bs.Block && (b :~ bs.Block).id == 8
-        && (for any (sb in (b :~ bs.Block).items):
-              sb is_a bs.Block && (sb :~ bs.Block).id == 12 && sb)
+    blocks_of(blocks_of(bs.read_bitcode(encode(m)), 8)[0].items, 12)[0]
   check:
     for List (r in fn_block.items):
       skip_when !(r is_a bs.Record)
@@ -979,6 +1014,49 @@ block:
                 "taken")]),
            bb("taken", [llvm.Ret(local("r"))])])]))
 
+// The functions that use a block's address, however deep in a constant, are
+// listed in the function of the block, so that LLVM's reader can read them
+// both when it reads lazily.
+block:
+  def one = llvm.BlockAddressConstant(global("later"), "one")
+  def two = llvm.BlockAddressConstant(global("later"), "two")
+  fun address(c) :: llvm.Constant:
+    llvm.CastConstant(#'ptrtoint, c, i64)
+  def ptrs = llvm.ArrayType(2, ptr)
+  for (c :: llvm.Constant in [
+         one,
+         address(two),
+         llvm.BinaryConstant(#'sub, address(two), address(one)),
+         llvm.BinaryConstant(#'sub, int(i64, 0), address(one)),
+         llvm.GepConstant(i8, two, [int(i64, 4)]),
+         llvm.GepConstant(i8, global("g"), [address(one)]),
+         llvm.AggregateConstant(ptrs, [global("g"), one]),
+         llvm.PtrAuthConstant(one, 1),
+         llvm.PtrAuthConstant(global("g"), 1, ~addr_discriminator: one)]):
+    def m:
+      llvm.Module(
+        ~triple: triple,
+        ~globals: [llvm.GlobalVariable("g", i64)],
+        ~functions: [
+          define(
+            "user", fn(#'void, []),
+            [],
+            [bb("entry", [llvm.Store(c, global("g"), ~align: 8), llvm.Ret()])]),
+          define(
+            "later", fn(#'void, [ptr]),
+            ["p"],
+            [bb("entry", [llvm.IndirectBr(local("p"), ["one", "two"])]),
+             bb("one", [llvm.Ret()]),
+             bb("two", [llvm.Ret()])])])
+    check_round_trip(m)
+    // Each function's BLOCKADDR_USERS records.
+    check:
+      for List (fb in blocks_of(blocks_of(bs.read_bitcode(encode(m)), 8)[0].items, 12)):
+        for List (r in fb.items):
+          skip_when !(r is_a bs.Record && (r :~ bs.Record).code == 60)
+          (r :~ bs.Record).fields.to_list()
+      ~is [[], [[1]]]
+
 // A wide inrange, which `opt` would accept only with an index width of 128
 // in the data layout.
 check:
@@ -1102,3 +1180,14 @@ block:
         llvm.NamedMetadata("llvm.dbg.cu", [0]),
         llvm.NamedMetadata("llvm.module.flags", [40]),
         llvm.NamedMetadata("extra", [21, 31, 32, 34, 37, 38, 39, 23, 41])]))
+
+// A compile unit for a dialect of its language.
+check_round_trip(
+  llvm.Module(
+    ~metadata: [
+      llvm.DICompileUnit(1, ~language: #'C_plus_plus_17, ~dialect: #'tile),
+      llvm.DIFile("dialect.cpp", "/tmp"),
+      llvm.MDNode([int(i32, 2), "Debug Info Version", int(i32, 3)])],
+    ~named_metadata: [
+      llvm.NamedMetadata("llvm.dbg.cu", [0]),
+      llvm.NamedMetadata("llvm.module.flags", [2])]))

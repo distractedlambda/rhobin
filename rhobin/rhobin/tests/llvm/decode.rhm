@@ -20,7 +20,7 @@ def good_fixtures:
   ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
    "exceptions.bc", "local-metadata.bc", "extras.bc", "types.bc", "ifunc.bc",
    "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc", "debug-info.bc",
-   "debug.bc", "debug-O0.bc"]
+   "debug.bc", "debug-O0.bc", "struct-order.bc"]
 
 def modules :: Map:
   for Map (name in good_fixtures):
@@ -1024,6 +1024,16 @@ block:
   check:
     inst(function(m, "bytes"), "c")
     ~is llvm.Cast(#'bitcast, local("v"), llvm.VectorType(4, b8), ~name: "c")
+
+// Unnamed structs are numbered in the order in which `llvm-dis` finds them:
+// here, that of their first uses in different kinds of places, which the
+// lengths of their arrays give.
+block:
+  def m :: llvm.Module = modules["struct-order.bc"]
+  check:
+    m.structs
+    ~is for List (i in 0 .. 21):
+          llvm.NamedStruct(i, ~body: [llvm.ArrayType(i, i8)])
 
 //==============================================================================
 // Metadata
