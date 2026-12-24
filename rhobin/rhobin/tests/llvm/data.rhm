@@ -1,0 +1,293 @@
+#lang rhombus/static
+
+// The data of LLVM IR that isn't visited: the constructors of types, attributes,
+// and the like normalize and check their arguments, and compare with `==`; and
+// the arguments of the methods for debug-info nodes, which every visitor checks.
+
+import:
+  "common.rhm" open
+  rhobin/llvm
+  rhobin/llvm/private/data
+
+def i1 = llvm.i1
+def i8 = llvm.i8
+def i16 = llvm.i16
+def i32 = llvm.i32
+def i64 = llvm.i64
+def ptr = llvm.ptr
+
+fun vec(n, t, ~scalable: scalable = #false) :: llvm.VectorType:
+  llvm.VectorType(n, t, ~scalable: scalable)
+
+//==============================================================================
+// Types
+
+check:
+  [i1, i8, i16, i32, i64, ptr]
+  ~is [llvm.IntType(1), llvm.IntType(8), llvm.IntType(16), llvm.IntType(32), llvm.IntType(64),
+       llvm.PtrType(0)]
+check llvm.IntType(1 bits.(<<) 23).bits ~is 1 bits.(<<) 23
+check llvm.IntType(0) ~throws "does not satisfy annotation"
+check llvm.IntType((1 bits.(<<) 23) + 1) ~throws "does not satisfy annotation"
+check llvm.ByteType(1 bits.(<<) 23).bits ~is 1 bits.(<<) 23
+check llvm.ByteType(0) ~throws "does not satisfy annotation"
+check llvm.ByteType(8) == i8 ~is #false
+check llvm.PtrType(0x1000000) ~throws "does not satisfy annotation"
+
+check llvm.FunctionType(#'void) ~is llvm.FunctionType(#'void, [], ~vararg: #false)
+check llvm.FunctionType(#'void, [#'metadata, #'token]).params ~is [#'metadata, #'token]
+check llvm.FunctionType(#'void, [#'bogus]) ~throws "does not satisfy annotation"
+for (t in [#'label, #'metadata, fn(i32, [])]):
+  check:
+    llvm.FunctionType(t)
+    ~throws values("llvm.FunctionType", "invalid function return type")
+for (t in [#'void, #'label, fn(i32, [])]):
+  check llvm.FunctionType(i32, [t]) ~throws "invalid function parameter type"
+
+// Structs, whose names are byte strings.
+check llvm.StructType([i32], ~name: "λ") ~is llvm.StructType([i32], ~name: #"\xCE\xBB")
+check llvm.StructType([i32], ~name: "") ~is llvm.StructType([i32])
+check llvm.StructType([i32], ~name: "s") == llvm.StructType([i32]) ~is #false
+check llvm.StructType([i32], ~packed: #true) == llvm.StructType([i32]) ~is #false
+check llvm.StructType(#false) == llvm.StructType([]) ~is #false
+check llvm.StructType(#false, ~name: "s").elements ~is #false
+check llvm.StructType(#false, ~packed: #true) ~throws "opaque struct is packed"
+check llvm.StructType([#'x86_amx]).elements ~is [#'x86_amx]
+for (t in [#'void, #'label, #'metadata, #'token, fn(i32, [])]):
+  check:
+    llvm.StructType([i32, t])
+    ~throws values("llvm.StructType", "invalid element type of a struct")
+  check llvm.ArrayType(2, t) ~throws "invalid element type of an array"
+check llvm.ArrayType(2, #'x86_amx) ~throws "invalid element type of an array"
+check llvm.ArrayType(1 bits.(<<) 40, i8).length ~is 1 bits.(<<) 40
+
+check vec(4, #'bfloat, ~scalable: #true).scalable ~is #true
+check vec(0xFFFFFFFF, llvm.ByteType(8)).length ~is 0xFFFFFFFF
+check vec(0, i32) ~throws "does not satisfy annotation"
+check vec(1 bits.(<<) 32, i32) ~throws "does not satisfy annotation"
+for (t in [#'void, #'x86_amx, llvm.ArrayType(2, i32)]):
+  check vec(4, t) ~throws "does not satisfy annotation"
+
+check:
+  llvm.TargetExtType("spirv.Image", [#'void, i32], [0, 0xFFFFFFFF])
+  ~is llvm.TargetExtType("spirv.Image", [#'void, i32], [0, 0xFFFFFFFF])
+check llvm.TargetExtType("t", [], [0x100000000]) ~throws "does not satisfy annotation"
+check llvm.TargetExtType("t", [#'bogus]) ~throws "does not satisfy annotation"
+// LLVM checks the number of parameters of some names.
+check llvm.TargetExtType("aarch64.svcount", [i32]) ~throws "wrong number of parameters"
+check llvm.TargetExtType("riscv.vector.tuple", [i32]) ~throws "wrong number of parameters"
+check llvm.TargetExtType("amdgcn.named.barrier", [], [1]).ints ~is [1]
+check llvm.TargetExtType("amdgcn.named.barrier") ~throws "wrong number of parameters"
+check llvm.TargetExtType("amdgpu.stridemark", [], [1, 2]) ~throws "wrong number of parameters"
+// Only some target extension types can be vector elements.
+check vec(2, llvm.TargetExtType("llvm.test.vectorelement")).length ~is 2
+check:
+  vec(2, llvm.TargetExtType("spirv.Event"))
+  ~throws "target extension type cannot be a vector element"
+
+// Types that have a zero.
+check:
+  for all (t in [i32, #'double, llvm.ByteType(8), ptr, llvm.StructType([i32]), vec(4, i32),
+                 llvm.ArrayType(2, i8), #'token, llvm.TargetExtType("spirv.Event"),
+                 llvm.TargetExtType("aarch64.svcount"), llvm.TargetExtType("wasm.externref"),
+                 vec(2, llvm.TargetExtType("llvm.test.vectorelement"))]):
+    data.has_zero(t)
+  ~is #true
+check:
+  for any (t in [#'void, #'label, #'metadata, #'x86_amx, fn(i32, []), llvm.StructType(#false),
+                 llvm.TargetExtType("spirv.Image"), llvm.TargetExtType("custom")]):
+    data.has_zero(t)
+  ~is #false
+
+check:
+  [
+    data.aggregate_element_type(vec(2, i8), 1),
+    data.aggregate_element_type(vec(2, i8), 2),
+    data.aggregate_element_type(vec(2, i8, ~scalable: #true), 5),
+    data.aggregate_element_type(llvm.ArrayType(0, i8), 0),
+    data.aggregate_element_type(llvm.StructType([i8, i32], ~name: "s"), 1),
+    data.aggregate_element_type(llvm.StructType(#false), 0),
+    data.aggregate_element_type(i32, 0)]
+  ~is [i8, #false, i8, #false, i32, #false, #false]
+
+// The types of instructions' results.
+block:
+  def p3 = llvm.PtrType(3)
+  def nx4 = vec(4, #'float, ~scalable: #true)
+  def inner = llvm.StructType([llvm.ArrayType(2, i64), ptr], ~packed: #true)
+  def agg = llvm.StructType([i32, inner], ~name: "pair")
+  check:
+    function(
+      #'void, [ptr, p3, vec(4, ptr), i64, i32, vec(4, i64), nx4, agg, i1],
+      fun(mb :: llvm.ModuleBuilder, fb :: llvm.FunctionBuilder):
+        def [p, q, ps, i, x, iv, fsv, a, c] = fb.params
+        def f = mb.function("g", fn(i32, [ptr], ~vararg: #true))
+        def token = mb.null(#'token)
+        for ([v :: llvm.Value, type] in [
+               // A pointer in the base's address space, or a vector of them when the
+               // base or an index is a vector.
+               [fb.gep(i8, p, [i]), ptr],
+               [fb.gep(i8, q, [i], ~flags: {#'inbounds}), p3],
+               [fb.gep(i8, q, [iv]), vec(4, p3)],
+               [fb.gep(i8, p, [mb.undef(vec(2, i32, ~scalable: #true))]),
+                vec(2, ptr, ~scalable: #true)],
+               [fb.gep(i8, ps, [i]), vec(4, ptr)],
+               [fb.gep(i8, p, []), ptr],
+               [fb.cmpxchg(p, x, x, #'seq_cst, #'seq_cst), llvm.StructType([i32, i1])],
+               [fb.icmp(#'slt, x, x), i1],
+               [fb.icmp(#'eq, iv, iv), vec(4, i1)],
+               [fb.icmp(#'eq, ps, ps), vec(4, i1)],
+               [fb.fcmp(#'olt, fsv, fsv), vec(4, i1, ~scalable: #true)],
+               [fb.shuffle_vector(iv, iv, [#false, 7, 0]), vec(3, i64)],
+               [fb.shuffle_vector(fsv, fsv, [0, 0]), vec(2, #'float, ~scalable: #true)],
+               [fb.extract_value(a, [0]), i32],
+               [fb.extract_value(a, [1]), inner],
+               [fb.extract_value(a, [1, 0, 1]), i64],
+               [fb.insert_value(a, x, [0]), agg],
+               [fb.extract_element(fsv, i), #'float],
+               [fb.insert_element(iv, i, x), vec(4, i64)],
+               [fb.call(fn(i32, [ptr], ~vararg: #true), f, [p, x]), i32],
+               [fb.binary(#'add, iv, iv), vec(4, i64)],
+               [fb.fneg(fsv), nx4],
+               [fb.cast(#'sext, x, i64), i64],
+               [fb.select(c, p, p), ptr],
+               [fb.phi(i32), i32],
+               [fb.alloca(i64), ptr],
+               [fb.alloca(i64, ~addrspace: 5), llvm.PtrType(5)],
+               [fb.load(#'double, p), #'double],
+               [fb.atomic_rmw(#'add, p, x, #'monotonic), i32],
+               [fb.landing_pad(llvm.StructType([ptr, i32]), ~cleanup: #true),
+                llvm.StructType([ptr, i32])],
+               [fb.catch_pad(token), #'token],
+               [fb.cleanup_pad(token), #'token],
+               [fb.va_arg(i32, p), i32],
+               [fb.freeze(iv), vec(4, i64)]]):
+          check v.type ~is type
+        check fb.store(x, p) ~is #false
+        check fb.fence(#'seq_cst) ~is #false
+        check fb.call(fn(#'void, []), f, []) ~is #false
+        def b = fb.insertion_block :: llvm.Block
+        check fb.catch_switch(token, [b]).type ~is #'token)
+    ~is_a Bytes
+
+//==============================================================================
+// Attributes
+
+// Trailing empty parameter sets are dropped.
+check:
+  llvm.AttributeList(~params: [Set{#'nonnull}, Set{}, Set{}])
+  ~is llvm.AttributeList(~params: [Set{#'nonnull}])
+check llvm.AttributeList(~params: [Set{}, Set{}]).is_empty ~is #true
+check:
+  llvm.AttributeList(~params: [Set{}, Set{#'noundef}]).params
+  ~is [Set{}, Set{#'noundef}]
+check llvm.TypeAttr(#'byval) ~is llvm.TypeAttr(#'byval, #false)
+check llvm.StringAttr("k") ~is llvm.StringAttr(#"k", #"")
+check llvm.AttributeList(~function: Set{"nounwind"}) ~throws "does not satisfy annotation"
+check llvm.AttributeList(~function: Set{0}) ~throws "does not satisfy annotation"
+
+// Bounds are kept modulo 2^bits.
+check:
+  def r = llvm.RangeAttr(#'range, 8, -1, 128)
+  [r.lower, r.upper, r.signed_lower, r.signed_upper]
+  ~is [255, 128, -1, -128]
+check llvm.RangeAttr(#'range, 8, -1, 1) ~is llvm.RangeAttr(#'range, 8, 255, 1)
+check:
+  llvm.RangeListAttr(#'initializes, 64, [Pair(-8, 0), Pair(8, 16)]).ranges
+  ~is [Pair((1 bits.(<<) 64) - 8, 0), Pair(8, 16)]
+
+//==============================================================================
+// Others
+
+// inrange: signed bounds, of 64 bits by default, that can't be empty or wrap
+// around.
+check llvm.InRange(-16, 8) ~is llvm.InRange(-16, 8, ~bits: 64)
+check llvm.InRange(-128, 127, ~bits: 8).start ~is -128
+check llvm.InRange(8, 8) ~throws values("llvm.InRange", "start is not less than end")
+check llvm.InRange(8, -8) ~throws "start is not less than end"
+check llvm.InRange(-129, 0, ~bits: 8) ~throws values("llvm.InRange", "bounds do not fit the width")
+check llvm.InRange(0, 128, ~bits: 8) ~throws "bounds do not fit the width"
+check llvm.InRange(0, 1, ~bits: 0) ~throws "does not satisfy annotation"
+
+check llvm.DIPtrAuthData(0, ~isa_pointer: #true).isa_pointer ~is #true
+check llvm.DIPtrAuthData(0) ~throws "all-zero data"
+check llvm.DIPtrAuthData(16) ~throws "does not satisfy annotation"
+
+//==============================================================================
+// The arguments of the methods for debug-info nodes
+
+def v = llvm.ModuleVisitor()
+
+// Ranges of numbers.
+check v.di_location(0, ~column: 0xFFFF) ~is #false
+check v.di_location(0, ~column: 0x10000) ~throws "does not satisfy annotation"
+check v.di_location(0, ~atom_rank: 8) ~throws "does not satisfy annotation"
+check v.di_local_variable(0, ~arg: 0x10000) ~throws "does not satisfy annotation"
+check v.di_subprogram(0, ~this_adjustment: -0x80000000) ~is #false
+check v.di_subprogram(0, ~this_adjustment: 0x80000000) ~throws "does not satisfy annotation"
+check v.di_expression([(1 bits.(<<) 64) - 1]) ~is #false
+check v.di_expression([1 bits.(<<) 64]) ~throws "does not satisfy annotation"
+// Open enumerations take numbers in the range of their fields.
+check v.di_derived_type(0x34, 0) ~is #false
+check v.di_derived_type(0x10000, 0) ~throws "does not satisfy annotation"
+check v.di_subroutine_type(0, ~cc: 0x100) ~throws "does not satisfy annotation"
+check v.di_composite_type(#'array_type, ~runtime_lang: 0x10000) ~is #false
+check v.di_basic_type(~encoding: #'float) ~is #false
+check v.di_basic_type(~encoding: #'bogus) ~throws "does not satisfy annotation"
+// Flags: at most one accessibility and one pointer-to-member representation,
+// and numbers only for the bits that LLVM doesn't name (other than 21).
+check v.di_basic_type(~flags: {#'public, #'vector, 1 bits.(<<) 31}) ~is #false
+for (flags in [{#'public, #'private}, {#'single_inheritance, #'virtual_inheritance}, {4}, {3},
+               {1 bits.(<<) 21}, {1 bits.(<<) 32}]):
+  check v.di_basic_type(~flags: flags) ~throws "does not satisfy annotation"
+check v.di_subprogram(0, ~sp_flags: {#'pure, 0x400}) ~is #false
+check v.di_subprogram(0, ~sp_flags: {0x8}) ~throws "does not satisfy annotation"
+check:
+  v.di_subprogram(0, ~sp_flags: {#'definition})
+  ~throws values("llvm.ModuleVisitor.di_subprogram", "a definition must be distinct")
+check v.di_subprogram(0, ~sp_flags: {#'definition}, ~distinct: #true) ~is #false
+// Integers of a width, which is by default the least one that holds them.
+check v.di_enumerator("e", -4, ~bits: 3) ~is #false
+check v.di_enumerator("e", 7, ~bits: 3) ~is #false
+check v.di_enumerator("e", 8, ~bits: 3) ~throws "integer does not fit its width"
+check v.di_enumerator("e", -5, ~bits: 3) ~throws "integer does not fit its width"
+check:
+  v.di_fixed_point_type(~numerator: 4, ~numerator_bits: 2)
+  ~throws "integer does not fit its width"
+check:
+  lines_with(
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        mb.named_metadata(
+          "n",
+          [mb.di_enumerator("a", -1), mb.di_enumerator("b", 7, ~bits: 3),
+           mb.di_enumerator("c", 255, ~bits: 8, ~is_unsigned: #true),
+           mb.di_enumerator("d", 1 bits.(<<) 100)])),
+    "DIEnumerator")
+  ~is ["!0 = !DIEnumerator(name: \"a\", value: -1)",
+       "!1 = !DIEnumerator(name: \"b\", value: -1)",
+       "!2 = !DIEnumerator(name: \"c\", value: 255, isUnsigned: true)",
+       "!3 = !DIEnumerator(name: \"d\", value: 1267650600228229401496703205376)"]
+// Checksums, languages, and pointer authentication.
+check v.di_file("a.c", "", ~checksum_kind: #'md5, ~checksum: "00") ~is #false
+check v.di_file("a.c", "", ~checksum_kind: #'md5) ~throws "a checksum needs both"
+check v.di_file("a.c", "", ~checksum: "00") ~throws "a checksum needs both"
+check v.di_compile_unit(0) ~throws "needs exactly one of a language"
+check:
+  v.di_compile_unit(0, ~language: #'C, ~source_language_name: #'C)
+  ~throws "needs exactly one of a language"
+check v.di_compile_unit(0, ~language: 0x10000) ~throws "language is not a 16-bit number"
+check:
+  v.di_compile_unit(0, ~language: #'C, ~source_language_version: 1)
+  ~throws "a source language version needs a source language name"
+check v.di_compile_unit(0, ~source_language_name: #'C, ~source_language_version: 1) ~is #false
+check:
+  v.di_derived_type(#'LLVM_ptrauth_type, 0, ~ptr_auth: llvm.DIPtrAuthData(1))
+  ~is #false
+for (tag in [#'LLVM_ptrauth_type, 0x4300]):
+  check:
+    v.di_derived_type(tag, 0, ~align: 8)
+    ~throws "a pointer-authentication type has no alignment"
+check:
+  v.di_derived_type(#'pointer_type, 0, ~ptr_auth: llvm.DIPtrAuthData(1))
+  ~throws "only a pointer-authentication type"

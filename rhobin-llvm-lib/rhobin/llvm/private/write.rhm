@@ -1,0 +1,628 @@
+#lang rhombus/static
+
+// Writing a finished module, by numbering what its records refer to by handles
+// (see `tables.rhm`).
+//
+// Value IDs. The global values come first, in the order that they were added,
+// and then the module's constants; within a function, its parameters, its own
+// constants, and the results of its instructions follow. The module's constants
+// are those of global values and metadata; a function's are the others that its
+// instructions use.
+//
+// Metadata IDs. The module's metadata block has the strings, then the constants
+// as metadata, and then all the nodes. A function's metadata block has only its
+// function-local metadata: first its local values as metadata and then its
+// DIArgLists, each in the order of first use, as LLVM writes them.
+//
+// All records are unabbreviated except those with blobs, so the other blocks
+// have the smallest abbrev width, 2.
+
+import:
+  "bitstream.rhm" as bs
+  "codes.rhm" open
+  "data.rhm" open
+  "tables.rhm" open
+  "vec.rhm" open
+  rhobin/common/list open
+
+export:
+  write_module
+
+//==============================================================================
+// Records' fields, accumulated in a reusable array.
+
+class Fields(mutable arr :~ Array, mutable count :~ Int):
+  constructor ():
+    super(Array.make(32, 0), 0)
+
+  method add(v :~ Int) :~ Void:
+    when count == arr.length()
+    | def a = Array.make(count * 2, 0)
+      a.copy_from(0, arr)
+      arr := a
+    arr[count] := v
+    count := count + 1
+
+  // The bytes of a byte string, or of a string's UTF-8 encoding, each as a
+  // field.
+  method add_string(s :~ String || Bytes) :~ Void:
+    def bstr :~ Bytes:
+      match s
+      | b :: Bytes: b
+      | s :~ String: s.utf8_bytes()
+    for (b in bstr):
+      add(b)
+
+  // The fields, after which the accumulator is empty.
+  method take() :~ Array:
+    def a = arr.copy(0, count)
+    count := 0
+    a
+
+fun string_fields(s :~ String || Bytes) :~ Array:
+  def f = Fields()
+  f.add_string(s)
+  f.take()
+
+//==============================================================================
+// Types and attributes
+
+fun write_types(w :~ bs.BitWriter, ts :~ Tables) :~ Void:
+  w.enter_block(type_block_id_new, ~abbrev_width: 2)
+  w.record(type_code_numentry, [ts.types.count])
+  fun ids(types :~ List) :~ List:
+    for List (t in types): type_id("llvm.ModuleBuilder.finish", ts, t)
+  fun bit(b :~ Boolean) :~ Int:
+    if b | 1 | 0
+  for (i in 0 .. ts.types.count):
+    match ts.types.get(i)
+    | #'void: w.record(type_code_void)
+    | #'half: w.record(type_code_half)
+    | #'bfloat: w.record(type_code_bfloat)
+    | #'float: w.record(type_code_float)
+    | #'double: w.record(type_code_double)
+    | #'x86_fp80: w.record(type_code_x86_fp80)
+    | #'fp128: w.record(type_code_fp128)
+    | #'ppc_fp128: w.record(type_code_ppc_fp128)
+    | #'label: w.record(type_code_label)
+    | #'metadata: w.record(type_code_metadata)
+    | #'token: w.record(type_code_token)
+    | #'x86_amx: w.record(type_code_x86_amx)
+    | IntType(width): w.record(type_code_integer, [width])
+    | ByteType(width): w.record(type_code_byte, [width])
+    | PtrType(addrspace): w.record(type_code_opaque_pointer, [addrspace])
+    | t :: FunctionType:
+        w.record(type_code_function, [bit(t.vararg), & ids([t.ret, & t.params])])
+    | t :: StructType:
+        match t.name
+        | name :: Bytes: w.record(type_code_struct_name, string_fields(name))
+        | ~else: #void
+        match t.elements
+        | elts :: List:
+            w.record(
+              if t.name | type_code_struct_named | type_code_struct_anon,
+              [bit(t.packed), & ids(elts)])
+        | ~else: w.record(type_code_opaque, [0])
+    | ArrayType(n, element): w.record(type_code_array, [n, & ids([element])])
+    | t :: VectorType:
+        w.record(
+          type_code_vector, [t.length, & ids([t.element]), & if t.scalable | [1] | []])
+    | TargetExtType(name, types, ints):
+        w.record(type_code_struct_name, string_fields(name))
+        w.record(type_code_target_type, [types.length(), & ids(types), & ints])
+  w.exit_block()
+
+fun write_attributes(w :~ bs.BitWriter, ts :~ Tables) :~ Void:
+  def groups = ts.attr_groups.items
+  def lists = ts.attr_lists.items
+  when groups.count > 0
+  | w.enter_block(paramattr_group_block_id)
+    for (i in 0 .. groups.count):
+      def Pair(index, fields :~ List) = groups.get(i)
+      w.record(paramattr_grp_code_entry, [i + 1, index, & fields])
+    w.exit_block()
+    w.enter_block(paramattr_block_id)
+    for (i in 0 .. lists.count):
+      w.record(paramattr_code_entry, lists.get(i))
+    w.exit_block()
+
+fun write_strings(w :~ bs.BitWriter, block_id :~ Int, code :~ Int, strings :~ Vec) :~ Void:
+  when strings.count > 0
+  | w.enter_block(block_id)
+    for (i in 0 .. strings.count):
+      w.record(code, string_fields(strings.get(i)))
+    w.exit_block()
+
+//==============================================================================
+// Constants
+
+// Adds a constant to a table (the module's, 0, or a function's) after its
+// operands, unless it's already there or in the module's.
+fun add_constant(list :~ Vec, table :~ Int, v :~ EValue) :~ Void:
+  match v
+  | c :: Const:
+      unless c.table == 0 || c.table == table
+      | c.table := table
+        match c.fields
+        | fields :: List:
+            for (f in fields):
+              match f
+              | o :: Const: add_constant(list, table, o)
+              | ~else: #void
+        | ~else: #void
+        list.add(c)
+  | ~else: #void
+
+fun number_constants(list :~ Vec, first_id :~ Int) :~ Void:
+  for (i in 0 .. list.count):
+    (list.get(i) :~ Const).id := first_id + i
+
+fun write_constants(w :~ bs.BitWriter, list :~ Vec) :~ Void:
+  when list.count > 0
+  | w.enter_block(constants_block_id, ~abbrev_width: 2)
+    def f = Fields()
+    for values(tid :~ Int = -1) (i in 0 .. list.count):
+      def c :~ Const = list.get(i)
+      unless c.tid == tid
+      | w.record(cst_code_settype, [c.tid])
+      match c.fields
+      | fields :: List:
+          for (x in fields):
+            match x
+            | n :: Int: f.add(n)
+            | v :: EValue: f.add(v.id)
+            | b :: EBlock: f.add(b.id)
+      | b :: Bytes: f.add_string(b)
+      w.record(c.code, f.take())
+      c.tid
+    w.exit_block()
+
+//==============================================================================
+// Module metadata
+
+// Numbers the module's metadata, returning how much there is.
+fun number_metadata(ts :~ Tables) :~ Int:
+  for values(n :~ Int = 0) (v :~ Vec in [ts.md_strings, ts.md_consts, ts.md_nodes]):
+    for (i in 0 .. v.count):
+      (v.get(i) :~ EMetadata).id := n + i
+    n + v.count
+
+fun md_id(m :~ EMetadata) :~ Int:
+  follow_md(m).id
+
+// The fields of attachments, in order of kind.
+fun add_attachments(f :~ Fields, attached :~ List) :~ Void:
+  for (Pair(kind, node) in attached):
+    f.add(kind)
+    f.add(md_id(node))
+
+fun write_metadata_kinds(w :~ bs.BitWriter, ts :~ Tables) :~ Void:
+  when ts.kinds.count > 0
+  | w.enter_block(metadata_kind_block_id)
+    def f = Fields()
+    for (i in 0 .. ts.kinds.count):
+      def Pair(id, name) = ts.kinds.get(i)
+      f.add(id)
+      f.add_string(name)
+      w.record(metadata_kind, f.take())
+    w.exit_block()
+
+fun write_metadata(w :~ bs.BitWriter, ts :~ Tables, count :~ Int) :~ Void:
+  // A definition's attachments are in its function block.
+  def attached:
+    for List:
+      each i in 0 .. ts.globals.count
+      def g :~ Global = ts.globals.get(i)
+      skip_when g.attached == [] || g.body
+      g
+  when count > 0 || ts.md_names != [] || attached != []
+  | w.enter_block(metadata_block_id)
+    def nstrings = ts.md_strings.count
+    when nstrings > 0
+    | def lengths = bs.BitWriter(~magic: #false)
+      def chars = Port.Output.open_bytes()
+      for (i in 0 .. nstrings):
+        def b = (ts.md_strings.get(i) :~ MDString).bytes
+        lengths.vbr(b.length(), 6)
+        chars.write_bytes(b)
+      def lbytes = lengths.bytes()
+      w.record(metadata_strings, [nstrings, lbytes.length()], ~blob: lbytes ++ chars.get_bytes())
+    for (i in 0 .. ts.md_consts.count):
+      def v = (ts.md_consts.get(i) :~ MDConst).value
+      w.record(metadata_value, [v.tid, v.id])
+    def f = Fields()
+    for (i in 0 .. ts.md_nodes.count):
+      def n :~ MDNode = ts.md_nodes.get(i)
+      for (x in n.fields):
+        match x
+        | n :: Int: f.add(n)
+        | #false: f.add(0)
+        | NodeID(m): f.add(md_id(m))
+        | m :: EMetadata: f.add(md_id(m) + 1)
+      w.record(n.code, f.take())
+    for (name in ts.md_names):
+      w.record(metadata_name, string_fields(name))
+      for (n in (ts.named_md[name_key(name)] :~ List)):
+        f.add(md_id(n))
+      w.record(metadata_named_node, f.take())
+    for (g :~ Global in attached):
+      f.add(g.id)
+      add_attachments(f, g.attached)
+      w.record(metadata_global_decl_attachment, f.take())
+    w.exit_block()
+
+//==============================================================================
+// Functions
+
+// The instructions of a function, in order, for `each_inst(b, i)`.
+fun for_each_inst(body :~ Body, each_inst :~ Function.of_arity(1)) :~ Void:
+  for (b in body.blocks):
+    recur loop(i = b.first):
+      match i
+      | i :: Inst:
+          each_inst(i)
+          loop(i.next)
+      | ~else: #void
+
+// Numbers a function's blocks, and collects the constants that it uses, where
+// `table` is the function's number.
+fun collect_constants(body :~ Body, table :~ Int) :~ Void:
+  for (b in body.blocks, i in 0 ..):
+    b.id := i
+  fun use(v :~ EValue) :~ Void:
+    match follow(v)
+    | c :: Const:
+        add_constant(body.consts, table, c)
+        when c.has_block
+        | note_address_users(body.function, c)
+    | ~else: #void
+  fun use_fields(r :~ Record) :~ Void:
+    for (f in r.fields):
+      match f
+      | _ :: Int: #void
+      | v :: EValue: use(v)
+      | Rel(v): use(v)
+      | SignedRel(v): use(v)
+      | Abs(v): use(v)
+      | ~else: #void
+  for_each_inst(
+    body,
+    fun(i :~ Inst):
+      for (r in i.bundles): use_fields(r)
+      use_fields(i.record)
+      for (r in i.debug_records): use_fields(r))
+
+// Records a function as a user of the functions whose blocks' addresses are in
+// a constant that it uses, as LLVM's writer does, so that LLVM's reader
+// materializes it when it materializes those (if it reads lazily).
+fun note_address_users(user :~ Global, c :~ Const) :~ Void:
+  if c.code == cst_code_blockaddress
+  | def target :~ Global = (c.fields :~ List)[1]
+    unless target === user || (for any (g in target.address_users): g === user)
+    | target.address_users := target.address_users.add(user)
+  | for (f in c.fields :~ List):
+      match f
+      | o :: Const when o.has_block: note_address_users(user, o)
+      | ~else: #void
+
+// A function's local metadata: local values (as metadata) and DIArgLists, each
+// with its index among those of its kind.
+class LocalMetadata(
+  ts :~ Tables, first_id :~ Int, items :~ Vec, ids :~ MutableMap, lists :~ Vec,
+  list_ids :~ MutableMap,
+):
+  constructor (ts :~ Tables, first_id :~ Int):
+    super(ts, first_id, Vec(), MutableMap.by(===){}, Vec(), MutableMap.by(===){})
+
+  // Adds metadata unless it's the module's.
+  method add(m :~ EMetadata || EValue) :~ Void:
+    match m
+    | a :: MDArgList:
+        unless list_ids.has_key(a)
+        | for (x in a.args): add(x)
+          list_ids[a] := lists.add(a)
+    | v :: EValue:
+        match follow(v)
+        | l :: Local:
+            unless ids.has_key(l)
+            | ids[l] := items.add(l)
+        | ~else: #void
+    | ~else: #void
+
+  // The ID of metadata that was added or is the module's.
+  method id(m :~ EMetadata || EValue) :~ Int:
+    match m
+    | a :: MDArgList: first_id + items.count + (list_ids[a] :~ Int)
+    | v :: EValue:
+        match follow(v)
+        | l :: Local: first_id + (ids[l] :~ Int)
+        | c: (ts.md_const_ids[c] :~ MDConst).id
+    | m :~ EMetadata: md_id(m)
+
+fun write_function(
+  w :~ bs.BitWriter, ts :~ Tables, body :~ Body, nmod :~ Int, nmetadata :~ Int,
+) :~ Void:
+  def who = "llvm.ModuleBuilder.finish"
+  def fn = body.function
+  def np = body.params.length()
+  for (p in body.params, i in 0 ..):
+    p.id := nmod + i
+  number_constants(body.consts, nmod + np)
+  def first_inst_id = nmod + np + body.consts.count
+  w.enter_block(function_block_id, ~abbrev_width: 2)
+  w.record(func_code_declareblocks, [body.blocks.length()])
+  write_constants(w, body.consts)
+  // The ID that the current instruction's result has or would have.
+  def mutable inst_id :~ Int = first_inst_id
+  for_each_inst(
+    body,
+    fun(i :~ Inst):
+      match i.result
+      | l :: Local:
+          l.id := inst_id
+          inst_id := inst_id + 1
+      | ~else: #void)
+  // Whether a debug record can give its value as a value, i.e., if it's not a
+  // forward reference (which includes all constants).
+  fun simple_id(r :~ Record) :~ maybe(Int):
+    match r.code == func_code_debug_record_value && r.fields[3]
+    | v :: EValue:
+        def id = follow(v).id
+        id < inst_id && id
+    | ~else: #false
+  // The function-local metadata.
+  def local_md = LocalMetadata(ts, nmetadata)
+  inst_id := first_inst_id
+  for_each_inst(
+    body,
+    fun(i :~ Inst):
+      fun add_operands(r :~ Record) :~ Void:
+        for (f in r.fields):
+          match f
+          | _ :: Int: #void
+          | RelMD(m): local_md.add(m)
+          | ExtraMD(m, _): local_md.add(m)
+          | ~else: #void
+      for (r in i.bundles): add_operands(r)
+      add_operands(i.record)
+      when i.result
+      | inst_id := inst_id + 1
+      for (r in i.debug_records):
+        unless simple_id(r)
+        | for (f in r.fields):
+            match f
+            | _ :: Int: #void
+            | m: local_md.add(m))
+  def f = Fields()
+  when local_md.items.count > 0 || local_md.lists.count > 0
+  | w.enter_block(metadata_block_id, ~abbrev_width: 2)
+    for (i in 0 .. local_md.items.count):
+      def l :~ Local = local_md.items.get(i)
+      w.record(metadata_value, [l.tid, l.id])
+    for (i in 0 .. local_md.lists.count):
+      for (x in (local_md.lists.get(i) :~ MDArgList).args):
+        f.add(local_md.id(x))
+      w.record(metadata_arg_list, f.take())
+    w.exit_block()
+  // The instructions.
+  fun relative(id :~ Int) :~ Int:
+    (inst_id - id) bits.and mask32
+  fun write_record(r :~ Record) :~ Void:
+    for (x in r.fields):
+      match x
+      | n :: Int: f.add(n)
+      | v :: EValue:
+          def t = follow(v)
+          f.add(relative(t.id))
+          when t.id >= inst_id
+          | f.add(t.tid)
+      | b :: EBlock: f.add(b.id)
+      | Rel(v): f.add(relative(follow(v).id))
+      | SignedRel(v): f.add(bs.encode_signed(inst_id - follow(v).id))
+      | Abs(v): f.add(follow(v).id)
+      | RelMD(m): f.add(relative(local_md.id(m)))
+      | ExtraMD(m, tid):
+          // LLVM writes metadata as a value and its type, and its reader takes
+          // a forward reference of type `metadata` as metadata; but a metadata
+          // ID below `inst_id` is not a forward reference, and reads as a
+          // value.
+          def id = local_md.id(m)
+          unless id >= inst_id
+          | fail(
+              who,
+              "metadata as a variadic argument has a metadata ID below the call's value ID"
+                +& " (which LLVM would read as a value)",
+              val("metadata ID", id), val("value ID", inst_id), val("function", fn.name))
+          f.add(relative(id))
+          f.add(tid)
+    w.record(r.code, f.take())
+  inst_id := first_inst_id
+  def mutable last_loc :~ maybe(Loc) = #false
+  for_each_inst(
+    body,
+    fun(i :~ Inst):
+      for (r in i.bundles): write_record(r)
+      write_record(i.record)
+      when i.result
+      | inst_id := inst_id + 1
+      match i.loc
+      | l :: Loc:
+          match last_loc
+          | last :: Loc when l === last || l.same(last): w.record(func_code_debug_loc_again)
+          | ~else:
+              f.add(l.line)
+              f.add(l.column)
+              f.add(md_id(l.scope) + 1)
+              f.add(match l.inlined_at | m :: EMetadata: md_id(m) + 1 | ~else: 0)
+              f.add(if l.implicit_code | 1 | 0)
+              f.add(l.atom_group)
+              f.add(l.atom_rank)
+              w.record(func_code_debug_loc, f.take())
+              last_loc := l
+      | ~else: #void
+      for (r in i.debug_records):
+        match simple_id(r)
+        | id :: Int:
+            for (m in r.fields.take(3)): f.add(local_md.id(m))
+            f.add(inst_id - id)
+            w.record(func_code_debug_record_value_simple, f.take())
+        | ~else:
+            for (m in r.fields): f.add(local_md.id(m))
+            w.record(r.code, f.take()))
+  unless fn.address_users == []
+  | w.record(
+      func_code_blockaddr_users,
+      for List (g :~ Global in fn.address_users): g.id)
+  write_symbols(w, body)
+  write_attachments(w, body)
+  w.exit_block()
+
+// The symbol table.
+fun write_symbols(w :~ bs.BitWriter, body :~ Body) :~ Void:
+  def f = Fields()
+  def mutable any_names = #false
+  fun entry(code :~ Int, id :~ Int, name :~ maybe(Bytes)) :~ Void:
+    match name
+    | b :: Bytes:
+        unless any_names
+        | w.enter_block(value_symtab_block_id, ~abbrev_width: 2)
+          any_names := #true
+        f.add(id)
+        f.add_string(b)
+        w.record(code, f.take())
+    | ~else: #void
+  for (p in body.params):
+    entry(vst_code_entry, p.id, p.nm)
+  for_each_inst(
+    body,
+    fun(i :~ Inst):
+      match i.result
+      | l :: Local: entry(vst_code_entry, l.id, l.nm)
+      | ~else: #void)
+  for (b in body.blocks):
+    entry(vst_code_bbentry, b.id, b.nm)
+  when any_names
+  | w.exit_block()
+
+fun write_attachments(w :~ bs.BitWriter, body :~ Body) :~ Void:
+  def f = Fields()
+  def mutable any_attached = #false
+  fun record(attached :~ List) :~ Void:
+    unless any_attached
+    | w.enter_block(metadata_attachment_id, ~abbrev_width: 2)
+      any_attached := #true
+    add_attachments(f, attached)
+    w.record(metadata_attachment, f.take())
+  unless body.function.attached == []
+  | record(body.function.attached)
+  def mutable k :~ Int = 0
+  for_each_inst(
+    body,
+    fun(i :~ Inst):
+      unless i.attached == []
+      | f.add(k)
+        record(i.attached)
+      k := k + 1)
+  when any_attached
+  | w.exit_block()
+
+//==============================================================================
+// The module
+
+fun write_module(ts :~ Tables) :~ Bytes:
+  def nglobals = ts.globals.count
+  def globals :~ Array = ts.globals.to_array()
+  for (g :~ Global in globals, i in 0 ..):
+    g.id := i
+  def consts = Vec()
+  for (g :~ Global in globals):
+    for (v in [g.value, g.prologue, g.prefix, g.personality]):
+      match v
+      | c :: Const: add_constant(consts, 0, c)
+      | ~else: #void
+  // Forward references that were used as metadata before they were resolved to
+  // constants.
+  for (i in 0 .. ts.md_value_forwards.count):
+    match follow(ts.md_value_forwards.get(i))
+    | c :: (Const || Global): md_const(ts, c)
+    | ~else: #void
+  for (i in 0 .. ts.md_consts.count):
+    add_constant(consts, 0, (ts.md_consts.get(i) :~ MDConst).value)
+  number_constants(consts, nglobals)
+  def bodies:
+    for List:
+      each g :~ Global in globals
+      skip_when !g.body
+      g.body
+  for (b :~ Body in bodies, i in 1 ..):
+    collect_constants(b, i)
+  def nmetadata = number_metadata(ts)
+  // Writing.
+  def w = bs.BitWriter()
+  w.enter_block(identification_block_id, ~abbrev_width: 2)
+  w.record(identification_code_string, string_fields("rhobin"))
+  w.record(identification_code_epoch, [bitcode_current_epoch])
+  w.exit_block()
+  def strtab = Port.Output.open_bytes()
+  def mutable strtab_size :~ Int = 0
+  def f = Fields()
+  // A string's offset and size in the string table, where `#false` and `#""`
+  // are none.
+  fun add_strtab(s :~ maybe(Bytes)) :~ Void:
+    match s
+    | #false || #"":
+        f.add(0)
+        f.add(0)
+    | b :: Bytes:
+        f.add(strtab_size)
+        f.add(b.length())
+        strtab.write_bytes(b)
+        strtab_size := strtab_size + b.length()
+  w.enter_block(module_block_id, ~abbrev_width: 2)
+  w.record(module_code_version, [2])
+  write_types(w, ts)
+  write_attributes(w, ts)
+  unless ts.triple == ""
+  | w.record(module_code_triple, string_fields(ts.triple))
+  unless ts.datalayout == ""
+  | w.record(module_code_datalayout, string_fields(ts.datalayout))
+  for ([text, cpu, features] in ts.asm):
+    // In the order of LLVM's writer, which omits empty properties.
+    for ([key, value] in [["target_features", features], ["target_cpu", cpu]]):
+      unless value == ""
+      | f.add_string(key)
+        f.add(0)
+        f.add_string(value)
+        w.record(module_code_asm_property, f.take())
+    w.record(module_code_asm, string_fields(text))
+  for (i in 0 .. ts.sections.items.count):
+    w.record(module_code_sectionname, string_fields(ts.sections.items.get(i)))
+  for (i in 0 .. ts.gcs.items.count):
+    w.record(module_code_gcname, string_fields(ts.gcs.items.get(i)))
+  for (i in 0 .. ts.comdats.items.count):
+    def Pair(name, selection) = ts.comdats.items.get(i)
+    add_strtab(name)
+    f.add(encode_comdat_selection(selection))
+    w.record(module_code_comdat, f.take())
+  for (g :~ Global in globals):
+    add_strtab(g.nm)
+    for (x in (g.record() :~ List)):
+      match x
+      | n :: Int: f.add(n)
+      | b :: Bytes: add_strtab(b)
+      | Abs(v): f.add(v.id)
+      | OptionalID(v): f.add(match v | v :: EValue: v.id + 1 | ~else: 0)
+    w.record(g.code, f.take())
+  w.record(module_code_source_filename, string_fields(ts.source_filename))
+  write_constants(w, consts)
+  write_metadata_kinds(w, ts)
+  write_metadata(w, ts, nmetadata)
+  write_strings(w, operand_bundle_tags_block_id, operand_bundle_tag, ts.tags.items)
+  write_strings(w, sync_scope_names_block_id, sync_scope_name, ts.scopes.items)
+  for (b in bodies):
+    write_function(w, ts, b, nglobals + consts.count, nmetadata)
+  w.exit_block()
+  w.enter_block(strtab_block_id)
+  w.record(strtab_blob, [], ~blob: strtab.get_bytes())
+  w.exit_block()
+  w.bytes()

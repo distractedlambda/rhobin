@@ -1,0 +1,1149 @@
+#lang rhombus/static/and_meta
+
+// The function builder, which keeps each instruction as its bitcode record
+// (see `tables.rhm`) in a linked list, so that instructions can be inserted
+// anywhere.
+
+import:
+  "codes.rhm" open
+  "data.rhm" open
+  "tables.rhm" open
+  "visitor.rhm" open
+  rhobin/common/bytes_like open
+
+export:
+  FunctionBuilder
+  new_function_builder
+  check_finished
+
+annot.macro 'Attachments': 'Map.of(String, Metadata)'
+annot.macro 'Bundles': 'List.of([bytes_like, List.of(Value)])'
+annot.macro 'Mask': 'List.of(maybe(Nat))'
+annot.macro 'FastMath': 'Set.of(FastMathFlag)'
+
+//==============================================================================
+// Operands
+
+fun check_body(who :~ String, body :~ Body, owner :~ Body, v) :~ Void:
+  unless owner === body
+  | fail(who, "operand belongs to another function", val("operand", v))
+
+// Checks that a value can be an operand in a function, and follows a resolved
+// forward reference to its target.
+fun operand(who :~ String, body :~ Body, v) :~ EValue:
+  match v
+  | l :: Local:
+      check_body(who, body, l.body, l)
+      l
+  | f :: Forward:
+      check_body(who, body, f.body, f)
+      follow(f)
+  | _ :: MDValue:
+      fail(who, "metadata used as an operand other than an argument", val("metadata", v))
+  | ~else: as_constant(who, body.tables, v)
+
+fun block_operand(who :~ String, body :~ Body, b) :~ EBlock:
+  match b
+  | b :: EBlock:
+      check_body(who, body, b.body, b)
+      b
+  | ~else: fail(who, "not a block", val("value", b))
+
+fun check_type(who :~ String, v :~ EValue, t :~ Type, what :~ String) :~ Void:
+  unless v.ty == t
+  | fail(
+      who, "operand type mismatch in " +& what,
+      val("operand", v), val("type", v.ty), val("expected type", t))
+
+fun check_that(who :~ String, ok, what :~ String, v :~ EValue) :~ Void:
+  unless ok
+  | fail(who, what, val("operand", v), val("type", v.ty))
+
+fun check_pointer(who :~ String, v :~ EValue, what :~ String) :~ Void:
+  check_that(who, v.ty is_a PtrType, what +& " is not a pointer", v)
+
+// A value whose type has no use in the record.
+fun typed(who :~ String, body :~ Body, v, t :~ Type, what :~ String) :~ Rel:
+  def x = operand(who, body, v)
+  check_type(who, x, t, what)
+  Rel(x)
+
+//==============================================================================
+// Checks
+
+fun check_fast_math(who :~ String, fast_math :~ Set, t :~ Type, what :~ String) :~ Void:
+  unless fast_math.length() == 0 || is_fp_math_type(t)
+  | fail(who, what +& " has fast-math flags, but not a floating-point type", val("type", t))
+
+fun check_flags(
+  who :~ String, op, flags :~ Set, allowed :~ Set, fast_math :~ Set, fast_math_ok :~ Boolean,
+) :~ Void:
+  for (f in flags):
+    unless f in allowed
+    | fail(who, "flag not allowed on the operation", val("flag", f), val("op", op))
+  unless fast_math.length() == 0 || fast_math_ok
+  | fail(who, "fast-math flags not allowed on the operation", val("op", op))
+
+fun check_loadable(who :~ String, t :~ Type, what :~ String) :~ Void:
+  unless valid_element(t, #true)
+  | fail(who, "invalid type for a " +& what, val("type", t))
+
+// LLVM's reader needs the size of a type accessed in memory if there's no
+// alignment, which then defaults to the type's.
+fun check_sized(who :~ String, t :~ Type, align :~ maybe(Int), what :~ String) :~ Void:
+  unless align || is_sized(t)
+  | fail(who, what +& " of a type without a size, and without an alignment", val("type", t))
+
+fun check_ordering(who :~ String, o :~ Ordering, invalid :~ List, what :~ String) :~ Void:
+  when o in invalid
+  | fail(who, "invalid ordering for " +& what, val("ordering", o))
+
+fun flags_field(n :~ Int) :~ List:
+  if n == 0 | [] | [n]
+
+fun bit(b :~ Boolean) :~ Int:
+  if b | 1 | 0
+
+// The fields for the ordering and sync scope of a load or store, if it's
+// atomic.
+fun atomic_fields(
+  who :~ String,
+  ts :~ Tables,
+  ordering :~ Ordering,
+  scope :~ String,
+  align :~ maybe(Int),
+  invalid :~ List,
+  what :~ String,
+) :~ List:
+  if ordering == #'not_atomic
+  | unless scope == ""
+    | fail(who, "non-atomic " +& what +& " has a sync scope", val("syncscope", scope))
+    []
+  | check_ordering(who, ordering, invalid, "an atomic " +& what)
+    unless align
+    | fail(who, "atomic " +& what +& " has no alignment")
+    [encode_ordering(ordering), scope_id(ts, scope)]
+
+// Checks what LLVM's reader requires of the indices of an extractvalue or
+// insertvalue, and gives the type of the element that they lead to.
+fun element_type(who :~ String, t :~ Type, indices :~ List, what :~ String) :~ Type:
+  when indices == []
+  | fail(who, what +& " has no indices")
+  for values(t :~ Type = t) (index :~ Int in indices):
+    when t is_a VectorType
+    | fail(who, what +& " operand is a vector", val("type", t))
+    (index <= mask32 && aggregate_element_type(t, index))
+      || fail(who, what +& " index is not valid for the type", val("index", index), val("type", t))
+
+//==============================================================================
+// Instructions
+
+// Inserts an instruction at the insertion point.
+fun emit(
+  who :~ String,
+  body :~ Body,
+  code :~ Int,
+  fields :~ List,
+  metadata :~ Map,
+  ~type: t :~ Type = #'void,
+  ~name: name :~ maybe(ImmutableBytes) = #false,
+  ~bundles: bundles :~ List = [],
+  ~terminator: is_terminator :~ Boolean = #false,
+) :~ maybe(Local):
+  def ts :~ Tables = body.tables
+  def b :~ EBlock = body.block || fail(who, "no insertion point")
+  match body.before
+  | #false:
+      match b.last
+      | last :: Inst when last.is_terminator:
+          fail(who, "block already ends with a terminator", val("block", b.name))
+      | ~else: #void
+  | ~else:
+      when is_terminator
+      | fail(who, "terminator before the end of a block", val("block", b.name))
+  // LLVM's reader would replace the location by a `dbg` attachment.
+  when body.loc && metadata.has_key("dbg")
+  | fail(who, "instruction has both a debug location and a `dbg` attachment")
+  def attached = attachments(who, ts, metadata)
+  def result:
+    if t == #'void
+    | when name && name != #""
+      | fail(who, "instruction without a result has a name", val("name", name))
+      #false
+    | Local(ts, t, type_id(who, ts, t), body, fresh_local(who, body, name))
+  def inst = Inst(
+    Record(code, fields), is_terminator, result, bundles, attached, body.loc, body.pending)
+  body.pending := []
+  match result
+  | l :: Local: l.inst := inst
+  | ~else: #void
+  match body.before
+  | next :: Inst:
+      def prev = next.prev
+      inst.prev := prev
+      inst.next := next
+      next.prev := inst
+      match prev
+      | p :: Inst: p.next := inst
+      | ~else: b.first := inst
+  | ~else:
+      inst.prev := b.last
+      match b.last
+      | p :: Inst: p.next := inst
+      | ~else: b.first := inst
+      b.last := inst
+  result
+
+// A new name for a local value.
+fun fresh_local(
+  who :~ String, body :~ Body, name :~ maybe(ImmutableBytes),
+) :~ maybe(ImmutableBytes):
+  match name
+  | #false || #"": #false
+  | b :: Bytes:
+      when (for any (c in b): c == 0)
+      | fail(who, "name of a local value contains a NUL character", val("name", b))
+      def nm = body.names.fresh(b)
+      body.names.set(nm, #true)
+      nm
+
+// The fields of a call after its flags and destinations: its type, callee, and
+// arguments.
+fun call_fields(who :~ String, body :~ Body, t :~ FunctionType, callee, args :~ List) :~ List:
+  def ts :~ Tables = body.tables
+  def f:
+    match callee
+    | c :: Const when c.code == cst_code_inlineasm && c.tables === ts: c
+    | ~else: operand(who, body, callee)
+  check_pointer(who, f, "callee")
+  def np = t.params.length()
+  def n = args.length()
+  unless n == np || (t.vararg && n > np)
+  | fail(
+      who, "wrong number of arguments for the function type",
+      val("arguments", n), val("type", t))
+  def fixed:
+    for List (a in args, p in t.params):
+      match a
+      | m :: MDValue when p == #'metadata: RelMD(md_operand(who, body, m.md))
+      | ~else: typed(who, body, a, p, "an argument")
+  def extra:
+    for List (a in args.drop(np)):
+      match a
+      | m :: MDValue: ExtraMD(md_operand(who, body, m.md), type_id(who, ts, #'metadata))
+      | ~else: operand(who, body, a)
+  [type_id(who, ts, t), f] ++ fixed ++ extra
+
+fun bundle_records(who :~ String, body :~ Body, bundles :~ List) :~ List:
+  for List ([tag, inputs :~ List] in bundles):
+    def fields:
+      for List:
+        each input in inputs
+        each f in (match input
+                   | m :: MDValue: [ob_metadata, RelMD(md_operand(who, body, m.md))]
+                   | ~else: [operand(who, body, input)]) :~ List
+        f
+    Record(func_code_operand_bundle, [tag_id(body.tables, tag), & fields])
+
+// The value of a debug record, which, unlike other metadata, can be written as
+// a value if it's a constant.
+fun debug_value(who :~ String, body :~ Body, v) :~ EMetadata || EValue:
+  match v
+  | _ :: (Const || Global): as_constant(who, body.tables, v)
+  | ~else: md_operand(who, body, v)
+
+//==============================================================================
+
+class FunctionBuilder(private body :~ Body):
+  extends FunctionVisitor
+  internal _FunctionBuilder
+  constructor ~error
+
+  private property tables :~ Tables:
+    body.tables
+
+  // The function.
+  property function :: Value:
+    body.function
+
+  property params :: List.of(Value):
+    body.params
+
+  override method param(index :: Nat) :: Value:
+    unless index < body.params.length()
+    | fail(
+        "llvm.FunctionBuilder.param", "no such parameter",
+        val("index", index), val("parameters", body.params.length()))
+    body.params[index]
+
+  //----------------------------------------------------------------------------
+  // Blocks and the insertion point
+
+  override method block(name :: maybe(bytes_like) = #false) :: Block:
+    def nm:
+      match name
+      | #false || #"": #false
+      | b :: Bytes: body.names.fresh(b)
+    def b = EBlock(tables, body, nm)
+    when nm
+    | body.names.set(nm, b)
+    body.blocks := body.blocks.add(b)
+    b
+
+  // The block with the insertion point, if there's one.
+  property insertion_block :: maybe(Block):
+    body.block
+
+  override method position_at_end(block :: Block) :: Void:
+    body.block := block_operand("llvm.FunctionBuilder.position_at_end", body, block)
+    body.before := #false
+
+  // Moves before the block's first instruction.
+  method position_at_start(block :: Block) :: Void:
+    def b = block_operand("llvm.FunctionBuilder.position_at_start", body, block)
+    body.block := b
+    body.before := b.first
+
+  // Whether a block (by default, the one with the insertion point) ends with
+  // a terminator.
+  method is_terminated(block :: maybe(Block) = #false) :: Boolean:
+    def who = "llvm.FunctionBuilder.is_terminated"
+    def b :~ EBlock:
+      if block
+      | block_operand(who, body, block)
+      | body.block || fail(who, "no insertion point")
+    match b.last
+    | i :: Inst: i.is_terminator
+    | ~else: #false
+
+  method move_block_to_end(block :: Block) :: Void:
+    def b = block_operand("llvm.FunctionBuilder.move_block_to_end", body, block)
+    body.blocks := (for List (x in body.blocks):
+                      skip_when x === b
+                      x).add(b)
+
+  //----------------------------------------------------------------------------
+  // Forward references
+
+  override method forward(type :: Type) :: Value:
+    def who = "llvm.FunctionBuilder.forward"
+    match type
+    | #'void || #'label || #'metadata || (_ :: FunctionType):
+        fail(who, "invalid type for a value", val("type", type))
+    | ~else: #void
+    def f = Forward(tables, type, type_id(who, tables, type), body)
+    body.unresolved.add(f)
+    f
+
+  override method resolve(forward :: Value, value :: Value) :: Void:
+    def who = "llvm.FunctionBuilder.resolve"
+    match forward
+    | f :: Forward:
+        check_body(who, body, f.body, f)
+        when f.target
+        | fail(who, "forward reference is already resolved", val("reference", f))
+        def v = operand(who, body, value)
+        when v === f
+        | fail(who, "forward reference resolved to itself", val("reference", f))
+        check_type(who, v, f.ty, "a forward reference")
+        f.target := v
+        body.unresolved.remove(f)
+    | ~else: fail(who, "not a forward reference", val("value", forward))
+
+  //----------------------------------------------------------------------------
+  // Metadata and debug information
+
+  override method metadata_value(metadata) :: Value:
+    def who = "llvm.FunctionBuilder.metadata_value"
+    def md = md_operand(who, body, metadata)
+    MDValue(tables, #'metadata, type_id(who, tables, #'metadata), md)
+
+  override method di_arg_list(args :: List.of(Value)) :: Metadata:
+    def who = "llvm.FunctionBuilder.di_arg_list"
+    MDArgList(tables, body, for List (a in args): md_operand(who, body, a))
+
+  override method set_debug_loc(
+    line :: Int.in(0, 0xFFFFFFFF),
+    column :: Int.in(0, 0xFFFF),
+    scope :: Metadata,
+    ~inlined_at: inlined_at :: maybe(Metadata) = #false,
+    ~implicit_code: implicit_code :: Boolean = #false,
+    ~atom_group: atom_group :: Int.in(0, 0x1FFFFFFFFFFFFFFF) = 0,
+    ~atom_rank: atom_rank :: Int.in(0, 7) = 0,
+  ) :: Void:
+    def who = "llvm.FunctionBuilder.set_debug_loc"
+    body.loc := Loc(
+      line, column, as_node(who, tables, scope),
+      inlined_at && as_node(who, tables, inlined_at), implicit_code, atom_group, atom_rank)
+
+  override method clear_debug_loc() :: Void:
+    body.loc := #false
+
+  private method add_debug_record(who :~ String, code :~ Int, nodes :~ List, rest :~ List) :~ Void:
+    def fields = for List (n in nodes): as_node(who, tables, n)
+    body.pending := body.pending.add(Record(code, fields ++ rest))
+
+  override method dbg_value(value, variable, expression, location) :: Void:
+    def who = "llvm.FunctionBuilder.dbg_value"
+    add_debug_record(
+      who, func_code_debug_record_value, [location, variable, expression],
+      [debug_value(who, body, value)])
+
+  override method dbg_declare(value, variable, expression, location) :: Void:
+    def who = "llvm.FunctionBuilder.dbg_declare"
+    add_debug_record(
+      who, func_code_debug_record_declare, [location, variable, expression],
+      [md_operand(who, body, value)])
+
+  override method dbg_declare_value(value, variable, expression, location) :: Void:
+    def who = "llvm.FunctionBuilder.dbg_declare_value"
+    add_debug_record(
+      who, func_code_debug_record_declare_value, [location, variable, expression],
+      [md_operand(who, body, value)])
+
+  override method dbg_assign(
+    value, variable, expression, assign_id, address, address_expression, location,
+  ) :: Void:
+    def who = "llvm.FunctionBuilder.dbg_assign"
+    add_debug_record(
+      who, func_code_debug_record_assign, [location, variable, expression],
+      [
+        md_operand(who, body, value), as_node(who, tables, assign_id),
+        as_node(who, tables, address_expression), md_operand(who, body, address),
+      ])
+
+  override method dbg_label(label, location) :: Void:
+    add_debug_record(
+      "llvm.FunctionBuilder.dbg_label", func_code_debug_record_label, [location, label], [])
+
+  //----------------------------------------------------------------------------
+  // Terminators
+
+  override method ret(value :: Value, ~metadata: metadata :: Attachments = {}) :: False:
+    def who = "llvm.FunctionBuilder.ret"
+    emit(
+      who, body, func_code_inst_ret, [operand(who, body, value)], metadata,
+      ~terminator: #true)
+
+  override method ret_void(~metadata: metadata :: Attachments = {}) :: False:
+    emit(
+      "llvm.FunctionBuilder.ret_void", body, func_code_inst_ret, [], metadata,
+      ~terminator: #true)
+
+  override method br(dest :: Block, ~metadata: metadata :: Attachments = {}) :: False:
+    def who = "llvm.FunctionBuilder.br"
+    emit(
+      who, body, func_code_inst_br, [block_operand(who, body, dest)], metadata,
+      ~terminator: #true)
+
+  override method cond_br(
+    cond :: Value,
+    then :: Block,
+    else :: Block,
+    ~metadata: metadata :: Attachments = {},
+  ) :: False:
+    def who = "llvm.FunctionBuilder.cond_br"
+    emit(
+      who, body, func_code_inst_br,
+      [
+        block_operand(who, body, then), block_operand(who, body, else),
+        typed(who, body, cond, i1, "a conditional branch"),
+      ],
+      metadata,
+      ~terminator: #true)
+
+  override method switch(
+    value :: Value,
+    default :: Block,
+    cases :: List.of([Value, Block]) = [],
+    ~metadata: metadata :: Attachments = {},
+  ) :: False:
+    def who = "llvm.FunctionBuilder.switch"
+    def v = operand(who, body, value)
+    check_that(who, v.ty is_a IntType, "switch condition is not an integer", v)
+    def case_fields:
+      for List:
+        each [k, dest] in cases
+        def c = as_constant(who, tables, k)
+        def _:
+          match c
+          | c :: Const when c.int: check_type(who, c, v.ty, "a switch case")
+          | ~else: fail(who, "switch case value is not an integer constant", val("value", c))
+        each f in [Abs(c), block_operand(who, body, dest)]
+        f
+    emit(
+      who, body, func_code_inst_switch,
+      [v.tid, Rel(v), block_operand(who, body, default), & case_fields], metadata,
+      ~terminator: #true)
+
+  override method indirect_br(
+    address :: Value,
+    dests :: List.of(Block),
+    ~metadata: metadata :: Attachments = {},
+  ) :: False:
+    def who = "llvm.FunctionBuilder.indirect_br"
+    def a = operand(who, body, address)
+    check_pointer(who, a, "indirectbr address")
+    emit(
+      who, body, func_code_inst_indirectbr,
+      [a.tid, Rel(a), & for List (d in dests): block_operand(who, body, d)], metadata,
+      ~terminator: #true)
+
+  override method invoke(
+    type :: FunctionType,
+    callee :: Value,
+    args :: List.of(Value),
+    normal :: Block,
+    unwind :: Block,
+    ~cc: cc :: CallingConv = #'ccc,
+    ~attributes: attributes :: AttributeList = AttributeList(),
+    ~bundles: bundles :: Bundles = [],
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: maybe(Value):
+    def who = "llvm.FunctionBuilder.invoke"
+    emit(
+      who, body, func_code_inst_invoke,
+      [
+        attr_list_id(who, tables, attributes), encode_calling_conv(cc) bits.or (1 bits.(<<) 13),
+        block_operand(who, body, normal), block_operand(who, body, unwind),
+        & call_fields(who, body, type, callee, args),
+      ],
+      metadata,
+      ~type: type.ret, ~name: name, ~bundles: bundle_records(who, body, bundles),
+      ~terminator: #true)
+
+  override method call_br(
+    type :: FunctionType,
+    callee :: Value,
+    args :: List.of(Value),
+    default :: Block,
+    indirect :: List.of(Block) = [],
+    ~cc: cc :: CallingConv = #'ccc,
+    ~attributes: attributes :: AttributeList = AttributeList(),
+    ~bundles: bundles :: Bundles = [],
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: maybe(Value):
+    def who = "llvm.FunctionBuilder.call_br"
+    emit(
+      who, body, func_code_inst_callbr,
+      [
+        attr_list_id(who, tables, attributes),
+        (encode_calling_conv(cc) bits.(<<) call_cconv) + (1 bits.(<<) call_explicit_type),
+        block_operand(who, body, default), indirect.length(),
+        & for List (d in indirect): block_operand(who, body, d),
+        & call_fields(who, body, type, callee, args),
+      ],
+      metadata,
+      ~type: type.ret, ~name: name, ~bundles: bundle_records(who, body, bundles),
+      ~terminator: #true)
+
+  override method resume(value :: Value, ~metadata: metadata :: Attachments = {}) :: False:
+    def who = "llvm.FunctionBuilder.resume"
+    emit(
+      who, body, func_code_inst_resume, [operand(who, body, value)], metadata,
+      ~terminator: #true)
+
+  override method unreachable(~metadata: metadata :: Attachments = {}) :: False:
+    emit(
+      "llvm.FunctionBuilder.unreachable", body, func_code_inst_unreachable, [], metadata,
+      ~terminator: #true)
+
+  override method catch_switch(
+    parent :: Value,
+    handlers :: List.of(Block),
+    ~unwind: unwind :: maybe(Block) = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.catch_switch"
+    emit(
+      who, body, func_code_inst_catchswitch,
+      [
+        typed(who, body, parent, #'token, "a catchswitch"), handlers.length(),
+        & for List (h in handlers): block_operand(who, body, h),
+        & if unwind | [block_operand(who, body, unwind)] | [],
+      ],
+      metadata,
+      ~type: #'token, ~name: name, ~terminator: #true)
+
+  override method catch_ret(
+    pad :: Value,
+    dest :: Block,
+    ~metadata: metadata :: Attachments = {},
+  ) :: False:
+    def who = "llvm.FunctionBuilder.catch_ret"
+    emit(
+      who, body, func_code_inst_catchret,
+      [typed(who, body, pad, #'token, "a catchret"), block_operand(who, body, dest)], metadata,
+      ~terminator: #true)
+
+  override method cleanup_ret(
+    pad :: Value,
+    ~unwind: unwind :: maybe(Block) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: False:
+    def who = "llvm.FunctionBuilder.cleanup_ret"
+    emit(
+      who, body, func_code_inst_cleanupret,
+      [
+        typed(who, body, pad, #'token, "a cleanupret"),
+        & if unwind | [block_operand(who, body, unwind)] | [],
+      ],
+      metadata,
+      ~terminator: #true)
+
+  //----------------------------------------------------------------------------
+  // Arithmetic, conversions, and comparisons
+
+  override method binary(
+    op :: BinaryOp,
+    lhs :: Value,
+    rhs :: Value,
+    ~flags: flags :: Set.of(BinaryFlag) = Set{},
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.binary"
+    check_flags(
+      who, op, flags, binary_flags_allowed(op), fast_math, binary_allows_fast_math(op))
+    def a = operand(who, body, lhs)
+    unless binary_op_fits(op, a.ty)
+    | fail(
+        who, "binary operation does not fit its operands' type",
+        val("op", op), val("type", a.ty))
+    emit(
+      who, body, func_code_inst_binop,
+      [
+        a, typed(who, body, rhs, a.ty, "a binary operation"), encode_binary_op(op),
+        & flags_field(encode_binary_flags(op, flags, fast_math)),
+      ],
+      metadata,
+      ~type: a.ty, ~name: name)
+
+  override method fneg(
+    value :: Value,
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.fneg"
+    def a = operand(who, body, value)
+    check_that(who, float_width(a.ty), "fneg of a value that is not floating-point", a)
+    emit(
+      who, body, func_code_inst_unop,
+      [a, unop_fneg, & flags_field(encode_fast_math(fast_math))], metadata,
+      ~type: a.ty, ~name: name)
+
+  override method cast(
+    op :: CastOp,
+    value :: Value,
+    type :: Type,
+    ~flags: flags :: Set.of(CastFlag) = Set{},
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.cast"
+    check_flags(who, op, flags, cast_flags_allowed(op), fast_math, cast_allows_fast_math(op))
+    def a = operand(who, body, value)
+    unless cast_fits(op, a.ty, type)
+    | fail(who, "invalid cast", val("op", op), val("from", a.ty), val("to", type))
+    emit(
+      who, body, func_code_inst_cast,
+      [
+        a, type_id(who, tables, type), encode_cast_op(op),
+        & flags_field(encode_cast_flags(op, flags, fast_math)),
+      ],
+      metadata,
+      ~type: type, ~name: name)
+
+  override method icmp(
+    pred :: ICmpPredicate,
+    lhs :: Value,
+    rhs :: Value,
+    ~samesign: samesign :: Boolean = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.icmp"
+    def a = operand(who, body, lhs)
+    check_that(
+      who, int_width(a.ty) || scalar_type(a.ty) is_a PtrType,
+      "icmp of values that are not integers or pointers", a)
+    emit(
+      who, body, func_code_inst_cmp2,
+      [
+        a, typed(who, body, rhs, a.ty, "an icmp"), encode_icmp_predicate(pred),
+        & flags_field(bit(samesign)),
+      ],
+      metadata,
+      ~type: cmp_result_type(a.ty), ~name: name)
+
+  override method fcmp(
+    pred :: FCmpPredicate,
+    lhs :: Value,
+    rhs :: Value,
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.fcmp"
+    def a = operand(who, body, lhs)
+    check_that(who, float_width(a.ty), "fcmp of values that are not floating-point", a)
+    emit(
+      who, body, func_code_inst_cmp2,
+      [
+        a, typed(who, body, rhs, a.ty, "an fcmp"), encode_fcmp_predicate(pred),
+        & flags_field(encode_fast_math(fast_math)),
+      ],
+      metadata,
+      ~type: cmp_result_type(a.ty), ~name: name)
+
+  override method select(
+    cond :: Value,
+    then :: Value,
+    else :: Value,
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.select"
+    def a = operand(who, body, then)
+    def c = operand(who, body, cond)
+    check_that(
+      who, scalar_type(c.ty) == i1, "select condition is not i1 or a vector of i1", c)
+    check_fast_math(who, fast_math, a.ty, "select")
+    emit(
+      who, body, func_code_inst_vselect,
+      [
+        a, typed(who, body, else, a.ty, "a select"), c,
+        & flags_field(encode_fast_math(fast_math)),
+      ],
+      metadata,
+      ~type: a.ty, ~name: name)
+
+  override method freeze(
+    value :: Value,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.freeze"
+    def a = operand(who, body, value)
+    emit(who, body, func_code_inst_freeze, [a], metadata, ~type: a.ty, ~name: name)
+
+  //----------------------------------------------------------------------------
+  // Phis
+
+  private method incoming_fields(who :~ String, t :~ Type, value, block) :~ List:
+    def v = operand(who, body, value)
+    check_type(who, v, t, "a phi")
+    [SignedRel(v), block_operand(who, body, block)]
+
+  override method phi(
+    type :: Type,
+    incoming :: List.of([Value, Block]) = [],
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.phi"
+    check_fast_math(who, fast_math, type, "phi")
+    def pairs:
+      for List:
+        each [v, b] in incoming
+        each f in incoming_fields(who, type, v, b)
+        f
+    emit(
+      who, body, func_code_inst_phi,
+      [type_id(who, tables, type), & pairs, & flags_field(encode_fast_math(fast_math))],
+      metadata,
+      ~type: type, ~name: name)
+
+  // Adds an incoming value to a phi.
+  method add_incoming(phi :: Value, value :: Value, block :: Block) :: Void:
+    def who = "llvm.FunctionBuilder.add_incoming"
+    def l = operand(who, body, phi)
+    match l is_a Local && (l :~ Local).inst
+    | i :: Inst when i.record.code == func_code_inst_phi:
+        def fields = i.record.fields
+        def new = incoming_fields(who, l.ty, value, block)
+        // The type and pairs may be followed by fast-math flags.
+        def n = fields.length() - (fields.length() + 1) mod 2
+        i.record := Record(func_code_inst_phi, fields.take(n) ++ new ++ fields.drop(n))
+    | ~else: fail(who, "value is not the result of a phi", val("value", phi))
+
+  //----------------------------------------------------------------------------
+  // Memory
+
+  override method alloca(
+    type :: Type,
+    ~count: count :: maybe(Value) = #false,
+    ~align: align :: maybe(Alignment) = #false,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~inalloca: inalloca :: Boolean = #false,
+    ~swifterror: swifterror :: Boolean = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.alloca"
+    check_sized(who, type, align, "alloca")
+    def n = if count | operand(who, body, count) | const_int(who, tables, i32, 1)
+    check_that(who, n.ty is_a IntType, "alloca count is not an integer", n)
+    def a = encode_alignment(align)
+    emit(
+      who, body, func_code_inst_alloca,
+      [
+        type_id(who, tables, type), n.tid, Abs(n),
+        (a bits.and 0x1F) + 0x20 * bit(inalloca) + 0x40 + 0x80 * bit(swifterror)
+          + ((a bits.(>>) 5) bits.(<<) 8),
+        addrspace,
+      ],
+      metadata,
+      ~type: PtrType(addrspace), ~name: name)
+
+  override method load(
+    type :: Type,
+    ptr :: Value,
+    ~align: align :: maybe(Alignment) = #false,
+    ~volatile: volatile :: Boolean = #false,
+    ~ordering: ordering :: Ordering = #'not_atomic,
+    ~syncscope: syncscope :: String = "",
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.load"
+    check_loadable(who, type, "load")
+    check_sized(who, type, align, "load")
+    def p = operand(who, body, ptr)
+    check_pointer(who, p, "load address")
+    def atomic:
+      atomic_fields(who, tables, ordering, syncscope, align, [#'release, #'acq_rel], "load")
+    emit(
+      who, body, if atomic == [] | func_code_inst_load | func_code_inst_loadatomic,
+      [p, type_id(who, tables, type), encode_alignment(align), bit(volatile), & atomic],
+      metadata,
+      ~type: type, ~name: name)
+
+  override method store(
+    value :: Value,
+    ptr :: Value,
+    ~align: align :: maybe(Alignment) = #false,
+    ~volatile: volatile :: Boolean = #false,
+    ~ordering: ordering :: Ordering = #'not_atomic,
+    ~syncscope: syncscope :: String = "",
+    ~metadata: metadata :: Attachments = {},
+  ) :: False:
+    def who = "llvm.FunctionBuilder.store"
+    def v = operand(who, body, value)
+    check_loadable(who, v.ty, "store")
+    check_sized(who, v.ty, align, "store")
+    def p = operand(who, body, ptr)
+    check_pointer(who, p, "store address")
+    def atomic:
+      atomic_fields(who, tables, ordering, syncscope, align, [#'acquire, #'acq_rel], "store")
+    emit(
+      who, body, if atomic == [] | func_code_inst_store | func_code_inst_storeatomic,
+      [p, v, encode_alignment(align), bit(volatile), & atomic], metadata)
+
+  override method fence(
+    ordering :: Ordering,
+    ~syncscope: syncscope :: String = "",
+    ~metadata: metadata :: Attachments = {},
+  ) :: False:
+    def who = "llvm.FunctionBuilder.fence"
+    check_ordering(who, ordering, [#'not_atomic, #'unordered, #'monotonic], "a fence")
+    emit(
+      who, body, func_code_inst_fence,
+      [encode_ordering(ordering), scope_id(tables, syncscope)], metadata)
+
+  override method cmpxchg(
+    ptr :: Value,
+    cmp :: Value,
+    new :: Value,
+    success :: Ordering,
+    failure :: Ordering,
+    ~weak: weak :: Boolean = #false,
+    ~volatile: volatile :: Boolean = #false,
+    ~syncscope: syncscope :: String = "",
+    ~align: align :: maybe(Alignment) = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.cmpxchg"
+    check_ordering(who, success, [#'not_atomic, #'unordered], "cmpxchg success")
+    check_ordering(
+      who, failure, [#'not_atomic, #'unordered, #'release, #'acq_rel], "cmpxchg failure")
+    def p = operand(who, body, ptr)
+    check_pointer(who, p, "cmpxchg address")
+    def c = operand(who, body, cmp)
+    emit(
+      who, body, func_code_inst_cmpxchg,
+      [
+        p, c, typed(who, body, new, c.ty, "a cmpxchg"), bit(volatile), encode_ordering(success),
+        scope_id(tables, syncscope), encode_ordering(failure), bit(weak),
+        encode_alignment(align),
+      ],
+      metadata,
+      ~type: StructType([c.ty, i1]), ~name: name)
+
+  override method atomic_rmw(
+    op :: RmwOp,
+    ptr :: Value,
+    value :: Value,
+    ordering :: Ordering,
+    ~volatile: volatile :: Boolean = #false,
+    ~syncscope: syncscope :: String = "",
+    ~align: align :: maybe(Alignment) = #false,
+    ~elementwise: elementwise :: Boolean = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.atomic_rmw"
+    check_ordering(who, ordering, [#'not_atomic, #'unordered], "atomicrmw")
+    def p = operand(who, body, ptr)
+    check_pointer(who, p, "atomicrmw address")
+    def v = operand(who, body, value)
+    emit(
+      who, body, func_code_inst_atomicrmw,
+      [
+        p, v, encode_rmw_op(op) bits.or (if elementwise | rmw_elementwise_flag | 0),
+        bit(volatile), encode_ordering(ordering), scope_id(tables, syncscope),
+        encode_alignment(align),
+      ],
+      metadata,
+      ~type: v.ty, ~name: name)
+
+  override method gep(
+    source_type :: Type,
+    base :: Value,
+    indices :: List.of(Value),
+    ~flags: flags :: Set.of(GepFlag) = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.gep"
+    def b = operand(who, body, base)
+    def idx = for List (i in indices): operand(who, body, i)
+    check_gep_indices(who, source_type, idx)
+    emit(
+      who, body, func_code_inst_gep,
+      [encode_gep_flags(flags), type_id(who, tables, source_type), b, & idx], metadata,
+      ~type: gep_result_type(who, b.ty, for List (i :~ EValue in idx): i.ty), ~name: name)
+
+  override method va_arg(
+    type :: Type,
+    list :: Value,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.va_arg"
+    def l = operand(who, body, list)
+    emit(
+      who, body, func_code_inst_vaarg, [l.tid, Rel(l), type_id(who, tables, type)], metadata,
+      ~type: type, ~name: name)
+
+  //----------------------------------------------------------------------------
+  // Aggregates and vectors
+
+  override method extract_value(
+    agg :: Value,
+    indices :: List.of(Nat),
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.extract_value"
+    def a = operand(who, body, agg)
+    emit(
+      who, body, func_code_inst_extractval, [a, & indices], metadata,
+      ~type: element_type(who, a.ty, indices, "extractvalue"), ~name: name)
+
+  override method insert_value(
+    agg :: Value,
+    value :: Value,
+    indices :: List.of(Nat),
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.insert_value"
+    def a = operand(who, body, agg)
+    def v = operand(who, body, value)
+    check_type(who, v, element_type(who, a.ty, indices, "insertvalue"), "an insertvalue")
+    emit(
+      who, body, func_code_inst_insertval, [a, v, & indices], metadata,
+      ~type: a.ty, ~name: name)
+
+  override method extract_element(
+    vec :: Value,
+    index :: Value,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.extract_element"
+    def v = operand(who, body, vec)
+    def i = operand(who, body, index)
+    check_that(who, i.ty is_a IntType, "extractelement index is not an integer", i)
+    emit(
+      who, body, func_code_inst_extractelt, [v, i], metadata,
+      ~type: vector_of(who, v.ty, "extractelement").element, ~name: name)
+
+  override method insert_element(
+    vec :: Value,
+    value :: Value,
+    index :: Value,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.insert_element"
+    def v = operand(who, body, vec)
+    def i = operand(who, body, index)
+    check_that(who, i.ty is_a IntType, "insertelement index is not an integer", i)
+    def et = vector_of(who, v.ty, "insertelement").element
+    emit(
+      who, body, func_code_inst_insertelt, [v, typed(who, body, value, et, "an insertelement"), i],
+      metadata,
+      ~type: v.ty, ~name: name)
+
+  override method shuffle_vector(
+    v1 :: Value,
+    v2 :: Value,
+    mask :: Mask,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.shuffle_vector"
+    def a = operand(who, body, v1)
+    def t = shuffle_result_type(who, a.ty, mask)
+    emit(
+      who, body, func_code_inst_shufflevec,
+      [
+        a, typed(who, body, v2, a.ty, "a shufflevector"),
+        mask_constant(who, tables, mask, t.scalable),
+      ],
+      metadata,
+      ~type: t, ~name: name)
+
+  //----------------------------------------------------------------------------
+  // Calls and exception handling
+
+  override method call(
+    type :: FunctionType,
+    callee :: Value,
+    args :: List.of(Value),
+    ~cc: cc :: CallingConv = #'ccc,
+    ~attributes: attributes :: AttributeList = AttributeList(),
+    ~tail: tail :: TailKind = #'none,
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~bundles: bundles :: Bundles = [],
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: maybe(Value):
+    def who = "llvm.FunctionBuilder.call"
+    check_fast_math(who, fast_math, type.ret, "call")
+    def tail_bits:
+      match tail
+      | #'none: 0
+      | #'tail: 1 bits.(<<) call_tail
+      | #'musttail: (1 bits.(<<) call_tail) bits.or (1 bits.(<<) call_musttail)
+      | #'notail: 1 bits.(<<) call_notail
+    def fmf = flags_field(encode_fast_math(fast_math))
+    emit(
+      who, body, func_code_inst_call,
+      [
+        attr_list_id(who, tables, attributes),
+        (encode_calling_conv(cc) bits.(<<) call_cconv) + tail_bits
+          + (1 bits.(<<) call_explicit_type) + (if fmf == [] | 0 | 1 bits.(<<) call_fmf),
+        & fmf, & call_fields(who, body, type, callee, args),
+      ],
+      metadata,
+      ~type: type.ret, ~name: name, ~bundles: bundle_records(who, body, bundles))
+
+  override method landing_pad(
+    type :: Type,
+    clauses :: List.of([matching(#'catch || #'filter), Value]) = [],
+    ~cleanup: cleanup :: Boolean = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    def who = "llvm.FunctionBuilder.landing_pad"
+    def clause_fields:
+      for List:
+        each [kind, v] in clauses
+        each f in [if kind == #'catch | 0 | 1, operand(who, body, v)]
+        f
+    emit(
+      who, body, func_code_inst_landingpad,
+      [type_id(who, tables, type), bit(cleanup), clauses.length(), & clause_fields], metadata,
+      ~type: type, ~name: name)
+
+  private method pad(who :~ String, code :~ Int, parent, args :~ List, name, metadata) :~ Value:
+    emit(
+      who, body, code,
+      [
+        typed(who, body, parent, #'token, "a pad"), args.length(),
+        & for List (a in args): operand(who, body, a),
+      ],
+      metadata,
+      ~type: #'token, ~name: name)
+
+  override method catch_pad(
+    parent :: Value,
+    args :: List.of(Value) = [],
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    pad("llvm.FunctionBuilder.catch_pad", func_code_inst_catchpad, parent, args, name, metadata)
+
+  override method cleanup_pad(
+    parent :: Value,
+    args :: List.of(Value) = [],
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ) :: Value:
+    pad("llvm.FunctionBuilder.cleanup_pad", func_code_inst_cleanuppad, parent, args, name, metadata)
+
+  //----------------------------------------------------------------------------
+
+  // Checks that the function is complete, as the module builder's `finish`
+  // does, too.
+  override method finish() :: Void:
+    check_finished(body)
+
+fun check_finished(body :~ Body) :~ Void:
+  def who = "llvm.FunctionBuilder.finish"
+  def name = val("function", body.function.name)
+  when body.blocks == []
+  | fail(who, "function has no blocks", name)
+  for (b in body.blocks):
+    match b.last
+    | #false: fail(who, "block has no instructions", val("block", b.name), name)
+    | i :: Inst:
+        unless i.is_terminator
+        | fail(who, "block does not end with a terminator", val("block", b.name), name)
+  unless body.unresolved.length() == 0
+  | fail(
+      who, "forward references are not resolved",
+      name, val("references", body.unresolved.length()))
+  unless body.pending == []
+  | fail(who, "debug records do not precede an instruction", name)
+
+// Starts the body of a function.
+fun new_function_builder(
+  who :~ String, fn :~ Global, param_names :~ maybe(List),
+) :~ FunctionBuilder:
+  def t :~ FunctionType = fn.value_type
+  def n = t.params.length()
+  def names :~ List = param_names || (for List (_ in 0 .. n): #false)
+  unless names.length() == n
+  | fail(
+      who, "wrong number of parameter names",
+      val("name", fn.name), val("parameter names", names.length()), val("parameters", n))
+  def body = Body(fn.tables, fn)
+  def params:
+    for List (name in names, p in t.params):
+      Local(fn.tables, p, type_id(who, fn.tables, p), body, fresh_local(who, body, name))
+  body.params := params
+  fn.body := body
+  _FunctionBuilder()(body)

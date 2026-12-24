@@ -1,14 +1,15 @@
-#lang rhombus/static
+#lang rhombus/static/and_meta
 
 import:
   lib("racket/base.rkt") as rkt
   lib("racket/system.rkt") as system
-  rhombus/meta open
-  rhombus/runtime_path
   rhobin/llvm
   rhobin/llvm/private/bitstream as bs
+  rhombus/meta open
+  rhombus/runtime_path
 
 export:
+  fixture_names
   fixture_bytes
   fixture_path
   file_bytes
@@ -18,9 +19,24 @@ export:
   verifies
   assemble
   disassemble
-  check_text
+  fn
+  module
+  function
+  reencode
+  print_text
+  lines_with
+  body_lines
+  Recorder
+  record_calls
 
 runtime_path.def fixtures: "fixtures"
+
+def fixture_names:
+  [
+    "constants.bc", "debug.bc", "debug-info.bc", "debug-loc.bc", "debug-O0.bc", "exceptions.bc",
+    "extras.bc", "funclets.bc", "globals.bc", "hello.bc", "ifunc.bc", "instructions.bc",
+    "labels.bc", "local-metadata.bc", "metadata.bc", "program.bc", "sanitizer.bc", "special.bc",
+    "struct-order.bc", "types.bc", "vector-constants.bc", "vtables.bc", "vtables-cfi.bc"]
 
 fun fixture_path(name :: String) :: Path:
   Path.add(fixtures, name)
@@ -109,17 +125,201 @@ fun disassemble(bstr :: Bytes) :: maybe(String):
         "\n")
   | ~else: #false
 
-// Checks that the text of `m` (whose bitcode is `bstr`) assembles, when
-// `llvm-as` and `llvm-dis` are on PATH, to a module that disassembles to the
-// same text that `bstr` does. Disassembly makes the comparison insensitive to
-// what LLVM's text and bitcode don't distinguish (such as the widths of the
-// integers of debug information, or how module asm is split into fragments)
-// and to what LLVM changes when reading either (such as data layouts and the
-// attributes of intrinsics). A `demangle` is passed on to `to_text`.
-fun check_text(m :: llvm.Module, bstr :: Bytes, ~demangle: demangle = #false):
-  def text = m.to_text(~demangle: demangle)
-  when llvm_as && llvm_dis
-  | def ours = assemble(text)
-    check ours is_a Bytes ~is #true
-    when ours
-    | check disassemble(ours) ~is disassemble(bstr)
+//==============================================================================
+// Building and decoding modules
+
+fun fn(ret, params, ~vararg: vararg = #false) :: llvm.FunctionType:
+  llvm.FunctionType(ret, params, ~vararg: vararg)
+
+// The bitcode of the module that `build` makes with a builder.
+fun module(build :: Function.of_arity(1)) :: Bytes:
+  def out = Port.Output.open_bytes()
+  def mb = llvm.ModuleBuilder(out, ~source_filename: "<stdin>")
+  build(mb)
+  mb.finish()
+  out.get_bytes().snapshot()
+
+// The bitcode of a function `f` that `build` fills, starting in its entry
+// block.
+fun function(ret, params, build :: Function.of_arity(2)) :: Bytes:
+  module(
+    fun(mb :: llvm.ModuleBuilder):
+      def fb = mb.define(mb.function("f", fn(ret, params)))
+      fb.position_at_end(fb.block())
+      build(mb, fb))
+
+// Decodes bitcode and writes it again.
+fun reencode(bstr :: Bytes) :: Bytes:
+  def out = Port.Output.open_bytes()
+  llvm.decode(bstr, llvm.ModuleBuilder(out))
+  out.get_bytes().snapshot()
+
+// The text of bitcode.
+fun print_text(bstr :: Bytes, ~demangle: demangle = #false) :: String:
+  def out = Port.Output.open_string()
+  llvm.decode(bstr, llvm.TextPrinter(out, ~demangle: demangle))
+  out.get_string().snapshot()
+
+// The lines of the text of bitcode that contain `part`.
+fun lines_with(bstr :: Bytes, part :: String) :: List:
+  for List (l in print_text(bstr).split("\n")):
+    skip_when !l.contains(part)
+    l
+
+// The lines of the text of a function's body, without indentation.
+fun body_lines(bstr :: Bytes, name :: String) :: List:
+  def lines :: List = print_text(bstr).split("\n")
+  def start:
+    for any (l :: String in lines, i in 0 ..):
+      l.starts_with("define ") && l.contains("@" ++ name ++ "(") && i + 1
+  for List (l :: String in lines.drop(start || error("no such function", name))):
+    break_when l == "}"
+    skip_when l == ""
+    l.trim()
+
+//==============================================================================
+// A visitor that records the calls that it gets, each as a list of the method's
+// name, its arguments, and then a map of the keyword arguments that aren't
+// defaults, if there are any.
+//
+// A constant is represented by its call, which isn't recorded otherwise;
+// a global value, local value, or block by its name after `@`, `%`, or `^`, or
+// the number of unnamed ones before it; a metadata node by its number after `!`;
+// and a forward reference by its number after `?`.
+
+// Overrides methods to pass their names and arguments to `record`, with what
+// their results should be.
+class_clause.macro 'recording ($returns, [$(name :: Identifier), ...])':
+  def [str, ...] = [to_string(name.unwrap()), ...]
+  '«
+    override method $name (& args, ~& kws):
+      this.record($str, args, kws, $returns)
+    ...
+  »'
+
+class Calls(mutable calls :: List):
+  constructor (): super([])
+  field counts :: MutableMap: MutableMap{}
+
+  // The representation of something with a name, or that is numbered.
+  method name(sigil :: String, name) :: String:
+    match name
+    | b :: Bytes: sigil ++ b.latin1_string()
+    | ~else:
+        def n = counts.get(sigil, 0)
+        counts[sigil] := n + 1
+        sigil +& n
+
+  method add(name :: String, args :: List, kws :: Map) :: List:
+    def c = call_list(name, args, kws)
+    calls := calls.add(c)
+    c
+
+fun call_list(name :: String, args :: List, kws :: Map) :: List:
+  def defaults:
+    [#false, 0, "", #"", [], {}, Set{}, llvm.AttributeList(), #'external, #'default, #'none,
+     #'ccc, #'not_atomic]
+  def others:
+    for Map ((k, v) in kws):
+      skip_when v in defaults
+      values(k, v)
+  [Symbol.from_string(name), & args, & if others == {} | [] | [others]]
+
+class Recorder():
+  extends llvm.ModuleVisitor
+  field rec :: Calls: Calls()
+
+  // Whether to visit functions' bodies.
+  field bodies :: Boolean: #true
+
+  method record(name :: String, args :: List, kws :: Map, returns):
+    if returns == #'call
+    | call_list(name, args, kws)
+    | rec.add(name, args, kws)
+      match returns
+      | #'global: rec.name("@", args[0])
+      | #'node: rec.name("!", #false)
+      | ~else: #false
+
+  recording (
+    #'nothing,
+    [
+      set_source_filename, set_triple, set_datalayout, module_asm, comdat, set_initializer,
+      set_aliasee, set_resolver, set_personality, set_prefix, set_prologue, attach_metadata,
+      named_metadata, resolve_metadata
+    ])
+  recording (#'global, [global_variable, function, alias, ifunc])
+  recording (
+    #'call,
+    [
+      int, float, byte, null, undef, poison, aggregate, data, string, const_cast, const_binary,
+      const_gep, const_extract_element, const_insert_element, const_shuffle_vector, inline_asm,
+      block_address, dso_local_equivalent, no_cfi, ptr_auth
+    ])
+  recording (
+    #'node,
+    [
+      md_tuple, di_location, generic_di_node, di_subrange, di_generic_subrange, di_enumerator,
+      di_basic_type, di_fixed_point_type, di_string_type, di_derived_type, di_subrange_type,
+      di_composite_type, di_subroutine_type, di_file, di_compile_unit, di_subprogram,
+      di_lexical_block, di_lexical_block_file, di_common_block, di_namespace, di_macro,
+      di_macro_file, di_module, di_assign_id, di_template_type_parameter,
+      di_template_value_parameter, di_global_variable, di_local_variable, di_label, di_expression,
+      di_global_variable_expression, di_objc_property, di_imported_entity
+    ])
+
+  override method forward_metadata(): rec.name("?", #false)
+
+  override method define(function, ~param_names: param_names = #false):
+    if bodies
+    | def frec = FunctionRecorder(rec)
+      def names = for List (n in (param_names || []) :~ List): frec.locals.name("%", n)
+      frec.params := names
+      rec.add("define", [function, names], {})
+      frec
+    | #false
+
+  override method finish(): rec.calls
+
+class FunctionRecorder(rec :: Calls):
+  extends llvm.FunctionVisitor
+  field params :: List: []
+  // For the numbers of unnamed values and blocks.
+  field locals :: Calls: Calls()
+
+  method record(name :: String, args :: List, kws :: Map, returns):
+    if returns == #'call
+    | call_list(name, args, kws)
+    | rec.add(name, args, kws)
+      match returns
+      | #'value: locals.name("%", kws.get(#'~name, #false))
+      | #'call_result:
+          (args[0] :~ llvm.FunctionType).ret != #'void
+            && locals.name("%", kws.get(#'~name, #false))
+      | ~else: #false
+
+  override method param(i): params[i]
+  override method block(name = #false): locals.name("^", name)
+  override method forward(type): locals.name("?", #false)
+  override method finish(): rec.add("finish", [], {})
+
+  recording (#'call, [metadata_value, di_arg_list])
+  recording (
+    #'nothing,
+    [
+      resolve, set_debug_loc, clear_debug_loc, position_at_end, dbg_value, dbg_declare,
+      dbg_declare_value, dbg_assign, dbg_label, ret, ret_void, br, cond_br, switch, indirect_br,
+      resume, unreachable, catch_ret, cleanup_ret, store, fence
+    ])
+  recording (#'call_result, [call, invoke, call_br])
+  recording (
+    #'value,
+    [
+      catch_switch, binary, fneg, cast, icmp, fcmp, select, phi, alloca, load, cmpxchg,
+      atomic_rmw, gep, landing_pad, catch_pad, cleanup_pad, extract_value, insert_value,
+      extract_element, insert_element, shuffle_vector, va_arg, freeze
+    ])
+
+// The calls that decoding bitcode makes.
+fun record_calls(bstr :: Bytes) :: List:
+  llvm.decode(bstr, Recorder())

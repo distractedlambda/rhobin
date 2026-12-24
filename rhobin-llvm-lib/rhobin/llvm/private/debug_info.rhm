@@ -1,0 +1,877 @@
+#lang rhombus/static/and_meta
+
+// The part of a module visitor for debug-info metadata: a method for each
+// kind of specialized node.
+//
+// The methods' arguments are named after the fields of textual IR (in snake
+// case); the required fields of textual IR are positional, and the others are
+// keywords, with LLVM's defaults. Metadata operands are whatever the visitor
+// represents them by, with `#false` for null, except that strings, which LLVM
+// keeps canonical (i.e., null rather than empty), are byte strings, where #""
+// means null.
+//
+// By default, each method checks its arguments and describes the node to the
+// protected method `di_node`, as a list of `DIField`s in the order of its
+// bitcode record; the module builder and the text printer override only that
+// one.
+
+import:
+  "bitstream.rhm" as bs
+  "codes.rhm" open
+  "data.rhm" open
+  "dwarf.rhm" open
+  rhobin/common/bytes_like open
+
+export:
+  DIPtrAuthData
+  DebugInfoVisitor
+  DIField
+
+annot.macro 'UInt16': 'Int.in(0, 0xFFFF)'
+annot.macro 'UInt32': 'Int.in(0, 0xFFFFFFFF)'
+annot.macro 'UInt64': 'Int.in(0, 0xFFFFFFFFFFFFFFFF)'
+annot.macro 'Int32': 'Int.in(-0x80000000, 0x7FFFFFFF)'
+annot.macro 'DIFlags': 'satisfying(is_di_flags)'
+annot.macro 'DISPFlags': 'satisfying(is_sp_flags)'
+
+// The pointer-authentication data of a derived type, which bitcode stores
+// as a 32-bit number where 0 means none; so it can't be all zero.
+class DIPtrAuthData(
+  key :: Int.in(0, 15),
+  ~is_address_discriminated: is_address_discriminated :: Boolean = #false,
+  ~extra_discriminator: extra_discriminator :: UInt16 = 0,
+  ~isa_pointer: isa_pointer :: Boolean = #false,
+  ~authenticates_null_values: authenticates_null_values :: Boolean = #false,
+):
+  constructor (
+    key :: Int.in(0, 15),
+    ~is_address_discriminated: is_address_discriminated :: Boolean = #false,
+    ~extra_discriminator: extra_discriminator :: UInt16 = 0,
+    ~isa_pointer: isa_pointer :: Boolean = #false,
+    ~authenticates_null_values: authenticates_null_values :: Boolean = #false,
+  ):
+    when key == 0 && !is_address_discriminated && extra_discriminator == 0 && !isa_pointer
+      && !authenticates_null_values
+    | invalid("llvm.DIPtrAuthData", "all-zero data is indistinguishable from none in bitcode")
+    super(
+      key,
+      ~is_address_discriminated: is_address_discriminated,
+      ~extra_discriminator: extra_discriminator, ~isa_pointer: isa_pointer,
+      ~authenticates_null_values: authenticates_null_values)
+
+//==============================================================================
+// Descriptions of nodes
+
+// A field of a node: its `name` in textual IR, its `value`, and, for a field
+// whose value isn't metadata, the `code` that stands for it in the node's
+// record: a number, a list of numbers, or `#false` for nothing. The `kind`
+// says what the value is, and how text gives it:
+//
+//  - `#'md`, `#'md_req`, `#'md_nonnull`: metadata. Text omits null in the
+//    first, writes it in the second, and can't express it in the third.
+//  - `#'scope`: metadata that can't be null, even in bitcode.
+//  - `#'size`, `#'bound`, `#'count`: metadata, or an integer, which stands for
+//    a constant of type `i64`. Text writes such a constant as a number:
+//    unsigned for a size, and signed for a bound or a count (which it can't
+//    express if it's less than -1).
+//  - `#'operands`: a list of metadata.
+//  - `#'str`, `#'str_req`: a string, whose code is that of a metadata string.
+//    Text omits #"" in the first.
+//  - `#'num`, `#'num_req`: a number, or a number or symbol to follow the
+//    `prefix`. Text omits 0 in the first, and can't express a number greater
+//    than `max`.
+//  - `#'bool`: a boolean. Text omits `#false`.
+//  - `#'di_flags`, `#'sp_flags`: a set of flags.
+//  - `#'text`: a string, as it is in text, or `#false` to omit it.
+//  - `#'quoted`: a string to quote, or `#false` to omit it.
+//  - `#'numbers`: a list of numbers, without a name.
+class DIField(
+  kind :~ Symbol,
+  name :~ String,
+  value,
+  code :~ maybe(Int || List) = #false,
+  ~prefix: prefix :~ String = "",
+  ~max: max :~ Int = mask64,
+)
+
+fun md(name, v): DIField(#'md, name, v)
+fun md_req(name, v): DIField(#'md_req, name, v)
+fun md_nonnull(name, v): DIField(#'md_nonnull, name, v)
+fun size(name, v): DIField(#'size, name, v)
+fun bound(name, v): DIField(#'bound, name, v)
+fun str(name, v): DIField(#'str, name, v)
+fun str_req(name, v): DIField(#'str_req, name, v)
+fun num(name, v :~ Int): DIField(#'num, name, v, v)
+fun num_req(name, v :~ Int): DIField(#'num_req, name, v, v)
+fun bool(name, v :~ Boolean): DIField(#'bool, name, v, bit(v))
+fun di_flags(name, v): DIField(#'di_flags, name, v, encode_di_flags(v))
+fun text(name, v, code = #false): DIField(#'text, name, v, code)
+fun code(c): DIField(#'text, "", #false, c)
+
+// A number that is written signed, and sign-extended to 64 bits in a record
+// (unlike a sign-rotated VBR field).
+fun signed(name, v :~ Int):
+  DIField(#'num, name, v, v bits.and mask64)
+
+fun bit(b :~ Boolean) :~ Int:
+  if b | 1 | 0
+
+// DWARF enumerations.
+fun tag(v): DIField(#'num_req, "tag", v, encode_dwarf_tag(v), ~prefix: "DW_TAG_")
+fun encoding(v):
+  DIField(#'num, "encoding", v, encode_dwarf_encoding(v), ~prefix: "DW_ATE_", ~max: 0xFF)
+fun macinfo(v):
+  DIField(#'num_req, "type", v, encode_dwarf_macinfo(v), ~prefix: "DW_MACINFO_", ~max: 0xFF)
+
+// An integer of a given width, as LLVM's `APInt`: its value modulo 2^width,
+// and its record's words.
+class APInt(value :~ Nat, bits :~ PosInt):
+  property words :~ List: bs.wide_words(value, bits)
+
+// By default, an integer has the least width that holds it as a signed
+// number.
+fun apint(who :~ String, v :~ Int, bits :~ maybe(Int)) :~ APInt:
+  def width :~ Int = bits || math.min(bits_length(v) + 1, max_int_bits)
+  unless v >= - pow2(width - 1) && v < pow2(width)
+  | invalid(
+      who, "integer does not fit its width",
+      error.val(~label: "value", v), error.val(~label: "bits", width))
+  APInt(wrap_unsigned(v, width), width)
+
+// A parameter named `bits` hides `bits.length`.
+fun bits_length(v :~ Int) :~ Int:
+  bits.length(v)
+
+fun ap_text(name, a :~ APInt, is_unsigned :~ Boolean, code):
+  def v = if is_unsigned | a.value | wrap_signed(a.value, a.bits)
+  DIField(#'num_req, name, v, code, ~max: v)
+
+fun emission_kind_text(k :~ DIEmissionKind) :~ String:
+  match k
+  | #'no_debug: "NoDebug"
+  | #'full_debug: "FullDebug"
+  | #'line_tables_only: "LineTablesOnly"
+  | #'debug_directives_only: "DebugDirectivesOnly"
+
+fun name_table_kind_text(k :~ DINameTableKind) :~ maybe(String):
+  match k
+  | #'default: #false
+  | #'gnu: "GNU"
+  | #'none: "None"
+  | #'apple: "Apple"
+
+fun checksum_kind_text(k :~ DIChecksumKind) :~ String:
+  match k
+  | #'md5: "CSK_MD5"
+  | #'sha1: "CSK_SHA1"
+  | #'sha256: "CSK_SHA256"
+
+fun fixed_point_kind_text(k :~ DIFixedPointKind) :~ String:
+  match k
+  | #'binary: "Binary"
+  | #'decimal: "Decimal"
+  | #'rational: "Rational"
+
+// The fields of pointer-authentication data, of which only the first has a
+// code, the 32-bit form of all of them (or 0 for none).
+fun ptr_auth_fields(ptr_auth :~ maybe(DIPtrAuthData)) :~ List:
+  match ptr_auth
+  | p :: DIPtrAuthData:
+      fun bool_text(b) :~ String: if b | "true" | "false"
+      def word:
+        p.key
+          + (bit(p.is_address_discriminated) bits.(<<) 4)
+          + (p.extra_discriminator bits.(<<) 5)
+          + (bit(p.isa_pointer) bits.(<<) 21)
+          + (bit(p.authenticates_null_values) bits.(<<) 22)
+      [
+        DIField(#'num_req, "ptrAuthKey", p.key, word, ~max: 7),
+        text("ptrAuthIsAddressDiscriminated", bool_text(p.is_address_discriminated)),
+        text("ptrAuthExtraDiscriminator", to_string(p.extra_discriminator)),
+        text("ptrAuthIsaPointer", bool_text(p.isa_pointer)),
+        text("ptrAuthAuthenticatesNullValues", bool_text(p.authenticates_null_values)),
+      ]
+  | ~else: [code(0)]
+
+//==============================================================================
+
+class DebugInfoVisitor():
+  nonfinal
+
+  // Visits a node of a kind (by its name in textual IR and the code of its
+  // record), whose record starts with a field with the bits of `flags` and
+  // of whether the node is distinct.
+  protected method di_node(
+    kind :~ String,
+    code :~ Int,
+    distinct :~ Boolean,
+    flags :~ Int,
+    fields :~ List.of(DIField),
+  ):
+    #false
+
+  method di_location(
+    scope,
+    ~line: line :: UInt32 = 0,
+    ~column: column :: UInt16 = 0,
+    ~inlined_at: inlined_at = #false,
+    ~is_implicit_code: is_implicit_code :: Boolean = #false,
+    ~atom_group: atom_group :: Int.in(0, 0x1FFFFFFFFFFFFFFF) = 0,
+    ~atom_rank: atom_rank :: Int.in(0, 7) = 0,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DILocation", metadata_location, distinct, 0,
+      [
+        num("line", line), num("column", column), DIField(#'scope, "scope", scope),
+        md("inlinedAt", inlined_at), bool("isImplicitCode", is_implicit_code),
+        num("atomGroup", atom_group), num("atomRank", atom_rank),
+      ])
+
+  method generic_di_node(
+    tag :: DwarfTag,
+    ~header: header :: bytes_like = #"",
+    ~operands: operands :: List = [],
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "GenericDINode", metadata_generic_debug, distinct, 0,
+      [
+        DIField(#'num_req, "tag", tag, encode_dwarf_tag(tag), ~prefix: "DW_TAG_"), code(0),
+        str("header", header), DIField(#'operands, "operands", operands),
+      ])
+
+  method di_subrange(
+    ~count: count = #false,
+    ~lower_bound: lower_bound = #false,
+    ~upper_bound: upper_bound = #false,
+    ~stride: stride = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DISubrange", metadata_subrange, distinct, 4,
+      [
+        DIField(#'count, "count", count), bound("lowerBound", lower_bound),
+        bound("upperBound", upper_bound), bound("stride", stride),
+      ])
+
+  // The text of these bounds, unlike that of others, would make expressions
+  // of plain numbers.
+  method di_generic_subrange(
+    ~count: count = #false,
+    ~lower_bound: lower_bound = #false,
+    ~upper_bound: upper_bound = #false,
+    ~stride: stride = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIGenericSubrange", metadata_generic_subrange, distinct, 0,
+      [
+        md("count", count), md("lowerBound", lower_bound), md("upperBound", upper_bound),
+        md("stride", stride),
+      ])
+
+  method di_enumerator(
+    name :: bytes_like,
+    value :: Int,
+    ~bits: bits :: maybe(Int.in(1, max_int_bits)) = #false,
+    ~is_unsigned: is_unsigned :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    def a = apint("llvm.ModuleVisitor.di_enumerator", value, bits)
+    di_node(
+      "DIEnumerator", metadata_enumerator, distinct, 4 + 2 * bit(is_unsigned),
+      [
+        code(a.bits), str_req("name", name), ap_text("value", a, is_unsigned, a.words),
+        text("isUnsigned", is_unsigned && "true"),
+      ])
+
+  method di_basic_type(
+    ~tag: tg :: DwarfTag = #'base_type,
+    ~name: name :: bytes_like = #"",
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~scope: scope = #false,
+    ~size: sz = #false,
+    ~align: align :: UInt32 = 0,
+    ~data_size: data_size :: UInt32 = 0,
+    ~encoding: enc :: DwarfEncoding = 0,
+    ~num_extra_inhabitants: num_extra_inhabitants :: UInt32 = 0,
+    ~flags: flags :: DIFlags = Set{},
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIBasicType", metadata_basic_type, distinct, 2,
+      [
+        tag(tg), str("name", name), size("size", sz), num("align", align), encoding(enc),
+        di_flags("flags", flags), num("num_extra_inhabitants", num_extra_inhabitants),
+        num("dataSize", data_size), md("file", file), num("line", line), md("scope", scope),
+      ])
+
+  // The `numerator` and `denominator` are written as unsigned numbers unless
+  // the encoding is signed.
+  method di_fixed_point_type(
+    ~tag: tg :: DwarfTag = #'base_type,
+    ~name: name :: bytes_like = #"",
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~scope: scope = #false,
+    ~size: sz = #false,
+    ~align: align :: UInt32 = 0,
+    ~encoding: enc :: DwarfEncoding = 0,
+    ~flags: flags :: DIFlags = Set{},
+    ~kind: kind :: DIFixedPointKind = #'binary,
+    ~factor: factor :: Int32 = 0,
+    ~numerator: numerator :: Int = 0,
+    ~numerator_bits: numerator_bits :: maybe(Int.in(1, max_int_bits)) = #false,
+    ~denominator: denominator :: Int = 0,
+    ~denominator_bits: denominator_bits :: maybe(Int.in(1, max_int_bits)) = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    fun integer(name, v, width):
+      def a = apint("llvm.ModuleVisitor.di_fixed_point_type", v, width)
+      def words = a.words
+      ap_text(
+        name, a, enc != #'signed_fixed,
+        [(words.length() bits.(<<) 32) + a.bits] ++ words)
+    di_node(
+      "DIFixedPointType", metadata_fixed_point_type, distinct, 2,
+      [
+        tag(tg), str("name", name), size("size", sz), num("align", align), encoding(enc),
+        di_flags("flags", flags),
+        text("kind", fixed_point_kind_text(kind), encode_fixed_point_kind(kind)),
+        signed("factor", factor), integer("numerator", numerator, numerator_bits),
+        integer("denominator", denominator, denominator_bits), md("file", file),
+        num("line", line), md("scope", scope),
+      ])
+
+  method di_string_type(
+    ~tag: tg :: DwarfTag = #'string_type,
+    ~name: name :: bytes_like = #"",
+    ~string_length: string_length = #false,
+    ~string_length_expression: string_length_expression = #false,
+    ~string_location_expression: string_location_expression = #false,
+    ~size: sz = #false,
+    ~align: align :: UInt32 = 0,
+    ~encoding: enc :: DwarfEncoding = 0,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIStringType", metadata_string_type, distinct, 2,
+      [
+        tag(tg), str("name", name), md("stringLength", string_length),
+        md("stringLengthExpression", string_length_expression),
+        md("stringLocationExpression", string_location_expression), size("size", sz),
+        num("align", align), encoding(enc),
+      ])
+
+  // LLVM keeps the pointer-authentication data in place of the alignment,
+  // and only for a `LLVM_ptrauth_type`, whose alignment is therefore 0.
+  method di_derived_type(
+    tg :: DwarfTag,
+    base_type,
+    ~name: name :: bytes_like = #"",
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~scope: scope = #false,
+    ~size: sz = #false,
+    ~align: align :: UInt32 = 0,
+    ~offset: offset = #false,
+    ~flags: flags :: DIFlags = Set{},
+    ~extra_data: extra_data = #false,
+    ~dwarf_address_space: dwarf_address_space :: maybe(UInt32) = #false,
+    ~annotations: annotations = #false,
+    ~ptr_auth: ptr_auth :: maybe(DIPtrAuthData) = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    def who = "llvm.ModuleVisitor.di_derived_type"
+    if encode_dwarf_tag(tg) == 0x4300
+    | unless align == 0
+      | invalid(
+          who, "a pointer-authentication type has no alignment",
+          error.val(~label: "align", align))
+    | when ptr_auth
+      | invalid(
+          who, "only a pointer-authentication type has pointer-authentication data",
+          error.val(~label: "tag", tg))
+    di_node(
+      "DIDerivedType", metadata_derived_type, distinct, 2,
+      [
+        tag(tg), str("name", name), md("file", file), num("line", line), md("scope", scope),
+        md_req("baseType", base_type), size("size", sz), num("align", align),
+        size("offset", offset), di_flags("flags", flags), md("extraData", extra_data),
+        match dwarf_address_space
+        | n :: Int: DIField(#'num_req, "dwarfAddressSpace", n, n + 1)
+        | ~else: code(0),
+        md("annotations", annotations), & ptr_auth_fields(ptr_auth),
+      ])
+
+  method di_subrange_type(
+    ~name: name :: bytes_like = #"",
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~scope: scope = #false,
+    ~base_type: base_type = #false,
+    ~size: sz = #false,
+    ~align: align :: UInt32 = 0,
+    ~flags: flags :: DIFlags = Set{},
+    ~lower_bound: lower_bound = #false,
+    ~upper_bound: upper_bound = #false,
+    ~stride: stride = #false,
+    ~bias: bias = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DISubrangeType", metadata_subrange_type, distinct, 2,
+      [
+        str("name", name), md("file", file), num("line", line), md("scope", scope),
+        size("size", sz), num("align", align), di_flags("flags", flags),
+        md("baseType", base_type), bound("lowerBound", lower_bound),
+        bound("upperBound", upper_bound), bound("stride", stride), bound("bias", bias),
+      ])
+
+  method di_composite_type(
+    tg :: DwarfTag,
+    ~name: name :: bytes_like = #"",
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~scope: scope = #false,
+    ~base_type: base_type = #false,
+    ~size: sz = #false,
+    ~align: align :: UInt32 = 0,
+    ~offset: offset = #false,
+    ~flags: flags :: DIFlags = Set{},
+    ~elements: elements = #false,
+    ~runtime_lang: runtime_lang :: DwarfLang = 0,
+    ~enum_kind: enum_kind :: maybe(DwarfEnumKind) = #false,
+    ~vtable_holder: vtable_holder = #false,
+    ~template_params: template_params = #false,
+    ~identifier: identifier :: bytes_like = #"",
+    ~discriminator: discriminator = #false,
+    ~data_location: data_location = #false,
+    ~associated: associated = #false,
+    ~allocated: allocated = #false,
+    ~rank: rank = #false,
+    ~annotations: annotations = #false,
+    ~num_extra_inhabitants: num_extra_inhabitants :: UInt32 = 0,
+    ~specification: specification = #false,
+    ~bit_stride: bit_stride = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DICompositeType", metadata_composite_type, distinct, 6,
+      [
+        tag(tg), str("name", name), md("file", file), num("line", line), md("scope", scope),
+        md("baseType", base_type), size("size", sz), num("align", align),
+        size("offset", offset), di_flags("flags", flags), md("elements", elements),
+        DIField(
+          #'num, "runtimeLang", runtime_lang, encode_dwarf_lang(runtime_lang),
+          ~prefix: "DW_LANG_", ~max: 0xFFFF),
+        md("vtableHolder", vtable_holder), md("templateParams", template_params),
+        str("identifier", identifier), md("discriminator", discriminator),
+        md("dataLocation", data_location), md("associated", associated),
+        md("allocated", allocated), bound("rank", rank), md("annotations", annotations),
+        num("num_extra_inhabitants", num_extra_inhabitants),
+        md("specification", specification),
+        match enum_kind
+        | #false: code(mask32)
+        | k:
+            DIField(
+              #'num_req, "enumKind", k, encode_dwarf_enum_kind(k),
+              ~prefix: "DW_APPLE_ENUM_KIND_", ~max: 1),
+        md("bitStride", bit_stride),
+      ])
+
+  method di_subroutine_type(
+    types,
+    ~flags: flags :: DIFlags = Set{},
+    ~cc: cc :: DwarfCC = 0,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DISubroutineType", metadata_subroutine_type, distinct, 2,
+      [
+        di_flags("flags", flags), md_req("types", types),
+        DIField(#'num, "cc", cc, encode_dwarf_cc(cc), ~prefix: "DW_CC_", ~max: 0xFF),
+      ])
+
+  // A checksum has both a kind and a value, or neither. Unlike other strings,
+  // the `source` distinguishes #"" (an empty file) from `#false` (none).
+  method di_file(
+    filename :: bytes_like,
+    directory :: bytes_like,
+    ~checksum_kind: checksum_kind :: maybe(DIChecksumKind) = #false,
+    ~checksum: checksum :: bytes_like = #"",
+    ~source: source :: maybe(bytes_like) = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    unless (checksum_kind == #false) == (checksum == #"")
+    | invalid(
+        "llvm.ModuleVisitor.di_file", "a checksum needs both a kind and a value",
+        error.val(~label: "checksum kind", checksum_kind),
+        error.val(~label: "checksum", checksum))
+    di_node(
+      "DIFile", metadata_file, distinct, 0,
+      [
+        str_req("filename", filename), str_req("directory", directory),
+        match checksum_kind
+        | #false: code(0)
+        | k: text("checksumkind", checksum_kind_text(k), encode_checksum_kind(k)),
+        str("checksum", checksum),
+        & if source | [DIField(#'quoted, "source", source)] | [],
+      ])
+
+  // Always distinct. The language is either an unversioned name
+  // (`language`) or a versioned one (`source_language_name`, with its
+  // `source_language_version`), exactly one of which must be given.
+  method di_compile_unit(
+    file,
+    ~language: language :: maybe(DwarfLang) = #false,
+    ~source_language_name: source_language_name :: maybe(DwarfLName) = #false,
+    ~source_language_version: source_language_version :: UInt32 = 0,
+    ~producer: producer :: bytes_like = #"",
+    ~is_optimized: is_optimized :: Boolean = #false,
+    ~flags: flags :: bytes_like = #"",
+    ~runtime_version: runtime_version :: UInt32 = 0,
+    ~split_debug_filename: split_debug_filename :: bytes_like = #"",
+    ~emission_kind: emission_kind :: DIEmissionKind = #'no_debug,
+    ~enums: enums = #false,
+    ~retained_types: retained_types = #false,
+    ~globals: globals = #false,
+    ~imports: imports = #false,
+    ~macros: macros = #false,
+    ~dwo_id: dwo_id :: UInt64 = 0,
+    ~split_debug_inlining: split_debug_inlining :: Boolean = #true,
+    ~debug_info_for_profiling: debug_info_for_profiling :: Boolean = #false,
+    ~name_table_kind: name_table_kind :: DINameTableKind = #'default,
+    ~ranges_base_address: ranges_base_address :: Boolean = #false,
+    ~sysroot: sysroot :: bytes_like = #"",
+    ~sdk: sdk :: bytes_like = #"",
+    ~dialect: dialect :: maybe(DwarfDialect) = #false,
+  ):
+    def who = "llvm.ModuleVisitor.di_compile_unit"
+    unless (language == #false) != (source_language_name == #false)
+    | invalid(
+        who, "needs exactly one of a language and a source language name",
+        error.val(~label: "language", language),
+        error.val(~label: "source language name", source_language_name))
+    when language && encode_dwarf_lang(language) > 0xFFFF
+    | invalid(
+        who, "language is not a 16-bit number",
+        error.val(~label: "language", language))
+    when !source_language_name && source_language_version != 0
+    | invalid(
+        who, "a source language version needs a source language name",
+        error.val(~label: "source language version", source_language_version))
+    def lang:
+      match source_language_name
+      | #false:
+          DIField(
+            #'num_req, "language", language, encode_dwarf_lang(language), ~prefix: "DW_LANG_")
+      | name:
+          DIField(
+            #'num_req, "sourceLanguageName", name,
+            encode_dwarf_lname(name) bits.or (1 bits.(<<) 63), ~prefix: "DW_LNAME_")
+    di_node(
+      "DICompileUnit", metadata_compile_unit, #true, 0,
+      [
+        lang, md_nonnull("file", file), str("producer", producer),
+        bool("isOptimized", is_optimized), str("flags", flags),
+        num("runtimeVersion", runtime_version), str("splitDebugFilename", split_debug_filename),
+        text(
+          "emissionKind", emission_kind_text(emission_kind),
+          encode_emission_kind(emission_kind)),
+        md("enums", enums), md("retainedTypes", retained_types), code(0), md("globals", globals),
+        md("imports", imports), num("dwoId", dwo_id), md("macros", macros),
+        text("splitDebugInlining", !split_debug_inlining && "false", bit(split_debug_inlining)),
+        bool("debugInfoForProfiling", debug_info_for_profiling),
+        text(
+          "nameTableKind", name_table_kind_text(name_table_kind),
+          encode_name_table_kind(name_table_kind)),
+        bool("rangesBaseAddress", ranges_base_address), str("sysroot", sysroot),
+        str("sdk", sdk), num("sourceLanguageVersion", source_language_version),
+        match dialect
+        | #false: code(0)
+        | d:
+            DIField(
+              #'num_req, "dialect", d, encode_dwarf_dialect(d), ~prefix: "DW_LLVM_LANG_DIALECT_"),
+      ])
+
+  // A definition (with `#'definition` in its `sp_flags`) must be distinct.
+  method di_subprogram(
+    type,
+    ~scope: scope = #false,
+    ~name: name :: bytes_like = #"",
+    ~linkage_name: linkage_name :: bytes_like = #"",
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~scope_line: scope_line :: UInt32 = 0,
+    ~containing_type: containing_type = #false,
+    ~virtual_index: virtual_index :: UInt32 = 0,
+    ~this_adjustment: this_adjustment :: Int32 = 0,
+    ~flags: flags :: DIFlags = Set{},
+    ~sp_flags: sp_flags :: DISPFlags = Set{},
+    ~unit: unit = #false,
+    ~template_params: template_params = #false,
+    ~declaration: declaration = #false,
+    ~retained_nodes: retained_nodes = #false,
+    ~thrown_types: thrown_types = #false,
+    ~annotations: annotations = #false,
+    ~target_func_name: target_func_name :: bytes_like = #"",
+    ~key_instructions: key_instructions :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    when #'definition in (sp_flags :~ Set) && !distinct
+    | invalid(
+        "llvm.ModuleVisitor.di_subprogram", "a definition must be distinct",
+        error.val(~label: "name", name))
+    di_node(
+      "DISubprogram", metadata_subprogram, distinct, 6,
+      [
+        md("scope", scope), str("name", name), str("linkageName", linkage_name),
+        md("file", file), num("line", line), md_nonnull("type", type),
+        num("scopeLine", scope_line), md("containingType", containing_type),
+        DIField(#'sp_flags, "spFlags", sp_flags, encode_sp_flags(sp_flags)),
+        num("virtualIndex", virtual_index), di_flags("flags", flags), md("unit", unit),
+        md("templateParams", template_params), md("declaration", declaration),
+        md("retainedNodes", retained_nodes), signed("thisAdjustment", this_adjustment),
+        md("thrownTypes", thrown_types), md("annotations", annotations),
+        str("targetFuncName", target_func_name), bool("keyInstructions", key_instructions),
+      ])
+
+  method di_lexical_block(
+    scope,
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~column: column :: UInt16 = 0,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DILexicalBlock", metadata_lexical_block, distinct, 0,
+      [md_nonnull("scope", scope), md("file", file), num("line", line), num("column", column)])
+
+  method di_lexical_block_file(
+    scope,
+    discriminator :: UInt32,
+    ~file: file = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DILexicalBlockFile", metadata_lexical_block_file, distinct, 0,
+      [md_nonnull("scope", scope), md("file", file), num_req("discriminator", discriminator)])
+
+  method di_common_block(
+    scope,
+    ~declaration: declaration = #false,
+    ~name: name :: bytes_like = #"",
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DICommonBlock", metadata_common_block, distinct, 0,
+      [
+        md_req("scope", scope), md("declaration", declaration), str("name", name),
+        md("file", file), num("line", line),
+      ])
+
+  method di_namespace(
+    scope,
+    ~name: name :: bytes_like = #"",
+    ~export_symbols: export_symbols :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DINamespace", metadata_namespace, distinct, 2 * bit(export_symbols),
+      [
+        md_req("scope", scope), str("name", name),
+        text("exportSymbols", export_symbols && "true"),
+      ])
+
+  method di_macro(
+    type :: DwarfMacinfo,
+    name :: bytes_like,
+    ~line: line :: UInt32 = 0,
+    ~value: value :: bytes_like = #"",
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIMacro", metadata_macro, distinct, 0,
+      [macinfo(type), num("line", line), str_req("name", name), str("value", value)])
+
+  method di_macro_file(
+    file,
+    ~type: type :: DwarfMacinfo = #'start_file,
+    ~line: line :: UInt32 = 0,
+    ~nodes: nodes = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIMacroFile", metadata_macro_file, distinct, 0,
+      [macinfo(type), num("line", line), md_req("file", file), md("nodes", nodes)])
+
+  method di_module(
+    scope,
+    name :: bytes_like,
+    ~config_macros: config_macros :: bytes_like = #"",
+    ~include_path: include_path :: bytes_like = #"",
+    ~apinotes: apinotes :: bytes_like = #"",
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~is_decl: is_decl :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIModule", metadata_module, distinct, 0,
+      [
+        md("file", file), md_req("scope", scope), str_req("name", name),
+        str("configMacros", config_macros), str("includePath", include_path),
+        str("apinotes", apinotes), num("line", line), bool("isDecl", is_decl),
+      ])
+
+  // Always distinct.
+  method di_assign_id():
+    di_node("DIAssignID", metadata_assign_id, #true, 0, [])
+
+  method di_template_type_parameter(
+    type,
+    ~name: name :: bytes_like = #"",
+    ~defaulted: defaulted :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DITemplateTypeParameter", metadata_template_type, distinct, 0,
+      [str("name", name), md_req("type", type), bool("defaulted", defaulted)])
+
+  method di_template_value_parameter(
+    value,
+    ~tag: tg :: DwarfTag = #'template_value_parameter,
+    ~name: name :: bytes_like = #"",
+    ~type: type = #false,
+    ~defaulted: defaulted :: Boolean = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DITemplateValueParameter", metadata_template_value, distinct, 0,
+      [
+        tag(tg), str("name", name), md("type", type), bool("defaulted", defaulted),
+        md_req("value", value),
+      ])
+
+  method di_global_variable(
+    ~name: name :: bytes_like = #"",
+    ~scope: scope = #false,
+    ~linkage_name: linkage_name :: bytes_like = #"",
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~type: type = #false,
+    ~is_local: is_local :: Boolean = #false,
+    ~is_definition: is_definition :: Boolean = #true,
+    ~template_params: template_params = #false,
+    ~declaration: declaration = #false,
+    ~align: align :: UInt32 = 0,
+    ~annotations: annotations = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIGlobalVariable", metadata_global_var, distinct, 4,
+      [
+        md("scope", scope), str("name", name), str("linkageName", linkage_name),
+        md("file", file), num("line", line), md("type", type), bool("isLocal", is_local),
+        text("isDefinition", !is_definition && "false", bit(is_definition)),
+        md("declaration", declaration), md("templateParams", template_params),
+        num("align", align), md("annotations", annotations),
+      ])
+
+  method di_local_variable(
+    scope,
+    ~name: name :: bytes_like = #"",
+    ~arg: arg :: UInt16 = 0,
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~type: type = #false,
+    ~flags: flags :: DIFlags = Set{},
+    ~align: align :: UInt32 = 0,
+    ~annotations: annotations = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DILocalVariable", metadata_local_var, distinct, 2,
+      [
+        md_nonnull("scope", scope), str("name", name), md("file", file), num("line", line),
+        md("type", type), num("arg", arg), di_flags("flags", flags), num("align", align),
+        md("annotations", annotations),
+      ])
+
+  method di_label(
+    scope,
+    name :: bytes_like,
+    file,
+    line :: UInt32,
+    ~column: column :: UInt32 = 0,
+    ~is_artificial: is_artificial :: Boolean = #false,
+    ~coro_suspend_idx: coro_suspend_idx :: maybe(UInt32) = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DILabel", metadata_label, distinct, 2 * bit(is_artificial),
+      [
+        md_nonnull("scope", scope), str_req("name", name), md_req("file", file),
+        num_req("line", line), DIField(#'num, "column", column, column, ~max: 0xFFFF),
+        match coro_suspend_idx
+        | n :: Int: num_req("coroSuspendIdx", n)
+        | ~else: code(mask64),
+        text("isArtificial", is_artificial && "true"),
+      ])
+
+  method di_expression(
+    elements :: List.of(UInt64) = [],
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIExpression", metadata_expression, distinct, 6,
+      [DIField(#'numbers, "", elements, elements)])
+
+  // LLVM's reader replaces a null `expr` with an empty expression.
+  method di_global_variable_expression(
+    var,
+    expr,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIGlobalVariableExpression", metadata_global_var_expr, distinct, 0,
+      [md_req("var", var), md_req("expr", expr)])
+
+  method di_objc_property(
+    ~name: name :: bytes_like = #"",
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~setter: setter :: bytes_like = #"",
+    ~getter: getter :: bytes_like = #"",
+    ~attributes: attributes :: UInt32 = 0,
+    ~type: type = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIObjCProperty", metadata_objc_property, distinct, 0,
+      [
+        str("name", name), md("file", file), num("line", line), str("setter", setter),
+        str("getter", getter), num("attributes", attributes), md("type", type),
+      ])
+
+  method di_imported_entity(
+    tg :: DwarfTag,
+    scope,
+    ~entity: entity = #false,
+    ~file: file = #false,
+    ~line: line :: UInt32 = 0,
+    ~name: name :: bytes_like = #"",
+    ~elements: elements = #false,
+    ~distinct: distinct :: Boolean = #false,
+  ):
+    di_node(
+      "DIImportedEntity", metadata_imported_entity, distinct, 0,
+      [
+        tag(tg), md_req("scope", scope), md("entity", entity), num("line", line),
+        str("name", name), md("file", file), md("elements", elements),
+      ])

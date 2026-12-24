@@ -1,78 +1,58 @@
-#lang rhombus/static/and_meta
+#lang rhombus/static
 
-// LLVM IR as Rhombus data, with bitcode reading and writing, and printing as
-// textual IR.
+// Reading, writing, and printing LLVM IR.
 //
-// The model is in `llvm/private/model.rhm`, and its enumerations in
-// `llvm/private/codes.rhm`. `Module` is in `llvm/private/module.rhm`, apart
-// from the rest of the model, so that its methods can call the decoder and
-// encoder, which build modules through the constructor passed to them and
-// take modules apart by their fields; that way, neither depends on it. The
-// printer of textual IR, in `llvm/private/text.rhm`, likewise takes the
-// fields of a module. The builders, in `llvm/private/builder.rhm`, construct
-// modules and functions.
+// There is no data model of the IR, other than its types and attributes
+// (`llvm/private/data.rhm`). Instead, a module is a sequence of calls to a
+// visitor (`llvm/private/visitor.rhm`): the decoder makes them for a bitcode file
+// (`llvm/private/decode.rhm`), a code generator makes them itself, and either
+// the builders write bitcode from them (`llvm/private/module_builder.rhm` and
+// `llvm/private/function_builder.rhm`) or the text printer writes textual IR
+// (`llvm/private/text_printer.rhm`).
 
 import:
-  "llvm/private/builder.rhm" open
   "llvm/private/codes.rhm" open
+  "llvm/private/data.rhm" open
+  "llvm/private/debug_info.rhm" open
+  "llvm/private/decode.rhm" open
   "llvm/private/dwarf.rhm" open
-  "llvm/private/model.rhm" open
-  "llvm/private/module.rhm" open
+  "llvm/private/function_builder.rhm" open
+  "llvm/private/module_builder.rhm" open
+  "llvm/private/text.rhm" open
+  "llvm/private/text_printer.rhm" open
+  "llvm/private/visitor.rhm" open
 
 export:
-  Module
-  rename:
-    object_to_text as to_text
-  // Builders
+  decode
+  to_text
+  // Visitors
+  ModuleVisitor
+  FunctionVisitor
   ModuleBuilder
   FunctionBuilder
-  // Names
-  LocalName
-  GlobalName
-  Alignment
+  TextPrinter
+  // Handles
+  Value
+  Metadata
+  Block
   // Types
   Type
   PrimitiveType
   FloatType
   IntType
+  ByteType
   PtrType
   FunctionType
   StructType
-  NamedType
   ArrayType
   VectorType
-  NamedStruct
+  TargetExtType
   i1
   i8
   i16
   i32
   i64
   ptr
-  // Values and constants
-  Value
-  Constant
-  LocalRef
-  MetadataValue
-  GlobalRef
-  IntConstant
-  FloatConstant
-  NullConstant
-  UndefConstant
-  PoisonConstant
-  AggregateConstant
-  DataConstant
-  StringConstant
-  CastConstant
-  BinaryConstant
-  GepConstant
-  ExtractElementConstant
-  InsertElementConstant
-  ShuffleVectorConstant
-  InlineAsm
-  // Metadata
-  MDElement
-  MDNode
-  NamedMetadata
   // Attributes
   Attribute
   AttrKind
@@ -82,44 +62,20 @@ export:
   RangeAttr
   RangeListAttr
   AttributeList
-  // Instructions
-  Instruction
-  Ret
-  Br
-  CondBr
-  Switch
-  SwitchCase
-  IndirectBr
-  Invoke
-  Resume
-  Unreachable
-  Binary
-  FNeg
-  Cast
-  ICmp
-  FCmp
-  Select
-  Phi
-  PhiIncoming
-  Alloca
-  Load
-  Store
-  Fence
-  CmpXchg
-  AtomicRmw
-  Gep
-  Call
-  OperandBundle
-  LandingPad
-  CatchClause
-  FilterClause
-  ExtractValue
-  InsertValue
-  ExtractElement
-  InsertElement
-  ShuffleVector
-  VaArg
-  Freeze
+  // Other data
+  Alignment
+  InRange
+  DIPtrAuthData
+  // Enumerations
+  Linkage
+  Visibility
+  DllStorage
+  ThreadLocal
+  UnnamedAddr
+  ComdatSelection
+  CallingConv
+  SanitizerFlag
+  CodeModel
   TailKind
   CastOp
   BinaryOp
@@ -131,87 +87,6 @@ export:
   BinaryFlag
   CastFlag
   GepFlag
-  // Global values
-  Comdat
-  ComdatSelection
-  GlobalVariable
-  Function
-  Alias
-  Block
-  Linkage
-  Visibility
-  DllStorage
-  ThreadLocal
-  UnnamedAddr
-  CallingConv
-  // Function-local metadata and debug information
-  MDOperand
-  DIArgList
-  DebugLoc
-  DebugRecord
-  DbgValue
-  DbgDeclare
-  DbgDeclareValue
-  DbgAssign
-  DbgLabel
-  // Global-value extras, ifuncs, and module asm
-  SanitizerFlag
-  CodeModel
-  IFunc
-  AsmFragment
-  // Other types and constants
-  ByteType
-  TargetExtType
-  ByteConstant
-  // Block addresses, other constants of global values, inrange, funclet-based
-  // exception handling, and callbr
-  InRange
-  BlockAddressConstant
-  DsoLocalEquivalent
-  NoCfiConstant
-  PtrAuthConstant
-  CatchSwitch
-  CatchPad
-  CleanupPad
-  CatchRet
-  CleanupRet
-  CallBr
-  // Debug-info metadata
-  SpecializedMDNode
-  AnyMDNode
-  DILocation
-  GenericDINode
-  DISubrange
-  DIGenericSubrange
-  DIEnumerator
-  DIBasicType
-  DIFixedPointType
-  DIStringType
-  DIPtrAuthData
-  DIDerivedType
-  DISubrangeType
-  DICompositeType
-  DISubroutineType
-  DIFile
-  DICompileUnit
-  DISubprogram
-  DILexicalBlock
-  DILexicalBlockFile
-  DICommonBlock
-  DINamespace
-  DIMacro
-  DIMacroFile
-  DIModule
-  DIAssignID
-  DITemplateTypeParameter
-  DITemplateValueParameter
-  DIGlobalVariable
-  DILocalVariable
-  DILabel
-  DIExpression
-  DIGlobalVariableExpression
-  DIObjCProperty
-  DIImportedEntity
   DIFlag
   DISPFlag
   DwarfTag

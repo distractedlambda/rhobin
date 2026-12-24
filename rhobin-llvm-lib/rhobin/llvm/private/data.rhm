@@ -1,0 +1,598 @@
+#lang rhombus/static/and_meta
+
+// The parts of LLVM IR that are plain data: types, attributes, and a few
+// others, which are immutable and compare structurally with `==`; and
+// functions on them. Everything else (values, metadata, instructions, and so
+// on) exists only as calls to a visitor; see `visitor.rhm`.
+//
+// Constructors check the constraints that LLVM's own constructors and its
+// bitcode reader impose.
+
+import:
+  "codes.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/common/bytes_like open
+
+export:
+  Alignment
+  AddressSpace
+  Type
+  PrimitiveType
+  FloatType
+  IntType
+  ByteType
+  PtrType
+  FunctionType
+  StructType
+  ArrayType
+  VectorType
+  TargetExtType
+  i1
+  i8
+  i16
+  i32
+  i64
+  ptr
+  Attribute
+  IntAttr
+  StringAttr
+  TypeAttr
+  RangeAttr
+  RangeListAttr
+  AttributeList
+  InRange
+  TailKind
+  // Internal helpers.
+  invalid
+  mask32
+  mask64
+  pow2
+  wrap_unsigned
+  wrap_signed
+  name_key
+  max_int_bits
+  float_width
+  int_width
+  byte_width
+  scalar_type
+  valid_element
+  has_zero
+  is_scalable
+  is_sized
+  is_fp_math_type
+  cmp_result_type
+  aggregate_element_type
+  gep_result_type
+  vector_of
+  shuffle_result_type
+  attribute_key
+  sorted_attributes
+  binary_op_fits
+  cast_fits
+
+//==============================================================================
+// Helpers. A variable named `bits` would hide `bits.(<<)`, which is why the
+// class bodies below use these instead.
+
+def mask32 = 0xFFFFFFFF
+def mask64 = 0xFFFFFFFFFFFFFFFF
+
+fun pow2(n :~ Nat) :~ PosInt:
+  1 bits.(<<) n
+
+// `v` as a `width`-bit two's-complement number, i.e., in [0, 2^width).
+fun wrap_unsigned(v :~ Int, width :~ PosInt) :~ Nat:
+  v bits.and (pow2(width) - 1)
+
+// `v` as a signed `width`-bit number, i.e., in [-2^(width-1), 2^(width-1)).
+fun wrap_signed(v :~ Int, width :~ PosInt) :~ Int:
+  def u = wrap_unsigned(v, width)
+  if u >= pow2(width - 1) | u - pow2(width) | u
+
+fun invalid(who :~ String, msg :~ String, detail, ...):
+  error(~who: who, msg, detail, ...)
+
+fun is_alignment(v) :~ Boolean:
+  match v
+  | n :: PosInt: n <= pow2(32) && (n bits.and (n - 1)) == 0
+  | ~else: #false
+
+// A power of two that is at most 2^32, as in LLVM.
+annot.macro 'Alignment': 'satisfying(is_alignment)'
+
+annot.macro 'AddressSpace': 'Int.in(0, 0xFFFFFF)'
+
+// A name as a hash-table key: an interned symbol, since Racket hashes only
+// some of the characters of a long string, and of the bytes of a long byte
+// string. A byte string's symbol has a character for each byte, so distinct
+// byte strings give distinct symbols, but a table must not mix strings and
+// byte strings.
+fun name_key(name :~ String || Bytes) :~ Symbol:
+  match name
+  | b :: Bytes: Symbol.from_string(rkt.#{bytes->string/latin-1}(b))
+  | s :: String: Symbol.from_string(s)
+
+//==============================================================================
+// Types
+
+annot.delayed_declare Type
+
+enum PrimitiveType
+| void
+| half
+| bfloat
+| float
+| double
+| x86_fp80
+| fp128
+| ppc_fp128
+| label
+| metadata
+| token
+| x86_amx
+
+// The floating-point members of `PrimitiveType`.
+enum FloatType
+| half
+| bfloat
+| float
+| double
+| x86_fp80
+| fp128
+| ppc_fp128
+
+// LLVM's `IntegerType::MAX_INT_BITS`.
+def max_int_bits = 1 bits.(<<) 23
+
+class IntType(bits :: Int.in(1, max_int_bits))
+
+// A byte type, whose widths are limited like those of integer types (by
+// LLVM's `ByteType::MAX_BYTE_BITS`, which is `max_int_bits`).
+class ByteType(bits :: Int.in(1, max_int_bits))
+
+class PtrType(addrspace :: AddressSpace = 0)
+
+class FunctionType(
+  ret :: Type,
+  params :: List.of(Type) = [],
+  ~vararg: vararg :: Boolean = #false,
+):
+  constructor (
+    ret :: Type,
+    params :: List.of(Type) = [],
+    ~vararg: vararg :: Boolean = #false,
+  ):
+    match ret
+    | #'label || #'metadata || (_ :: FunctionType):
+        invalid(
+          "llvm.FunctionType", "invalid function return type",
+          error.val(~label: "type", ret))
+    | ~else: #void
+    for (p in params):
+      match p
+      | #'void || #'label || (_ :: FunctionType):
+          invalid(
+            "llvm.FunctionType", "invalid function parameter type",
+            error.val(~label: "type", p))
+      | ~else: #void
+    super(ret, params, ~vararg: vararg)
+
+// A struct, which is opaque if its `elements` are `#false`. A named
+// (identified) struct is a different type from other structs, whatever its
+// elements, and a module can't have two of the same name.
+class StructType(
+  elements :: maybe(List.of(Type)) = [],
+  ~packed: packed :: Boolean = #false,
+  ~name: name :: maybe(bytes_like) = #false,
+):
+  constructor (
+    elements :: maybe(List.of(Type)) = [],
+    ~packed: packed :: Boolean = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+  ):
+    match elements
+    | elts :: List:
+        for (e in elts):
+          unless valid_element(e, #false)
+          | invalid(
+              "llvm.StructType", "invalid element type of a struct",
+              error.val(~label: "type", e))
+    | ~else:
+        when packed
+        | invalid("llvm.StructType", "opaque struct is packed")
+    super(elements, ~packed: packed, ~name: if name == #"" | #false | name)
+
+class ArrayType(length :: Nat, element :: Type):
+  constructor (length :: Nat, element :: Type):
+    unless valid_element(element, #true)
+    | invalid(
+        "llvm.ArrayType", "invalid element type of an array",
+        error.val(~label: "type", element))
+    super(length, element)
+
+// A target extension type, whose name and parameters a target gives meaning
+// to. Like LLVM's `TargetExtType::checkParams`, the constructor checks the
+// number of parameters of the few names that LLVM 23 knows that of.
+class TargetExtType(
+  name :: String,
+  types :: List.of(Type) = [],
+  ints :: List.of(Int.in(0, 0xFFFFFFFF)) = [],
+):
+  constructor (
+    name :: String,
+    types :: List.of(Type) = [],
+    ints :: List.of(Int.in(0, 0xFFFFFFFF)) = [],
+  ):
+    def nt = types.length()
+    def ni = ints.length()
+    def ok:
+      match name
+      | "aarch64.svcount": nt == 0 && ni == 0
+      | "riscv.vector.tuple": nt == 1 && ni == 1
+      | "amdgcn.named.barrier": nt == 0 && ni == 1
+      | "amdgpu.stridemark": nt == 0 && ni <= 1
+      | ~else: #true
+    unless ok
+    | invalid(
+        "llvm.TargetExtType", "wrong number of parameters for the target extension type",
+        error.val(~label: "name", name), error.val(~label: "type parameters", nt),
+        error.val(~label: "integer parameters", ni))
+    super(name, types, ints)
+
+// Whether a target extension type has a property that LLVM 23 gives the
+// types of its name (in `getTargetTypeInfo`): `#'zeroinit` (`HasZeroInit`,
+// i.e., it has a `zeroinitializer`), `#'vector_element`
+// (`CanBeVectorElement`), or `#'scalable` (its layout type is a scalable
+// vector).
+fun target_property(t :~ TargetExtType, prop :~ Symbol) :~ Boolean:
+  def name = t.name
+  match prop
+  | #'zeroinit:
+      match name
+      | "aarch64.svcount" || "riscv.vector.tuple" || "wasm.funcref" || "wasm.externref": #true
+      | "spirv.Image" || "spirv.SignedImage" || "spirv.Type" || "spirv.IntegralConstant"
+          || "spirv.Literal" || "spirv.Padding":
+          #false
+      | ~else: name.starts_with("spirv.")
+  | #'vector_element: name == "llvm.test.vectorelement"
+  | #'scalable: name == "aarch64.svcount" || name == "riscv.vector.tuple"
+
+class VectorType(
+  length :: Int.in(1, 0xFFFFFFFF),
+  element :: IntType || PtrType || FloatType || ByteType || TargetExtType,
+  ~scalable: scalable :: Boolean = #false,
+):
+  constructor (
+    length :: Int.in(1, 0xFFFFFFFF),
+    element :: IntType || PtrType || FloatType || ByteType || TargetExtType,
+    ~scalable: scalable :: Boolean = #false,
+  ):
+    when element is_a TargetExtType && !target_property(element, #'vector_element)
+    | invalid(
+        "llvm.VectorType", "target extension type cannot be a vector element",
+        error.val(~label: "element", element))
+    super(length, element, ~scalable: scalable)
+
+annot.delayed_complete Type:
+  IntType || PtrType || FunctionType || StructType || ArrayType || VectorType || ByteType
+    || TargetExtType || PrimitiveType
+
+def i1 = IntType(1)
+def i8 = IntType(8)
+def i16 = IntType(16)
+def i32 = IntType(32)
+def i64 = IntType(64)
+def ptr = PtrType()
+
+//==============================================================================
+// Properties of types
+
+// Whether a type can be an element of a struct or (if `array`) of an array,
+// as LLVM's `StructType::isValidElementType` and
+// `ArrayType::isValidElementType` say (they allow scalable vectors, and only
+// the latter rejects `x86_amx`). The types that an array can have as
+// elements are also those of global variables and of loads and stores.
+fun valid_element(t :~ Type, array :~ Boolean) :~ Boolean:
+  match t
+  | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
+  | #'x86_amx: !array
+  | ~else: #true
+
+// The element type of a vector type, or else the type itself.
+fun scalar_type(t :~ Type) :~ Type:
+  match t
+  | v :: VectorType: v.element
+  | ~else: t
+
+// The width of a floating-point (or floating-point vector) type, or `#false`
+// for other types.
+fun float_width(t :~ Type) :~ maybe(PosInt):
+  match scalar_type(t)
+  | #'half || #'bfloat: 16
+  | #'float: 32
+  | #'double: 64
+  | #'x86_fp80: 80
+  | #'fp128 || #'ppc_fp128: 128
+  | ~else: #false
+
+// The width of an integer (or integer vector) type, or `#false` for other
+// types.
+fun int_width(t :~ Type) :~ maybe(PosInt):
+  match scalar_type(t)
+  | it :: IntType: it.bits
+  | ~else: #false
+
+// The width of a byte (or byte vector) type, or `#false` for other types.
+fun byte_width(t :~ Type) :~ maybe(PosInt):
+  match scalar_type(t)
+  | bt :: ByteType: bt.bits
+  | ~else: #false
+
+// Whether a type has a zero value (`zeroinitializer`, `null`, `none`, or 0).
+fun has_zero(t :~ Type) :~ Boolean:
+  match t
+  | _ :: (IntType || FloatType || ByteType || PtrType || ArrayType || VectorType): #true
+  | #'token: #true
+  | s :: StructType: s.elements && #true
+  | tt :: TargetExtType: target_property(tt, #'zeroinit)
+  | ~else: #false
+
+// Whether a type is scalable, as LLVM's `Type::isScalableTy` says: a scalable
+// vector or scalable target extension type, or a struct (or array)
+// containing one.
+fun is_scalable(t :~ Type) :~ Boolean:
+  match t
+  | v :: VectorType: v.scalable
+  | tt :: TargetExtType: target_property(tt, #'scalable)
+  | a :: ArrayType: is_scalable(a.element)
+  | StructType(elts :: List): for any (e in elts): is_scalable(e)
+  | ~else: #false
+
+// Whether a type has a size, as LLVM's `Type::isSized` says (except of
+// target extension types).
+fun is_sized(t :~ Type) :~ Boolean:
+  match t
+  | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
+  | a :: ArrayType: is_sized(a.element)
+  | StructType([e :: VectorType, & rest]) when e.scalable && (for all (r in rest): r == e): #true
+  | StructType(elts :: List): for all (e in elts): !is_scalable(e) && is_sized(e)
+  | _ :: StructType: #false
+  | ~else: #true
+
+// Whether a type can carry fast-math flags on a phi, select, or call
+// (LLVM's `FPMathOperator::isSupportedFloatingPointType`). Among structs, only
+// literal ones can.
+fun is_fp_math_type(t :~ Type) :~ Boolean:
+  match t
+  | StructType([e, & rest], ~name: #false): float_width(e) && (for all (r in rest): r == e)
+  | a :: ArrayType: is_fp_math_type(a.element) && a.element !is_a StructType
+  | ~else: float_width(t) && #true
+
+//==============================================================================
+// Types of results. A `who` is that of an error.
+
+// The type of the comparison of two values of a type.
+fun cmp_result_type(t :~ Type) :~ Type:
+  match t
+  | v :: VectorType: VectorType(v.length, i1, ~scalable: v.scalable)
+  | ~else: i1
+
+// The type of an aggregate's element at `index`, or `#false` if `t` is not an
+// aggregate (a struct, array, or vector) or has no such element. The length of
+// a scalable vector is a minimum, so any index of one is accepted.
+fun aggregate_element_type(t :~ Type, index :~ Nat) :~ maybe(Type):
+  match t
+  | a :: ArrayType: index < a.length && a.element
+  | v :: VectorType: (v.scalable || index < v.length) && v.element
+  | StructType(elts :: List): index < elts.length() && elts[index]
+  | ~else: #false
+
+// The type of a GEP's result, given the types of its base and indices: a
+// pointer in the base's address space, or a vector of them if the base or any
+// index is a vector.
+fun gep_result_type(who :~ String, base_type :~ Type, index_types :~ List) :~ Type:
+  match base_type
+  | VectorType(_, _ :: PtrType): base_type
+  | p :: PtrType:
+      (for any (t in index_types):
+         match t
+         | v :: VectorType: VectorType(v.length, p, ~scalable: v.scalable)
+         | ~else: #false)
+        || p
+  | ~else:
+      invalid(
+        who, "GEP base is not a pointer or vector of pointers",
+        error.val(~label: "type", base_type))
+
+// The type of a vector operand of `what`.
+fun vector_of(who :~ String, t :~ Type, what :~ String) :~ VectorType:
+  match t
+  | v :: VectorType: v
+  | ~else: invalid(who, what +& " operand is not a vector", error.val(~label: "type", t))
+
+// The type of a shufflevector's result, given the type of its first operand.
+fun shuffle_result_type(who :~ String, t :~ Type, mask :~ List) :~ VectorType:
+  def v = vector_of(who, t, "shufflevector")
+  when mask.length() == 0
+  | invalid(who, "shufflevector mask is empty")
+  VectorType(mask.length(), v.element, ~scalable: v.scalable)
+
+//==============================================================================
+// Which types operations take
+
+// Whether a binary operation takes operands of a type.
+fun binary_op_fits(op :~ BinaryOp, t :~ Type) :~ Boolean:
+  (if is_fp_binary_op(op) | float_width(t) | int_width(t)) && #true
+
+// Whether a cast can convert between two types, as LLVM's
+// `CastInst::castIsValid` says.
+fun cast_fits(op :~ CastOp, from :~ Type, to :~ Type) :~ Boolean:
+  def same_shape:
+    match from
+    | v :: VectorType:
+        match to
+        | w :: VectorType: v.length == w.length && v.scalable == w.scalable
+        | ~else: #false
+    | ~else: to !is_a VectorType
+  fun is_one(t :~ Type) :~ Boolean:
+    match t
+    | v :: VectorType: v.length == 1 && !v.scalable
+    | ~else: #true
+  // The bits of a value as LLVM's `Type::getPrimitiveSizeInBits` counts them
+  // (those of a scalable vector being a multiple of this).
+  fun size(t :~ Type) :~ Int:
+    def w = int_width(t) || float_width(t) || byte_width(t) || (if t == #'x86_amx | 8192 | 0)
+    match t
+    | v :: VectorType: v.length * w
+    | ~else: w
+  fun is_scalable_vector(t :~ Type) :~ Boolean:
+    match t
+    | v :: VectorType: v.scalable
+    | ~else: #false
+  // The address space of a pointer or vector of pointers, or `#false`.
+  fun pointer(t :~ Type) :~ maybe(Int):
+    match scalar_type(t)
+    | p :: PtrType: p.addrspace
+    | ~else: #false
+  def from_as = pointer(from)
+  def to_as = pointer(to)
+  fun narrows(width :~ Function, a :~ Type, b :~ Type) :~ Boolean:
+    def wa :~ maybe(Int) = width(a)
+    def wb :~ maybe(Int) = width(b)
+    match [wa, wb]
+    | [x :: Int, y :: Int]: x > y && same_shape
+    | ~else: #false
+  def ok:
+    match op
+    | #'trunc: narrows(int_width, from, to)
+    | #'zext || #'sext: narrows(int_width, to, from)
+    | #'fptrunc: narrows(float_width, from, to)
+    | #'fpext: narrows(float_width, to, from)
+    | #'uitofp || #'sitofp: int_width(from) && float_width(to) && same_shape
+    | #'fptoui || #'fptosi: float_width(from) && int_width(to) && same_shape
+    | #'ptrtoint || #'ptrtoaddr: from_as && int_width(to) && same_shape
+    | #'inttoptr: int_width(from) && to_as && same_shape
+    | #'addrspacecast: from_as && to_as && same_shape && from_as != to_as
+    | #'bitcast:
+        cond
+        | from_as && to_as:
+            from_as == to_as
+              && any(
+                   same_shape,
+                   !(from is_a VectorType && to is_a VectorType) && is_one(from) && is_one(to))
+        | from_as: byte_width(to)
+        | to_as: byte_width(from)
+        | from is_a (StructType || ArrayType) || to is_a (StructType || ArrayType): #false
+        | ~else: size(from) == size(to) && is_scalable_vector(from) == is_scalable_vector(to)
+  ok && #true
+
+//==============================================================================
+// Attributes. An enum attribute is its kind alone.
+
+// An integer attribute, by its value as encoded in bitcode (e.g., `memory`
+// includes its version in bits 56 and above, and `uwtable` is 1 for sync and 2
+// for async).
+class IntAttr(kind :: AttrKind, value :: Nat)
+
+// A string attribute; a `value` of `#""` means that it has only a key.
+class StringAttr(key :: bytes_like, value :: bytes_like = #"")
+
+class TypeAttr(kind :: AttrKind, type :: maybe(Type) = #false)
+
+// A range of `bits`-bit integers, from `lower` (inclusive) to `upper`
+// (exclusive) with wraparound. The constructor keeps the bounds modulo
+// 2^bits.
+class RangeAttr(kind :: AttrKind, bits :: Int.in(1, max_int_bits), lower :: Nat, upper :: Nat):
+  constructor (kind :: AttrKind, bits :: Int.in(1, max_int_bits), lower :: Int, upper :: Int):
+    super(kind, bits, wrap_unsigned(lower, bits), wrap_unsigned(upper, bits))
+
+  property signed_lower :: Int: wrap_signed(lower, bits)
+  property signed_upper :: Int: wrap_signed(upper, bits)
+
+// A list of ranges, each a pair of a lower and upper bound, normalized like
+// `RangeAttr`'s.
+class RangeListAttr(
+  kind :: AttrKind,
+  bits :: Int.in(1, max_int_bits),
+  ranges :: List.of(Pair.of(Nat, Nat)),
+):
+  constructor (
+    kind :: AttrKind,
+    bits :: Int.in(1, max_int_bits),
+    ranges :: List.of(Pair.of(Int, Int)),
+  ):
+    super(
+      kind, bits,
+      for List (r :: Pair.of(Int, Int) in ranges):
+        Pair(wrap_unsigned(r.first, bits), wrap_unsigned(r.rest, bits)))
+
+annot.macro 'Attribute':
+  'AttrKind || IntAttr || StringAttr || TypeAttr || RangeAttr || RangeListAttr'
+
+// The attributes of a function (or call) itself, of its return value, and of
+// its parameters (or arguments) in order. Trailing empty sets of `params` are
+// dropped, so that equal lists compare equal.
+class AttributeList(
+  ~function: function :: Set.of(Attribute) = Set{},
+  ~ret: ret :: Set.of(Attribute) = Set{},
+  ~params: params :: List.of(Set.of(Attribute)) = [],
+):
+  constructor (
+    ~function: function :: Set.of(Attribute) = Set{},
+    ~ret: ret :: Set.of(Attribute) = Set{},
+    ~params: params :: List.of(Set.of(Attribute)) = [],
+  ):
+    fun trim(ps :~ List) :~ List:
+      if ps.length() > 0 && (ps[ps.length() - 1] :~ Set).length() == 0
+      | trim(ps.take(ps.length() - 1))
+      | ps
+    super(~function: function, ~ret: ret, ~params: trim(params))
+
+  property is_empty :: Boolean:
+    function.length() == 0 && ret.length() == 0 && params.length() == 0
+
+// The order of the attributes of a group, by kind and then by the key of a
+// string attribute, which no two of a group can share.
+fun attribute_key(a) :~ Int || Bytes:
+  match a
+  | k :: StringAttr: k.key
+  | k :: IntAttr: encode_attr_kind(k.kind)
+  | k :: TypeAttr: encode_attr_kind(k.kind)
+  | k :: RangeAttr: encode_attr_kind(k.kind)
+  | k :: RangeListAttr: encode_attr_kind(k.kind)
+  | k: encode_attr_kind(k)
+
+fun sorted_attributes(set :~ Set) :~ List:
+  fun less(a, b) :~ Boolean:
+    match [attribute_key(a), attribute_key(b)]
+    | [m :: Int, n :: Int]: m < n
+    | [m :: Bytes, n :: Bytes]: m < n
+    | [m, _]: m is_a Int
+  (for List (a in set): a).sort(less)
+
+//==============================================================================
+// Others
+
+// The `inrange` of a GEP constant: the offsets from its result, from `start`
+// (inclusive) to `end` (exclusive), as signed `bits`-bit integers (where
+// `bits` is the index width of the base's address space), at which loads and
+// stores through the result are defined. Unlike in a `RangeAttr`, the bounds
+// are signed, and the range can't be empty or wrap around, as in textual IR.
+class InRange(start :: Int, end :: Int, ~bits: bits :: Int.in(1, max_int_bits) = 64):
+  constructor (start :: Int, end :: Int, ~bits: bits :: Int.in(1, max_int_bits) = 64):
+    unless start < end
+    | invalid(
+        "llvm.InRange", "start is not less than end",
+        error.val(~label: "start", start), error.val(~label: "end", end))
+    unless start >= - pow2(bits - 1) && end <= pow2(bits - 1) - 1
+    | invalid(
+        "llvm.InRange", "bounds do not fit the width",
+        error.val(~label: "start", start), error.val(~label: "end", end),
+        error.val(~label: "bits", bits))
+    super(start, end, ~bits: bits)
+
+enum TailKind
+| none
+| tail
+| musttail
+| notail

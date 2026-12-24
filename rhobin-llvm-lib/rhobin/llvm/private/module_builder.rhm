@@ -1,0 +1,753 @@
+#lang rhombus/static/and_meta
+
+// The module builder, whose state is in `tables.rhm`, and which writes it all
+// at once (see `write.rhm`), since a bitcode module starts with its length and
+// its types.
+
+import:
+  "codes.rhm" open
+  "data.rhm" open
+  "debug_info.rhm" open
+  "function_builder.rhm" open
+  "tables.rhm" open
+  "visitor.rhm" open
+  "write.rhm" open
+  rhobin/common/bytes_like open
+
+export:
+  ModuleBuilder
+
+fun bit(b :~ Boolean) :~ Int:
+  if b | 1 | 0
+
+fun check_local_linkage(
+  who :~ String, linkage :~ Linkage, visibility :~ Visibility, dll :~ DllStorage, name,
+) :~ Void:
+  when (linkage == #'internal || linkage == #'private)
+    && (visibility != #'default || dll != #'default)
+  | fail(
+      who, "global value with local linkage has a visibility or DLL storage class",
+      val("name", name))
+
+// Checks that a value is a global value of the module, with a record of the
+// given code if there is one.
+fun as_global(who :~ String, ts :~ Tables, v, code :~ maybe(Int), what :~ String) :~ Global:
+  match v
+  | g :: Global when g.tables === ts && (!code || g.code == code): g
+  | ~else: fail(who, "not " +& what +& " of the module", val("value", v))
+
+// The value of an integer constant, for a splat (`#false` for others).
+fun constant_int(c :~ EValue) :~ maybe(Int):
+  match c
+  | c :: Const: c.int
+  | ~else: #false
+
+class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
+  extends ModuleVisitor
+  internal _ModuleBuilder
+
+  // The bitcode is written to `out` by `finish`.
+  constructor (
+    out :: Port.Output,
+    ~source_filename: source_filename :: bytes_like = #"",
+    ~triple: triple :: String = "",
+    ~datalayout: datalayout :: String = "",
+  ):
+    def ts = Tables()
+    ts.source_filename := source_filename
+    ts.triple := triple
+    ts.datalayout := datalayout
+    super()(out, ts)
+
+  //----------------------------------------------------------------------------
+  // Properties of the module
+
+  override method set_source_filename(name :: bytes_like) :: Void:
+    tables.source_filename := name
+
+  override method set_triple(triple :: String) :: Void:
+    tables.triple := triple
+
+  override method set_datalayout(datalayout :: String) :: Void:
+    tables.datalayout := datalayout
+
+  // Adds module asm, which is merged with what came before if it's for the
+  // same target, and ends with a newline, as in LLVM.
+  override method module_asm(
+    asm :: bytes_like,
+    ~target_cpu: target_cpu :: String = "",
+    ~target_features: target_features :: String = "",
+  ) :: Void:
+    unless asm == #""
+    | def line = (if asm[asm.length() - 1] == 10 | asm | asm ++ #"\n")
+      def all = tables.asm
+      def n = all.length()
+      match n > 0 && all[n - 1]
+      | [text :: Bytes, cpu, features] when cpu == target_cpu && features == target_features:
+          tables.asm := all.set(n - 1, [text ++ line, cpu, features])
+      | ~else:
+          tables.asm := all.add([line, target_cpu, target_features])
+
+  override method comdat(name :: bytes_like, selection :: ComdatSelection = #'any) :: Void:
+    def ids = tables.comdats
+    def k = name_key(name)
+    match ids.ids.get(k, #false)
+    | id :: Int:
+        unless ids.items.get(id - 1) == Pair(name, selection)
+        | fail(
+            "llvm.ModuleBuilder.comdat",
+            "comdat already exists with a different selection kind", val("name", name))
+    | ~else:
+        ids.id(k, Pair(name, selection))
+        #void
+
+  //----------------------------------------------------------------------------
+  // Global values
+
+  private method add_global(
+    who :~ String,
+    code :~ Int,
+    name :~ maybe(ImmutableBytes),
+    t :~ Type,
+    addrspace :~ Int,
+    record :~ Function,
+  ) :~ Global:
+    def nm = name != #"" && name
+    def pt = PtrType(addrspace)
+    def g = Global(tables, pt, type_id(who, tables, pt), code, nm, t, record)
+    match nm
+    | b :: Bytes:
+        when tables.global_names.get(b) is_a Global
+        | fail(who, "global value already exists", val("name", b))
+        tables.global_names.set(b, g)
+    | ~else: #void
+    tables.globals.add(g)
+    g
+
+  // The global value of a name, or `#false`.
+  method named_global(name :: bytes_like) :: maybe(Value):
+    match tables.global_names.get(name)
+    | g :: Global: g
+    | ~else: #false
+
+  // A name for a global value to be added: the `base`, if no global value has
+  // it and no other call returned it, and otherwise with a suffix.
+  method fresh_name(base :: bytes_like) :: Bytes:
+    def nm = tables.global_names.fresh(base)
+    tables.global_names.set(nm, #true)
+    nm
+
+  override method global_variable(
+    name :: maybe(bytes_like),
+    type :: Type,
+    ~constant: constant :: Boolean = #false,
+    ~linkage: linkage :: Linkage = #'external,
+    ~visibility: visibility :: Visibility = #'default,
+    ~dll_storage: dll_storage :: DllStorage = #'default,
+    ~thread_local: thread_local :: ThreadLocal = #'none,
+    ~unnamed_addr: unnamed_addr :: UnnamedAddr = #'none,
+    ~externally_initialized: externally_initialized :: Boolean = #false,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~alignment: alignment :: maybe(Alignment) = #false,
+    ~section: section :: maybe(bytes_like) = #false,
+    ~comdat: comdat :: maybe(bytes_like) = #false,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~partition: partition :: bytes_like = #"",
+    ~sanitizer: sanitizer :: Set.of(SanitizerFlag) = Set{},
+    ~code_model: code_model :: maybe(CodeModel) = #false,
+    ~attributes: attributes :: Set.of(Attribute) = Set{},
+  ) :: Value:
+    def who = "llvm.ModuleBuilder.global_variable"
+    check_local_linkage(who, linkage, visibility, dll_storage, name)
+    unless valid_element(type, #true)
+    | fail(who, "invalid type of a global variable", val("type", type))
+    def tid = type_id(who, tables, type)
+    def comdat_n = comdat_id(who, tables, comdat)
+    def section_n = section_id(tables, section)
+    def attrs = attr_list_id(who, tables, AttributeList(~function: attributes))
+    def g :~ Global:
+      add_global(
+        who, module_code_globalvar, name, type, addrspace,
+        fun():
+          [
+            tid, (addrspace bits.(<<) 2) + 2 + bit(constant), OptionalID(g.value),
+            encode_linkage(linkage), encode_alignment(alignment), section_n,
+            encode_visibility(visibility), encode_thread_local(thread_local),
+            encode_unnamed_addr(unnamed_addr), bit(externally_initialized),
+            encode_dll_storage(dll_storage), comdat_n, attrs, bit(dso_local), partition,
+            encode_sanitizer(sanitizer), if code_model | encode_code_model(code_model) | 0,
+          ])
+    g
+
+  override method function(
+    name :: maybe(bytes_like),
+    type :: FunctionType,
+    ~linkage: linkage :: Linkage = #'external,
+    ~visibility: visibility :: Visibility = #'default,
+    ~dll_storage: dll_storage :: DllStorage = #'default,
+    ~cc: cc :: CallingConv = #'ccc,
+    ~attributes: attributes :: AttributeList = AttributeList(),
+    ~alignment: alignment :: maybe(Alignment) = #false,
+    ~preferred_alignment: preferred_alignment :: maybe(Alignment) = #false,
+    ~section: section :: maybe(bytes_like) = #false,
+    ~gc: gc :: maybe(String) = #false,
+    ~unnamed_addr: unnamed_addr :: UnnamedAddr = #'none,
+    ~comdat: comdat :: maybe(bytes_like) = #false,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~partition: partition :: bytes_like = #"",
+  ) :: Value:
+    def who = "llvm.ModuleBuilder.function"
+    check_local_linkage(who, linkage, visibility, dll_storage, name)
+    def tid = type_id(who, tables, type)
+    def comdat_n = comdat_id(who, tables, comdat)
+    def section_n = section_id(tables, section)
+    def gc_n = gc_id(tables, gc)
+    def attrs = attr_list_id(who, tables, attributes)
+    def g :~ Global:
+      add_global(
+        who, module_code_function, name, type, addrspace,
+        fun():
+          [
+            tid, encode_calling_conv(cc), bit(!g.body), encode_linkage(linkage), attrs,
+            encode_alignment(alignment), section_n, encode_visibility(visibility), gc_n,
+            encode_unnamed_addr(unnamed_addr), OptionalID(g.prologue),
+            encode_dll_storage(dll_storage), comdat_n, OptionalID(g.prefix),
+            OptionalID(g.personality), bit(dso_local), addrspace, partition,
+            encode_alignment(preferred_alignment),
+          ])
+    g
+
+  override method alias(
+    name :: maybe(bytes_like),
+    type :: Type,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~linkage: linkage :: Linkage = #'external,
+    ~visibility: visibility :: Visibility = #'default,
+    ~dll_storage: dll_storage :: DllStorage = #'default,
+    ~thread_local: thread_local :: ThreadLocal = #'none,
+    ~unnamed_addr: unnamed_addr :: UnnamedAddr = #'none,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~partition: partition :: bytes_like = #"",
+  ) :: Value:
+    def who = "llvm.ModuleBuilder.alias"
+    check_local_linkage(who, linkage, visibility, dll_storage, name)
+    def tid = type_id(who, tables, type)
+    def g :~ Global:
+      add_global(
+        who, module_code_alias, name, type, addrspace,
+        fun():
+          [
+            tid, addrspace, Abs(g.value), encode_linkage(linkage),
+            encode_visibility(visibility), encode_dll_storage(dll_storage),
+            encode_thread_local(thread_local), encode_unnamed_addr(unnamed_addr),
+            bit(dso_local), partition,
+          ])
+    g
+
+  override method ifunc(
+    name :: maybe(bytes_like),
+    type :: Type,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~linkage: linkage :: Linkage = #'external,
+    ~visibility: visibility :: Visibility = #'default,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~partition: partition :: bytes_like = #"",
+  ) :: Value:
+    def who = "llvm.ModuleBuilder.ifunc"
+    check_local_linkage(who, linkage, visibility, #'default, name)
+    def tid = type_id(who, tables, type)
+    def g :~ Global:
+      add_global(
+        who, module_code_ifunc, name, type, addrspace,
+        fun():
+          [
+            tid, addrspace, Abs(g.value), encode_linkage(linkage),
+            encode_visibility(visibility), bit(dso_local), partition,
+          ])
+    g
+
+  override method set_initializer(global :: Value, value :: Value) :: Void:
+    def who = "llvm.ModuleBuilder.set_initializer"
+    def g = as_global(who, tables, global, module_code_globalvar, "a global variable")
+    def c = as_constant(who, tables, value)
+    unless c.ty == g.value_type
+    | fail(
+        who, "initializer's type differs from the global variable's",
+        val("name", g.nm), val("type", g.value_type), val("initializer type", c.ty))
+    g.value := c
+
+  private method set_target(who :~ String, g :~ Global, value) :~ Void:
+    def c = as_constant(who, tables, value)
+    unless c.ty == g.ty
+    | fail(
+        who, "value is not a pointer in the address space of the global value",
+        val("name", g.nm), val("type", c.ty))
+    g.value := c
+
+  override method set_aliasee(alias :: Value, value :: Value) :: Void:
+    def who = "llvm.ModuleBuilder.set_aliasee"
+    set_target(who, as_global(who, tables, alias, module_code_alias, "an alias"), value)
+
+  override method set_resolver(ifunc :: Value, value :: Value) :: Void:
+    def who = "llvm.ModuleBuilder.set_resolver"
+    set_target(who, as_global(who, tables, ifunc, module_code_ifunc, "an ifunc"), value)
+
+  override method set_personality(function :: Value, value :: Value) :: Void:
+    def who = "llvm.ModuleBuilder.set_personality"
+    def g = as_global(who, tables, function, module_code_function, "a function")
+    g.personality := as_constant(who, tables, value)
+
+  override method set_prefix(function :: Value, value :: Value) :: Void:
+    def who = "llvm.ModuleBuilder.set_prefix"
+    def g = as_global(who, tables, function, module_code_function, "a function")
+    g.prefix := as_constant(who, tables, value)
+
+  override method set_prologue(function :: Value, value :: Value) :: Void:
+    def who = "llvm.ModuleBuilder.set_prologue"
+    def g = as_global(who, tables, function, module_code_function, "a function")
+    g.prologue := as_constant(who, tables, value)
+
+  override method attach_metadata(global :: Value, kind :: String, node :: Metadata) :: Void:
+    def who = "llvm.ModuleBuilder.attach_metadata"
+    def g = as_global(who, tables, global, #false, "a global value")
+    when g.code == module_code_alias
+    | fail(who, "aliases have no metadata", val("name", g.nm))
+    def id = kind_id(tables, kind)
+    // In order of kind, and after others of the kind.
+    def at = for values(n = 0) (p :~ Pair in g.attached):
+      if (p.first :~ Int) <= id | n + 1 | n
+    g.attached := g.attached.insert(at, Pair(id, as_node(who, tables, node)))
+
+  // Starts the body of a function that has none.
+  override method define(
+    function :: Value,
+    ~param_names: param_names :: maybe(List.of(maybe(bytes_like))) = #false,
+  ) :: FunctionBuilder:
+    def who = "llvm.ModuleBuilder.define"
+    def g = as_global(who, tables, function, module_code_function, "a function")
+    when g.body
+    | fail(who, "function is already defined", val("name", g.nm))
+    new_function_builder(who, g, param_names)
+
+  // A private constant for a string, which is shared with equal ones unless it
+  // has a name of its own.
+  method global_string(
+    bytes :: bytes_like,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~nul_terminated: nul_terminated :: Boolean = #true,
+    ~addrspace: addrspace :: AddressSpace = 0,
+  ) :: Value:
+    def contents = if nul_terminated | bytes ++ #"\0" | bytes
+    def k = [name_key(contents), addrspace]
+    match !name && tables.global_strings.get(k, #false)
+    | g :: Global: g
+    | ~else:
+        def g:
+          global_variable(
+            name && fresh_name(name), ArrayType(contents.length(), i8),
+            ~constant: #true, ~linkage: #'private, ~unnamed_addr: #'global, ~alignment: 1,
+            ~dso_local: #true, ~addrspace: addrspace)
+        set_initializer(g, string(contents))
+        unless name
+        | tables.global_strings[k] := g
+        g
+
+  //----------------------------------------------------------------------------
+  // Constants
+
+  override method int(type :: IntType || VectorType, value :: Int) :: Value:
+    def who = "llvm.ModuleBuilder.int"
+    unless int_width(type)
+    | fail(who, "type is not an integer or integer vector type", val("type", type))
+    const_int(who, tables, type, value)
+
+  override method byte(type :: ByteType || VectorType, value :: Int) :: Value:
+    def who = "llvm.ModuleBuilder.byte"
+    unless byte_width(type)
+    | fail(who, "type is not a byte or byte vector type", val("type", type))
+    const_int(who, tables, type, value)
+
+  override method float(type :: FloatType || VectorType, value :: Nat) :: Value:
+    def who = "llvm.ModuleBuilder.float"
+    def width:
+      float_width(type)
+        || fail(
+             who, "type is not a floating-point or floating-point vector type",
+             val("type", type))
+    unless value < pow2(width)
+    | fail(who, "bits do not fit the type", val("bits", value), val("type", type))
+    def fields:
+      match scalar_type(type)
+      | #'x86_fp80: [value bits.(>>) 16, value bits.and 0xFFFF]
+      | #'fp128 || #'ppc_fp128: [value bits.and mask64, value bits.(>>) 64]
+      | ~else: [value]
+    if value == 0
+    | const_null(who, tables, type)
+    | new_const(who, tables, type, cst_code_float, fields)
+
+  override method null(type :: Type) :: Value:
+    const_null("llvm.ModuleBuilder.null", tables, type)
+
+  private method no_value(who :~ String, type :~ Type, code :~ Int) :~ Value:
+    match type
+    | #'void || #'label || #'metadata || (_ :: FunctionType):
+        fail(who, "invalid type for a constant", val("type", type))
+    | ~else: new_const(who, tables, type, code, [])
+
+  override method undef(type :: Type) :: Value:
+    no_value("llvm.ModuleBuilder.undef", type, cst_code_undef)
+
+  override method poison(type :: Type) :: Value:
+    no_value("llvm.ModuleBuilder.poison", type, cst_code_poison)
+
+  override method aggregate(
+    type :: StructType || ArrayType || VectorType,
+    elements :: List.of(Value),
+  ) :: Value:
+    def who = "llvm.ModuleBuilder.aggregate"
+    def n = elements.length()
+    def expected:
+      match type
+      | StructType(elts :: List): elts.length()
+      | ArrayType(length, _): length
+      | VectorType(length, _, ~scalable: #false): length
+      | ~else: fail(who, "type has no aggregate constants", val("type", type))
+    unless n == expected
+    | fail(
+        who, "wrong number of elements for the type",
+        val("elements", n), val("type", type))
+    def consts:
+      for List (e in elements, i in 0 ..):
+        def c = as_constant(who, tables, e)
+        def t = aggregate_element_type(type, i)
+        unless c.ty == t
+        | fail(
+            who, "element of an aggregate constant has the wrong type",
+            val("element", c), val("type", c.ty), val("expected type", t))
+        c
+    if n == 0
+    | const_null(who, tables, type)
+    | def int = type is_a VectorType && constant_int(consts[0])
+      new_const(
+        who, tables, type, cst_code_aggregate, consts,
+        ~int: int && (for all (c in consts): constant_int(c) == int) && int)
+
+  override method data(type :: ArrayType || VectorType, elements :: List.of(Nat)) :: Value:
+    def who = "llvm.ModuleBuilder.data"
+    def (length, element):
+      match type
+      | ArrayType(n, t): values(n, t)
+      | VectorType(n, t, ~scalable: #false): values(n, t)
+      | ~else: fail(who, "scalable vectors have no data constants", val("type", type))
+    def width:
+      match element
+      | IntType(w) when w in [8, 16, 32, 64]: w
+      | ByteType(w) when w in [8, 16, 32, 64]: w
+      | #'half || #'bfloat || #'float || #'double: float_width(element)
+      | ~else: fail(who, "data constant has an unsupported element type", val("type", type))
+    unless elements.length() == length
+    | fail(
+        who, "wrong number of elements for the type",
+        val("elements", elements.length()), val("type", type))
+    def limit = pow2(width)
+    for (e in elements):
+      unless e < limit
+      | fail(who, "element does not fit the element type", val("element", e), val("type", type))
+    const_data(who, tables, type, elements)
+
+  override method string(bytes :: bytes_like) :: Value:
+    def who = "llvm.ModuleBuilder.string"
+    def k = name_key(bytes)
+    match tables.strings.get(k, #false)
+    | c :: Const: c
+    | ~else:
+        def n = bytes.length()
+        def t = ArrayType(n, i8)
+        def c:
+          if n == 0
+          | const_null(who, tables, t)
+          | def is_cstring:
+              all(n > 1, bytes[n - 1] == 0, for all (i in 0 .. n - 1): bytes[i] != 0)
+            Const(
+              tables, t, type_id(who, tables, t),
+              if is_cstring | cst_code_cstring | cst_code_string,
+              if is_cstring | bytes.subbytes(0, n - 1) | bytes, #false)
+        tables.strings[k] := c
+        c
+
+  //----------------------------------------------------------------------------
+  // Constant expressions, of the operations for which LLVM 23 still has them
+
+  override method const_cast(op :: CastOp, value :: Value, type :: Type) :: Value:
+    def who = "llvm.ModuleBuilder.const_cast"
+    unless is_constant_cast_op(op)
+    | fail(who, "operation has no constant expressions", val("op", op))
+    def c = as_constant(who, tables, value)
+    unless cast_fits(op, c.ty, type)
+    | fail(who, "invalid cast", val("op", op), val("from", c.ty), val("to", type))
+    new_const(who, tables, type, cst_code_ce_cast, [encode_cast_op(op), c.tid, c])
+
+  override method const_binary(
+    op :: BinaryOp,
+    lhs :: Value,
+    rhs :: Value,
+    ~flags: flags :: Set.of(BinaryFlag) = Set{},
+  ) :: Value:
+    def who = "llvm.ModuleBuilder.const_binary"
+    unless is_constant_binary_op(op)
+    | fail(who, "operation has no constant expressions", val("op", op))
+    def allowed = binary_flags_allowed(op)
+    for (f in flags):
+      unless f in allowed
+      | fail(who, "flag not allowed on the operation", val("flag", f), val("op", op))
+    def a = as_constant(who, tables, lhs)
+    def b = as_constant(who, tables, rhs)
+    unless a.ty == b.ty
+    | fail(who, "operands have different types", val("type", a.ty), val("other type", b.ty))
+    unless binary_op_fits(op, a.ty)
+    | fail(who, "operation does not fit its operands' type", val("op", op), val("type", a.ty))
+    def fl = encode_binary_flags(op, flags, Set{})
+    new_const(
+      who, tables, a.ty, cst_code_ce_binop,
+      [encode_binary_op(op), a, b, & if fl == 0 | [] | [fl]])
+
+  override method const_gep(
+    source_type :: Type,
+    base :: Value,
+    indices :: List.of(Value),
+    ~flags: flags :: Set.of(GepFlag) = Set{},
+    ~inrange: inrange :: maybe(InRange) = #false,
+  ) :: Value:
+    def who = "llvm.ModuleBuilder.const_gep"
+    when is_scalable(source_type)
+    | fail(who, "source type is scalable", val("type", source_type))
+    def b = as_constant(who, tables, base)
+    def idx = for List (i in indices): as_constant(who, tables, i)
+    check_gep_indices(who, source_type, idx)
+    def range:
+      match inrange
+      | r :: InRange: [r.bits, & range_fields(r.bits, r.start, r.end)]
+      | ~else: []
+    def operands:
+      for List:
+        each c :~ EValue in [b, & idx]
+        each f in [c.tid, c]
+        f
+    new_const(
+      who, tables, gep_result_type(who, b.ty, for List (c :~ EValue in idx): c.ty),
+      if inrange | cst_code_ce_gep_with_inrange | cst_code_ce_gep,
+      [type_id(who, tables, source_type), encode_gep_flags(flags)] ++ range ++ operands)
+
+  private method vector_index(who :~ String, index) :~ EValue:
+    def i = as_constant(who, tables, index)
+    unless i.ty is_a IntType
+    | fail(who, "index is not an integer", val("index", i), val("type", i.ty))
+    i
+
+  override method const_extract_element(vec :: Value, index :: Value) :: Value:
+    def who = "llvm.ModuleBuilder.const_extract_element"
+    def v = as_constant(who, tables, vec)
+    def i = vector_index(who, index)
+    new_const(
+      who, tables, vector_of(who, v.ty, "extractelement").element, cst_code_ce_extractelt,
+      [v.tid, v, i.tid, i])
+
+  override method const_insert_element(vec :: Value, value :: Value, index :: Value) :: Value:
+    def who = "llvm.ModuleBuilder.const_insert_element"
+    def v = as_constant(who, tables, vec)
+    def e = as_constant(who, tables, value)
+    def i = vector_index(who, index)
+    def et = vector_of(who, v.ty, "insertelement").element
+    unless e.ty == et
+    | fail(
+        who, "value does not have the vector's element type",
+        val("type", e.ty), val("expected type", et))
+    new_const(who, tables, v.ty, cst_code_ce_insertelt, [v, e, i.tid, i])
+
+  override method const_shuffle_vector(
+    v1 :: Value,
+    v2 :: Value,
+    mask :: List.of(maybe(Nat)),
+  ) :: Value:
+    def who = "llvm.ModuleBuilder.const_shuffle_vector"
+    def a = as_constant(who, tables, v1)
+    def b = as_constant(who, tables, v2)
+    def vt = vector_of(who, a.ty, "shufflevector")
+    unless a.ty == b.ty
+    | fail(who, "operands have different types", val("type", a.ty), val("other type", b.ty))
+    for (e in mask):
+      when e && (e :~ Int) >= 2 * vt.length
+      | fail(
+          who, "shufflevector mask element is not less than the number of elements",
+          val("element", e), val("elements", 2 * vt.length))
+    def t = shuffle_result_type(who, a.ty, mask)
+    def m = mask_constant(who, tables, mask, vt.scalable)
+    // The operands' type is written iff it isn't the result's.
+    if t == a.ty
+    | new_const(who, tables, t, cst_code_ce_shufflevec, [a, b, m])
+    | new_const(who, tables, t, cst_code_ce_shufvec_ex, [a.tid, a, b, m])
+
+  // Inline assembly, which can only be the callee of a call.
+  override method inline_asm(
+    type :: FunctionType,
+    asm :: bytes_like,
+    constraints :: String = "",
+    ~side_effects: side_effects :: Boolean = #false,
+    ~align_stack: align_stack :: Boolean = #false,
+    ~intel_dialect: intel_dialect :: Boolean = #false,
+    ~can_throw: can_throw :: Boolean = #false,
+  ) :: Value:
+    def who = "llvm.ModuleBuilder.inline_asm"
+    fun chars(b :~ Bytes) :~ List:
+      [b.length(), & for List (c in b): c]
+    new_const(
+      who, tables, ptr, cst_code_inlineasm,
+      [
+        type_id(who, tables, type),
+        bit(side_effects) + 2 * bit(align_stack) + 4 * bit(intel_dialect) + 8 * bit(can_throw),
+        & chars(asm), & chars(to_bytes_like(constraints)),
+      ])
+
+  // The address of a block other than the entry block, which `finish` checks,
+  // since blocks can be reordered.
+  override method block_address(function :: Value, block :: Block) :: Value:
+    def who = "llvm.ModuleBuilder.block_address"
+    def g = as_global(who, tables, function, module_code_function, "a function")
+    match block
+    | b :: EBlock when b.body === g.body:
+        def c = new_const(who, tables, g.ty, cst_code_blockaddress, [g.tid, g, b])
+        tables.block_addresses := tables.block_addresses.add(c)
+        c
+    | ~else: fail(who, "block is not one of the function's", val("name", g.nm))
+
+  private method global_reference(who :~ String, code :~ Int, global) :~ Value:
+    def g = as_global(who, tables, global, #false, "a global value")
+    new_const(who, tables, g.ty, code, [g.tid, g])
+
+  override method dso_local_equivalent(global :: Value) :: Value:
+    global_reference(
+      "llvm.ModuleBuilder.dso_local_equivalent", cst_code_dso_local_equivalent, global)
+
+  override method no_cfi(global :: Value) :: Value:
+    global_reference("llvm.ModuleBuilder.no_cfi", cst_code_no_cfi_value, global)
+
+  // A signed pointer, whose address discriminator and deactivation symbol
+  // default to null.
+  override method ptr_auth(
+    pointer :: Value,
+    key :: Int.in(0, 0xFFFFFFFF),
+    ~discriminator: discriminator :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
+    ~addr_discriminator: addr_discriminator :: maybe(Value) = #false,
+    ~deactivation_symbol: deactivation_symbol :: maybe(Value) = #false,
+  ) :: Value:
+    def who = "llvm.ModuleBuilder.ptr_auth"
+    fun as_pointer(v, what :~ String) :~ EValue:
+      def c = if v | as_constant(who, tables, v) | const_null(who, tables, ptr)
+      unless c.ty is_a PtrType
+      | fail(who, what +& " is not a pointer", val("type", c.ty))
+      c
+    def p = as_pointer(pointer, "value")
+    new_const(
+      who, tables, p.ty, cst_code_ptrauth2,
+      [
+        p, const_int(who, tables, i32, key), const_int(who, tables, i64, discriminator),
+        as_pointer(addr_discriminator, "address discriminator"),
+        as_pointer(deactivation_symbol, "deactivation symbol"),
+      ])
+
+  //----------------------------------------------------------------------------
+  // Metadata
+
+  override method md_tuple(elements :: List, ~distinct: distinct :: Boolean = #false) :: Metadata:
+    def who = "llvm.ModuleBuilder.md_tuple"
+    md_node(
+      tables, if distinct | metadata_distinct_node | metadata_node,
+      for List (e in elements): md_element(who, tables, e), distinct)
+
+  override method di_node(
+    kind :~ String, code :~ Int, distinct :~ Boolean, flags :~ Int, fields :~ List,
+  ) :~ Metadata:
+    def who = "llvm.ModuleBuilder." ++ kind
+    fun number(v) :~ maybe(EMetadata):
+      match v
+      | n :: Int: md_const(tables, const_int(who, tables, i64, n))
+      | ~else: md_element(who, tables, v)
+    fun codes(f :~ DIField) :~ List:
+      match f.kind
+      | #'md || #'md_req || #'md_nonnull: [md_element(who, tables, f.value)]
+      | #'size || #'bound || #'count: [number(f.value)]
+      | #'str || #'str_req: [md_element(who, tables, f.value != #"" && f.value)]
+      | #'quoted: [md_element(who, tables, f.value)]
+      | #'scope: [NodeID(as_node(who, tables, f.value))]
+      | #'operands: for List (v in f.value :~ List): md_element(who, tables, v)
+      | ~else:
+          match f.code
+          | #false: []
+          | n :: Int: [n]
+          | l: l
+    md_node(
+      tables, code,
+      for List:
+        each c in [[flags + bit(distinct)], & for List (f in fields): codes(f)]
+        each x in c :~ List
+        x,
+      distinct)
+
+  // Adds nodes to named metadata.
+  override method named_metadata(name :: bytes_like, nodes :: List.of(Metadata)) :: Void:
+    def who = "llvm.ModuleBuilder.named_metadata"
+    def k = name_key(name)
+    unless tables.named_md.has_key(k)
+    | tables.md_names := tables.md_names.add(name)
+      tables.named_md[k] := []
+    tables.named_md[k] := ((tables.named_md[k] :~ List)
+                             ++ (for List (n in nodes): as_node(who, tables, n)))
+
+  override method forward_metadata() :: Metadata:
+    def f = MDForward(tables)
+    tables.unresolved_md.add(f)
+    f
+
+  override method resolve_metadata(forward :: Metadata, node :: Metadata) :: Void:
+    def who = "llvm.ModuleBuilder.resolve_metadata"
+    match forward
+    | f :: MDForward when f.tables === tables && !f.target:
+        def n = as_node(who, tables, node)
+        when n === f
+        | fail(who, "forward reference resolved to itself", val("reference", f))
+        f.target := n
+        tables.unresolved_md.remove(f)
+    | ~else:
+        fail(who, "not an unresolved forward reference of the module", val("metadata", forward))
+
+  //----------------------------------------------------------------------------
+
+  // Checks that the module is complete, and writes it to the port.
+  override method finish() :: Void:
+    def who = "llvm.ModuleBuilder.finish"
+    when tables.finished
+    | fail(who, "module is already finished")
+    for (i in 0 .. tables.globals.count):
+      def g :~ Global = tables.globals.get(i)
+      when !g.value && (g.code == module_code_alias || g.code == module_code_ifunc)
+      | fail(
+          who,
+          if g.code == module_code_alias | "alias has no aliasee" | "ifunc has no resolver",
+          val("name", g.nm))
+      match g.body
+      | b :: Body: check_finished(b)
+      | ~else: #void
+    for (c :~ Const in tables.block_addresses):
+      def b :~ EBlock = (c.fields :~ List)[2]
+      when b === b.body.blocks[0]
+      | fail(
+          who, "address of a function's entry block",
+          val("function", b.body.function.nm), val("block", b.nm))
+    unless tables.unresolved_md.length() == 0
+    | fail(
+        who, "forward references to metadata are not resolved",
+        val("references", tables.unresolved_md.length()))
+    tables.finished := #true
+    out.write_bytes(write_module(tables))
+    out.flush()

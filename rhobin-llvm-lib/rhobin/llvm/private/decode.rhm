@@ -1,55 +1,41 @@
 #lang rhombus/static
 
-// The decoder: LLVM bitcode to the IR model.
+// The decoder, which reads LLVM bitcode and calls a visitor's methods for what
+// it finds.
 //
-// The bitstream reader parses the whole file into a tree first, and the
-// decoder then walks the module block's items in order, like LLVM's reader:
-// it keeps tables of types, values, and metadata by their IDs, in which each
-// value is the model `Value` that refers to it (a `GlobalRef`, a constant, or
-// a `LocalRef`) together with its type.
+// The bitstream reader parses the whole file into a tree first. The decoder
+// first goes over the module block, noting where everything is and giving it the
+// ID that other records refer to it by; and then it visits the module's
+// properties, global values, metadata, and functions, in that order. Each table
+// of values or metadata holds, by ID, what the visitor returned.
 //
-// Names. Unnamed values get the numbers that `llvm-dis` gives them: unnamed
-// global variables, aliases, ifuncs, and functions (in that order) share one
-// counter, and within a function, unnamed parameters, blocks, and non-void
-// instructions share another. Unnamed identified structs are numbered in
-// the order that `llvm-dis` finds them (LLVM's `TypeFinder`), which is also
-// the order of `Module.structs`; so that the result doesn't depend on the
-// order of the type table, a module whose unnamed structs the table lists in
-// another order is decoded a second time with the right numbers.
+// Constants are visited when something first refers to them, so that a
+// constant's operands come before it (whereas its record can refer to later
+// ones), and constants that only the bitcode itself needs, such as those for the
+// masks of shufflevectors, aren't visited at all. Other values and metadata are
+// visited in the order of their records, and what a record refers to before
+// then is a forward reference, which is resolved once it's visited.
 //
-// Metadata. Nodes are numbered in the order of their records, first those of
-// the module's metadata block and then those of each function's own block
-// (whose IDs continue from the module's, and which LLVM fills with the
-// metadata that only that function uses). A function's block also holds
-// its function-local metadata (locals as metadata and DIArgLists), so it is
-// decoded once the function's values have names, since a local as metadata
-// can be the result of a later instruction.
-//
-// Block addresses. A blockaddress constant refers to a block of a function
-// by its index, and the function's body usually comes after the constant
-// (which is in the module's constants, or in the function's own, which come
-// before its instructions). The names of a function's blocks and values (its
-// `Layout`) are therefore computed from its block, before its constants are
-// decoded, whenever a blockaddress constant first refers to it.
+// Block addresses. The address of a block can be a constant used long before the
+// function's body, whose blocks must then be known; so each function's visitor
+// is created, and its blocks declared, when such a constant first needs it.
 
 import:
-  lib("racket/base.rkt") as rkt
   "bitstream.rhm" as bs
   "codes.rhm" open
+  "data.rhm" open
+  "debug_info.rhm" open
   "dwarf.rhm" open
-  "model.rhm":
-    open
-    except: Function Block Alias IFunc
-  "model.rhm" as model
-  "types.rhm" open
   "vec.rhm" open
+  "visitor.rhm" open
+  lib("racket/base.rkt") as rkt
   rhobin/common/binary open
   rhobin/common/list open
 
 export:
   decode
 
-def who = "llvm.Module.from_bytes"
+def who = "llvm.decode"
 
 fun fail(msg :~ String, detail, ...):
   error(~who: who, msg, detail, ...)
@@ -59,14 +45,12 @@ fun unsupported(what :~ String, detail, ...):
 
 // Older versions of LLVM wrote constant expressions that LLVM 23 no longer
 // has, which its reader turns into instructions (or rejects in
-// initializers); the model has no such constants.
+// initializers).
 fun unsupported_constant_op(op :~ Symbol):
   unsupported("constant expression (LLVM 23 has none of this operation)", val("op", op))
 
 fun val(label :~ String, v):
   error.val(~label: label, v)
-
-def mask32 = 0xFFFFFFFF
 
 //==============================================================================
 // Records
@@ -85,8 +69,7 @@ fun chars_bytes(fields :~ Array, start :~ Int, end :~ Int, what :~ String) :~ Im
 fun record_bytes(r :~ bs.Record, what :~ String) :~ ImmutableBytes:
   chars_bytes(r.fields, 0, r.fields.length(), what)
 
-// The characters of `chars_bytes`, decoded as UTF-8, for the strings that the
-// model keeps as strings.
+// The characters of `chars_bytes`, decoded as UTF-8.
 fun chars_string(fields :~ Array, start :~ Int, end :~ Int, what :~ String) :~ String:
   def b = chars_bytes(fields, start, end, what)
   utf8_string(b, 0, b.length())
@@ -117,7 +100,7 @@ fun alignment(n :~ Int, what :~ String) :~ maybe(Alignment):
   | fail(what +& " alignment is too large", val("encoded alignment", n))
   decode_alignment(n)
 
-fun addrspace(n :~ Int, what :~ String) :~ Int:
+fun address_space(n :~ Int, what :~ String) :~ Int:
   unless n <= 0xFFFFFF
   | fail(what +& " address space is too large", val("address space", n))
   n
@@ -128,154 +111,81 @@ fun layout_addrspace(datalayout :~ String, letter :~ Char) :~ Int:
   for values(as :~ Int = 0) (spec :~ String in datalayout.split("-")):
     if spec.length() > 1 && spec[0] == letter
     | match rkt.#{string->number}(spec.substring(1, spec.length()), 10)
-      | n :: Nat: addrspace(n, "datalayout")
+      | n :: Nat: address_space(n, "datalayout")
       | ~else: as
     | as
 
 //==============================================================================
 // Decoding state
 
-// A global variable, function, alias, or ifunc from its record, before the
-// module's values are complete.
-class GVarRec(
-  name :~ maybe(Bytes),
-  type :~ Type,
-  init_id :~ maybe(Int),
-  constant :~ Boolean,
-  linkage :~ Linkage,
-  visibility :~ Visibility,
-  dll_storage :~ DllStorage,
-  thread_local :~ ThreadLocal,
-  unnamed_addr :~ UnnamedAddr,
-  externally_initialized :~ Boolean,
-  addrspace :~ Int,
-  alignment :~ maybe(Alignment),
-  section :~ maybe(Bytes),
-  comdat :~ maybe(Bytes),
-  dso_local :~ Boolean,
-  partition :~ Bytes,
-  sanitizer :~ Set,
-  code_model :~ maybe(CodeModel),
-  attributes :~ Set,
-):
-  field gname :~ PlainName: 0
-  field metadata :~ Map: {}
+// What a table of values or metadata holds for one that hasn't been visited, and
+// for a constant that is being visited (to catch cycles).
+def unvisited = Box(#false)
+def visiting = Box(#false)
 
-class FnRec(
-  name :~ maybe(Bytes),
-  type :~ FunctionType,
-  cc :~ CallingConv,
-  is_proto :~ Boolean,
-  linkage :~ Linkage,
-  attributes :~ AttributeList,
-  alignment :~ maybe(Alignment),
-  section :~ maybe(Bytes),
-  visibility :~ Visibility,
-  gc :~ maybe(String),
-  unnamed_addr :~ UnnamedAddr,
-  dll_storage :~ DllStorage,
-  comdat :~ maybe(Bytes),
-  personality_id :~ maybe(Int),
-  dso_local :~ Boolean,
-  addrspace :~ Int,
-  prologue_id :~ maybe(Int),
-  prefix_id :~ maybe(Int),
-  preferred_alignment :~ maybe(Alignment),
-  partition :~ Bytes,
-):
-  field gname :~ PlainName: 0
-  field metadata :~ Map: {}
-  field param_names :~ List: []
-  field blocks :~ List: []
-  field has_body :~ Boolean: #false
-  // Each instruction's result type (`#'void` for none), in order, for
-  // finding the structs that the function uses.
-  field result_types :~ Array: Array()
-  // For a definition, the index of its body among the function blocks, and
-  // its `Layout` once computed.
-  field body_index :~ Int: -1
-  field layout: #false
+// A global value. For a function's definition, `body` is its function block, and
+// `visitor` its `FunctionVisitor`, if the visitor's `define` returned one, once
+// `open_function` has called that.
+class GlobalRec(record :~ bs.Record):
+  field handle: #false
+  field type :~ Type: #'void
+  field body :~ maybe(bs.Block): #false
+  field is_open :~ Boolean: #false
+  field visitor :~ maybe(FunctionVisitor): #false
+  // The names of its values, by ID, and its blocks.
+  field value_names :~ MutableMap: MutableMap{}
+  field blocks :~ Array: Array()
 
-class AliasRec(
-  name :~ maybe(Bytes),
-  type :~ Type,
-  addrspace :~ Int,
-  aliasee_id :~ Int,
-  linkage :~ Linkage,
-  visibility :~ Visibility,
-  dll_storage :~ DllStorage,
-  thread_local :~ ThreadLocal,
-  unnamed_addr :~ UnnamedAddr,
-  dso_local :~ Boolean,
-  partition :~ Bytes,
-):
-  field gname :~ PlainName: 0
+  property is_definition :~ Boolean:
+    record.code == module_code_function && record.fields[4] == 0
 
-class IFuncRec(
-  name :~ maybe(Bytes),
-  type :~ Type,
-  addrspace :~ Int,
-  resolver_id :~ Int,
-  linkage :~ Linkage,
-  visibility :~ Visibility,
-  dso_local :~ Boolean,
-  partition :~ Bytes,
-):
-  field gname :~ PlainName: 0
-  field metadata :~ Map: {}
-
-class St(strtab :~ maybe(Bytes), struct_numbers :~ maybe(Map)):
-  // Module records
+class St(visitor :~ ModuleVisitor, strtab :~ maybe(Bytes)):
+  // Module records.
   field version :~ maybe(Int): #false
   field source_filename :~ Bytes: #""
   field triple :~ String: ""
   field datalayout :~ String: ""
   field alloca_as :~ maybe(Int): #false
-  // The module asm, as `AsmFragment`s, and the properties (a map from
-  // names to values) of the next fragment.
+  // The module asm, as lists of the text and its properties (a map from
+  // names to values), and the properties of the next one.
   field asm :~ Vec: Vec()
   field asm_props :~ Map: {}
   field sections :~ Vec: Vec()
   field gcs :~ Vec: Vec()
+  // Comdats, as pairs of a name and a selection kind.
   field comdats :~ Vec: Vec()
-  // Types, by ID, and the identified structs in the table's order.
   field types :~ Array: Array()
-  field structs :~ List: []
-  field struct_tab :~ Map: {}
-  // Attributes
   field attr_groups :~ MutableMap: MutableMap{}
   field attr_lists :~ Vec: Vec()
-  // Values: each one's model value and type, by ID.
+  // Values, by ID: what the visitor returned, their types, and the records of
+  // constants (`#false` for other values).
   field vals :~ Vec: Vec()
   field vtys :~ Vec: Vec()
+  field val_records :~ Vec: Vec()
+  // The number of values that belong to the module.
+  field nvalues :~ Int: 0
+  // The `GlobalRec`s, whose indices are their value IDs, and whether there can
+  // be no more.
+  field globals :~ Vec: Vec()
   field globals_done :~ Boolean: #false
-  field module_values :~ Int: 0
-  field gvars :~ Vec: Vec()
-  field fns :~ Vec: Vec()
-  field aliases :~ Vec: Vec()
-  field ifuncs :~ Vec: Vec()
-  // The record of each global value, by value ID.
-  field global_recs :~ Vec: Vec()
-  field bodies_done :~ Int: 0
-  field body_cursor :~ Int: 0
-  // The function blocks, in order.
-  field fn_bodies :~ Array: Array()
-  // Metadata: each ID's element (a string, a node's index, or a constant),
-  // the nodes, named metadata, and kinds.
-  field md_elems :~ Vec: Vec()
-  field md_nodes :~ Vec: Vec()
-  // The operands of each specialized node, by its index.
-  field di_operands :~ MutableMap: MutableMap{}
-  field named_md :~ Vec: Vec()
-  field module_mds :~ Int: 0
+  // Metadata, by ID: what the visitor returned (or a string, for one), the
+  // records of what isn't a string, and the forward references.
+  field mds :~ Vec: Vec()
+  field md_records :~ Vec: Vec()
+  field md_forwards :~ MutableMap: MutableMap{}
+  // The module's metadata blocks and function blocks.
+  field md_blocks :~ Vec: Vec()
+  field bodies :~ Vec: Vec()
   field md_kinds :~ MutableMap: MutableMap{}
-  field md_kind_ids :~ MutableMap: MutableMap{}
-  // The value IDs and types of the current function's locals as metadata,
-  // to check once the function's instructions are decoded.
-  field local_md_types :~ Vec: Vec()
   // Operand bundle tags and sync scope names.
   field bundle_tags :~ Array: Array()
   field sync_scopes :~ maybe(Array): #false
+
+  // Adds a value that isn't a constant.
+  method add_value(v, t :~ Type) :~ Void:
+    vals.add(v)
+    vtys.add(t)
+    val_records.add(#false)
 
 // The datalayout's alloca address space, which ALLOCA records may leave out.
 fun alloca_addrspace(st :~ St) :~ Int:
@@ -293,58 +203,17 @@ fun type_at(st :~ St, id, what :~ String) :~ Type:
 //==============================================================================
 // Top level
 
-// The result of a decoding pass: the parts of the module, and the names of
-// the identified structs in the order that LLVM's `TypeFinder` finds them.
-class Decoded(fields :~ Map, struct_order :~ List)
-
-fun decode(bstr :: Bytes, make_module):
-  def tops = bs.read_bitcode(bstr, ~who: who)
-  def first = decode_tree(tops, #false)
-  // Unnamed structs get provisional numbers in the type table's order, which
-  // are renumbered in the order that they are found, if that differs.
-  def numbers = renumbering(first)
-  def result:
-    if numbers
-    | decode_tree(tops, numbers)
-    | first
-  def fields = result.fields
-  make_module(
-    ~source_filename: fields[#'source_filename],
-    ~triple: fields[#'triple],
-    ~datalayout: fields[#'datalayout],
-    ~asm: fields[#'asm],
-    ~structs: fields[#'structs],
-    ~comdats: fields[#'comdats],
-    ~globals: fields[#'globals],
-    ~functions: fields[#'functions],
-    ~aliases: fields[#'aliases],
-    ~ifuncs: fields[#'ifuncs],
-    ~metadata: fields[#'metadata],
-    ~named_metadata: fields[#'named_metadata])
-
-// A map from the type IDs of unnamed structs to their numbers, if they
-// differ from the provisional ones, or `#false`.
-fun renumbering(d :~ Decoded) :~ maybe(Map):
-  def structs :~ List = d.fields[#'structs]
-  def nunnamed = for values(k = 0) (s :~ NamedStruct in structs):
-    if s.name is_a Bytes | k | k + 1
-  def found :~ List:
-    for List (n in d.struct_order):
-      skip_when n is_a Bytes
-      n
-  if found == (for List (i in 0 .. found.length()): i)
-  | #false
-  | // The provisional number of an unnamed struct is its position among the
-    // unnamed ones in the type table.
-    def found_set = for Set (n in found): n
-    def rest:
-      for List (n in 0 .. nunnamed):
-        skip_when n in found_set
-        n
-    for Map (n in found ++ rest, i in 0 ..):
-      values(n, i)
-
-fun decode_tree(tops :~ List, struct_numbers :~ maybe(Map)) :~ Decoded:
+// Visits the module in a bitcode file, and returns what the visitor's `finish`
+// does.
+fun decode(source :: Bytes || Port.Input, visitor :: ModuleVisitor):
+  def bstr :~ Bytes:
+    match source
+    | b :: Bytes: b
+    | p :: Port.Input:
+        def out = Port.Output.open_bytes()
+        p.copy_to(out)
+        out.get_bytes()
+  def tops :~ List = bs.read_bitcode(bstr, ~who: who)
   def (module_block, strtab):
     for values(mb = #false, strtab = #false) (b in tops):
       match b
@@ -363,8 +232,10 @@ fun decode_tree(tops :~ List, struct_numbers :~ maybe(Map)) :~ Decoded:
       | ~else: values(mb, strtab)
   unless module_block
   | fail("no module block in the bitcode")
-  def st = St(strtab, struct_numbers)
-  decode_module(st, module_block)
+  def st = St(visitor, strtab)
+  read_module(st, module_block)
+  visit_module(st)
+  visitor.finish()
 
 // The producer's name is ignored, but the epoch says whether LLVM's reader
 // can read the file at all.
@@ -390,10 +261,8 @@ fun strtab_blob_of(b :~ bs.Block) :~ Bytes:
 //==============================================================================
 // The module block
 
-fun decode_module(st :~ St, mb :~ bs.Block) :~ Decoded:
-  st.fn_bodies := for Array (item in mb.items):
-    skip_when !(item is_a bs.Block && (item :~ bs.Block).id == function_block_id)
-    item
+// Fills in the tables of the module, without visiting anything.
+fun read_module(st :~ St, mb :~ bs.Block) :~ Void:
   for (item in mb.items):
     match item
     | r :: bs.Record: module_record(st, r)
@@ -403,19 +272,17 @@ fun decode_module(st :~ St, mb :~ bs.Block) :~ Decoded:
         | paramattr_group_block_id: decode_attr_groups(st, b)
         | paramattr_block_id: decode_attr_lists(st, b)
         | constants_block_id:
-            finish_globals(st)
-            decode_constants(st, b, ~module: #true)
-            st.module_values := st.vals.count
+            st.globals_done := #true
+            read_constants(st, b)
         | metadata_kind_block_id: decode_md_kinds(st, b)
         | metadata_block_id:
-            finish_globals(st)
-            decode_metadata(st, b, #false)
-            st.module_mds := st.md_elems.count
+            st.globals_done := #true
+            st.md_blocks.add(b)
         | operand_bundle_tags_block_id: decode_bundle_tags(st, b)
         | sync_scope_names_block_id: decode_sync_scopes(st, b)
         | function_block_id:
-            finish_globals(st)
-            decode_function_block(st, b)
+            st.globals_done := #true
+            st.bodies.add(b)
         // The module VST only locates function blocks, use lists only
         // order uses, and other blocks are skipped as in LLVM.
         | ~else: #void
@@ -423,16 +290,56 @@ fun decode_module(st :~ St, mb :~ bs.Block) :~ Decoded:
   | fail("no version record in the module")
   unless st.asm_props.length() == 0
   | fail("module asm property not followed by module asm")
-  finish_globals(st)
-  unless st.bodies_done == count_bodies(st)
-  | fail(
-      "missing function bodies",
-      val("definitions", count_bodies(st)), val("function blocks", st.bodies_done))
-  assemble(st)
+  // The function blocks are those of the definitions, in order.
+  st.nvalues := st.vals.count
+  def ndefs:
+    for values(n = 0) (i in 0 .. st.globals.count):
+      def g :~ GlobalRec = st.globals.get(i)
+      if g.is_definition
+      | unless n < st.bodies.count
+        | fail("missing function bodies", val("function blocks", st.bodies.count))
+        g.body := st.bodies.get(n)
+        n + 1
+      | n
+  unless st.bodies.count == ndefs
+  | fail("more function blocks than function definitions", val("definitions", ndefs))
 
-fun count_bodies(st :~ St) :~ Int:
-  for values(n = 0) (i in 0 .. st.fns.count):
-    if (st.fns.get(i) :~ FnRec).is_proto | n | n + 1
+fun visit_module(st :~ St) :~ Void:
+  def mv = st.visitor
+  unless st.source_filename == #""
+  | mv.set_source_filename(st.source_filename)
+  unless st.triple == ""
+  | mv.set_triple(st.triple)
+  unless st.datalayout == ""
+  | mv.set_datalayout(st.datalayout)
+  for (i in 0 .. st.asm.count):
+    def [text, props :~ Map] = st.asm.get(i)
+    mv.module_asm(
+      text,
+      ~target_cpu: props.get("target_cpu", ""),
+      ~target_features: props.get("target_features", ""))
+  for (i in 0 .. st.comdats.count):
+    def Pair(name, selection) = st.comdats.get(i)
+    mv.comdat(name, selection)
+  // Every global value is declared before the constants that can refer to them
+  // are visited.
+  def constants:
+    for List (i in 0 .. st.globals.count):
+      visit_global(st, i, st.globals.get(i))
+  for (visit :~ Function.of_arity(0) in constants): visit()
+  for (i in 0 .. st.md_blocks.count):
+    visit_metadata(st, st.md_blocks.get(i), #false)
+  def nvals = st.nvalues
+  def nmds = st.mds.count
+  for (i in 0 .. st.globals.count):
+    def g :~ GlobalRec = st.globals.get(i)
+    when g.is_definition
+    | visit_body(st, g)
+      st.vals.truncate(nvals)
+      st.vtys.truncate(nvals)
+      st.val_records.truncate(nvals)
+      st.mds.truncate(nmds)
+      st.md_records.truncate(nmds)
 
 fun module_record(st :~ St, r :~ bs.Record) :~ Void:
   def code = r.code
@@ -456,36 +363,24 @@ fun module_record(st :~ St, r :~ bs.Record) :~ Void:
       check_length(r, 3, "comdat")
       def sel = decode_comdat_selection(r.fields[2])
         || fail("unknown comdat selection kind", val("kind", r.fields[2]))
-      st.comdats.add(Comdat(strtab_name(st, r) || #"", sel))
-  | module_code_globalvar: global_var_record(st, r)
-  | module_code_function: function_record(st, r)
-  | module_code_alias: alias_record(st, r)
-  | module_code_ifunc: ifunc_record(st, r)
+      st.comdats.add(Pair(strtab_name(st, r) || #"", sel))
+  | module_code_globalvar || module_code_function || module_code_alias || module_code_ifunc:
+      when st.globals_done
+      | fail("global value record after the module's constants, metadata, or functions")
+      check_length(r, 6, "global value")
+      st.globals.add(GlobalRec(r))
+      st.add_value(unvisited, #'void)
   | module_code_alias_old: unsupported("old-style alias record")
   // LLVM's reader ignores this record, which its writer hasn't written since
-  // long before bitcode version 2; the model has no place for it.
+  // long before bitcode version 2.
   | module_code_deplib: unsupported("dependent library record")
   // The VST offset, hash, and GUID list only serve linkers and summaries.
   | module_code_vstoffset || module_code_hash || module_code_guidlist: #void
   | ~else: fail("unknown module record", val("code", code))
 
-// Like LLVM's reader, which merges a fragment into the previous one if their
-// properties are the same, and drops it if it's empty.
 fun asm_record(st :~ St, r :~ bs.Record) :~ Void:
-  def s = record_bytes(r, "module asm")
-  def props = st.asm_props
+  st.asm.add([record_bytes(r, "module asm"), st.asm_props])
   st.asm_props := {}
-  unless s == #""
-  | def asm = (if s[s.length() - 1] == Char"\n".to_int() | s | s ++ #"\n")
-    def cpu = props.get("target_cpu", "")
-    def features = props.get("target_features", "")
-    def n = st.asm.count
-    match n > 0 && st.asm.get(n - 1)
-    | last :: AsmFragment when last.target_cpu == cpu && last.target_features == features:
-        st.asm.set(
-          n - 1, AsmFragment(last.asm ++ asm, ~target_cpu: cpu, ~target_features: features))
-    | ~else:
-        st.asm.add(AsmFragment(asm, ~target_cpu: cpu, ~target_features: features))
 
 // ASM_PROPERTY: [name, 0, value], which applies to the next ASM record.
 fun asm_property_record(st :~ St, r :~ bs.Record) :~ Void:
@@ -540,7 +435,7 @@ fun section_ref(st :~ St, n :~ Int) :~ maybe(Bytes):
 fun comdat_ref(st :~ St, n :~ Int) :~ maybe(Bytes):
   cond
   | n == 0: #false
-  | n <= st.comdats.count: (st.comdats.get(n - 1) :~ Comdat).name
+  | n <= st.comdats.count: (st.comdats.get(n - 1) :~ Pair).first
   | ~else: fail("invalid comdat index", val("index", n))
 
 fun visibility_of(n :~ Int) :~ Visibility:
@@ -561,15 +456,25 @@ fun partition_of(st :~ St, f :~ Array, i :~ Int) :~ Bytes:
   | strtab_bytes(st, f[i], f[i + 1], "partition")
   | #""
 
-fun add_global(st :~ St, rec) :~ Void:
-  when st.globals_done
-  | fail("global value record after the module's constants, metadata, or functions")
-  st.global_recs.add(rec)
+// Declares a global value, and returns a function that visits the constants that
+// it refers to.
+fun visit_global(st :~ St, id :~ Int, g :~ GlobalRec) :~ Function.of_arity(0):
+  def r = g.record
+  def (handle, as, visit_constants):
+    match r.code
+    | module_code_globalvar: visit_global_variable(st, g, r)
+    | module_code_function: visit_function(st, g, r)
+    | module_code_alias: visit_alias(st, g, r)
+    | module_code_ifunc: visit_ifunc(st, g, r)
+  g.handle := handle
+  st.vals.set(id, handle)
+  st.vtys.set(id, PtrType(as))
+  visit_constants
 
 // GLOBALVAR: [strtab_offset, strtab_size, valty, flags, init+1, linkage,
 // align, section, visibility, tls, unnamed_addr, ext_init, dll, comdat,
 // attrs, dso_local, partition_offset, partition_size, sanitizer, code_model]
-fun global_var_record(st :~ St, r :~ bs.Record) :~ Void:
+fun visit_global_variable(st :~ St, g :~ GlobalRec, r :~ bs.Record):
   check_length(r, 8, "global variable")
   def f = r.fields
   def n = f.length()
@@ -584,34 +489,44 @@ fun global_var_record(st :~ St, r :~ bs.Record) :~ Void:
   def attrs = attribute_list(st, opt(14))
   unless attrs.ret.length() == 0 && attrs.params.length() == 0
   | fail("global variable's attributes include return or parameter attributes")
-  def sanitizer:
-    decode_sanitizer(opt(18)) || fail("unknown sanitizer metadata", val("sanitizer", opt(18)))
-  def code_model:
-    opt(19) != 0
-      && (decode_code_model(opt(19)) || fail("unknown code model", val("code model", opt(19))))
   def type = type_at(st, f[2], "a global variable")
   unless valid_element(type, #true)
   | fail("invalid type of a global variable", val("type", type))
-  def init :~ Int = f[4]
-  def init_id = init != 0 && init - 1
-  def dll = if local | #'default | dll_of(opt(12))
-  def dso_local = boolean_field(opt(15), "dso_local") || implicit_dso_local(linkage, visibility)
-  def rec:
-    GVarRec(
-      strtab_name(st, r), type, init_id,
-      (flags bits.and 1) == 1, linkage, visibility, dll, tls_of(opt(9)),
-      unnamed_addr_of(opt(10)), boolean_field(opt(11), "externally_initialized"),
-      addrspace(flags bits.(>>) 2, "global variable"), alignment(f[6], "global variable"),
-      section_ref(st, f[7]), comdat_ref(st, opt(13)), dso_local, partition_of(st, f, 16),
-      sanitizer, code_model, attrs.function)
-  add_global(st, rec)
-  st.gvars.add(rec)
+  def as = address_space(flags bits.(>>) 2, "global variable")
+  def handle:
+    st.visitor.global_variable(
+      strtab_name(st, r), type,
+      ~constant: (flags bits.and 1) == 1,
+      ~linkage: linkage,
+      ~visibility: visibility,
+      ~dll_storage: if local | #'default | dll_of(opt(12)),
+      ~thread_local: tls_of(opt(9)),
+      ~unnamed_addr: unnamed_addr_of(opt(10)),
+      ~externally_initialized: boolean_field(opt(11), "externally_initialized"),
+      ~addrspace: as,
+      ~alignment: alignment(f[6], "global variable"),
+      ~section: section_ref(st, f[7]),
+      ~comdat: comdat_ref(st, opt(13)),
+      ~dso_local: boolean_field(opt(15), "dso_local") || implicit_dso_local(linkage, visibility),
+      ~partition: partition_of(st, f, 16),
+      ~sanitizer:
+        decode_sanitizer(opt(18)) || fail("unknown sanitizer metadata", val("sanitizer", opt(18))),
+      ~code_model:
+        opt(19) != 0
+          && (decode_code_model(opt(19))
+                || fail("unknown code model", val("code model", opt(19)))),
+      ~attributes: attrs.function)
+  fun visit_constants():
+    when f[4] != 0
+    | st.visitor.set_initializer(
+        handle, global_constant(st, f[4] - 1, type, "a global initializer"))
+  values(handle, as, visit_constants)
 
 // FUNCTION: [strtab_offset, strtab_size, fnty, cc, isproto, linkage,
 // attrs, align, section, visibility, gc, unnamed_addr, prologue, dll, comdat,
 // prefix, personality+1, dso_local, addrspace, partition_offset,
 // partition_size, preferred_align]
-fun function_record(st :~ St, r :~ bs.Record) :~ Void:
+fun visit_function(st :~ St, g :~ GlobalRec, r :~ bs.Record):
   check_length(r, 10, "function")
   def f = r.fields
   def n = f.length()
@@ -620,9 +535,11 @@ fun function_record(st :~ St, r :~ bs.Record) :~ Void:
     match type_at(st, f[2], "a function")
     | t :: FunctionType: t
     | t: fail("function type is not a function type", val("type", t))
+  g.type := type
   def cc :~ Int = f[3]
   unless cc <= 1023
   | fail("invalid calling convention", val("calling convention", cc))
+  boolean_field(f[4], "isproto")
   def linkage = record_linkage(f[5])
   def local = is_local_linkage(linkage)
   def visibility = if local | #'default | visibility_of(f[9])
@@ -632,119 +549,87 @@ fun function_record(st :~ St, r :~ bs.Record) :~ Void:
     | gc_index == 0: #false
     | gc_index <= st.gcs.count: st.gcs.get(gc_index - 1)
     | ~else: fail("invalid GC name index", val("index", gc_index))
-  def personality = opt(16)
-  def personality_id = personality != 0 && personality - 1
-  def dll = if local | #'default | dll_of(opt(13))
-  def dso_local = boolean_field(opt(17), "dso_local") || implicit_dso_local(linkage, visibility)
   def as:
-    addrspace(
+    address_space(
       if n > 18 | f[18] | layout_addrspace(st.datalayout, Char"P"),
       "function")
-  def rec:
-    FnRec(
-      strtab_name(st, r), type, decode_calling_conv(cc), boolean_field(f[4], "isproto"),
-      linkage, attribute_list(st, f[6]), alignment(f[7], "function"), section_ref(st, f[8]),
-      visibility, gc, unnamed_addr_of(opt(11)), dll, comdat_ref(st, opt(14)), personality_id,
-      dso_local, as, opt(12) != 0 && opt(12) - 1, opt(15) != 0 && opt(15) - 1,
-      alignment(opt(21), "function preferred"), partition_of(st, f, 19))
-  add_global(st, rec)
-  st.fns.add(rec)
+  def mv = st.visitor
+  def handle:
+    mv.function(
+      strtab_name(st, r), type,
+      ~linkage: linkage,
+      ~visibility: visibility,
+      ~dll_storage: if local | #'default | dll_of(opt(13)),
+      ~cc: decode_calling_conv(cc),
+      ~attributes: attribute_list(st, f[6]),
+      ~alignment: alignment(f[7], "function"),
+      ~preferred_alignment: alignment(opt(21), "function preferred"),
+      ~section: section_ref(st, f[8]),
+      ~gc: gc,
+      ~unnamed_addr: unnamed_addr_of(opt(11)),
+      ~comdat: comdat_ref(st, opt(14)),
+      ~dso_local: boolean_field(opt(17), "dso_local") || implicit_dso_local(linkage, visibility),
+      ~addrspace: as,
+      ~partition: partition_of(st, f, 19))
+  fun visit_constants():
+    when opt(16) != 0
+    | mv.set_personality(handle, global_constant(st, opt(16) - 1, #false, "a personality"))
+    when opt(15) != 0
+    | mv.set_prefix(handle, global_constant(st, opt(15) - 1, #false, "prefix data"))
+    when opt(12) != 0
+    | mv.set_prologue(handle, global_constant(st, opt(12) - 1, #false, "prologue data"))
+  values(handle, as, visit_constants)
 
 // ALIAS: [strtab_offset, strtab_size, valty, addrspace, aliasee, linkage,
 // visibility, dll, tls, unnamed_addr, dso_local, partition_offset,
 // partition_size]
-fun alias_record(st :~ St, r :~ bs.Record) :~ Void:
-  check_length(r, 6, "alias")
+fun visit_alias(st :~ St, g :~ GlobalRec, r :~ bs.Record):
   def f = r.fields
   def n = f.length()
   fun opt(i :~ Int) :~ Int: if i < n | f[i] | 0
   def linkage = record_linkage(f[5])
   def local = is_local_linkage(linkage)
   def visibility = if local | #'default | visibility_of(opt(6))
-  def dll = if local | #'default | dll_of(opt(7))
-  def dso_local = boolean_field(opt(10), "dso_local") || implicit_dso_local(linkage, visibility)
-  def rec:
-    AliasRec(
-      strtab_name(st, r), type_at(st, f[2], "an alias"), addrspace(f[3], "alias"), f[4],
-      linkage, visibility, dll, tls_of(opt(8)), unnamed_addr_of(opt(9)), dso_local,
-      partition_of(st, f, 11))
-  add_global(st, rec)
-  st.aliases.add(rec)
+  def as = address_space(f[3], "alias")
+  def handle:
+    st.visitor.alias(
+      strtab_name(st, r), type_at(st, f[2], "an alias"),
+      ~addrspace: as,
+      ~linkage: linkage,
+      ~visibility: visibility,
+      ~dll_storage: if local | #'default | dll_of(opt(7)),
+      ~thread_local: tls_of(opt(8)),
+      ~unnamed_addr: unnamed_addr_of(opt(9)),
+      ~dso_local: boolean_field(opt(10), "dso_local") || implicit_dso_local(linkage, visibility),
+      ~partition: partition_of(st, f, 11))
+  values(
+    handle, as,
+    fun(): st.visitor.set_aliasee(handle, global_constant(st, f[4], PtrType(as), "an aliasee")))
 
 // IFUNC: [strtab_offset, strtab_size, valty, addrspace, resolver, linkage,
 // visibility, dso_local, partition_offset, partition_size]
-fun ifunc_record(st :~ St, r :~ bs.Record) :~ Void:
-  check_length(r, 6, "ifunc")
+fun visit_ifunc(st :~ St, g :~ GlobalRec, r :~ bs.Record):
   def f = r.fields
   def n = f.length()
   fun opt(i :~ Int) :~ Int: if i < n | f[i] | 0
   def linkage = record_linkage(f[5])
   def visibility = if is_local_linkage(linkage) | #'default | visibility_of(opt(6))
-  def dso_local = boolean_field(opt(7), "dso_local") || implicit_dso_local(linkage, visibility)
-  def rec:
-    IFuncRec(
-      strtab_name(st, r), type_at(st, f[2], "an ifunc"), addrspace(f[3], "ifunc"), f[4],
-      linkage, visibility, dso_local, partition_of(st, f, 8))
-  add_global(st, rec)
-  st.ifuncs.add(rec)
-
-// Names the unnamed global values and enters every global value in the value
-// table, once all of their records have been read.
-fun finish_globals(st :~ St) :~ Void:
-  unless st.globals_done
-  | st.globals_done := #true
-    // Unnamed global variables, aliases, ifuncs, and functions are numbered
-    // in that order, as by `llvm-dis`.
-    def mutable next :~ Int = 0
-    def names = MutableMap{}
-    fun name_of(name :~ maybe(Bytes)) :~ PlainName:
-      match name
-      | s :: Bytes:
-          when names.has_key(s)
-          | fail("duplicate global name", val("name", s))
-          names[s] := #true
-          s
-      | ~else:
-          next := next + 1
-          next - 1
-    for (i in 0 .. st.gvars.count):
-      def g :~ GVarRec = st.gvars.get(i)
-      g.gname := name_of(g.name)
-    for (i in 0 .. st.aliases.count):
-      def a :~ AliasRec = st.aliases.get(i)
-      a.gname := name_of(a.name)
-    for (i in 0 .. st.ifuncs.count):
-      def ir :~ IFuncRec = st.ifuncs.get(i)
-      ir.gname := name_of(ir.name)
-    block:
-      def mutable body :~ Int = 0
-      for (i in 0 .. st.fns.count):
-        def fr :~ FnRec = st.fns.get(i)
-        fr.gname := name_of(fr.name)
-        unless fr.is_proto
-        | fr.body_index := body
-          body := body + 1
-    for (i in 0 .. st.global_recs.count):
-      match st.global_recs.get(i)
-      | g :: GVarRec:
-          st.vals.add(GlobalRef(g.gname))
-          st.vtys.add(PtrType(g.addrspace))
-      | fr :: FnRec:
-          st.vals.add(GlobalRef(fr.gname))
-          st.vtys.add(PtrType(fr.addrspace))
-      | a :: AliasRec:
-          st.vals.add(GlobalRef(a.gname))
-          st.vtys.add(PtrType(a.addrspace))
-      | ir :: IFuncRec:
-          st.vals.add(GlobalRef(ir.gname))
-          st.vtys.add(PtrType(ir.addrspace))
-    st.module_values := st.vals.count
+  def as = address_space(f[3], "ifunc")
+  def handle:
+    st.visitor.ifunc(
+      strtab_name(st, r), type_at(st, f[2], "an ifunc"),
+      ~addrspace: as,
+      ~linkage: linkage,
+      ~visibility: visibility,
+      ~dso_local: boolean_field(opt(7), "dso_local") || implicit_dso_local(linkage, visibility),
+      ~partition: partition_of(st, f, 8))
+  values(
+    handle, as,
+    fun():
+      st.visitor.set_resolver(handle, global_constant(st, f[4], PtrType(as), "an ifunc resolver")))
 
 //==============================================================================
 // Types
-
-fun is_identified_struct_code(code :~ Int) :~ Boolean:
-  code == type_code_struct_named || code == type_code_opaque
 
 fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
   when st.types.length() > 0
@@ -757,187 +642,129 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
   when recs.length() == 0 || (recs[0] :~ bs.Record).code != type_code_numentry
   | fail("type block does not start with its number of entries")
   check_length(recs[0], 1, "type NUMENTRY")
-  // First, the identified structs' names, so that types can refer to them
-  // before their records, and the target extension types' names (which come
-  // from struct name records, too).
-  def ndefs = for values(n = 0) (r :~ bs.Record in recs):
-    match r.code
-    | type_code_numentry || type_code_struct_name: n
-    | ~else: n + 1
-  def count = (recs[0] :~ bs.Record).fields[0]
-  unless count == ndefs
-  | fail("number of types differs from the type block's count", val("count", count), val("types", ndefs))
-  def types = Array.make(ndefs, #false)
-  def ident_names = Array.make(ndefs, #false)
-  def target_names = Array.make(ndefs, "")
-  block:
-    def mutable pending :~ maybe(Bytes) = #false
-    def mutable k :~ Int = 0
-    def mutable unnamed :~ Int = 0
-    for (r :~ bs.Record in recs.drop(1)):
+  // Each type's record, and the name before it, if there is one.
+  def defs = Vec()
+  def names = Vec()
+  def pending:
+    for values(pending = #false) (r :~ bs.Record in recs.drop(1)):
       match r.code
       | type_code_struct_name:
           when pending
           | fail("struct name record not followed by an identified struct")
-          pending := record_bytes(r, "struct name")
+          record_bytes(r, "struct name")
       | code:
-          cond
-          | is_identified_struct_code(code):
-              def name :~ PlainName:
-                // As in LLVM, an empty name is no name.
-                (pending != #"" && pending)
-                  || (block:
-                        def prov = unnamed
-                        unnamed := unnamed + 1
-                        match st.struct_numbers
-                        | m :: Map: m[prov]
-                        | ~else: prov)
-              ident_names[k] := name
-              types[k] := NamedType(name)
-              pending := #false
-          | code == type_code_target_type:
-              // Target extension types' names are kept as strings.
-              target_names[k] := (match pending
-                                  | b :: Bytes: utf8_string(b, 0, b.length())
-                                  | ~else: "")
-              pending := #false
-          | pending:
-              fail("struct name record not followed by an identified struct")
-          | ~else: #void
-          k := k + 1
-    when pending
-    | fail("struct name record not followed by an identified struct")
-  // Then the types, of which only identified structs may come after their
-  // uses.
-  def mutable k :~ Int = 0
-  def mutable structs :~ List = []
-  for (r :~ bs.Record in recs.drop(1)):
-    skip_when r.code == type_code_struct_name
-    def f = r.fields
-    fun ref(j) :~ Type:
-      unless j is_a Int && (j :~ Int) < ndefs
-      | fail("invalid type ID in the type table", val("type ID", j))
-      types[j]
-        || fail("forward reference to a type that is not an identified struct", val("type ID", j))
-    fun refs(start :~ Int) :~ List:
-      build_list(f.length() - start, fun (i): ref(f[start + i]))
-    fun elements(start :~ Int, what :~ String) :~ List:
-      def ts = refs(start)
-      for (t in ts):
-        unless valid_element(t, #false)
-        | fail("invalid element type of " +& what, val("type", t))
-      ts
-    def t:
-      match r.code
-      | type_code_void: #'void
-      | type_code_half: #'half
-      | type_code_bfloat: #'bfloat
-      | type_code_float: #'float
-      | type_code_double: #'double
-      | type_code_x86_fp80: #'x86_fp80
-      | type_code_fp128: #'fp128
-      | type_code_ppc_fp128: #'ppc_fp128
-      | type_code_label: #'label
-      | type_code_metadata: #'metadata
-      | type_code_token: #'token
-      | type_code_x86_mmx: VectorType(1, i64)
-      | type_code_integer:
-          check_length(r, 1, "integer type")
-          def w = f[0]
-          unless w is_a Int && (w :~ Int) >= 1 && (w :~ Int) <= max_int_bits
-          | fail("invalid integer type width", val("width", w))
-          IntType(w)
-      | type_code_opaque_pointer:
-          check_exact(r, 1, "pointer type")
-          PtrType(addrspace(f[0], "pointer type"))
-      | type_code_function:
-          check_length(r, 2, "function type")
-          def ret = ref(f[1])
-          match ret
-          | #'label || #'metadata || (_ :: FunctionType):
-              fail("invalid function return type", val("type", ret))
-          | ~else: #void
-          def params = refs(2)
-          for (p in params):
-            match p
-            | #'void || #'label || (_ :: FunctionType):
-                fail("invalid function parameter type", val("type", p))
-            | ~else: #void
-          FunctionType(ret, params, ~vararg: boolean_field(f[0], "vararg"))
-      | type_code_struct_anon:
-          check_length(r, 1, "struct type")
-          StructType(elements(1, "a struct"), ~packed: boolean_field(f[0], "packed"))
-      | type_code_struct_named:
-          check_length(r, 1, "struct type")
-          def nt :~ NamedType = types[k]
-          structs := structs.add(
-            NamedStruct(
-              nt.name, ~body: elements(1, "a struct"), ~packed: boolean_field(f[0], "packed")))
-          nt
-      | type_code_opaque:
-          check_exact(r, 1, "opaque struct type")
-          def nt :~ NamedType = types[k]
-          structs := structs.add(NamedStruct(nt.name))
-          nt
-      | type_code_array:
-          check_exact(r, 2, "array type")
-          def elt = ref(f[1])
-          unless valid_element(elt, #true)
-          | fail("invalid array element type", val("type", elt))
-          ArrayType(f[0], elt)
-      | type_code_vector:
-          check_length(r, 2, "vector type")
-          unless f.length() <= 3
-          | fail("vector type record has the wrong number of fields")
-          def elt = ref(f[1])
-          unless (f[0] :~ Int) >= 1 && (f[0] :~ Int) <= mask32
-            && (elt is_a (IntType || PtrType || FloatType || ByteType)
-                  || (elt is_a TargetExtType && target_property(elt, #'vector_element)))
-          | fail("invalid vector type", val("length", f[0]), val("element type", elt))
-          VectorType(
-            f[0], elt,
-            ~scalable: f.length() > 2 && boolean_field(f[2], "scalable"))
-      | type_code_x86_amx: #'x86_amx
-      | type_code_byte:
-          check_length(r, 1, "byte type")
-          def w = f[0]
-          unless w is_a Int && (w :~ Int) >= 1 && (w :~ Int) <= max_int_bits
-          | fail("invalid byte type width", val("width", w))
-          ByteType(w)
-      | type_code_target_type:
-          // [ntypes, types..., ints...]
-          check_length(r, 1, "target extension type")
-          def nt :~ Int = f[0]
-          unless nt < f.length()
-          | fail("target extension type record has too many type parameters")
-          def ints:
-            for List (i in nt + 1 .. f.length()):
-              unless (f[i] :~ Int) <= mask32
-              | fail("target extension type's integer parameter is too large", val("value", f[i]))
-              f[i]
-          def name = target_names[k]
-          unless target_params_ok(name, nt, ints.length())
-          | fail("wrong number of parameters for a target extension type", val("name", name))
-          TargetExtType(name, build_list(nt, fun (i): ref(f[1 + i])), ints)
-      | type_code_pointer || type_code_function_old:
-          unsupported("typed pointers (old-style type record)")
-      | type_code_numentry: fail("several NUMENTRY records in the type block")
-      | code: fail("unknown type record", val("code", code))
+          unless !pending || code == type_code_target_type || is_identified_struct_code(code)
+          | fail("struct name record not followed by an identified struct")
+          defs.add(r)
+          names.add(pending)
+          #false
+  when pending
+  | fail("struct name record not followed by an identified struct")
+  def ndefs = defs.count
+  def count = (recs[0] :~ bs.Record).fields[0]
+  unless count == ndefs
+  | fail(
+      "number of types differs from the type block's count",
+      val("count", count), val("types", ndefs))
+  def types = Array.make(ndefs, #false)
+  // Only identified structs may come after their uses.
+  fun type_of(k) :~ Type:
+    unless k is_a Int && (k :~ Int) < ndefs
+    | fail("invalid type ID in the type table", val("type ID", k))
+    match types[k]
+    | #false:
+        def r :~ bs.Record = defs.get(k)
+        unless is_identified_struct_code(r.code)
+        | fail("forward reference to a type that is not an identified struct", val("type ID", k))
+        define(k)
+    | v when v === visiting: fail("struct type contains itself", val("type ID", k))
+    | t: t
+  fun define(k :~ Int) :~ Type:
+    def r :~ bs.Record = defs.get(k)
+    when is_identified_struct_code(r.code)
+    | types[k] := visiting
+    def t = decode_type(r, names.get(k), type_of)
     types[k] := t
-    k := k + 1
+    t
+  for (k in 0 .. ndefs):
+    unless types[k]
+    | define(k)
   st.types := types
-  st.structs := structs
-  st.struct_tab := struct_table(structs)
 
-// Whether a type can be an element of a struct or (if `array`) of an array,
-// as LLVM's `StructType::isValidElementType` and
-// `ArrayType::isValidElementType` say (they allow scalable vectors, and only
-// the latter rejects `x86_amx`).
-fun valid_element(t, array :~ Boolean) :~ Boolean:
-  match t
-  | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
-  | #'x86_amx: !array
-  | ~else: #true
+fun is_identified_struct_code(code :~ Int) :~ Boolean:
+  code == type_code_struct_named || code == type_code_opaque
+
+// The type of a record, which comes after a record with its `name`, if it's an
+// identified struct or a target extension type; `type_of` gives the type of
+// an ID.
+fun decode_type(r :~ bs.Record, name :~ maybe(Bytes), type_of :~ Function) :~ Type:
+  def f = r.fields
+  fun refs(start :~ Int) :~ List:
+    build_list(f.length() - start, fun(i): type_of(f[start + i]))
+  fun width(what :~ String) :~ Int:
+    check_length(r, 1, what +& " type")
+    def w = f[0]
+    unless w is_a Int && (w :~ Int) >= 1 && (w :~ Int) <= max_int_bits
+    | fail("invalid " +& what +& " type width", val("width", w))
+    w
+  match r.code
+  | type_code_void: #'void
+  | type_code_half: #'half
+  | type_code_bfloat: #'bfloat
+  | type_code_float: #'float
+  | type_code_double: #'double
+  | type_code_x86_fp80: #'x86_fp80
+  | type_code_fp128: #'fp128
+  | type_code_ppc_fp128: #'ppc_fp128
+  | type_code_label: #'label
+  | type_code_metadata: #'metadata
+  | type_code_token: #'token
+  | type_code_x86_amx: #'x86_amx
+  | type_code_x86_mmx: VectorType(1, i64)
+  | type_code_integer: IntType(width("integer"))
+  | type_code_byte: ByteType(width("byte"))
+  | type_code_opaque_pointer:
+      check_exact(r, 1, "pointer type")
+      PtrType(address_space(f[0], "pointer type"))
+  | type_code_function:
+      check_length(r, 2, "function type")
+      FunctionType(type_of(f[1]), refs(2), ~vararg: boolean_field(f[0], "vararg"))
+  | type_code_struct_anon || type_code_struct_named:
+      check_length(r, 1, "struct type")
+      StructType(refs(1), ~packed: boolean_field(f[0], "packed"), ~name: name)
+  | type_code_opaque:
+      check_exact(r, 1, "opaque struct type")
+      StructType(#false, ~name: name)
+  | type_code_array:
+      check_exact(r, 2, "array type")
+      ArrayType(f[0], type_of(f[1]))
+  | type_code_vector:
+      check_length(r, 2, "vector type")
+      unless f.length() <= 3
+      | fail("vector type record has the wrong number of fields")
+      def elt = type_of(f[1])
+      unless (f[0] :~ Int) >= 1 && (f[0] :~ Int) <= mask32
+        && elt is_a (IntType || PtrType || FloatType || ByteType || TargetExtType)
+      | fail("invalid vector type", val("length", f[0]), val("element type", elt))
+      VectorType(f[0], elt, ~scalable: f.length() > 2 && boolean_field(f[2], "scalable"))
+  | type_code_target_type:
+      // [ntypes, types..., ints...]
+      check_length(r, 1, "target extension type")
+      def nt :~ Int = f[0]
+      unless nt < f.length()
+      | fail("target extension type record has too many type parameters")
+      def ints:
+        for List (i in nt + 1 .. f.length()):
+          unless (f[i] :~ Int) <= mask32
+          | fail("target extension type's integer parameter is too large", val("value", f[i]))
+          f[i]
+      TargetExtType(
+        match name | b :: Bytes: utf8_string(b, 0, b.length()) | ~else: "",
+        build_list(nt, fun(i): type_of(f[1 + i])), ints)
+  | type_code_pointer || type_code_function_old:
+      unsupported("typed pointers (old-style type record)")
+  | type_code_numentry: fail("several NUMENTRY records in the type block")
+  | code: fail("unknown type record", val("code", code))
 
 //==============================================================================
 // Attributes
@@ -1032,7 +859,7 @@ fun attributes_of(st :~ St, f :~ Array) :~ Set:
         def w = width()
         unless count <= n
         | fail("attribute group record ends inside a range list")
-        set ++ { RangeListAttr(kind, w, build_list(count, fun (_): range(w))) }
+        set ++ { RangeListAttr(kind, w, build_list(count, fun(_): range(w))) }
     | k: fail("unknown attribute encoding", val("encoding", k))
 
 fun decode_attr_lists(st :~ St, b :~ bs.Block) :~ Void:
@@ -1065,7 +892,7 @@ fun attr_list_of(st :~ St, f :~ Array) :~ AttributeList:
         nparams := math.max(nparams, idx)
   AttributeList(
     ~function: fn_attrs, ~ret: ret_attrs,
-    ~params: build_list(nparams, fun (i): params.get(i, Set{})))
+    ~params: build_list(nparams, fun(i): params.get(i, Set{})))
 
 fun attribute_list(st :~ St, n :~ Int) :~ AttributeList:
   cond
@@ -1078,89 +905,150 @@ def empty_attributes = AttributeList()
 //==============================================================================
 // Constants
 
-// Marks a constant that is being built, to catch cycles.
-def building = Box(#false)
+// Adds a block's constants to the tables, without visiting them.
+fun read_constants(st :~ St, b :~ bs.Block) :~ Void:
+  for values(cur :~ Type = i32) (item in b.items):
+    match item
+    | r :: bs.Record:
+        if r.code == cst_code_settype
+        | check_length(r, 1, "constants SETTYPE")
+          def t = type_at(st, r.fields[0], "a constants SETTYPE record")
+          match t
+          | #'void || #'label || #'metadata || (_ :: FunctionType):
+              fail("invalid type for constants", val("type", t))
+          | ~else: t
+        | st.vals.add(unvisited)
+          st.vtys.add(cur)
+          st.val_records.add(r)
+          cur
+    | ~else: cur
+  #void
 
-fun decode_constants(st :~ St, b :~ bs.Block, ~module: is_module :~ Boolean = #false) :~ Void:
-  def vals = st.vals
-  def vtys = st.vtys
-  def first = vals.count
-  def raws = Vec()
-  // First, each constant's record and type, so that constants can refer to
-  // later ones.
-  block:
-    def mutable cur :~ Type = i32
-    for (item in b.items):
-      match item
-      | r :: bs.Record:
-          if r.code == cst_code_settype
-          | check_length(r, 1, "constants SETTYPE")
-            cur := type_at(st, r.fields[0], "a constants SETTYPE record")
-            match cur
-            | #'void || #'label || #'metadata || (_ :: FunctionType):
-                fail("invalid type for constants", val("type", cur))
-            | ~else: #void
-          | raws.add(r)
-            vals.add(#false)
-            vtys.add(cur)
-      | ~else: #void
-  def end = vals.count
-  // The module's values are now known, as the layouts of functions (for
-  // blockaddress constants) need.
-  when is_module
-  | st.module_values := end
-  fun get(id) :~ Constant:
-    unless id is_a Int && (id :~ Int) < end
-    | fail("invalid value ID in a constant", val("value ID", id))
-    match vals.get(id)
-    | #false:
-        vals.set(id, building)
-        def c = build_constant(st, raws.get(id - first), vtys.get(id), get)
-        vals.set(id, c)
-        c
-    | c :: Constant: c
-    | b when b === building: fail("constant refers to itself", val("value ID", id))
-    | v: fail("constant refers to a value that is not a constant", val("value", v))
-  for (id in first .. end):
-    get(id)
+// The record of a constant other than a global value, or `#false`.
+fun constant_record(st :~ St, id) :~ maybe(bs.Record):
+  id is_a Int && (id :~ Int) < st.val_records.count && st.val_records.get(id)
 
-fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
+// A constant, by its value ID, which is visited if it hasn't been.
+fun constant_at(st :~ St, id, what :~ String):
+  unless id is_a Int && (id :~ Int) < st.vals.count
+  | fail("invalid value ID in " +& what, val("value ID", id))
+  match constant_record(st, id)
+  | r :: bs.Record:
+      match st.vals.get(id)
+      | v when v === unvisited:
+          st.vals.set(id, visiting)
+          def v = visit_constant(st, r, st.vtys.get(id))
+          st.vals.set(id, v)
+          v
+      | v when v === visiting: fail("constant refers to itself", val("value ID", id))
+      | v: v
+  | ~else:
+      unless (id :~ Int) < st.globals.count
+      | fail(what +& " refers to a value that is not a constant", val("value ID", id))
+      st.vals.get(id)
+
+// The initializer or the like of a global value, of type `t` if that's known.
+fun global_constant(st :~ St, id :~ Int, t :~ maybe(Type), what :~ String):
+  def c = constant_at(st, id, what)
+  unless !t || st.vtys.get(id) == t
+  | fail(what +& " of the wrong type", val("type", st.vtys.get(id)), val("expected type", t))
+  c
+
+// The value of an integer constant (or of a splat of one), unsigned, or `#false`
+// for any other value.
+fun constant_int(st :~ St, id) :~ maybe(Int):
+  match constant_record(st, id)
+  | r :: bs.Record:
+      match int_width(st.vtys.get(id))
+      | width :: Int:
+          match r.code
+          | cst_code_null: 0
+          | cst_code_integer:
+              check_exact(r, 1, "integer constant")
+              wrap_unsigned(bs.decode_signed(r.fields[0]), width)
+          | cst_code_wide_integer:
+              check_length(r, 1, "wide integer constant")
+              wrap_unsigned(bs.wide_value(r.fields, width), width)
+          | ~else: #false
+      | ~else: #false
+  | ~else: #false
+
+// The longest shufflevector mask that the decoder expands from a splat.
+def max_mask_length = 1 bits.(<<) 20
+
+// A shufflevector's mask, from the constant that represents it.
+fun shuffle_mask(st :~ St, id) :~ List:
+  fun is_undefined(r :~ bs.Record) :~ Boolean:
+    r.code == cst_code_undef || r.code == cst_code_poison
+  match constant_record(st, id)
+  | r :: bs.Record:
+      def t = vector_of(who, st.vtys.get(id), "shufflevector mask")
+      unless t.element == i32
+      | fail("shufflevector mask is not a vector of i32", val("type", t))
+      def n = t.length
+      fun splat(e :~ maybe(Int)) :~ List:
+        unless n <= max_mask_length
+        | unsupported("shufflevector mask length", val("length", n))
+        build_list(n, fun(_): e)
+      match r.code
+      | cst_code_data:
+          check_exact(r, n, "shufflevector mask")
+          for List (e in r.fields): (e :~ Int) bits.and mask32
+      | cst_code_aggregate:
+          check_exact(r, n, "shufflevector mask")
+          for List (e in r.fields):
+            match constant_record(st, e)
+            | er :: bs.Record when is_undefined(er): #false
+            | ~else:
+                constant_int(st, e)
+                  || fail("invalid shufflevector mask element", val("value ID", e))
+      | _ when is_undefined(r): splat(#false)
+      | ~else:
+          def e = constant_int(st, id)
+          unless e
+          | fail("shufflevector mask is not a constant vector", val("record code", r.code))
+          splat(e)
+  | ~else: fail("shufflevector mask is not a constant vector", val("value ID", id))
+
+fun visit_constant(st :~ St, r :~ bs.Record, t :~ Type):
+  def mv = st.visitor
   def f = r.fields
   def n = f.length()
+  fun get(id):
+    constant_at(st, id, "a constant")
+  fun type_of(id) :~ Type:
+    st.vtys.get(id)
   // Checks a constant expression's type against the one that its operands imply.
   fun check_type(implied :~ Type, what :~ String) :~ Void:
     unless t == implied
     | fail(what +& " of the wrong type", val("type", t), val("expected type", implied))
   match r.code
   | cst_code_null:
+      unless has_zero(t)
+      | fail("invalid type for a null constant", val("type", t))
       match t
-      | it :: IntType: IntConstant(it, 0)
-      | ft :: FloatType: FloatConstant(ft, 0)
-      | bt :: ByteType: ByteConstant(bt, 0)
-      | (_ :: (PtrType || StructType || NamedType || ArrayType || VectorType)) || #'token:
-          NullConstant(t)
-      | tt :: TargetExtType when target_property(tt, #'zeroinit): NullConstant(t)
-      | ~else: fail("invalid type for a null constant", val("type", t))
-  | cst_code_undef: UndefConstant(t)
-  | cst_code_poison: PoisonConstant(t)
+      | _ :: IntType: mv.int(t, 0)
+      | _ :: FloatType: mv.float(t, 0)
+      | _ :: ByteType: mv.byte(t, 0)
+      | ~else: mv.null(t)
+  | cst_code_undef: mv.undef(t)
+  | cst_code_poison: mv.poison(t)
   | cst_code_integer:
       check_exact(r, 1, "integer constant")
-      unless int_width(t)
-      | fail("integer constant of a non-integer type", val("type", t))
-      IntConstant(t, bs.decode_signed(f[0]))
+      def w = int_width(t) || fail("integer constant of a non-integer type", val("type", t))
+      mv.int(t, wrap_unsigned(bs.decode_signed(f[0]), w))
   | cst_code_wide_integer:
       check_length(r, 1, "wide integer constant")
       def w = int_width(t) || fail("integer constant of a non-integer type", val("type", t))
-      IntConstant(t, bs.wide_value(f, w))
+      mv.int(t, bs.wide_value(f, w))
   | cst_code_byte:
       check_exact(r, 1, "byte constant")
-      unless byte_width(t)
-      | fail("byte constant of a non-byte type", val("type", t))
-      ByteConstant(t, bs.decode_signed(f[0]))
+      def w = byte_width(t) || fail("byte constant of a non-byte type", val("type", t))
+      mv.byte(t, wrap_unsigned(bs.decode_signed(f[0]), w))
   | cst_code_wide_byte:
       check_length(r, 1, "wide byte constant")
       def w = byte_width(t) || fail("byte constant of a non-byte type", val("type", t))
-      ByteConstant(t, bs.wide_value(f, w))
+      mv.byte(t, bs.wide_value(f, w))
   | cst_code_float:
       check_length(r, 1, "floating-point constant")
       def w = float_width(t)
@@ -1178,14 +1066,13 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
         | ~else:
             check_exact(r, 1, "floating-point constant")
             (f[0] :~ Int) bits.and ((1 bits.(<<) w) - 1)
-      FloatConstant(t, fbits)
+      mv.float(t, fbits)
   | cst_code_aggregate:
       def expected:
         match t
-        | s :: StructType: s.elements.length()
-        | nt :: NamedType:
-            match struct_body(nt, st.struct_tab)
-            | body :: List: body.length()
+        | s :: StructType:
+            match s.elements
+            | elts :: List: elts.length()
             | ~else: fail("aggregate constant of an opaque struct", val("type", t))
         | a :: ArrayType: a.length
         | v :: VectorType when !v.scalable: v.length
@@ -1194,7 +1081,15 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       | fail(
           "aggregate constant has the wrong number of elements",
           val("elements", n), val("type", t))
-      AggregateConstant(t, build_list(n, fun (i): get(f[i])))
+      def elements:
+        for List (id in f, i in 0 ..):
+          def e = get(id)
+          unless type_of(id) == aggregate_element_type(t, i)
+          | fail(
+              "aggregate constant's element has the wrong type",
+              val("type", type_of(id)), val("expected type", aggregate_element_type(t, i)))
+          e
+      mv.aggregate(t, elements)
   | cst_code_string || cst_code_cstring:
       def cstring = r.code == cst_code_cstring
       def len = if cstring | n + 1 | n
@@ -1207,11 +1102,10 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
           def bstr = Bytes.make(len, 0)
           for (i in 0 .. n):
             bstr[i] := f[i]
-          StringConstant(rkt.#{bytes->immutable-bytes}(bstr))
-      // LLVM writes arrays of `b8` as strings, too, but the model has no
-      // strings of bytes.
+          mv.string(bstr.snapshot())
+      // LLVM writes arrays of `b8` as strings, too.
       | a :: ArrayType when a.element == ByteType(8) && a.length == len:
-          DataConstant(t, build_list(len, fun (i :~ Int): if i < n | f[i] | 0))
+          mv.data(t, build_list(len, fun(i :~ Int): if i < n | f[i] | 0))
       | ~else: fail("string constant of the wrong type", val("type", t), val("length", len))
   | cst_code_data:
       def (len, elt):
@@ -1230,14 +1124,17 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       unless n == len
       | fail("data constant has the wrong number of elements", val("elements", n), val("type", t))
       def m = (1 bits.(<<) w) - 1
-      DataConstant(t, build_list(n, fun (i): (f[i] :~ Int) bits.and m))
+      mv.data(t, build_list(n, fun(i): (f[i] :~ Int) bits.and m))
   | cst_code_ce_cast:
       check_exact(r, 3, "cast constant")
       def op = decode_cast_op(f[0]) || fail("unknown cast opcode", val("opcode", f[0]))
       unless is_constant_cast_op(op)
       | unsupported_constant_op(op)
       type_at(st, f[1], "a cast constant")
-      CastConstant(op, get(f[2]), t)
+      def c = get(f[2])
+      unless cast_fits(op, type_of(f[2]), t)
+      | fail("invalid cast constant", val("op", op), val("from", type_of(f[2])), val("to", t))
+      mv.const_cast(op, c, t)
   | cst_code_ce_binop:
       unless n == 3 || n == 4
       | fail("binary constant record has the wrong number of fields")
@@ -1249,7 +1146,11 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       def (flags, fmf) = decode_binary_flags(op, if n > 3 | f[3] | 0)
       unless flags && (fmf :~ Set).length() == 0
       | fail("invalid flags on a binary constant", val("flags", f[3]))
-      BinaryConstant(op, get(f[1]), get(f[2]), ~flags: flags)
+      def a = get(f[1])
+      def b = get(f[2])
+      check_type(type_of(f[1]), "binary constant")
+      check_type(type_of(f[2]), "binary constant")
+      mv.const_binary(op, a, b, ~flags: flags)
   | cst_code_ce_unop:
       unless (n == 2 || n == 3) && f[0] == unop_fneg
       | fail("invalid unary constant", val("opcode", f[0]))
@@ -1277,16 +1178,19 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
             decode_gep_flags(f[1]) || fail("invalid GEP flags", val("flags", f[1]))
         | r.code == cst_code_ce_inbounds_gep: Set{#'inbounds}
         | ~else: Set{}
-      def operands:
+      def ids:
         build_list(
           (n - start) div 2,
-          fun (i):
+          fun(i):
             type_at(st, f[start + 2 * i], "a GEP constant")
-            get(f[start + 2 * i + 1]))
+            f[start + 2 * i + 1])
+      def operands = for List (id in ids): get(id)
+      def types = for List (id in ids): type_of(id)
       def source = type_at(st, f[0], "a GEP constant")
-      when is_scalable(source, fun (nt): struct_body(nt, st.struct_tab))
+      when is_scalable(source)
       | unsupported("GEP constant with a scalable source type", val("type", source))
-      GepConstant(source, operands[0], operands.drop(1), ~flags: flags, ~inrange: inrange)
+      check_type(gep_result_type(who, types[0], types.drop(1)), "GEP constant")
+      mv.const_gep(source, operands[0], operands.drop(1), ~flags: flags, ~inrange: inrange)
   | cst_code_ce_extractelt:
       // [vecty, vec, indexty, index], or without indexty in older files
       unless n == 3 || n == 4
@@ -1294,19 +1198,22 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       type_at(st, f[0], "an extractelement constant")
       when n == 4
       | type_at(st, f[2], "an extractelement constant")
-      def c = ExtractElementConstant(get(f[1]), get(f[n - 1]))
-      def vt = vector_of(st.vtys.get(f[1]), "extractelement", ~who: who)
-      check_type(vt.element, "extractelement constant")
-      c
+      def vec = get(f[1])
+      def index = get(f[n - 1])
+      check_type(
+        vector_of(who, type_of(f[1]), "extractelement").element, "extractelement constant")
+      mv.const_extract_element(vec, index)
   | cst_code_ce_insertelt:
       // [vec, value, indexty, index], or without indexty in older files
       unless n == 3 || n == 4
       | fail("insertelement constant record has the wrong number of fields")
       when n == 4
       | type_at(st, f[2], "an insertelement constant")
-      def c = InsertElementConstant(get(f[0]), get(f[1]), get(f[n - 1]))
-      check_type(vector_of(st.vtys.get(f[0]), "insertelement", ~who: who), "insertelement constant")
-      c
+      def vec = get(f[0])
+      def value = get(f[1])
+      def index = get(f[n - 1])
+      check_type(vector_of(who, type_of(f[0]), "insertelement"), "insertelement constant")
+      mv.const_insert_element(vec, value, index)
   | cst_code_ce_shufflevec || cst_code_ce_shufvec_ex:
       // [v1, v2, mask], after the type of v1 and v2 if it isn't the result's
       def start = if r.code == cst_code_ce_shufvec_ex | 1 | 0
@@ -1315,12 +1222,9 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       | type_at(st, f[0], "a shufflevector constant")
       def v1 = get(f[start])
       def v2 = get(f[start + 1])
-      def m = get(f[start + 2])
-      def mt = vector_of(st.vtys.get(f[start + 2]), "shufflevector mask", ~who: who)
-      def mask = shuffle_mask(m, mt)
-      check_type(
-        shuffle_result_type(st.vtys.get(f[start]), mask, ~who: who), "shufflevector constant")
-      ShuffleVectorConstant(v1, v2, mask)
+      def mask = shuffle_mask(st, f[start + 2])
+      check_type(shuffle_result_type(who, type_of(f[start]), mask), "shufflevector constant")
+      mv.const_shuffle_vector(v1, v2, mask)
   | cst_code_inlineasm:
       check_length(r, 4, "inline asm")
       def fnty:
@@ -1336,7 +1240,7 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       def cons_len :~ Int = f[3 + asm_len]
       unless 4 + asm_len + cons_len == n
       | fail("inline asm record has the wrong number of fields")
-      InlineAsm(
+      mv.inline_asm(
         fnty, chars_bytes(f, 3, 3 + asm_len, "inline asm"),
         chars_string(f, 4 + asm_len, n, "inline asm constraints"),
         ~side_effects: (flags bits.and 1) != 0, ~align_stack: (flags bits.and 2) != 0,
@@ -1345,18 +1249,21 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       // [fnty, fn, block index]
       check_length(r, 3, "blockaddress")
       type_at(st, f[0], "a blockaddress")
-      def fr = function_of(st, f[1], "blockaddress")
-      when fr.is_proto
-      | fail("blockaddress of a function declaration", val("function", st.vals.get(f[1])))
-      def names = function_layout(st, fr).block_names
+      def g :~ GlobalRec:
+        match f[1] is_a Int && (f[1] :~ Int) < st.globals.count && st.globals.get(f[1])
+        | g :: GlobalRec when g.type is_a FunctionType: g
+        | ~else:
+            fail("blockaddress of a value that is not a function", val("value ID", f[1]))
+      unless g.is_definition
+      | fail("blockaddress of a function declaration", val("value ID", f[1]))
+      open_function(st, g)
       def index = f[2]
       when index == 0
       | fail("blockaddress of a function's entry block")
-      unless index is_a Int && (index :~ Int) < names.length()
+      unless index is_a Int && (index :~ Int) < g.blocks.length()
       | fail("invalid block index in a blockaddress", val("block", index))
-      unless t == PtrType(fr.addrspace)
-      | fail("blockaddress of the wrong type", val("type", t))
-      BlockAddressConstant(st.vals.get(f[1]), names[index])
+      check_type(type_of(f[1]), "blockaddress")
+      mv.block_address(g.handle, g.blocks[index])
   | cst_code_dso_local_equivalent || cst_code_no_cfi_value:
       // [gvty, gv]
       def what:
@@ -1364,38 +1271,36 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       check_length(r, 2, what)
       type_at(st, f[0], "a " +& what)
       def id = f[1]
-      unless id is_a Int && (id :~ Int) < st.global_recs.count
+      unless id is_a Int && (id :~ Int) < st.globals.count
       | fail(what +& " of a value that is not a global value", val("value ID", id))
-      unless t == st.vtys.get(id)
+      unless t == type_of(id)
       | fail(what +& " of the wrong type", val("type", t))
       if r.code == cst_code_no_cfi_value
-      | NoCfiConstant(st.vals.get(id))
-      | DsoLocalEquivalent(st.vals.get(id))
+      | mv.no_cfi(st.vals.get(id))
+      | mv.dso_local_equivalent(st.vals.get(id))
   | cst_code_ptrauth || cst_code_ptrauth2:
       // [ptr, key, disc, addrdisc] and, for PTRAUTH2, the deactivation symbol.
       def full = r.code == cst_code_ptrauth2
       check_length(r, if full | 5 | 4, "ptrauth constant")
-      fun pointer(id) :~ Constant:
+      fun pointer(id):
         def c = get(id)
-        unless st.vtys.get(id) is_a PtrType
-        | fail("ptrauth constant operand is not a pointer", val("operand", c))
+        unless type_of(id) is_a PtrType
+        | fail("ptrauth constant operand is not a pointer", val("type", type_of(id)))
         c
       fun int_operand(id, it :~ IntType, what :~ String) :~ Int:
-        match get(id)
-        | k :: IntConstant when k.type == it: k.value
-        | c:
+        match constant_int(st, id)
+        | v :: Int when type_of(id) == it: v
+        | ~else:
             fail(
               "ptrauth " +& what +& " is not an i" +& to_string(it.bits) +& " constant",
-              val(what, c))
+              val("value ID", id))
       def p = pointer(f[0])
-      unless t == st.vtys.get(f[0])
-      | fail("ptrauth constant of the wrong type", val("type", t))
-      def addr = pointer(f[3])
-      PtrAuthConstant(
+      check_type(type_of(f[0]), "ptrauth constant")
+      mv.ptr_auth(
         p, int_operand(f[1], i32, "key"),
         ~discriminator: int_operand(f[2], i64, "discriminator"),
-        ~addr_discriminator: addr,
-        ~deactivation_symbol: if full | pointer(f[4]) | NullConstant(st.vtys.get(f[3])))
+        ~addr_discriminator: pointer(f[3]),
+        ~deactivation_symbol: full && pointer(f[4]))
   | cst_code_ce_select: unsupported("select constant expression")
   | cst_code_ce_cmp: unsupported("comparison constant expression")
   | cst_code_inlineasm_old || cst_code_inlineasm_old2 || cst_code_inlineasm_old3:
@@ -1427,21 +1332,6 @@ fun inrange_of(f :~ Array, n :~ Int) :~ values(InRange, Int):
   | unsupported("inrange that is empty or wraps around", val("lower", lo), val("upper", hi))
   values(InRange(lo, hi, ~bits: w), next)
 
-// The record of the function whose value ID is `id`.
-fun function_of(st :~ St, id, what :~ String) :~ FnRec:
-  match id is_a Int && (id :~ Int) < st.global_recs.count && st.global_recs.get(id)
-  | fr :: FnRec: fr
-  | ~else: fail(what +& " of a value that is not a function", val("value ID", id))
-
-// Resolves the initializers, aliasees, and personalities, which are module
-// values.
-fun global_constant(st :~ St, id :~ Int, what :~ String) :~ Constant:
-  unless id < st.module_values
-  | fail("invalid value ID for " +& what, val("value ID", id))
-  match st.vals.get(id)
-  | c :: Constant: c
-  | v: fail(what +& " is not a constant", val("value", v))
-
 //==============================================================================
 // Metadata
 
@@ -1460,171 +1350,117 @@ fun md_kind_record(st :~ St, r :~ bs.Record) :~ Void:
   when st.md_kinds.has_key(r.fields[0])
   | fail("duplicate metadata kind", val("kind", r.fields[0]))
   st.md_kinds[r.fields[0]] := name
-  st.md_kind_ids[name] := r.fields[0]
 
 fun md_kind_name(st :~ St, id) :~ String:
   st.md_kinds.get(id, #false) || fail("unknown metadata kind", val("kind", id))
 
-fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
-  def elems = st.md_elems
-  def nodes = st.md_nodes
-  def first_node = nodes.count
-  // First, each ID's element, with a node standing for its index, so that
-  // nodes can refer to later IDs.
-  def later = Vec()
+fun is_node_code(code :~ Int) :~ Boolean:
+  code == metadata_node || code == metadata_distinct_node || di_name(code) && #true
+
+// Visits the nodes of a metadata block, of the module or a function, in order,
+// and its named metadata and attachments. Its other metadata is visited when
+// something refers to it.
+fun visit_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
+  def mv = st.visitor
+  fun add(v, r :~ maybe(bs.Record)) :~ Void:
+    st.mds.add(v)
+    st.md_records.add(r)
+  // First, each ID's record, so that nodes can refer to later IDs.
+  def first = st.mds.count
   for (item in b.items):
     match item
     | r :: bs.Record:
         match r.code
-        | metadata_strings: md_strings(st, r)
-        | metadata_string_old: elems.add(record_bytes(r, "metadata string"))
+        | metadata_strings: md_strings(r, fun(s): add(s, #false))
+        | metadata_string_old: add(record_bytes(r, "metadata string"), #false)
         | metadata_value:
             check_exact(r, 2, "metadata value")
-            def t = type_at(st, r.fields[0], "a metadata value")
-            match t
-            | #'void || #'metadata: fail("invalid type of a metadata value")
-            | ~else: #void
-            def id = r.fields[1]
-            unless id is_a Int && (id :~ Int) < st.vals.count
-            | fail("invalid value ID in metadata", val("value ID", id))
-            match st.vals.get(id)
-            | c :: Constant:
-                unless st.vtys.get(id) == t
-                | fail(
-                    "metadata value's type differs from its constant's",
-                    val("type", t), val("constant", c))
-                elems.add(c)
-            | l :: LocalRef:
-                // A function's values all have names by now, but not yet
-                // all types, which are checked once they do.
-                elems.add(l)
-                st.local_md_types.add(Pair(id, t))
-            | v: fail("invalid value in metadata", val("value", v))
+            add(unvisited, r)
         | metadata_arg_list:
-            def f = r.fields
-            elems.add(
-              DIArgList(
-                build_list(
-                  f.length(),
-                  fun (j):
-                    def id = f[j]
-                    unless id is_a Int && (id :~ Int) < elems.count
-                    | fail("invalid metadata ID in a DIArgList", val("metadata ID", id))
-                    match elems.get(id)
-                    | e :: (Constant || LocalRef): e
-                    | e: fail("DIArgList element is not a value", val("metadata", e)))))
-        | metadata_node || metadata_distinct_node:
-            elems.add(nodes.add(#false))
-            later.add(r)
-        | metadata_name || metadata_named_node || metadata_global_decl_attachment:
-            when in_function && r.code != metadata_named_node
-            | fail("module metadata record in a function's metadata block", val("code", r.code))
-            later.add(r)
+            unless in_function
+            | fail("function-local metadata in the module's metadata block")
+            add(unvisited, r)
         | metadata_kind: md_kind_record(st, r)
+        | metadata_name || metadata_named_node || metadata_global_decl_attachment:
+            when in_function
+            | fail("module metadata record in a function's metadata block", val("code", r.code))
         | metadata_index_offset || metadata_index: #void
         | metadata_old_node || metadata_old_fn_node:
             unsupported("old-style metadata record")
-        | metadata_location || metadata_generic_debug || metadata_subrange
-            || metadata_enumerator || metadata_basic_type || metadata_file
-            || metadata_derived_type || metadata_composite_type || metadata_subroutine_type
-            || metadata_compile_unit || metadata_subprogram || metadata_lexical_block
-            || metadata_lexical_block_file || metadata_namespace || metadata_template_type
-            || metadata_template_value || metadata_global_var || metadata_local_var
-            || metadata_expression || metadata_objc_property || metadata_imported_entity
-            || metadata_module || metadata_macro || metadata_macro_file
-            || metadata_global_var_expr || metadata_label || metadata_string_type
-            || metadata_common_block || metadata_generic_subrange
-            || metadata_assign_id || metadata_subrange_type || metadata_fixed_point_type:
-            elems.add(nodes.add(#false))
-            later.add(r)
-        | code: fail("unknown metadata record", val("code", code))
+        | code:
+            unless is_node_code(code)
+            | fail("unknown metadata record", val("code", code))
+            add(unvisited, r)
     | ~else: #void
-  // Then the nodes, named metadata, and attachments.
-  def count = elems.count
-  fun elem(id) :~ PlainMDElement:
-    unless id is_a Int && (id :~ Int) < count
-    | fail("invalid metadata ID", val("metadata ID", id))
-    match elems.get(id)
-    | e :: PlainMDElement: e
-    | e: fail("function-local metadata in a node", val("metadata", e))
-  fun node(id) :~ Nat:
-    match elem(id)
-    | n :: Nat: n
-    | e: fail("metadata is not a node", val("metadata", e))
-  def mutable name :~ maybe(Bytes) = #false
-  def mutable next_node :~ Int = first_node
-  for (i in 0 .. later.count):
-    def r :~ bs.Record = later.get(i)
-    def f = r.fields
-    when name && r.code != metadata_named_node
-    | fail("metadata name not followed by named metadata")
-    match r.code
-    | metadata_node || metadata_distinct_node:
-        nodes.set(
-          next_node,
-          MDNode(
-            build_list(
-              f.length(),
-              fun (j):
-                def id :~ Int = f[j]
-                if id == 0 | #false | elem(id - 1)),
-            ~distinct: r.code == metadata_distinct_node))
-        next_node := next_node + 1
-    | metadata_name:
-        name := record_bytes(r, "metadata name")
-    | metadata_named_node:
-        unless name
-        | fail("named metadata without a name")
-        st.named_md.add(NamedMetadata(name, build_list(f.length(), fun (j): node(f[j]))))
-        name := #false
-    | metadata_global_decl_attachment:
-        unless f.length() mod 2 == 1
-        | fail("global attachment record has the wrong number of fields")
-        def id = f[0]
-        unless id is_a Int && (id :~ Int) < st.global_recs.count
-        | fail("invalid global value in a metadata attachment", val("value ID", id))
-        match st.global_recs.get(id)
-        | g :: GVarRec: g.metadata := global_attachments(st, f, 1, node, g.metadata)
-        | fr :: FnRec: fr.metadata := global_attachments(st, f, 1, node, fr.metadata)
-        | ir :: IFuncRec: ir.metadata := global_attachments(st, f, 1, node, ir.metadata)
-        | ~else: fail("metadata attachment on an alias", val("value ID", id))
-    | ~else:
-        // The node's operands are kept for `struct_order`.
-        def operands = Vec()
-        nodes.set(
-          next_node,
-          decode_di_node(
-            r,
-            fun (id):
-              def e = elem(id)
-              operands.add(e)
-              e))
-        st.di_operands[next_node] := operands
-        next_node := next_node + 1
+  // Then the nodes.
+  for (id in first .. st.mds.count):
+    match st.md_records.get(id)
+    | r :: bs.Record when is_node_code(r.code):
+        def f = r.fields
+        def v:
+          match r.code
+          | metadata_node || metadata_distinct_node:
+              mv.md_tuple(
+                build_list(
+                  f.length(),
+                  fun(j):
+                    def e :~ Int = f[j]
+                    if e == 0 | #false | md_element(st, e - 1)),
+                ~distinct: r.code == metadata_distinct_node)
+          | ~else: visit_di_node(st, r)
+        st.mds.set(id, v)
+        when st.md_forwards.has_key(id)
+        | mv.resolve_metadata(st.md_forwards[id], v)
+          st.md_forwards.remove(id)
+    | ~else: #void
+  unless in_function
+  | visit_named_metadata(st, b)
+
+// Visits the named metadata and the attachments of global values.
+fun visit_named_metadata(st :~ St, b :~ bs.Block) :~ Void:
+  def mv = st.visitor
+  def name:
+    for values(name :~ maybe(Bytes) = #false) (item in b.items):
+      match item
+      | r :: bs.Record:
+          def f = r.fields
+          match r.code
+          | metadata_named_node:
+              unless name
+              | fail("named metadata without a name")
+              mv.named_metadata(name, for List (id in f): md_node(st, id, "named metadata"))
+              #false
+          | code:
+              when name
+              | fail("metadata name not followed by named metadata")
+              match code
+              | metadata_name: record_bytes(r, "metadata name")
+              | metadata_global_decl_attachment:
+                  unless f.length() mod 2 == 1
+                  | fail("global attachment record has the wrong number of fields")
+                  def id = f[0]
+                  unless id is_a Int && (id :~ Int) < st.globals.count
+                  | fail("invalid global value in a metadata attachment", val("value ID", id))
+                  def g :~ GlobalRec = st.globals.get(id)
+                  when g.record.code == module_code_alias
+                  | fail("metadata attachment on an alias", val("value ID", id))
+                  visit_attachments(st, g.handle, f, 1)
+                  #false
+              | ~else: #false
+      | ~else: name
   when name
   | fail("metadata name not followed by named metadata")
 
-// The attachments of an instruction, a map from kind names to node indices,
-// from pairs of fields.
-fun instruction_attachments(st :~ St, f :~ Array, start :~ Int, node) :~ Map:
-  for values(m :~ Map = {}) (i in 0 .. (f.length() - start) div 2):
+// Visits attachments of a global value, from pairs of fields.
+fun visit_attachments(st :~ St, handle, f :~ Array, start :~ Int) :~ Void:
+  for (i in 0 .. (f.length() - start) div 2):
     def j = start + 2 * i
-    def kind = md_kind_name(st, f[j])
-    when m.has_key(kind)
-    | fail("duplicate metadata attachment", val("kind", kind))
-    m ++ { kind: node(f[j + 1]) }
-
-// Adds to the attachments of a global value, a map from kind names to lists
-// of node indices, from pairs of fields.
-fun global_attachments(st :~ St, f :~ Array, start :~ Int, node, md :~ Map) :~ Map:
-  for values(m :~ Map = md) (i in 0 .. (f.length() - start) div 2):
-    def j = start + 2 * i
-    def kind = md_kind_name(st, f[j])
-    m ++ { kind: (m.get(kind, []) :~ List).add(node(f[j + 1])) }
+    st.visitor.attach_metadata(
+      handle, md_kind_name(st, f[j]), md_node(st, f[j + 1], "an attachment"))
 
 // STRINGS: [count, offset] with a blob of the lengths (as VBR6 fields) and
 // then the characters.
-fun md_strings(st :~ St, r :~ bs.Record) :~ Void:
+fun md_strings(r :~ bs.Record, add :~ Function.of_arity(1)) :~ Void:
   check_exact(r, 2, "metadata strings")
   def count :~ Int = r.fields[0]
   def offset :~ Int = r.fields[1]
@@ -1632,28 +1468,59 @@ fun md_strings(st :~ St, r :~ bs.Record) :~ Void:
   unless offset <= blob.length() && count <= blob.length() * 8
   | fail("invalid metadata strings record", val("count", count), val("offset", offset))
   def lengths = bs.BitReader(blob, 0, offset, ~who: who)
-  def mutable pos :~ Int = offset
-  for (_ in 0 .. count):
+  for values(pos :~ Int = offset) (_ in 0 .. count):
     def len = lengths.vbr(6)
     unless pos + len <= blob.length()
     | fail("metadata string extends past the end of its blob")
-    st.md_elems.add(immutable_subbytes(blob, pos, pos + len))
-    pos := pos + len
+    add(immutable_subbytes(blob, pos, pos + len))
+    pos + len
+  #void
 
-// The element of a metadata ID as an operand.
-fun md_operand(st :~ St, id :~ Int) :~ MetadataValue:
-  unless id < st.md_elems.count
-  | fail("invalid metadata ID in an operand", val("metadata ID", id))
-  match st.md_elems.get(id)
-  | e :: PlainMDOperand: MetadataValue(e)
-  | e: fail("invalid metadata operand", val("metadata", e))
+// Checks a metadata ID, and gives its record, or `#false` for a string's.
+fun md_record(st :~ St, id, what :~ String) :~ maybe(bs.Record):
+  unless id is_a Int && (id :~ Int) < st.mds.count
+  | fail("invalid metadata ID in " +& what, val("metadata ID", id))
+  st.md_records.get(id)
+
+// Metadata that isn't local to a function, by its ID.
+fun md_element(st :~ St, id):
+  match md_record(st, id, "a metadata node")
+  | r :: bs.Record:
+      match r.code
+      | metadata_arg_list: fail("function-local metadata in a node", val("metadata ID", id))
+      | metadata_value:
+          def [tid, vid] = array_to_list(r.fields)
+          unless constant_record(st, vid) || (vid is_a Int && (vid :~ Int) < st.globals.count)
+          | fail("function-local metadata in a node", val("metadata ID", id))
+          def c = constant_at(st, vid, "metadata")
+          def t = type_at(st, tid, "a metadata value")
+          unless t == st.vtys.get(vid)
+          | fail(
+              "metadata value's type differs from its constant's",
+              val("type", t), val("constant's type", st.vtys.get(vid)))
+          c
+      | ~else:
+          match st.mds.get(id)
+          | v when v === unvisited:
+              if st.md_forwards.has_key(id)
+              | st.md_forwards[id]
+              | def fwd = st.visitor.forward_metadata()
+                st.md_forwards[id] := fwd
+                fwd
+          | v: v
+  | ~else: st.mds.get(id)
+
+// A node, by its metadata ID.
+fun md_node(st :~ St, id, what :~ String):
+  match md_record(st, id, what)
+  | r :: bs.Record when is_node_code(r.code): md_element(st, id)
+  | ~else: fail(what +& " is not a node", val("metadata ID", id))
 
 //==============================================================================
 // Debug-info metadata
 
-def mask64 = (1 bits.(<<) 64) - 1
-
-fun di_name(code :~ Int) :~ String:
+// The name of a specialized node by the code of its record, or `#false`.
+fun di_name(code :~ Int) :~ maybe(String):
   match code
   | metadata_location: "DILocation"
   | metadata_generic_debug: "GenericDINode"
@@ -1692,7 +1559,7 @@ fun di_name(code :~ Int) :~ String:
 // The fields of a specialized node's record, read as LLVM's reader reads
 // them, except that a number too large for its field (which LLVM truncates)
 // is an error, as is a field or bit that LLVM ignores but isn't 0.
-class DIFields(r :~ bs.Record, what :~ String, elem :~ Function):
+class DIFields(st :~ St, r :~ bs.Record, what :~ String):
   property n :~ Int: r.fields.length()
 
   method sizes(ok :~ List) :~ Void:
@@ -1734,19 +1601,30 @@ class DIFields(r :~ bs.Record, what :~ String, elem :~ Function):
     | unsupported(
         what +& " record field that LLVM ignores", val("field", i), val("value", r.fields[i]))
 
-  method ref(i :~ Int) :~ PlainMDElement:
+  // Metadata, or `#false` for null.
+  method ref(i :~ Int):
     def id :~ Int = r.fields[i]
-    if id == 0 | #false | elem(id - 1)
+    if id == 0 | #false | md_element(st, id - 1)
+
+  // A string, or `#false` for null.
+  method opt_str(i :~ Int) :~ maybe(Bytes):
+    def id :~ Int = r.fields[i]
+    if id == 0
+    | #false
+    | when md_record(st, id - 1, "a metadata node")
+      | fail(what +& " record field is not a string", val("field", i), val("metadata ID", id - 1))
+      st.mds.get(id - 1)
 
   method str(i :~ Int) :~ Bytes:
-    match ref(i)
-    | #false: #""
-    | s :: Bytes: s
-    | e: fail(what +& " record field is not a string", val("field", i), val("metadata", e))
+    opt_str(i) || #""
 
   // A size or offset: metadata, or a number in older layouts.
-  method size(is_md :~ Boolean, i :~ Int) :~ PlainMDElement:
-    if is_md | ref(i) | IntConstant(i64, u64(i))
+  method size(is_md :~ Boolean, i :~ Int):
+    if is_md | ref(i) | const(u64(i))
+
+  // A number as metadata.
+  method const(v :~ Int):
+    st.visitor.int(i64, v)
 
   method tag(i :~ Int) :~ DwarfTag:
     decode_dwarf_tag(u16(i))
@@ -1759,11 +1637,12 @@ class DIFields(r :~ bs.Record, what :~ String, elem :~ Function):
     decode(u32(i)) || fail("unknown " +& kind +& " in a " +& what, val("value", r.fields[i]))
 
   // An integer of `width` bits from 64-bit words, as LLVM's `readWideAPInt`.
-  method wide(start :~ Int, end :~ Int, width :~ Int) :~ IntConstant:
+  method wide(start :~ Int, end :~ Int, width :~ Int, is_unsigned :~ Boolean) :~ Int:
     unless width >= 1 && width <= max_int_bits
     | fail(what +& " record has an invalid integer width", val("width", width))
     for (i in start .. end): u64(i)
-    IntConstant(IntType(width), bs.wide_value(r.fields.copy(start, end), width))
+    def v = bs.wide_value(r.fields.copy(start, end), width)
+    if is_unsigned | wrap_unsigned(v, width) | wrap_signed(v, width)
 
 fun ptr_auth_data(raw :~ Int) :~ DIPtrAuthData:
   unless raw < (1 bits.(<<) 23)
@@ -1782,12 +1661,12 @@ fun unrotate_sign(n :~ Int) :~ Int:
   def half = n bits.(>>) 1
   if n bits.and 1 == 0 | half | -1 - half
 
-// Decodes the record of a specialized node, where `elem` gives the element
-// of a metadata ID. Old layouts that LLVM upgrades by more than filling in
+// Visits a specialized node. Old layouts that LLVM upgrades by more than filling in
 // defaults are unsupported; they predate opaque pointers (and therefore
 // can't occur in bitcode that this decoder otherwise supports).
-fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
-  def d = DIFields(r, di_name(r.code), elem)
+fun visit_di_node(st :~ St, r :~ bs.Record):
+  def mv = st.visitor
+  def d = DIFields(st, r, di_name(r.code))
   def f = r.fields
   def n = d.n
   def what = d.what
@@ -1796,8 +1675,8 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
   match r.code
   | metadata_location:
       d.sizes([5, 6, 8])
-      DILocation(
-        elem(f[3]),
+      mv.di_location(
+        md_node(st, f[3], "a DILocation's scope"),
         ~line: d.u32(1), ~column: d.u16(2), ~inlined_at: d.ref(4),
         ~is_implicit_code: n >= 6 && d.flag(5),
         ~atom_group: if n == 8 | d.num(6, 0x1FFFFFFFFFFFFFFF) | 0,
@@ -1807,9 +1686,9 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       check_length(r, 4, what)
       unless f[2] == 0
       | fail("GenericDINode record has an unknown version", val("version", f[2]))
-      GenericDINode(
+      mv.generic_di_node(
         d.tag(1),
-        ~header: d.str(3), ~operands: build_list(n - 4, fun (i): d.ref(4 + i)),
+        ~header: d.str(3), ~operands: build_list(n - 4, fun(i): d.ref(4 + i)),
         ~distinct: d.flag(0))
   | metadata_subrange:
       def version = d.bits0(7) bits.(>>) 1
@@ -1819,40 +1698,41 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       match version
       | 0:
           d.sizes([3])
-          DISubrange(
-            ~count: IntConstant(i64, d.u64(1)),
-            ~lower_bound: IntConstant(i64, unrotate_sign(d.u64(2))),
+          mv.di_subrange(
+            ~count: d.const(d.u64(1)),
+            ~lower_bound: d.const(unrotate_sign(d.u64(2))),
             ~distinct: distinct)
       | 1:
           d.sizes([3])
-          DISubrange(
-            ~count: d.ref(1), ~lower_bound: IntConstant(i64, unrotate_sign(d.u64(2))),
+          mv.di_subrange(
+            ~count: d.ref(1), ~lower_bound: d.const(unrotate_sign(d.u64(2))),
             ~distinct: distinct)
       | ~else:
           d.sizes([5])
-          DISubrange(
+          mv.di_subrange(
             ~count: d.ref(1), ~lower_bound: d.ref(2), ~upper_bound: d.ref(3), ~stride: d.ref(4),
             ~distinct: distinct)
   | metadata_generic_subrange:
       d.sizes([5])
-      DIGenericSubrange(
+      mv.di_generic_subrange(
         ~count: d.ref(1), ~lower_bound: d.ref(2), ~upper_bound: d.ref(3), ~stride: d.ref(4),
         ~distinct: d.flag(0))
   | metadata_enumerator:
       check_length(r, 3, what)
       def b0 = d.bits0(7)
-      def value:
+      def is_unsigned = b0 bits.and 2 != 0
+      def (value, width):
         if b0 bits.and 4 != 0
-        | d.wide(3, n, f[1])
+        | values(d.wide(3, n, f[1], is_unsigned), f[1])
         | d.sizes([3])
-          IntConstant(i64, unrotate_sign(d.u64(1)))
-      DIEnumerator(
+          values(unrotate_sign(d.u64(1)), 64)
+      mv.di_enumerator(
         d.str(2), value,
-        ~is_unsigned: b0 bits.and 2 != 0, ~distinct: b0 bits.and 1 != 0)
+        ~bits: width, ~is_unsigned: is_unsigned, ~distinct: b0 bits.and 1 != 0)
   | metadata_basic_type:
       d.sizes([6, 7, 8, 9, 12])
       def b0 = d.bits0(3)
-      DIBasicType(
+      mv.di_basic_type(
         ~tag: d.tag(1), ~name: d.str(2), ~size: d.size(b0 bits.and 2 != 0, 3),
         ~align: d.u32(4), ~encoding: decode_dwarf_encoding(d.u32(5)),
         ~flags: if n > 6 | d.di_flags(6) | Set{},
@@ -1865,21 +1745,26 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
   | metadata_fixed_point_type:
       check_length(r, 11, what)
       def b0 = d.bits0(3)
-      fun wide(start :~ Int) :~ values(IntConstant, Int):
+      def encoding = decode_dwarf_encoding(d.u32(5))
+      // An integer, its width, and the index of the field after it.
+      fun wide(start :~ Int) :~ values(Int, Int, Int):
         def encoded = d.u64(start)
         def nwords = encoded bits.(>>) 32
         unless start + 1 + nwords <= n
         | fail("DIFixedPointType record is too short for its integers")
-        values(d.wide(start + 1, start + 1 + nwords, encoded bits.and mask32), start + 1 + nwords)
-      def (numerator, off1) = wide(9)
-      def (denominator, off) = wide(off1)
+        def width = encoded bits.and mask32
+        def end = start + 1 + nwords
+        values(d.wide(start + 1, end, width, encoding != #'signed_fixed), width, end)
+      def (numerator, numerator_bits, off1) = wide(9)
+      def (denominator, denominator_bits, off) = wide(off1)
       unless off == n || off + 3 == n
       | fail("DIFixedPointType record has the wrong number of fields", val("fields", n))
-      DIFixedPointType(
+      mv.di_fixed_point_type(
         ~tag: d.tag(1), ~name: d.str(2), ~size: d.size(b0 bits.and 2 != 0, 3),
-        ~align: d.u32(4), ~encoding: decode_dwarf_encoding(d.u32(5)), ~flags: d.di_flags(6),
+        ~align: d.u32(4), ~encoding: encoding, ~flags: d.di_flags(6),
         ~kind: d.closed(7, decode_fixed_point_kind, "fixed-point kind"), ~factor: d.i32(8),
-        ~numerator: numerator, ~denominator: denominator,
+        ~numerator: numerator, ~numerator_bits: numerator_bits,
+        ~denominator: denominator, ~denominator_bits: denominator_bits,
         ~file: if off < n | d.ref(off) | #false,
         ~line: if off < n | d.u32(off + 1) | 0,
         ~scope: if off < n | d.ref(off + 2) | #false,
@@ -1888,7 +1773,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       d.sizes([8, 9])
       def b0 = d.bits0(3)
       def off = if n == 8 | 5 | 6
-      DIStringType(
+      mv.di_string_type(
         ~tag: d.tag(1), ~name: d.str(2), ~string_length: d.ref(3),
         ~string_length_expression: d.ref(4),
         ~string_location_expression: if n == 9 | d.ref(5) | #false,
@@ -1911,7 +1796,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       | fail("DIDerivedType record has both an alignment and pointer-authentication data")
       def data32 = if auth == 0 | align | auth
       def is_auth_type = encode_dwarf_tag(tag) == 0x4300
-      DIDerivedType(
+      mv.di_derived_type(
         tag, d.ref(6),
         ~name: d.str(2), ~file: d.ref(3), ~line: d.u32(4), ~scope: d.ref(5),
         ~size: d.size(size_md, 7), ~align: if is_auth_type | 0 | data32,
@@ -1923,7 +1808,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
   | metadata_subrange_type:
       d.sizes([13])
       def b0 = d.bits0(3)
-      DISubrangeType(
+      mv.di_subrange_type(
         ~name: d.str(1), ~file: d.ref(2), ~line: d.u32(3), ~scope: d.ref(4),
         ~size: d.size(b0 bits.and 2 != 0, 5), ~align: d.u32(6), ~flags: d.di_flags(7),
         ~base_type: d.ref(8), ~lower_bound: d.ref(9), ~upper_bound: d.ref(10),
@@ -1938,7 +1823,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       | unsupported("old-style type references (a DICompositeType used by identifier)")
       when n == 19
       | d.ignored(18)
-      DICompositeType(
+      mv.di_composite_type(
         d.tag(1),
         ~name: d.str(2), ~file: d.ref(3), ~line: d.u32(4), ~scope: d.ref(5),
         ~base_type: d.ref(6), ~size: d.size(size_md, 7), ~align: d.u32(8),
@@ -1961,7 +1846,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       // Bit 1 means that the types have no old-style type references, which
       // (since a DICompositeType with them is unsupported) can't matter.
       def b0 = d.bits0(3)
-      DISubroutineType(
+      mv.di_subroutine_type(
         d.ref(2),
         ~flags: d.di_flags(1), ~cc: decode_dwarf_cc(if n > 3 | d.num(3, 0xFF) | 0),
         ~distinct: b0 bits.and 1 != 0)
@@ -1970,7 +1855,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       when n == 7
       | d.ignored(6)
       def off = if n >= 8 | 2 | 1
-      DIModule(
+      mv.di_module(
         d.ref(off), d.str(off + 1),
         ~config_macros: d.str(off + 2), ~include_path: d.str(off + 3),
         ~apinotes: d.str(off + 4),
@@ -1988,11 +1873,8 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
           values(d.closed(3, decode_checksum_kind, "checksum kind"), checksum)
         | values(#false, #"")
       // Unlike other strings, the source distinguishes #"" from null.
-      def source:
-        match n > 5 && d.ref(5)
-        | e :: (Bytes || False): e
-        | e: fail("DIFile record field is not a string", val("field", 5), val("metadata", e))
-      DIFile(
+      def source = n > 5 && d.opt_str(5)
+      mv.di_file(
         d.str(1), d.str(2),
         ~checksum_kind: kind, ~checksum: checksum, ~source: source, ~distinct: d.flag(0))
   | metadata_compile_unit:
@@ -2010,7 +1892,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       | fail("DICompileUnit record has a version for an unversioned language")
       unless f[11] == 0
       | unsupported("old-style list of a compile unit's subprograms")
-      DICompileUnit(
+      mv.di_compile_unit(
         d.ref(2),
         ~language: !versioned && decode_dwarf_lang(name),
         ~source_language_name: versioned && decode_dwarf_lname(name),
@@ -2047,7 +1929,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       def sp_flags :~ Set:
         def s :~ Set = decode_sp_flags(d.u32(9))
         if raw_flags bits.and main_bit != 0 | s ++ {#'main_subprogram} | s
-      DISubprogram(
+      mv.di_subprogram(
         d.ref(6),
         ~scope: d.ref(1), ~name: d.str(2), ~linkage_name: d.str(3), ~file: d.ref(4),
         ~line: d.u32(5), ~scope_line: d.u32(7), ~containing_type: d.ref(8),
@@ -2063,15 +1945,15 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
         ~distinct: b0 bits.and 1 != 0 || #'definition in sp_flags)
   | metadata_lexical_block:
       d.sizes([5])
-      DILexicalBlock(
+      mv.di_lexical_block(
         d.ref(1),
         ~file: d.ref(2), ~line: d.u32(3), ~column: d.u16(4), ~distinct: d.flag(0))
   | metadata_lexical_block_file:
       d.sizes([4])
-      DILexicalBlockFile(d.ref(1), d.u32(3), ~file: d.ref(2), ~distinct: d.flag(0))
+      mv.di_lexical_block_file(d.ref(1), d.u32(3), ~file: d.ref(2), ~distinct: d.flag(0))
   | metadata_common_block:
       d.sizes([6])
-      DICommonBlock(
+      mv.di_common_block(
         d.ref(1),
         ~declaration: d.ref(2), ~name: d.str(3), ~file: d.ref(4), ~line: d.u32(5),
         ~distinct: d.flag(0))
@@ -2080,18 +1962,18 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       | unsupported("old-style DINamespace record (with a file and line)")
       d.sizes([3])
       def b0 = d.bits0(3)
-      DINamespace(
+      mv.di_namespace(
         d.ref(1),
         ~name: d.str(2), ~export_symbols: b0 bits.and 2 != 0,
         ~distinct: b0 bits.and 1 != 0)
   | metadata_macro:
       d.sizes([5])
-      DIMacro(
+      mv.di_macro(
         decode_dwarf_macinfo(d.u16(1)), d.str(3),
         ~line: d.u32(2), ~value: d.str(4), ~distinct: d.flag(0))
   | metadata_macro_file:
       d.sizes([5])
-      DIMacroFile(
+      mv.di_macro_file(
         d.ref(3),
         ~type: decode_dwarf_macinfo(d.u16(1)), ~line: d.u32(2), ~nodes: d.ref(4),
         ~distinct: d.flag(0))
@@ -2099,15 +1981,15 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       d.sizes([1])
       unless f[0] == 1
       | fail("DIAssignID record is not distinct")
-      DIAssignID()
+      mv.di_assign_id()
   | metadata_template_type:
       d.sizes([3, 4])
-      DITemplateTypeParameter(
+      mv.di_template_type_parameter(
         d.ref(2),
         ~name: d.str(1), ~defaulted: n == 4 && d.flag(3), ~distinct: d.flag(0))
   | metadata_template_value:
       d.sizes([5, 6])
-      DITemplateValueParameter(
+      mv.di_template_value_parameter(
         d.ref(n - 1),
         ~tag: d.tag(1), ~name: d.str(2), ~type: d.ref(3),
         ~defaulted: n == 6 && d.flag(4), ~distinct: d.flag(0))
@@ -2117,7 +1999,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       | unsupported("old-style DIGlobalVariable record", val("version", version))
       def b0 = d.bits0(5)
       d.sizes([12, 13])
-      DIGlobalVariable(
+      mv.di_global_variable(
         ~scope: d.ref(1), ~name: d.str(2), ~linkage_name: d.str(3), ~file: d.ref(4),
         ~line: d.u32(5), ~type: d.ref(6), ~is_local: d.flag(7), ~is_definition: d.flag(8),
         ~declaration: d.ref(9), ~template_params: d.ref(10), ~align: d.u32(11),
@@ -2128,7 +2010,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       when b0 bits.and 2 == 0
       | unsupported("old-style DILocalVariable record (without an alignment)")
       d.sizes([9, 10])
-      DILocalVariable(
+      mv.di_local_variable(
         d.ref(1),
         ~name: d.str(2), ~file: d.ref(3), ~line: d.u32(4), ~type: d.ref(5), ~arg: d.u16(6),
         ~flags: d.di_flags(7), ~align: d.u32(8),
@@ -2137,7 +2019,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
   | metadata_label:
       d.sizes([5, 6, 7])
       def b0 = d.bits0(3)
-      DILabel(
+      mv.di_label(
         d.ref(1), d.str(2), d.ref(3), d.u32(4),
         ~column: if n > 5 | d.u32(5) | 0,
         ~is_artificial: b0 bits.and 2 != 0,
@@ -2149,29 +2031,30 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
       | unsupported("old-style DIExpression record", val("version", version))
       unless version == 3
       | fail("DIExpression record has an unknown version", val("version", version))
-      DIExpression(
-        build_list(n - 1, fun (i): d.u64(i + 1)),
+      mv.di_expression(
+        build_list(n - 1, fun(i): d.u64(i + 1)),
         ~distinct: f[0] bits.and 1 != 0)
   | metadata_global_var_expr:
       d.sizes([3])
-      def expr:
-        d.ref(2) || unsupported("DIGlobalVariableExpression without an expression")
-      DIGlobalVariableExpression(d.ref(1), expr, ~distinct: d.flag(0))
+      when f[2] == 0
+      | unsupported("DIGlobalVariableExpression without an expression")
+      mv.di_global_variable_expression(d.ref(1), d.ref(2), ~distinct: d.flag(0))
   | metadata_objc_property:
       d.sizes([8])
-      DIObjCProperty(
+      mv.di_objc_property(
         ~name: d.str(1), ~file: d.ref(2), ~line: d.u32(3), ~setter: d.str(4),
         ~getter: d.str(5), ~attributes: d.u32(6), ~type: d.ref(7), ~distinct: d.flag(0))
   | metadata_imported_entity:
       d.sizes([6, 7, 8])
       when n == 6
       | d.ignored(4)
-      DIImportedEntity(
+      mv.di_imported_entity(
         d.tag(1), d.ref(2),
         ~entity: d.ref(3), ~line: d.u32(4), ~name: d.str(5),
         ~file: if n > 6 | d.ref(6) | #false,
         ~elements: if n > 7 | d.ref(7) | #false,
         ~distinct: d.flag(0))
+
 
 //==============================================================================
 // Operand bundle tags and sync scopes
@@ -2207,416 +2090,408 @@ fun sync_scope(st :~ St, id :~ Int) :~ String:
       (names :~ Array)[id]
 
 //==============================================================================
+// The context of instructions
+
+// The context of visiting a function's instructions, with a cursor over the
+// current record's fields. The `cur` is the value ID of the next result.
+class Cx(st :~ St, fv :~ FunctionVisitor, blocks :~ Array):
+  field fields :~ Array: Array()
+  field pos :~ Int: 0
+  field cur :~ Int: st.vals.count
+  // The forward references (each a pair of what the visitor returned and the
+  // type), by ID.
+  field forwards :~ MutableMap: MutableMap{}
+  // What the visitor returned for DIArgLists, by metadata ID.
+  field arg_lists :~ MutableMap: MutableMap{}
+  // The ID and type of the last value read with `vt`, and the result type of
+  // the instruction.
+  field last_id :~ Int: 0
+  field last :~ Type: #'void
+  field result :~ Type: #'void
+
+  method reset(r :~ bs.Record) :~ Void:
+    fields := r.fields
+    pos := 0
+    result := #'void
+
+  method left() :~ Int:
+    fields.length() - pos
+
+  method next() :~ Int:
+    unless pos < fields.length()
+    | fail("instruction record is too short")
+    def v = fields[pos]
+    pos := pos + 1
+    v
+
+  method done() :~ Void:
+    unless pos == fields.length()
+    | fail("instruction record has extra fields", val("fields", fields.length()))
+
+  // Adds the current instruction's result, which can have been referred to.
+  method define(v) :~ Void:
+    match forwards.get(cur, #false)
+    | Pair(fwd, t):
+        unless t == result
+        | fail(
+            "forward reference to a value of another type",
+            val("value ID", cur), val("type", t), val("value's type", result))
+        fv.resolve(fwd, v)
+        forwards.remove(cur)
+    | ~else: #void
+    st.add_value(v, result)
+    cur := cur + 1
+
+  // A value by its ID, of type `t` if that's known.
+  method value(id, t :~ maybe(Type)):
+    unless id is_a Int
+    | fail("invalid value ID in an instruction", val("value ID", id))
+    if id < cur
+    | def vt = st.vtys.get(id)
+      unless !t || vt == t
+      | fail(
+          "operand of the wrong type",
+          val("value ID", id), val("type", vt), val("expected type", t))
+      if st.val_records.get(id)
+      | constant_at(st, id, "an instruction")
+      | st.vals.get(id)
+    | match forwards.get(id, #false)
+      | Pair(fwd, ft):
+          unless ft == t
+          | fail(
+              "forward references of different types",
+              val("value ID", id), val("type", ft), val("other type", t))
+          fwd
+      | ~else:
+          def fwd = fv.forward(t)
+          forwards[id] := Pair(fwd, t)
+          fwd
+
+  // Metadata by its ID, which can be local to the function.
+  method metadata(id, what :~ String):
+    match md_record(st, id, what)
+    | r :: bs.Record when r.code == metadata_value:
+        def [tid, vid] = array_to_list(r.fields)
+        def t = type_at(st, tid, "a metadata value")
+        match t
+        | #'void || #'metadata: fail("invalid type of a metadata value", val("type", t))
+        | ~else: value(vid, t)
+    | r :: bs.Record when r.code == metadata_arg_list:
+        unless arg_lists.has_key(id)
+        | def args:
+            for List (a in r.fields):
+              match md_record(st, a, "a DIArgList")
+              | ar :: bs.Record when ar.code == metadata_value: metadata(a, what)
+              | ~else: fail("DIArgList element is not a value", val("metadata ID", a))
+          arg_lists[id] := fv.di_arg_list(args)
+        arg_lists[id]
+    | ~else: md_element(st, id)
+
+  // Metadata as an operand, by its ID.
+  method metadata_operand(id :~ Int):
+    fv.metadata_value(metadata(id, "an operand"))
+
+  // A value and its type (`last`); a forward reference has the type next.
+  // As in LLVM's reader, a "forward reference" of type `metadata` is the
+  // metadata with that ID, which is how LLVM writes metadata as a variadic
+  // argument (but which works only if the metadata ID is at least `cur`).
+  method vt():
+    def id = (cur - next()) bits.and mask32
+    last_id := id
+    if id < cur
+    | last := st.vtys.get(id)
+      value(id, #false)
+    | last := type(next())
+      if last == #'metadata
+      | metadata_operand(id)
+      | value(id, last)
+
+  // A value whose type `t` is known from the context.
+  method v(t :~ Type):
+    def id = (cur - next()) bits.and mask32
+    if t == #'metadata | metadata_operand(id) | value(id, t)
+
+  method type(id) :~ Type:
+    type_at(st, id, "an instruction")
+
+  method block(id):
+    unless id is_a Int && (id :~ Int) < blocks.length()
+    | fail("invalid block index in an instruction", val("block", id))
+    blocks[id]
+
+//==============================================================================
 // Function blocks
 
-fun decode_function_block(st :~ St, b :~ bs.Block) :~ Void:
-  // The function records with bodies pair with the blocks in order.
-  def fr :~ FnRec:
-    recur loop(i :~ Int = st.body_cursor):
-      cond
-      | i >= st.fns.count: fail("more function blocks than function definitions")
-      | (st.fns.get(i) :~ FnRec).is_proto: loop(i + 1)
-      | ~else:
-          st.body_cursor := i + 1
-          st.fns.get(i)
-  st.bodies_done := st.bodies_done + 1
-  decode_function(st, fr, b)
-  st.vals.truncate(st.module_values)
-  st.vtys.truncate(st.module_values)
-  st.md_elems.truncate(st.module_mds)
-
-// Each instruction record's role, from the first pass over a function.
-class Plan(
-  // Per record: its instruction index, or -1 if it isn't an instruction.
-  inst_index :~ Array,
-  // Per record: whether it is a terminator, or produces a value.
-  terminator :~ Array,
-  produces :~ Array,
-  ninsts :~ Int,
-)
-
-// The layout of a function's body, from its block: the names of its
-// parameters, blocks, and instructions' results, and its instruction
-// records and their roles. It's computed before the function's constants
-// are decoded, so that a blockaddress constant can refer to a block of its
-// own function or of a later one; `nmod` is the number of module values
-// that it assumes.
-class Layout(
-  nmod :~ Int,
-  param_names :~ List,
-  recs :~ Vec,
-  plan :~ Plan,
-  block_names :~ Array,
-  // The names of the instructions' results, in order.
-  inst_names :~ Array,
-)
-
-// A function's layout, computed once (unless the number of module values
-// changes, which it doesn't in files that LLVM writes) when its block is
-// decoded or a blockaddress constant first refers to it.
-fun function_layout(st :~ St, fr :~ FnRec) :~ Layout:
-  match fr.layout
-  | l :: Layout when l.nmod == st.module_values: l
-  | ~else:
-      unless fr.body_index < st.fn_bodies.length()
-      | fail("missing function bodies", val("function blocks", st.fn_bodies.length()))
-      def l = layout_function(st, fr, st.fn_bodies[fr.body_index])
-      fr.layout := l
-      l
-
-fun layout_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Layout:
-  def nmod = st.module_values
-  // The symbol table, for the names of parameters, instructions, and blocks.
-  // As in LLVM, an empty name is no name.
-  def value_names = MutableMap{}
-  def block_names_raw = MutableMap{}
-  fun add_name(names :~ MutableMap, r :~ bs.Record, what :~ String):
-    check_length(r, 1, "value symbol table entry")
-    names[r.fields[0]] := chars_bytes(r.fields, 1, r.fields.length(), what)
-  for (item in b.items):
-    match item
-    | vb :: bs.Block when vb.id == value_symtab_block_id:
-        for (it in vb.items):
-          match it
-          | r :: bs.Record:
-              match r.code
-              | vst_code_entry:
-                  add_name(value_names, r, "value name")
-                  when (for any (i in 1 .. r.fields.length()): r.fields[i] == 0)
-                  | fail("value name contains a NUL character")
-              | vst_code_bbentry: add_name(block_names_raw, r, "block name")
-              | code: fail("unknown function symbol table record", val("code", code))
-          | ~else: #void
-    | ~else: #void
-  // The parameters.
-  def mutable counter :~ Int = 0
-  fun next_number() :~ Int:
-    counter := counter + 1
-    counter - 1
-  def mutable names_used :~ Int = 0
-  fun local_name(id :~ Int) :~ PlainName:
-    match value_names.get(id, #false)
-    | s :: Bytes:
-        names_used := names_used + 1
-        if s == #"" | next_number() | s
-    | ~else: next_number()
-  def nparams = fr.type.params.length()
-  def param_names:
-    for List (i in 0 .. nparams):
-      local_name(nmod + i)
-  // The blocks, the records, and the number of constants, whose values come
-  // before the instructions' results.
-  def mutable nblocks :~ Int = 0
-  def mutable nconsts :~ Int = 0
-  def recs = Vec()
-  for (item in b.items):
-    match item
-    | r :: bs.Record:
-        if r.code == func_code_declareblocks
-        | check_exact(r, 1, "DECLAREBLOCKS")
-          unless nblocks == 0 && recs.count == 0 && (r.fields[0] :~ Int) > 0
-          | fail("invalid DECLAREBLOCKS record")
-          nblocks := r.fields[0]
-        | recs.add(r)
-    | sb :: bs.Block:
-        match sb.id
-        | constants_block_id:
-            unless recs.count == 0
-            | fail("constants block after a function's instructions")
-            for (it in sb.items):
-              match it
-              | r :: bs.Record when r.code != cst_code_settype: nconsts := nconsts + 1
-              | ~else: #void
-        | metadata_block_id:
-            unless recs.count == 0
-            | fail("metadata block after a function's instructions")
-        | ~else: #void
-  when nblocks == 0
-  | fail("function block without a DECLAREBLOCKS record")
-  // Every block ends with a terminator.
-  unless nblocks <= recs.count
-  | fail("more blocks than instructions in a function", val("blocks", nblocks))
-  // Which records are instructions, which produce values, and which end
-  // blocks; and so the names of blocks and values.
-  def nrecs = recs.count
-  def plan = plan_function(st, recs, nrecs)
-  def block_names = Array.make(nblocks, #false)
-  def inst_names:
-    Array.make(for values(n :~ Int = 0) (k in 0 .. nrecs): if plan.produces[k] | n + 1 | n)
-  block:
-    def mutable bb :~ Int = 0
-    def mutable started = #false
-    def first = nmod + nparams + nconsts
-    def mutable id :~ Int = first
-    for (k in 0 .. nrecs):
-      when (plan.inst_index[k] :~ Int) >= 0
-      | unless bb < nblocks
-        | fail("instruction after the function's last block")
-        unless started
-        | block_names[bb] := block_name(block_names_raw, bb, next_number)
-          started := #true
-        when plan.produces[k]
-        | inst_names[id - first] := local_name(id)
-          id := id + 1
-        when plan.terminator[k]
-        | bb := bb + 1
-          started := #false
-    for (i in bb .. nblocks):
-      skip_when i == bb && started
-      block_names[i] := block_name(block_names_raw, i, next_number)
-    // Every name is that of a parameter, an instruction, or a block.
-    unless names_used == value_names.length()
-    | for (vid in value_names.keys()):
-        unless (vid >= nmod && vid < nmod + nparams) || (vid >= first && vid < id)
-        | fail("invalid value ID in a function's symbol table", val("value ID", vid))
-    for (i in block_names_raw.keys()):
+// Starts a function's body, if that hasn't happened: calls the visitor's
+// `define` with the names of the parameters, and declares the blocks.
+fun open_function(st :~ St, g :~ GlobalRec) :~ Void:
+  unless g.is_open
+  | g.is_open := #true
+    def b :~ bs.Block = g.body
+    // The symbol table. As in LLVM, an empty name is no name.
+    def block_names = MutableMap{}
+    fun add_name(names :~ MutableMap, r :~ bs.Record, what :~ String):
+      check_length(r, 1, "value symbol table entry")
+      def name = chars_bytes(r.fields, 1, r.fields.length(), what)
+      names[r.fields[0]] := name != #"" && name
+    for (item in b.items):
+      match item
+      | vb :: bs.Block when vb.id == value_symtab_block_id:
+          for (it in vb.items):
+            match it
+            | r :: bs.Record:
+                match r.code
+                | vst_code_entry:
+                    add_name(g.value_names, r, "value name")
+                    when (for any (i in 1 .. r.fields.length()): r.fields[i] == 0)
+                    | fail("value name contains a NUL character")
+                | vst_code_bbentry: add_name(block_names, r, "block name")
+                | code: fail("unknown function symbol table record", val("code", code))
+            | ~else: #void
+      | ~else: #void
+    def nblocks:
+      for values(n :~ Int = 0) (item in b.items):
+        match item
+        | r :: bs.Record when r.code == func_code_declareblocks:
+            check_exact(r, 1, "DECLAREBLOCKS")
+            unless n == 0 && (r.fields[0] :~ Int) > 0
+            | fail("invalid DECLAREBLOCKS record")
+            r.fields[0]
+        | ~else: n
+    when nblocks == 0
+    | fail("function block without a DECLAREBLOCKS record")
+    // Every block ends with a terminator.
+    unless nblocks < b.items.length()
+    | fail("more blocks than instructions in a function", val("blocks", nblocks))
+    for (i in block_names.keys()):
       unless i < nblocks
       | fail("invalid block index in a function's symbol table", val("block", i))
-  Layout(nmod, param_names, recs, plan, block_names, inst_names)
+    // Parameters come after the module's values, all of which are known.
+    def nparams = (g.type :~ FunctionType).params.length()
+    def nmod = st.nvalues
+    def param_names:
+      build_list(nparams, fun(i): take_name(g, nmod + i))
+    def fv = st.visitor.define(g.handle, ~param_names: param_names)
+    g.visitor := fv
+    g.blocks := Array.make(nblocks, #false)
+    when fv
+    | for (i in 0 .. nblocks):
+        g.blocks[i] := (fv :~ FunctionVisitor).block(block_names.get(i, #false))
 
-fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
-  def vals = st.vals
-  def vtys = st.vtys
-  def layout = function_layout(st, fr)
-  // The parameters.
-  for (name in layout.param_names, p in fr.type.params):
-    vals.add(LocalRef(name))
-    vtys.add(p)
-  fr.param_names := layout.param_names
-  // The constants and metadata, and then the instructions' results.
-  def md_blocks = Vec()
-  def mutable attachment_block = #false
-  for (item in b.items):
-    match item
-    | sb :: bs.Block:
-        match sb.id
-        | constants_block_id: decode_constants(st, sb)
-        | metadata_block_id:
-            // Decoded once every value has a name, since locals as
-            // metadata can refer to later instructions.
-            md_blocks.add(sb)
-        | metadata_attachment_id: attachment_block := sb
-        | ~else: #void
-    | ~else: #void
-  for (name in layout.inst_names):
-    vals.add(LocalRef(name))
-    vtys.add(#false)
-  def recs = layout.recs
-  def nrecs = recs.count
-  def plan = layout.plan
-  def block_names = layout.block_names
-  def nblocks = block_names.length()
-  // The function's metadata, and the debug locations and records of the
-  // instructions.
-  st.local_md_types.truncate(0)
-  for (i in 0 .. md_blocks.count):
-    decode_metadata(st, md_blocks.get(i), #true)
-  def (debug_locs, debug_records) = debug_info(st, plan, recs, nrecs, vals.count)
-  // Metadata attachments, by instruction index.
-  def inst_md = MutableMap{}
-  match attachment_block
-  | ab :: bs.Block:
-      fun node(id) :~ Nat:
-        unless id is_a Int && (id :~ Int) < st.md_elems.count
-        | fail("invalid metadata ID in an attachment", val("metadata ID", id))
-        match st.md_elems.get(id)
-        | n :: Nat: n
-        | e: fail("metadata attachment is not a node", val("metadata", e))
-      for (it in ab.items):
-        match it
-        | r :: bs.Record:
-            unless r.code == metadata_attachment
-            | fail("unknown metadata attachment record", val("code", r.code))
-            def f = r.fields
-            if f.length() mod 2 == 0
-            | fr.metadata := global_attachments(st, f, 0, node, fr.metadata)
-            | def index = f[0]
-              unless index is_a Int && (index :~ Int) < plan.ninsts
-              | fail("invalid instruction index in a metadata attachment", val("index", index))
-              when inst_md.has_key(index)
-              | fail("several metadata attachment records for an instruction", val("index", index))
-              inst_md[index] := instruction_attachments(st, f, 1, node)
-        | ~else: #void
-  | ~else: #void
-  // The second pass: the instructions.
-  def result_types = Array.make(plan.ninsts, #'void)
-  def cx = Cx(st, block_names, vals.count)
-  def mutable cur_id :~ Int = first_inst_id(st, plan, recs, nrecs, vals.count)
-  def mutable bundles :~ List = []
-  def mutable blocks :~ List = []
-  def mutable insts :~ List = []
-  def mutable bb :~ Int = 0
-  for (k in 0 .. nrecs):
-    def r :~ bs.Record = recs.get(k)
-    def index :~ Int = plan.inst_index[k]
-    if index < 0
-    | when r.code == func_code_operand_bundle
-      | bundles := bundles.add(operand_bundle(cx, r, cur_id))
-    | def name = plan.produces[k] && (vals.get(cur_id) :~ LocalRef).name
-      def md = inst_md.get(index, empty_map)
-      cx.reset(r, cur_id)
-      def is_call:
-        r.code == func_code_inst_call || r.code == func_code_inst_invoke
-          || r.code == func_code_inst_callbr
-      unless is_call || bundles == []
-      | fail("operand bundle not followed by a call, invoke, or callbr")
-      def inst:
-        decode_instruction(cx, r, name, md, debug_locs[index], debug_records[index], bundles)
-      bundles := []
-      def rt = cx.result
-      result_types[index] := rt
-      when plan.produces[k]
-      | vtys.set(cur_id, rt)
-        cur_id := cur_id + 1
-      insts := insts.add(inst)
-      when plan.terminator[k]
-      | blocks := blocks.add(model.Block(block_names[bb], insts))
-        insts := []
-        bb := bb + 1
-  unless bundles == []
-  | fail("operand bundle not followed by a call, invoke, or callbr")
-  when insts != []
-  | fail("function's last block has no terminator")
-  for (i in 0 .. st.local_md_types.count):
-    def p :~ Pair = st.local_md_types.get(i)
-    unless vtys.get(p.first) == p.rest
-    | fail(
-        "metadata value's type differs from its local's",
-        val("type", p.rest), val("local's type", vtys.get(p.first)))
-  fr.blocks := blocks ++ build_list(nblocks - bb, fun (i): model.Block(block_names[bb + i]))
-  fr.has_body := #true
-  fr.result_types := result_types
+// The name of a value in a function, or `#false`. What is left in
+// `value_names` belongs to no value.
+fun take_name(g :~ GlobalRec, id :~ Int) :~ maybe(Bytes):
+  if g.value_names.has_key(id)
+  | def name = g.value_names[id]
+    g.value_names.remove(id)
+    name
+  | #false
 
-def empty_map :~ Map = {}
-
-fun block_name(names :~ MutableMap, bb :~ Int, next) :~ PlainName:
-  match names.get(bb, #false)
-  | s :: Bytes when s != #"": s
-  | ~else: next()
-
-// The value ID of the function's first instruction.
-fun first_inst_id(st :~ St, plan :~ Plan, recs :~ Vec, nrecs :~ Int, end :~ Int) :~ Int:
-  def produced = for values(n = 0) (k in 0 .. nrecs):
-    if plan.produces[k] | n + 1 | n
-  end - produced
-
-fun plan_function(st :~ St, recs :~ Vec, nrecs :~ Int) :~ Plan:
-  def inst_index = Array.make(nrecs, -1)
-  def terminator = Array.make(nrecs, #false)
-  def produces = Array.make(nrecs, #false)
-  def mutable ninsts :~ Int = 0
-  for (k in 0 .. nrecs):
-    def r :~ bs.Record = recs.get(k)
-    def (inst, term, value):
-      match r.code
-      | func_code_operand_bundle || func_code_blockaddr_users: values(#false, #false, #false)
-      | func_code_inst_ret || func_code_inst_br || func_code_inst_switch
-          || func_code_inst_indirectbr || func_code_inst_resume || func_code_inst_unreachable:
-          values(#true, #true, #false)
-      | func_code_inst_invoke:
-          values(#true, #true, call_type(st, r, #true).ret != #'void)
-      | func_code_inst_call:
-          values(#true, #false, call_type(st, r, #false).ret != #'void)
-      | func_code_inst_store || func_code_inst_storeatomic || func_code_inst_fence:
-          values(#true, #false, #false)
-      | func_code_inst_binop || func_code_inst_cast || func_code_inst_extractelt
-          || func_code_inst_insertelt || func_code_inst_shufflevec || func_code_inst_phi
-          || func_code_inst_alloca || func_code_inst_load || func_code_inst_vaarg
-          || func_code_inst_extractval || func_code_inst_insertval || func_code_inst_cmp2
-          || func_code_inst_cmp || func_code_inst_vselect || func_code_inst_select
-          || func_code_inst_loadatomic || func_code_inst_gep || func_code_inst_cmpxchg
-          || func_code_inst_landingpad || func_code_inst_unop || func_code_inst_freeze
-          || func_code_inst_atomicrmw:
-          values(#true, #false, #true)
-      | func_code_debug_loc || func_code_debug_loc_again || func_code_debug_record_value
-          || func_code_debug_record_declare || func_code_debug_record_assign
-          || func_code_debug_record_value_simple || func_code_debug_record_label
-          || func_code_debug_record_declare_value:
-          values(#false, #false, #false)
-      | func_code_inst_gep_old || func_code_inst_inbounds_gep_old || func_code_inst_store_old
-          || func_code_inst_storeatomic_old || func_code_inst_cmpxchg_old
-          || func_code_inst_atomicrmw_old || func_code_inst_landingpad_old:
-          unsupported("old-style instruction record", val("record code", r.code))
-      | func_code_inst_callbr:
-          values(#true, #true, callbr_type(st, r).ret != #'void)
-      | func_code_inst_catchswitch:
-          values(#true, #true, #true)
-      | func_code_inst_catchret || func_code_inst_cleanupret:
-          values(#true, #true, #false)
-      | func_code_inst_catchpad || func_code_inst_cleanuppad:
-          values(#true, #false, #true)
-      | code: fail("unknown instruction record", val("code", code))
-    when inst
-    | inst_index[k] := ninsts
-      ninsts := ninsts + 1
-      terminator[k] := term
-      produces[k] := value
-  Plan(inst_index, terminator, produces, ninsts)
-
-// The debug locations and debug records of a function's instructions, by
-// instruction index. A DEBUG_LOC record gives the location of the last
-// instruction before it (as LLVM's `getLastInstruction` finds it), and a
-// DEBUG_LOC_AGAIN record repeats the location of the last DEBUG_LOC record;
-// a debug record is attached to the last instruction before it, and so
-// precedes that instruction in the model.
-fun debug_info(
-  st :~ St,
-  plan :~ Plan,
-  recs :~ Vec,
-  nrecs :~ Int,
-  end :~ Int,
-) :~ values(Array, Array):
-  def locs = Array.make(plan.ninsts, #false)
-  def drecs = Array.make(plan.ninsts, [])
-  def mutable last :~ Int = -1
-  def mutable last_loc = #false
-  // The value ID of the next instruction's result, relative to which a
-  // simple debug value refers to its value.
-  def mutable next_id :~ Int = first_inst_id(st, plan, recs, nrecs, end)
-  for (k in 0 .. nrecs):
-    def r :~ bs.Record = recs.get(k)
-    def index :~ Int = plan.inst_index[k]
-    if index >= 0
-    | last := index
-      when plan.produces[k]
-      | next_id := next_id + 1
-    | def code = r.code
-      when code == func_code_debug_loc || code == func_code_debug_loc_again
-        || is_debug_record_code(code)
-      | when last < 0
-        | fail("debug location or record before the function's first instruction")
-        cond
-        | code == func_code_debug_loc:
-            def loc = debug_loc(st, r)
-            locs[last] := loc
-            last_loc := loc
-        | code == func_code_debug_loc_again:
-            locs[last] := last_loc
-        | ~else:
-            drecs[last] := (drecs[last] :~ List).add(debug_record(st, r, next_id))
-  values(locs, drecs)
-
-fun is_debug_record_code(code :~ Int) :~ Boolean:
-  code == func_code_debug_record_value || code == func_code_debug_record_declare
+fun is_debug_code(code :~ Int) :~ Boolean:
+  code == func_code_debug_loc || code == func_code_debug_loc_again
+    || code == func_code_debug_record_value || code == func_code_debug_record_declare
     || code == func_code_debug_record_assign || code == func_code_debug_record_value_simple
     || code == func_code_debug_record_label || code == func_code_debug_record_declare_value
 
-// The metadata of a function by its (absolute) ID, as an operand.
-fun fn_md(st :~ St, id, what :~ String) :~ PlainMDOperand:
-  unless id is_a Int && (id :~ Int) < st.md_elems.count
-  | fail("invalid metadata ID in " +& what, val("metadata ID", id))
-  st.md_elems.get(id)
+fun is_terminator_code(code :~ Int) :~ Boolean:
+  code == func_code_inst_ret || code == func_code_inst_br || code == func_code_inst_switch
+    || code == func_code_inst_indirectbr || code == func_code_inst_invoke
+    || code == func_code_inst_resume || code == func_code_inst_unreachable
+    || code == func_code_inst_callbr || code == func_code_inst_catchswitch
+    || code == func_code_inst_catchret || code == func_code_inst_cleanupret
 
-// The index of a node by its metadata ID.
-fun fn_md_node(st :~ St, id, what :~ String) :~ Nat:
-  match fn_md(st, id, what)
-  | n :: Nat: n
-  | e: fail(what +& " is not a node", val("metadata", e))
+// Whether an instruction's record has a result.
+fun has_result(st :~ St, r :~ bs.Record) :~ Boolean:
+  match r.code
+  | func_code_inst_call: call_type(st, r, #false).ret != #'void
+  | func_code_inst_invoke: call_type(st, r, #true).ret != #'void
+  | func_code_inst_callbr: callbr_type(st, r).ret != #'void
+  | func_code_inst_store || func_code_inst_storeatomic || func_code_inst_fence: #false
+  | func_code_inst_catchswitch: #true
+  | code: !is_terminator_code(code)
+
+fun visit_body(st :~ St, g :~ GlobalRec) :~ Void:
+  open_function(st, g)
+  match g.visitor
+  | fv :: FunctionVisitor:
+      def b :~ bs.Block = g.body
+      for (t in (g.type :~ FunctionType).params, i in 0 ..):
+        st.add_value(fv.param(i), t)
+      // The instructions' records; before them come the function's constants and
+      // metadata.
+      def recs = Vec()
+      def attachments = MutableMap{}
+      for (item in b.items):
+        match item
+        | r :: bs.Record:
+            unless r.code == func_code_declareblocks || r.code == func_code_blockaddr_users
+            | recs.add(r)
+        | sb :: bs.Block:
+            match sb.id
+            | constants_block_id:
+                unless recs.count == 0
+                | fail("constants block after a function's instructions")
+                read_constants(st, sb)
+            | metadata_block_id:
+                unless recs.count == 0
+                | fail("metadata block after a function's instructions")
+                visit_metadata(st, sb, #true)
+            | metadata_attachment_id:
+                for (it in sb.items):
+                  match it
+                  | r :: bs.Record: attachment_record(st, g, attachments, r)
+                  | ~else: #void
+            | ~else: #void
+      visit_instructions(st, g, fv, recs, attachments)
+      fv.finish()
+  | ~else: visit_skipped_body(st, g)
+
+// Visits the metadata attachments of a function whose body the visitor skips.
+// They are in the function's block, and so are the nodes that only this
+// function uses, which are visited only if there are attachments.
+fun visit_skipped_body(st :~ St, g :~ GlobalRec) :~ Void:
+  def blocks :~ List.of(bs.Block):
+    for List:
+      each item in (g.body :~ bs.Block).items
+      skip_when item !is_a bs.Block
+      item
+  def attached :~ List.of(bs.Record):
+    for List:
+      each b in blocks
+      skip_when b.id != metadata_attachment_id
+      each r in b.items
+      skip_when !is_own_attachment(r)
+      r
+  unless attached == []
+  | // Value IDs in the function's metadata count its parameters and constants.
+    for (t in (g.type :~ FunctionType).params):
+      st.add_value(#false, t)
+    for (b in blocks):
+      match b.id
+      | constants_block_id: read_constants(st, b)
+      | metadata_block_id: visit_metadata(st, b, #true)
+      | ~else: #void
+    for (r in attached):
+      visit_attachments(st, g.handle, r.fields, 0)
+
+// Whether an item of a function's attachment block is for the function itself,
+// rather than for an instruction.
+fun is_own_attachment(item) :~ Boolean:
+  match item
+  | r :: bs.Record: r.code == metadata_attachment && r.fields.length() mod 2 == 0
+  | ~else: #false
+
+// An attachment record, for the function itself or, if its length is odd, for an
+// instruction, by its index (for which it's kept in `attachments`).
+fun attachment_record(
+  st :~ St, g :~ GlobalRec, attachments :~ MutableMap, r :~ bs.Record,
+) :~ Void:
+  unless r.code == metadata_attachment
+  | fail("unknown metadata attachment record", val("code", r.code))
+  def f = r.fields
+  if f.length() mod 2 == 0
+  | visit_attachments(st, g.handle, f, 0)
+  | when attachments.has_key(f[0])
+    | fail("several metadata attachment records for an instruction", val("index", f[0]))
+    def attached:
+      for values(m :~ Map = {}) (i in 0 .. f.length() div 2):
+        def kind = md_kind_name(st, f[1 + 2 * i])
+        when m.has_key(kind)
+        | fail("duplicate metadata attachment", val("kind", kind))
+        m ++ { kind: md_node(st, f[2 + 2 * i], "an attachment") }
+    attachments[f[0]] := attached
+
+fun visit_instructions(
+  st :~ St, g :~ GlobalRec, fv :~ FunctionVisitor, recs :~ Vec, attachments :~ MutableMap,
+) :~ Void:
+  def cx = Cx(st, fv, g.blocks)
+  def nrecs = recs.count
+  def nblocks = g.blocks.length()
+  def mutable bb :~ Int = -1
+  // The index of the instruction.
+  def mutable index :~ Int = 0
+  def mutable at_start = #true
+  def mutable bundles :~ List = []
+  // The record of the last debug location, and of the one that the visitor was
+  // given.
+  def mutable last_loc :~ maybe(bs.Record) = #false
+  def mutable current_loc :~ maybe(bs.Record) = #false
+  for (k in 0 .. nrecs):
+    def r :~ bs.Record = recs.get(k)
+    cond
+    | is_debug_code(r.code):
+        when index == 0
+        | fail("debug location or record before the function's first instruction")
+    | r.code == func_code_operand_bundle: bundles := bundles.add(operand_bundle(cx, r))
+    | ~else:
+        unless bundles == [] || r.code == func_code_inst_call || r.code == func_code_inst_invoke
+          || r.code == func_code_inst_callbr
+        | fail("operand bundle not followed by a call, invoke, or callbr")
+        when at_start
+        | bb := bb + 1
+          unless bb < nblocks
+          | fail("instruction after the function's last block")
+          fv.position_at_end(g.blocks[bb])
+          at_start := #false
+        // The debug location and records that follow an instruction are visited
+        // before it. A DEBUG_LOC_AGAIN record repeats the location of the last
+        // DEBUG_LOC record.
+        def produces = has_result(st, r)
+        def next_id = if produces | cx.cur + 1 | cx.cur
+        def loc:
+          recur loop(j = k + 1, loc :~ maybe(bs.Record) = #false):
+            match j < nrecs && recs.get(j)
+            | dr :: bs.Record when is_debug_code(dr.code):
+                match dr.code
+                | func_code_debug_loc:
+                    last_loc := dr
+                    loop(j + 1, dr)
+                | func_code_debug_loc_again: loop(j + 1, last_loc)
+                | ~else: loop(j + 1, loc)
+            | dr :: bs.Record when dr.code == func_code_operand_bundle: loop(j + 1, loc)
+            | ~else: loc
+        match loc
+        | lr :: bs.Record:
+            unless lr === current_loc
+            | visit_debug_loc(st, fv, lr)
+        | ~else:
+            when current_loc
+            | fv.clear_debug_loc()
+        current_loc := loc
+        recur loop(j = k + 1):
+          match j < nrecs && recs.get(j)
+          | dr :: bs.Record when is_debug_code(dr.code) || dr.code == func_code_operand_bundle:
+              unless dr.code == func_code_operand_bundle || dr.code == func_code_debug_loc
+                || dr.code == func_code_debug_loc_again
+              | visit_debug_record(cx, dr, r, next_id)
+              loop(j + 1)
+          | ~else: #void
+        def name = produces && take_name(g, cx.cur)
+        def md = attachments.get(index, {})
+        attachments.remove(index)
+        cx.reset(r)
+        def v = visit_instruction(cx, r, name, md, bundles)
+        bundles := []
+        index := index + 1
+        when produces
+        | cx.define(v)
+        when is_terminator_code(r.code)
+        | at_start := #true
+  unless bundles == []
+  | fail("operand bundle not followed by a call, invoke, or callbr")
+  unless at_start
+  | fail("function's last block has no terminator")
+  for (id in cx.forwards.keys()):
+    fail("invalid value ID in an instruction", val("value ID", id))
+  for (id in g.value_names.keys()):
+    fail("invalid value ID in a function's symbol table", val("value ID", id))
+  for (i in attachments.keys()):
+    fail("invalid instruction index in a metadata attachment", val("index", i))
 
 // DEBUG_LOC: [line, column, scope+1, inlined_at+1, implicit_code,
 // atom_group, atom_rank], of which the last three are optional (the last two
 // together).
-fun debug_loc(st :~ St, r :~ bs.Record) :~ DebugLoc:
+fun visit_debug_loc(st :~ St, fv :~ FunctionVisitor, r :~ bs.Record) :~ Void:
   def f = r.fields
   def n = f.length()
   unless n == 4 || n == 5 || n == 7
@@ -2633,36 +2508,48 @@ fun debug_loc(st :~ St, r :~ bs.Record) :~ DebugLoc:
   def rank :~ Int = if n == 7 | f[6] | 0
   unless group < (1 bits.(<<) 61) && rank < 8
   | fail("debug location's atom group or rank is too large", val("group", group), val("rank", rank))
-  DebugLoc(
+  fv.set_debug_loc(
     line,
     // LLVM keeps 16 bits of a column, and makes a larger one 0 (unknown).
     if column < 0x10000 | column | 0,
-    fn_md_node(st, scope - 1, "a debug location's scope"),
-    ~inlined_at: ia != 0 && fn_md_node(st, ia - 1, "a debug location's inlined-at location"),
+    md_node(st, scope - 1, "a debug location's scope"),
+    ~inlined_at: ia != 0 && md_node(st, ia - 1, "a debug location's inlined-at location"),
     ~implicit_code: n > 4 && boolean_field(f[4], "isImplicitCode"),
     ~atom_group: group,
     ~atom_rank: rank)
+  #void
 
-// A debug record, whose metadata IDs are absolute, and which follows the
-// instruction whose result (if any) has the value ID `next_id - 1`:
+// The type of an instruction's result, without visiting it.
+fun result_type(cx :~ Cx, r :~ bs.Record) :~ Type:
+  def probe = Cx(cx.st, FunctionVisitor(), cx.blocks)
+  probe.reset(r)
+  visit_instruction(probe, r, #false, {}, [])
+  probe.result
+
+// Visits a debug record, whose metadata IDs are absolute, and which follows the
+// record of an instruction, `inst`, so that the next result's value ID is
+// `next_id`:
 //   LABEL: [location, label]
 //   VALUE, DECLARE, DECLARE_VALUE: [location, variable, expression, value]
 //   VALUE_SIMPLE: [location, variable, expression, relative value ID]
 //   ASSIGN: [location, variable, expression, value, assign_id,
 //            address_expression, address]
-fun debug_record(st :~ St, r :~ bs.Record, next_id :~ Int) :~ DebugRecord:
+fun visit_debug_record(
+  cx :~ Cx, r :~ bs.Record, inst :~ bs.Record, next_id :~ Int,
+) :~ Void:
   def f = r.fields
-  fun node(i :~ Int, what :~ String) :~ Nat:
-    fn_md_node(st, f[i], "a debug record's " +& what)
-  fun operand(i :~ Int, what :~ String) :~ PlainMDOperand:
-    fn_md(st, f[i], "a debug record's " +& what)
+  def fv = cx.fv
+  fun node(i :~ Int, what :~ String):
+    md_node(cx.st, f[i], "a debug record's " +& what)
+  fun operand(i :~ Int, what :~ String):
+    cx.metadata(f[i], "a debug record's " +& what)
   match r.code
   | func_code_debug_record_label:
       check_exact(r, 2, "debug label")
-      DbgLabel(node(1, "label"), node(0, "location"))
+      fv.dbg_label(node(1, "label"), node(0, "location"))
   | func_code_debug_record_assign:
       check_exact(r, 7, "debug assign")
-      DbgAssign(
+      fv.dbg_assign(
         operand(3, "value"), node(1, "variable"), node(2, "expression"), node(4, "assign ID"),
         operand(6, "address"), node(5, "address expression"), node(0, "location"))
   | code:
@@ -2672,18 +2559,19 @@ fun debug_record(st :~ St, r :~ bs.Record, next_id :~ Int) :~ DebugRecord:
         | def id = (next_id - (f[3] :~ Int)) bits.and mask32
           unless id < next_id
           | fail("forward reference in a simple debug value record", val("value ID", id))
-          match st.vals.get(id)
-          | v :: (Constant || LocalRef): v
-          | v: fail("invalid value in a debug record", val("value", v))
+          // The instruction's own result is a forward reference for the visitor,
+          // which gets the debug record first.
+          cx.value(id, id == cx.cur && result_type(cx, inst))
         | operand(3, "value")
       def variable = node(1, "variable")
       def expression = node(2, "expression")
       def location = node(0, "location")
       match code
-      | func_code_debug_record_declare: DbgDeclare(value, variable, expression, location)
+      | func_code_debug_record_declare: fv.dbg_declare(value, variable, expression, location)
       | func_code_debug_record_declare_value:
-          DbgDeclareValue(value, variable, expression, location)
-      | ~else: DbgValue(value, variable, expression, location)
+          fv.dbg_declare_value(value, variable, expression, location)
+      | ~else: fv.dbg_value(value, variable, expression, location)
+  #void
 
 // The explicit function type of a CALL or INVOKE record.
 fun call_type(st :~ St, r :~ bs.Record, invoke :~ Boolean) :~ FunctionType:
@@ -2721,82 +2609,6 @@ fun callbr_type(st :~ St, r :~ bs.Record) :~ FunctionType:
 //==============================================================================
 // Instructions
 
-// The context of decoding a function's instructions, with a cursor over the
-// current record's fields.
-class Cx(st :~ St, block_names :~ Array, nvals :~ Int):
-  field fields :~ Array: Array()
-  field pos :~ Int: 0
-  field cur :~ Int: 0
-  // The type of the last value read with `vt`, and the result type of the
-  // instruction.
-  field last :~ Type: #'void
-  field result :~ Type: #'void
-
-  method reset(r :~ bs.Record, cur_id :~ Int) :~ Void:
-    fields := r.fields
-    pos := 0
-    cur := cur_id
-    result := #'void
-
-  method left() :~ Int:
-    fields.length() - pos
-
-  method next() :~ Int:
-    unless pos < fields.length()
-    | fail("instruction record is too short")
-    def v = fields[pos]
-    pos := pos + 1
-    v
-
-  method done() :~ Void:
-    unless pos == fields.length()
-    | fail("instruction record has extra fields", val("fields", fields.length()))
-
-  // An absolute value ID from a relative one.
-  method absolute(rel :~ Int) :~ Int:
-    def id = (cur - rel) bits.and mask32
-    unless id < nvals
-    | fail("invalid value ID in an instruction", val("value ID", id))
-    id
-
-  // A value and its type (`last`); a forward reference has the type next.
-  // As in LLVM's reader, a "forward reference" of type `metadata` is the
-  // metadata with that ID, which is how LLVM writes metadata as a variadic
-  // argument (but which works only if the metadata ID is at least `cur`).
-  method vt() :~ Value:
-    def id = (cur - next()) bits.and mask32
-    if id < cur
-    | unless id < nvals
-      | fail("invalid value ID in an instruction", val("value ID", id))
-      last := st.vtys.get(id)
-      st.vals.get(id)
-    | last := type(next())
-      if last == #'metadata
-      | md_operand(st, id)
-      | unless id < nvals
-        | fail("invalid value ID in an instruction", val("value ID", id))
-        st.vals.get(id)
-
-  // A value whose type `t` is known from the context.
-  method v(t :~ Type) :~ Value:
-    if t == #'metadata
-    | md_operand(st, (cur - next()) bits.and mask32)
-    | st.vals.get(absolute(next()))
-
-  // A value by its absolute ID.
-  method absolute_value(id) :~ Value:
-    unless id is_a Int && (id :~ Int) < nvals
-    | fail("invalid value ID in an instruction", val("value ID", id))
-    st.vals.get(id)
-
-  method type(id) :~ Type:
-    type_at(st, id, "an instruction")
-
-  method block(id) :~ PlainName:
-    unless id is_a Int && (id :~ Int) < block_names.length()
-    | fail("invalid block index in an instruction", val("block", id))
-    block_names[id]
-
 fun check_fast_math(n :~ Int) :~ Set:
   decode_fast_math(n) || fail("invalid fast-math flags", val("flags", n))
 
@@ -2815,32 +2627,24 @@ fun check_loadable(t :~ Type, what :~ String) :~ Type:
   | fail("invalid type for a " +& what, val("type", t))
   t
 
-fun cmp_result(t :~ Type) :~ Type:
-  match t
-  | v :: VectorType: VectorType(v.length, i1, ~scalable: v.scalable)
-  | ~else: i1
-
 // The type of an aggregate's element at a path of indices.
-fun indexed_type(st :~ St, t :~ Type, f :~ Array, start :~ Int, what :~ String) :~ Type:
+fun indexed_type(t :~ Type, f :~ Array, start :~ Int, what :~ String) :~ Type:
   unless start < f.length()
   | fail(what +& " has no indices")
   for values(t :~ Type = t) (j in start .. f.length()):
     def index = f[j]
     when t is_a VectorType
     | fail(what +& " operand is a vector", val("type", t))
-    aggregate_element_type(t, index, st.struct_tab)
+    aggregate_element_type(t, index)
       || fail(what +& " index is not valid for the type", val("index", index), val("type", t))
 
-fun decode_instruction(
-  cx :~ Cx,
-  r :~ bs.Record,
-  name,
-  md :~ Map,
-  dl :~ maybe(DebugLoc),
-  drs :~ List,
-  bundles :~ List,
-) :~ Instruction:
+// Visits an instruction, setting the context's `result` to the type of its
+// result, if it has one.
+fun visit_instruction(
+  cx :~ Cx, r :~ bs.Record, name :~ maybe(Bytes), md :~ Map, bundles :~ List,
+):
   def st = cx.st
+  def fv = cx.fv
   match r.code
   | func_code_inst_binop:
       def a = cx.vt()
@@ -2854,9 +2658,9 @@ fun decode_instruction(
       | fail("invalid flags on a binary instruction", val("op", op))
       cx.done()
       cx.result := t
-      Binary(
+      fv.binary(
         op, a, b, ~flags: flags, ~fast_math: fmf,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_unop:
       def a = cx.vt()
       unless cx.next() == unop_fneg
@@ -2864,7 +2668,7 @@ fun decode_instruction(
       def fmf = if cx.left() > 0 | check_fast_math(cx.next()) | Set{}
       cx.done()
       cx.result := cx.last
-      FNeg(a, ~fast_math: fmf, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.fneg(a, ~fast_math: fmf, ~name: name, ~metadata: md)
   | func_code_inst_cast:
       def a = cx.vt()
       def t = cx.type(cx.next())
@@ -2875,9 +2679,9 @@ fun decode_instruction(
       | fail("invalid flags on a cast", val("op", op))
       cx.done()
       cx.result := t
-      Cast(
+      fv.cast(
         op, a, t, ~flags: flags, ~fast_math: fmf,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_gep:
       def fl = cx.next()
       def flags = decode_gep_flags(fl) || fail("invalid GEP flags", val("flags", fl))
@@ -2891,28 +2695,28 @@ fun decode_instruction(
           def iv = cx.vt()
           index_types := index_types.add(cx.last)
           iv
-      cx.result := gep_result_type(base_type, index_types, ~who: who)
-      Gep(
+      cx.result := gep_result_type(who, base_type, index_types)
+      fv.gep(
         src, base, idx, ~flags: flags,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_extractval:
       def a = cx.vt()
       def f = cx.fields
-      def t = indexed_type(st, cx.last, f, cx.pos, "extractvalue")
+      def t = indexed_type(cx.last, f, cx.pos, "extractvalue")
       cx.result := t
-      ExtractValue(
+      fv.extract_value(
         a, array_to_list(f.copy(cx.pos, f.length())),
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_insertval:
       def a = cx.vt()
       def at = cx.last
       def b = cx.vt()
       def f = cx.fields
-      indexed_type(st, at, f, cx.pos, "insertvalue")
+      indexed_type(at, f, cx.pos, "insertvalue")
       cx.result := at
-      InsertValue(
+      fv.insert_value(
         a, b, array_to_list(f.copy(cx.pos, f.length())),
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_vselect:
       def a = cx.vt()
       def t = cx.last
@@ -2921,9 +2725,9 @@ fun decode_instruction(
       def fmf = if cx.left() > 0 | check_fast_math(cx.next()) | Set{}
       cx.done()
       cx.result := t
-      Select(
+      fv.select(
         c, a, b, ~fast_math: fmf,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_select:
       def a = cx.vt()
       def t = cx.last
@@ -2931,46 +2735,46 @@ fun decode_instruction(
       def c = cx.v(i1)
       cx.done()
       cx.result := t
-      Select(c, a, b, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.select(c, a, b, ~name: name, ~metadata: md)
   | func_code_inst_extractelt:
       def a = cx.vt()
-      def vt = vector_of(cx.last, "extractelement", ~who: who)
+      def vt = vector_of(who, cx.last, "extractelement")
       def i = cx.vt()
       cx.done()
       cx.result := vt.element
-      ExtractElement(a, i, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.extract_element(a, i, ~name: name, ~metadata: md)
   | func_code_inst_insertelt:
       def a = cx.vt()
-      def vt = vector_of(cx.last, "insertelement", ~who: who)
+      def vt = vector_of(who, cx.last, "insertelement")
       def e = cx.v(vt.element)
       def i = cx.vt()
       cx.done()
       cx.result := vt
-      InsertElement(a, e, i, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.insert_element(a, e, i, ~name: name, ~metadata: md)
   | func_code_inst_shufflevec:
       def a = cx.vt()
-      def vt = vector_of(cx.last, "shufflevector", ~who: who)
+      def vt = vector_of(who, cx.last, "shufflevector")
       def b = cx.v(vt)
-      def m = cx.vt()
-      def mt = vector_of(cx.last, "shufflevector mask", ~who: who)
+      def mask = shuffle_mask(st, (cx.cur - cx.next()) bits.and mask32)
       cx.done()
-      def mask = shuffle_mask(m, mt)
       cx.result := VectorType(mask.length(), vt.element, ~scalable: vt.scalable)
-      ShuffleVector(a, b, mask, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.shuffle_vector(a, b, mask, ~name: name, ~metadata: md)
   | func_code_inst_cmp2 || func_code_inst_cmp:
       def a = cx.vt()
       def t = cx.last
       def b = cx.v(t)
       def pred = cx.next()
-      cx.result := cmp_result(t)
+      cx.result := cmp_result_type(t)
       if float_width(t)
-      | def p = decode_fcmp_predicate(pred) || fail("invalid fcmp predicate", val("predicate", pred))
+      | def p:
+          decode_fcmp_predicate(pred) || fail("invalid fcmp predicate", val("predicate", pred))
         def fmf = if cx.left() > 0 | check_fast_math(cx.next()) | Set{}
         cx.done()
-        FCmp(
+        fv.fcmp(
           p, a, b, ~fast_math: fmf,
-          ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
-      | def p = decode_icmp_predicate(pred) || fail("invalid icmp predicate", val("predicate", pred))
+          ~name: name, ~metadata: md)
+      | def p:
+          decode_icmp_predicate(pred) || fail("invalid icmp predicate", val("predicate", pred))
         def samesign:
           if cx.left() > 0
           | match cx.next()
@@ -2979,20 +2783,22 @@ fun decode_instruction(
             | fl: fail("invalid icmp flags", val("flags", fl))
           | #false
         cx.done()
-        ICmp(
+        fv.icmp(
           p, a, b, ~samesign: samesign,
-          ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+          ~name: name, ~metadata: md)
   | func_code_inst_ret:
-      def a = if cx.left() > 0 | cx.vt() | #false
-      cx.done()
-      Ret(a, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      if cx.left() > 0
+      | def a = cx.vt()
+        cx.done()
+        fv.ret(a, ~metadata: md)
+      | fv.ret_void(~metadata: md)
   | func_code_inst_br:
       match cx.left()
-      | 1: Br(cx.block(cx.next()), ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      | 1: fv.br(cx.block(cx.next()), ~metadata: md)
       | 3:
           def t = cx.block(cx.next())
           def e = cx.block(cx.next())
-          CondBr(cx.v(i1), t, e, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+          fv.cond_br(cx.v(i1), t, e, ~metadata: md)
       | _: fail("branch record has the wrong number of fields")
   | func_code_inst_switch:
       def f = cx.fields
@@ -3006,20 +2812,20 @@ fun decode_instruction(
       def cases:
         build_list(
           (f.length() - 3) div 2,
-          fun (_):
-            def cv:
-              match cx.absolute_value(cx.next())
-              | k :: IntConstant: k
-              | k: fail("switch case value is not an integer constant", val("value", k))
-            SwitchCase(cv, cx.block(cx.next())))
-      Switch(c, default, cases, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+          fun(_):
+            def id = cx.next()
+            unless constant_int(st, id)
+            | fail("switch case value is not an integer constant", val("value ID", id))
+            def k = cx.value(id, t)
+            [k, cx.block(cx.next())])
+      fv.switch(c, default, cases, ~metadata: md)
   | func_code_inst_indirectbr:
       unless cx.left() >= 2
       | fail("indirectbr record is too short")
       def t = cx.type(cx.next())
       def a = cx.v(t)
-      def dests = build_list(cx.left(), fun (_): cx.block(cx.next()))
-      IndirectBr(a, dests, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      def dests = build_list(cx.left(), fun(_): cx.block(cx.next()))
+      fv.indirect_br(a, dests, ~metadata: md)
   | func_code_inst_invoke:
       def attrs = attribute_list(st, cx.next())
       def ccinfo = cx.next()
@@ -3031,17 +2837,17 @@ fun decode_instruction(
       def callee = cx.vt()
       def args = call_args(cx, fnty)
       cx.result := fnty.ret
-      Invoke(
+      fv.invoke(
         fnty, callee, args, normal, unwind,
         ~cc: decode_calling_conv(ccinfo bits.and 0x3FF), ~attributes: attrs, ~bundles: bundles,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_resume:
       def a = cx.vt()
       cx.done()
-      Resume(a, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.resume(a, ~metadata: md)
   | func_code_inst_unreachable:
       cx.done()
-      Unreachable(~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.unreachable(~metadata: md)
   | func_code_inst_phi:
       def f = cx.fields
       unless f.length() >= 1
@@ -3051,15 +2857,15 @@ fun decode_instruction(
       def incoming:
         build_list(
           npairs,
-          fun (_):
+          fun(_):
             def id = (cx.cur - bs.decode_signed(cx.next())) bits.and mask32
-            def v = cx.absolute_value(id)
-            PhiIncoming(v, cx.block(cx.next())))
+            def v = cx.value(id, t)
+            [v, cx.block(cx.next())])
       def fmf = if cx.left() > 0 | check_fast_math(cx.next()) | Set{}
       cx.result := t
-      Phi(
+      fv.phi(
         t, incoming, ~fast_math: fmf,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_landingpad:
       def t = cx.type(cx.next())
       def cleanup = boolean_field(cx.next(), "landingpad cleanup")
@@ -3069,23 +2875,23 @@ fun decode_instruction(
       def clauses:
         build_list(
           n,
-          fun (_):
+          fun(_):
             match cx.next()
-            | 0: CatchClause(cx.vt())
-            | 1: FilterClause(cx.vt())
+            | 0: [#'catch, cx.vt()]
+            | 1: [#'filter, cx.vt()]
             | k: fail("unknown landingpad clause kind", val("kind", k)))
       cx.done()
       cx.result := t
-      LandingPad(
+      fv.landing_pad(
         t, clauses, ~cleanup: cleanup,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_alloca:
       def f = cx.fields
       unless f.length() == 4 || f.length() == 5
       | fail("alloca record has the wrong number of fields")
       def t = cx.type(f[0])
-      cx.type(f[1])
-      def count = cx.absolute_value(f[2])
+      def ct = cx.type(f[1])
+      def count = (ct != i32 || constant_int(st, f[2]) != 1) && cx.value(f[2], ct)
       def packed :~ Int = f[3]
       unless (packed bits.and (bits.not 0x7FF)) == 0
       | fail("invalid alloca flags", val("flags", packed))
@@ -3095,13 +2901,13 @@ fun decode_instruction(
         (packed bits.and 0x1F) bits.or ((packed bits.(>>) 8) bits.(<<) 5), "alloca")
       def as:
         if f.length() == 5
-        | addrspace(f[4], "alloca")
+        | address_space(f[4], "alloca")
         | alloca_addrspace(st)
       cx.result := PtrType(as)
-      Alloca(
+      fv.alloca(
         t, ~count: count, ~align: align, ~addrspace: as,
         ~inalloca: (packed bits.and 0x20) != 0, ~swifterror: (packed bits.and 0x80) != 0,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_load:
       def p = cx.vt()
       unless cx.left() == 3
@@ -3112,9 +2918,9 @@ fun decode_instruction(
       def align = alignment(cx.next(), "load")
       def volatile = boolean_field(cx.next(), "volatile")
       cx.result := t
-      Load(
+      fv.load(
         t, p, ~align: align, ~volatile: volatile,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_loadatomic:
       def p = cx.vt()
       unless cx.left() == 5
@@ -3126,9 +2932,9 @@ fun decode_instruction(
         ordering_of(cx.next()), [#'not_atomic, #'release, #'acq_rel], "an atomic load")
       def ss = sync_scope(st, cx.next())
       cx.result := t
-      Load(
+      fv.load(
         t, p, ~align: align, ~volatile: volatile, ~ordering: o, ~syncscope: ss,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_store:
       def p = cx.vt()
       def a = cx.vt()
@@ -3137,9 +2943,9 @@ fun decode_instruction(
       | fail("store record has the wrong number of fields")
       def align = alignment(cx.next(), "store")
       def volatile = boolean_field(cx.next(), "volatile")
-      Store(
+      fv.store(
         a, p, ~align: align, ~volatile: volatile,
-        ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~metadata: md)
   | func_code_inst_storeatomic:
       def p = cx.vt()
       def a = cx.vt()
@@ -3151,9 +2957,9 @@ fun decode_instruction(
       def o = check_ordering(
         ordering_of(cx.next()), [#'not_atomic, #'acquire, #'acq_rel], "an atomic store")
       def ss = sync_scope(st, cx.next())
-      Store(
+      fv.store(
         a, p, ~align: align, ~volatile: volatile, ~ordering: o, ~syncscope: ss,
-        ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~metadata: md)
   | func_code_inst_cmpxchg:
       def p = cx.vt()
       def c = cx.vt()
@@ -3171,9 +2977,9 @@ fun decode_instruction(
       def weak = boolean_field(cx.next(), "weak")
       def align = if cx.left() > 0 | alignment(cx.next(), "cmpxchg") | #false
       cx.result := StructType([t, i1])
-      CmpXchg(
+      fv.cmpxchg(
         p, c, n, success, failure, ~weak: weak, ~volatile: volatile, ~syncscope: ss,
-        ~align: align, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~align: align, ~name: name, ~metadata: md)
   | func_code_inst_atomicrmw:
       def p = cx.vt()
       def a = cx.vt()
@@ -3189,18 +2995,18 @@ fun decode_instruction(
       def ss = sync_scope(st, cx.next())
       def align = if cx.left() > 0 | alignment(cx.next(), "atomicrmw") | #false
       cx.result := t
-      AtomicRmw(
+      fv.atomic_rmw(
         op, p, a, o, ~volatile: volatile, ~syncscope: ss, ~align: align,
         ~elementwise: (opc bits.and rmw_elementwise_flag) != 0,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_fence:
       unless cx.left() == 2
       | fail("fence record has the wrong number of fields")
       def o = check_ordering(
         ordering_of(cx.next()), [#'not_atomic, #'unordered, #'monotonic], "a fence")
-      Fence(
+      fv.fence(
         o, ~syncscope: sync_scope(st, cx.next()),
-        ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~metadata: md)
   | func_code_inst_call:
       def attrs = attribute_list(st, cx.next())
       def ccinfo = cx.next()
@@ -3223,11 +3029,11 @@ fun decode_instruction(
         | (ccinfo bits.and (1 bits.(<<) call_tail)) != 0: #'tail
         | ~else: #'none
       cx.result := fnty.ret
-      Call(
+      fv.call(
         fnty, callee, args,
         ~cc: decode_calling_conv((ccinfo bits.(>>) call_cconv) bits.and 0x3FF),
         ~attributes: attrs, ~tail: tail, ~fast_math: fmf, ~bundles: bundles,
-        ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~name: name, ~metadata: md)
   | func_code_inst_vaarg:
       unless cx.left() == 3
       | fail("va_arg record has the wrong number of fields")
@@ -3235,47 +3041,47 @@ fun decode_instruction(
       def l = cx.v(lt)
       def t = cx.type(cx.next())
       cx.result := t
-      VaArg(t, l, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.va_arg(t, l, ~name: name, ~metadata: md)
   | func_code_inst_freeze:
       def a = cx.vt()
       cx.done()
       cx.result := cx.last
-      Freeze(a, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.freeze(a, ~name: name, ~metadata: md)
   | func_code_inst_catchswitch:
       // [parent, n, handler*, unwind?]
       def parent = cx.v(#'token)
       def n = cx.next()
       unless n <= cx.left()
       | fail("catchswitch record is too short")
-      def handlers = build_list(n, fun (_): cx.block(cx.next()))
+      def handlers = build_list(n, fun(_): cx.block(cx.next()))
       def unwind = cx.left() > 0 && cx.block(cx.next())
       cx.done()
       cx.result := #'token
-      CatchSwitch(
+      fv.catch_switch(
         parent, handlers,
-        ~unwind: unwind, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+        ~unwind: unwind, ~name: name, ~metadata: md)
   | func_code_inst_catchpad || func_code_inst_cleanuppad:
       // [parent, n, (value and type)*]
       def parent = cx.v(#'token)
       def n = cx.next()
       unless n <= cx.left()
       | fail("catchpad or cleanuppad record is too short")
-      def args = build_list(n, fun (_): cx.vt())
+      def args = build_list(n, fun(_): cx.vt())
       cx.done()
       cx.result := #'token
       if r.code == func_code_inst_catchpad
-      | CatchPad(parent, args, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
-      | CleanupPad(parent, args, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      | fv.catch_pad(parent, args, ~name: name, ~metadata: md)
+      | fv.cleanup_pad(parent, args, ~name: name, ~metadata: md)
   | func_code_inst_catchret:
       def pad = cx.v(#'token)
       def dest = cx.block(cx.next())
       cx.done()
-      CatchRet(pad, dest, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.catch_ret(pad, dest, ~metadata: md)
   | func_code_inst_cleanupret:
       def pad = cx.v(#'token)
       def unwind = cx.left() > 0 && cx.block(cx.next())
       cx.done()
-      CleanupRet(pad, ~unwind: unwind, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
+      fv.cleanup_ret(pad, ~unwind: unwind, ~metadata: md)
   | func_code_inst_callbr:
       // [attrs, cc, default, n, indirect*, fnty, callee, args...]
       def attrs = attribute_list(st, cx.next())
@@ -3286,22 +3092,29 @@ fun decode_instruction(
       def n = cx.next()
       unless n <= cx.left()
       | fail("callbr record is too short")
-      def indirect = build_list(n, fun (_): cx.block(cx.next()))
+      def indirect = build_list(n, fun(_): cx.block(cx.next()))
       def fnty :~ FunctionType = cx.type(cx.next())
       def callee = cx.vt()
+      def callee_id = cx.last_id
       def args = call_args(cx, fnty)
       // LLVM's reader turns the blockaddress arguments of older files into
       // label constraints (`!i`).
-      match callee
-      | asm :: InlineAsm when indirect != [] && !(for any (c in asm.constraints): c == Char"!"):
-          unsupported("callbr with blockaddress arguments (instead of label constraints)")
-      | ~else: #void
+      when indirect != []
+      | match constant_record(st, callee_id)
+        | asm :: bs.Record when asm.code == cst_code_inlineasm:
+            def constraints = asm.fields.copy(4 + (asm.fields[2] :~ Int), asm.fields.length())
+            unless (for any (c in constraints): c == Char"!".to_int())
+            | unsupported("callbr with blockaddress arguments (instead of label constraints)")
+        | ~else: #void
       cx.result := fnty.ret
-      CallBr(
+      fv.call_br(
         fnty, callee, args, default, indirect,
         ~cc: decode_calling_conv((ccinfo bits.and 0x7FF) bits.(>>) call_cconv),
-        ~attributes: attrs, ~bundles: bundles, ~name: name, ~metadata: md,
-        ~debug_loc: dl, ~debug_records: drs)
+        ~attributes: attrs, ~bundles: bundles, ~name: name, ~metadata: md)
+  | func_code_inst_gep_old || func_code_inst_inbounds_gep_old || func_code_inst_store_old
+      || func_code_inst_storeatomic_old || func_code_inst_cmpxchg_old
+      || func_code_inst_atomicrmw_old || func_code_inst_landingpad_old:
+      unsupported("old-style instruction record", val("code", r.code))
   | code: fail("unknown instruction record", val("code", code))
 
 // The bits that a CALL record's flags may have.
@@ -3325,9 +3138,9 @@ fun call_args(cx :~ Cx, fnty :~ FunctionType) :~ List:
     fixed
 
 // OPERAND_BUNDLE: [tag, (value and type | ob_metadata, metadata ID)...]
-fun operand_bundle(cx :~ Cx, r :~ bs.Record, cur_id :~ Int) :~ OperandBundle:
+fun operand_bundle(cx :~ Cx, r :~ bs.Record) :~ List:
   def st = cx.st
-  cx.reset(r, cur_id)
+  cx.reset(r)
   def tag = cx.next()
   unless tag < st.bundle_tags.length()
   | fail("invalid operand bundle tag", val("tag", tag))
@@ -3336,395 +3149,6 @@ fun operand_bundle(cx :~ Cx, r :~ bs.Record, cur_id :~ Int) :~ OperandBundle:
       break_when cx.left() == 0
       if cx.fields[cx.pos] == ob_metadata
       | cx.next()
-        md_operand(st, (cur_id - cx.next()) bits.and mask32)
+        cx.metadata_operand((cx.cur - cx.next()) bits.and mask32)
       | cx.vt()
-  OperandBundle(st.bundle_tags[tag], inputs)
-
-// The longest shufflevector mask that the decoder expands from a splat.
-def max_mask_length = 1 bits.(<<) 20
-
-// A shufflevector's mask, from the constant that represents it.
-fun shuffle_mask(m :~ Value, t :~ VectorType) :~ List:
-  def n = t.length
-  unless n <= max_mask_length || m is_a (DataConstant || AggregateConstant)
-  | unsupported("shufflevector mask length", val("length", n))
-  match m
-  | _ :: (PoisonConstant || UndefConstant): build_list(n, fun (_): #false)
-  | _ :: NullConstant: build_list(n, fun (_): 0)
-  | k :: IntConstant: build_list(n, fun (_): k.value)
-  | d :: DataConstant: d.elements
-  | a :: AggregateConstant:
-      for List (e in a.elements):
-        match e
-        | k :: IntConstant: k.value
-        | _ :: (PoisonConstant || UndefConstant): #false
-        | ~else: fail("invalid shufflevector mask element", val("element", e))
-  | ~else: fail("shufflevector mask is not a constant vector", val("mask", m))
-
-//==============================================================================
-// Assembling the module
-
-fun assemble(st :~ St) :~ Decoded:
-  def globals:
-    for List (i in 0 .. st.gvars.count):
-      def g :~ GVarRec = st.gvars.get(i)
-      GlobalVariable(
-        g.gname, g.type,
-        ~initializer: g.init_id && global_constant(st, g.init_id, "a global initializer"),
-        ~constant: g.constant, ~linkage: g.linkage, ~visibility: g.visibility,
-        ~dll_storage: g.dll_storage, ~thread_local: g.thread_local,
-        ~unnamed_addr: g.unnamed_addr, ~externally_initialized: g.externally_initialized,
-        ~addrspace: g.addrspace, ~alignment: g.alignment, ~section: g.section,
-        ~comdat: g.comdat, ~dso_local: g.dso_local, ~metadata: g.metadata,
-        ~partition: g.partition, ~sanitizer: g.sanitizer, ~code_model: g.code_model,
-        ~attributes: g.attributes)
-  def functions:
-    for List (i in 0 .. st.fns.count):
-      def fr :~ FnRec = st.fns.get(i)
-      model.Function(
-        fr.gname, fr.type,
-        ~param_names: fr.param_names, ~blocks: fr.blocks, ~linkage: fr.linkage,
-        ~visibility: fr.visibility, ~dll_storage: fr.dll_storage, ~cc: fr.cc,
-        ~attributes: fr.attributes, ~alignment: fr.alignment, ~section: fr.section,
-        ~gc: fr.gc, ~unnamed_addr: fr.unnamed_addr, ~comdat: fr.comdat,
-        ~personality: fr.personality_id && global_constant(st, fr.personality_id, "a personality"),
-        ~dso_local: fr.dso_local, ~addrspace: fr.addrspace, ~metadata: fr.metadata,
-        ~prefix: fr.prefix_id && global_constant(st, fr.prefix_id, "prefix data"),
-        ~prologue: fr.prologue_id && global_constant(st, fr.prologue_id, "prologue data"),
-        ~preferred_alignment: fr.preferred_alignment, ~partition: fr.partition)
-  def aliases:
-    for List (i in 0 .. st.aliases.count):
-      def a :~ AliasRec = st.aliases.get(i)
-      model.Alias(
-        a.gname, a.type, global_constant(st, a.aliasee_id, "an aliasee"),
-        ~addrspace: a.addrspace, ~linkage: a.linkage, ~visibility: a.visibility,
-        ~dll_storage: a.dll_storage, ~thread_local: a.thread_local,
-        ~unnamed_addr: a.unnamed_addr, ~dso_local: a.dso_local, ~partition: a.partition)
-  def ifuncs:
-    for List (i in 0 .. st.ifuncs.count):
-      def ir :~ IFuncRec = st.ifuncs.get(i)
-      model.IFunc(
-        ir.gname, ir.type, global_constant(st, ir.resolver_id, "an ifunc resolver"),
-        ~addrspace: ir.addrspace, ~linkage: ir.linkage, ~visibility: ir.visibility,
-        ~dso_local: ir.dso_local, ~partition: ir.partition, ~metadata: ir.metadata)
-  def metadata = st.md_nodes.to_list()
-  def named = st.named_md.to_list()
-  def order = struct_order(st, globals, functions, aliases, ifuncs, metadata, named)
-  // The structs in the order found, and then those that nothing uses.
-  def found = for Set (n in order): n
-  def structs:
-    def by_name = st.struct_tab
-    (for List (n in order): by_name[n])
-      ++ (for List (s :~ NamedStruct in st.structs):
-            skip_when s.name in found
-            s)
-  Decoded(
-    {
-      #'source_filename: st.source_filename,
-      #'triple: st.triple,
-      #'datalayout: st.datalayout,
-      #'asm: st.asm.to_list(),
-      #'structs: structs,
-      #'comdats: st.comdats.to_list(),
-      #'globals: globals,
-      #'functions: functions,
-      #'aliases: aliases,
-      #'ifuncs: ifuncs,
-      #'metadata: metadata,
-      #'named_metadata: named,
-    },
-    order)
-
-//==============================================================================
-// Finding structs in the order of LLVM's `TypeFinder`, which `llvm-dis` uses
-// to number unnamed structs and to order its type definitions: the types of
-// global variables and their initializers, of aliases and their aliasees, of
-// ifuncs, and then of functions (their types, attributes, personalities,
-// prefix data, and prologue data) and
-// their instructions (results, constant operands, GEP source types, alloca
-// types, call attributes, metadata attachments, and the values of debug
-// records), and finally the constants in named metadata.
-
-class Finder(st :~ St, metadata :~ Array):
-  field types :~ MutableMap: MutableMap{}
-  field seen_types :~ MutableMap: MutableMap.by(===){}
-  field constants :~ MutableMap: MutableMap.by(===){}
-  field nodes :~ Array: Array.make(metadata.length(), #false)
-  field order :~ Vec: Vec()
-
-  // Marks a type as visited, returning whether it already was.
-  method visit(t) :~ Boolean:
-    cond
-    | seen_types.has_key(t): #true
-    | types.has_key(t):
-        seen_types[t] := #true
-        #true
-    | ~else:
-        seen_types[t] := #true
-        types[t] := #true
-        #false
-
-  method type(t :~ Type) :~ Void:
-    unless visit(t)
-    | def work = Vec()
-      work.add(t)
-      while work.count > 0:
-        def ty = work.get(work.count - 1)
-        work.truncate(work.count - 1)
-        match ty
-        | nt :: NamedType: order.add(nt.name)
-        | ~else: #void
-        for (sub in subtypes(ty).reverse()):
-          unless visit(sub)
-          | work.add(sub)
-
-  method subtypes(t :~ Type) :~ List:
-    match t
-    | ft :: FunctionType: [ft.ret] ++ ft.params
-    | s :: StructType: s.elements
-    | nt :: NamedType: struct_body(nt, st.struct_tab) || []
-    | a :: ArrayType: [a.element]
-    | v :: VectorType: [v.element]
-    | tt :: TargetExtType: tt.types
-    | ~else: []
-
-  method value(v :~ Value) :~ Void:
-    match v
-    | mv :: MetadataValue:
-        match mv.md
-        | n :: Nat: node(n)
-        | c :: Constant: value(c)
-        | a :: DIArgList: for (x in a.args): value(x)
-        | ~else: #void
-    | _ :: (GlobalRef || InlineAsm || LocalRef): #void
-    | c :: Constant:
-        unless constants.has_key(c)
-        | constants[c] := #true
-          match c
-          | k :: IntConstant: type(k.type)
-          | k :: FloatConstant: type(k.type)
-          | k :: ByteConstant: type(k.type)
-          | k :: NullConstant: type(k.type)
-          | k :: UndefConstant: type(k.type)
-          | k :: PoisonConstant: type(k.type)
-          | k :: DataConstant: type(k.type)
-          | k :: AggregateConstant:
-              type(k.type)
-              for (e in k.elements): value(e)
-          | k :: CastConstant:
-              type(k.type)
-              value(k.value)
-          | k :: BinaryConstant:
-              value(k.lhs)
-              value(k.rhs)
-          | k :: GepConstant:
-              type(k.source_type)
-              value(k.base)
-              for (e in k.indices): value(e)
-          | k :: ExtractElementConstant:
-              value(k.vec)
-              value(k.index)
-          | k :: InsertElementConstant:
-              value(k.vec)
-              value(k.value)
-              value(k.index)
-          | k :: ShuffleVectorConstant:
-              value(k.v1)
-              value(k.v2)
-          | k :: PtrAuthConstant:
-              value(k.pointer)
-              value(k.addr_discriminator)
-              value(k.deactivation_symbol)
-          | ~else: #void
-
-  method node(n :~ Int) :~ Void:
-    unless nodes[n]
-    | nodes[n] := #true
-      def elements :~ List:
-        match metadata[n]
-        | node :: MDNode: node.elements
-        | ~else: (st.di_operands[n] :~ Vec).to_list()
-      for (e in elements):
-        match e
-        | m :: Nat: node(m)
-        | c :: Constant: value(c)
-        | ~else: #void
-
-  method attributes(al :~ AttributeList) :~ Void:
-    fun set(s :~ Set):
-      def tas:
-        for List (a in s):
-          skip_when !(a is_a TypeAttr && (a :~ TypeAttr).type)
-          a
-      for (a :~ TypeAttr in tas.sort(fun (x :~ TypeAttr, y :~ TypeAttr):
-                                       to_string(x.kind) < to_string(y.kind))):
-        type(a.type)
-    set(al.function)
-    set(al.ret)
-    for (p in al.params): set(p)
-
-  method attachments(md :~ Map) :~ Void:
-    match md.length()
-    | 0: #void
-    | 1: node(md[md.keys()[0]])
-    | ~else: sorted_attachments(md)
-
-  method sorted_attachments(md :~ Map) :~ Void:
-    def kinds = st.md_kind_ids
-    def entries:
-      for List (k in md.keys()): Pair(kinds.get(k, 0), md[k])
-    for (e :~ Pair in entries.sort(fun (a :~ Pair, b :~ Pair): (a.first :~ Int) < (b.first :~ Int))):
-      node(e.rest)
-
-  method instruction(inst :~ Instruction, rt :~ Type) :~ Void:
-    type(rt)
-    fun vs(lst :~ List): for (x in lst): value(x)
-    fun bundles(obs :~ List): for (b :~ OperandBundle in obs): vs(b.inputs)
-    match inst
-    | i :: Ret:
-        when i.value
-        | value(i.value)
-    | i :: CondBr: value(i.cond)
-    | i :: Switch:
-        value(i.value)
-        for (c :~ SwitchCase in i.cases): value(c.value)
-    | i :: IndirectBr: value(i.address)
-    | i :: Invoke:
-        vs(i.args)
-        bundles(i.bundles)
-        value(i.callee)
-    | i :: Resume: value(i.value)
-    | i :: Binary:
-        value(i.lhs)
-        value(i.rhs)
-    | i :: FNeg: value(i.value)
-    | i :: Cast: value(i.value)
-    | i :: ICmp:
-        value(i.lhs)
-        value(i.rhs)
-    | i :: FCmp:
-        value(i.lhs)
-        value(i.rhs)
-    | i :: Select:
-        value(i.cond)
-        value(i.then)
-        value(i.else)
-    | i :: Phi: for (p :~ PhiIncoming in i.incoming): value(p.value)
-    | i :: Alloca: value(i.count)
-    | i :: Load: value(i.ptr)
-    | i :: Store:
-        value(i.value)
-        value(i.ptr)
-    | i :: CmpXchg:
-        value(i.ptr)
-        value(i.cmp)
-        value(i.new)
-    | i :: AtomicRmw:
-        value(i.ptr)
-        value(i.value)
-    | i :: Gep:
-        value(i.base)
-        vs(i.indices)
-    | i :: Call:
-        vs(i.args)
-        bundles(i.bundles)
-        value(i.callee)
-    | i :: LandingPad:
-        for (c in i.clauses):
-          match c
-          | c :: CatchClause: value(c.value)
-          | c :: FilterClause: value(c.value)
-    | i :: ExtractValue: value(i.agg)
-    | i :: InsertValue:
-        value(i.agg)
-        value(i.value)
-    | i :: ExtractElement:
-        value(i.vec)
-        value(i.index)
-    | i :: InsertElement:
-        value(i.vec)
-        value(i.value)
-        value(i.index)
-    | i :: ShuffleVector:
-        value(i.v1)
-        value(i.v2)
-    | i :: VaArg: value(i.list)
-    | i :: Freeze: value(i.value)
-    | i :: CatchSwitch: value(i.parent)
-    | i :: CatchPad:
-        vs(i.args)
-        value(i.parent)
-    | i :: CleanupPad:
-        vs(i.args)
-        value(i.parent)
-    | i :: CatchRet: value(i.pad)
-    | i :: CleanupRet: value(i.pad)
-    | i :: CallBr:
-        vs(i.args)
-        bundles(i.bundles)
-        value(i.callee)
-    | ~else: #void
-    match inst
-    | i :: Gep: type(i.source_type)
-    | i :: Alloca: type(i.type)
-    | i :: Call: attributes(i.attributes)
-    | i :: Invoke: attributes(i.attributes)
-    | i :: CallBr: attributes(i.attributes)
-    | ~else: #void
-    attachments(inst.metadata)
-    for (r in inst.debug_records):
-      match r
-      | d :: DbgValue: location(d.value)
-      | d :: DbgDeclare: location(d.value)
-      | d :: DbgDeclareValue: location(d.value)
-      | d :: DbgAssign:
-          location(d.value)
-          match d.address
-          | c :: Constant: value(c)
-          | ~else: #void
-      | ~else: #void
-
-  // The constants of a debug record's location, as LLVM's `location_ops`.
-  method location(md :~ PlainMDOperand) :~ Void:
-    match md
-    | c :: Constant: value(c)
-    | a :: DIArgList: for (x in a.args): value(x)
-    | ~else: #void
-
-fun struct_order(
-  st :~ St,
-  globals :~ List,
-  functions :~ List,
-  aliases :~ List,
-  ifuncs :~ List,
-  metadata :~ List,
-  named :~ List,
-) :~ List:
-  if st.structs == []
-  | []
-  | def f = Finder(st, list_to_array(metadata))
-    for (g :~ GlobalVariable in globals):
-      f.type(g.type)
-      when g.initializer
-      | f.value(g.initializer)
-    for (a :~ model.Alias in aliases):
-      f.type(a.type)
-      f.value(a.aliasee)
-    for (ifn :~ model.IFunc in ifuncs):
-      f.type(ifn.type)
-    for (fn :~ model.Function in functions, i in 0 ..):
-      def fr :~ FnRec = st.fns.get(i)
-      f.type(fn.type)
-      f.attributes(fn.attributes)
-      for (c in [fn.personality, fn.prefix, fn.prologue]):
-        when c
-        | f.value(c)
-      def rts = fr.result_types
-      def mutable k :~ Int = 0
-      for (b :~ model.Block in fn.blocks):
-        for (inst in b.instructions):
-          f.instruction(inst, rts[k])
-          k := k + 1
-    for (nm :~ NamedMetadata in named):
-      for (n in nm.nodes): f.node(n)
-    f.order.to_list()
+  [st.bundle_tags[tag], inputs]

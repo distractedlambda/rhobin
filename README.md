@@ -21,7 +21,7 @@ The code is organized into subdirectories that are each Racket packages:
   - `rhobin-disasm-lib`: Disassembling ELF and Mach-O objects, like `objdump`, with custom demangling and reassemblable output (`rhobin/disasm`).
   - `rhobin-elf-lib`: Reading and writing ELF relocatable object files (`rhobin/elf`).
   - `rhobin-jitlink-lib`: Linking ELF and Mach-O objects into the running process, for JIT compilers (`rhobin/jitlink`).
-  - `rhobin-llvm-lib`: Reading and writing LLVM IR as bitcode, and printing it as text (`rhobin/llvm`).
+  - `rhobin-llvm-lib`: Reading LLVM bitcode with visitors, and writing it with builders or printing it as textual IR (`rhobin/llvm`).
   - `rhobin-macho-lib`: Reading and writing Mach-O relocatable object files (`rhobin/macho`).
   - `rhobin-x86-lib`: Decoding and printing x86 and x86-64 machine code, in AT&T or Intel syntax (`rhobin/x86`).
   - `rhobin-common-lib`: Internal helpers that the other libraries share (`rhobin/common/*`); not a public API.

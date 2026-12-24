@@ -1,0 +1,1515 @@
+#lang rhombus/static/and_meta
+
+// The text printers: visitors that write textual LLVM IR (that is, the contents
+// of a `.ll` file, as `llvm-as` reads them) to a port.
+//
+// The text follows the syntax of LLVM 23's parser (`LLParser.cpp`), but not
+// the exact output of its printer. In particular:
+//
+//  - Metadata nodes are numbered in the order that they are visited, and other
+//    unnamed things in the order that the parser requires.
+//  - A debug location is written inline (`!dbg !DILocation(...)`), since it isn't
+//    visited as a node.
+//  - Floating-point numbers are decimal when that is exact (for `half`,
+//    `bfloat`, `float`, and `double`), and otherwise hexadecimal (`f0x...`).
+//
+// Everything is kept until `finish`, because the text of an operand can depend
+// on what comes later: the number of an unnamed value, or the value that a
+// forward reference is resolved to. It's kept as pieces: strings, `Name`s,
+// `Later`s, and lists of pieces.
+
+import:
+  "codes.rhm" open
+  "data.rhm" open
+  "debug_info.rhm" open
+  "names.rhm" open
+  "text.rhm" open
+  "vec.rhm" open
+  "visitor.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/common/bytes_like open
+
+export:
+  TextPrinter
+
+//==============================================================================
+// Pieces of text
+
+// A name after its `sigil`, or the number of something unnamed, which it gets
+// when the module is written.
+class Name(sigil :~ String, text :~ maybe(String)):
+  opaque
+  field number :~ Int: -1
+
+// Text that is known later.
+class Later():
+  opaque
+  field text: #false
+
+fun write_piece(out :~ Port.Output, piece) :~ Void:
+  match piece
+  | s :: ReadableString:
+      out.write_string(s)
+      #void
+  | l :: List:
+      for (p in l): write_piece(out, p)
+  | n :: Name:
+      out.write_string(n.sigil)
+      out.write_string(n.text || to_string(n.number))
+      #void
+  | l :: Later:
+      unless l.text
+      | error(~who: "llvm.TextPrinter.finish", "forward reference is not resolved")
+      write_piece(out, l.text)
+
+// Pieces with a separator between them.
+fun separated(pieces :~ List, sep :~ String) :~ List:
+  for values(l :~ List = []) (p in pieces):
+    if l == [] | [p] | l.add(sep).add(p)
+
+//==============================================================================
+// Handles
+
+class TValue(ty :~ Type, nm :~ maybe(ImmutableBytes), text):
+  nonfinal
+  opaque
+  implements Value
+  override property type: ty
+  override property name: nm
+
+// An integer constant of type `i64`, unsigned.
+class TInt64(value :~ Nat):
+  opaque
+  extends TValue
+
+class TInlineAsm():
+  opaque
+  extends TValue
+
+class TForward(later :~ Later):
+  opaque
+  extends TValue
+
+class TBlock(nm :~ maybe(ImmutableBytes), label :~ Name):
+  opaque
+  implements Block
+  override property name: nm
+  // Instructions, as pairs of the result's `Name` (or `#false`) and the text.
+  field insts :~ Vec: Vec()
+
+class TMetadata(text):
+  opaque
+  implements Metadata
+
+// A function's body: the names of its parameters, and its blocks.
+class TBody(mutable params :~ List.of(TValue)):
+  opaque
+  field blocks :~ List.of(TBlock): []
+
+// A global value, whose line is `lines`, which makes it once everything is
+// known. The other fields are those of a function.
+class TGlobal(value_type :~ Type, lines :~ Function):
+  opaque
+  extends TValue
+  // The initializer, aliasee, or resolver.
+  field value :~ maybe(TValue): #false
+  field personality :~ maybe(TValue): #false
+  field prefix :~ maybe(TValue): #false
+  field prologue :~ maybe(TValue): #false
+  // Pairs of kinds and nodes.
+  field attached :~ List: []
+  field body :~ maybe(TBody): #false
+
+//==============================================================================
+// The state of a printer
+
+// The program address space of a data layout, which is the default for
+// functions and calls. (LLVM's parser doesn't take the defaults for global
+// variables and allocas from the data layout; they are always 0.)
+fun program_addrspace(dl :~ String) :~ Int:
+  for values(r = 0) (part :~ String in dl.split("-")):
+    if part.starts_with("P") | String.to_int(part.substring(1, part.length())) || r | r
+
+class State(out :~ Port.Output, demangle :~ maybe(Function)):
+  opaque
+  field finished :~ Boolean: #false
+  field source_filename :~ Bytes: #""
+  field triple :~ String: ""
+  field datalayout :~ String: ""
+  field program_as :~ Int: 0
+  // Lines of module asm and comdats.
+  field asm :~ Vec: Vec()
+  field comdats :~ Vec: Vec()
+  // The texts of type objects, named structs by name, and the lines that define
+  // structs.
+  field type_texts :~ MutableMap: MutableMap.by(===){}
+  field structs :~ MutableMap: MutableMap{}
+  field struct_lines :~ Vec: Vec()
+  // Attribute groups, by their contents and in order.
+  field groups :~ MutableMap: MutableMap{}
+  field group_sets :~ Vec: Vec()
+  // Global values, by kind, and their names.
+  field variables :~ Vec: Vec()
+  field aliases :~ Vec: Vec()
+  field functions :~ Vec: Vec()
+  field global_names :~ Names: Names(#".")
+  field demangled :~ MutableMap: MutableMap{}
+  // Metadata nodes, in order, and named metadata: its names, and nodes by name.
+  field nodes :~ Vec: Vec()
+  field md_names :~ List: []
+  field named_md :~ MutableMap: MutableMap{}
+
+  //----------------------------------------------------------------------------
+  // Names
+
+  // The text of a name after its sigil, or `#false` for none. A parser would end
+  // a name at a NUL.
+  method name(b :~ maybe(Bytes)) :~ maybe(String):
+    match b
+    | #false || #"": #false
+    | b :: Bytes:
+        when (for any (c in b): c == 0)
+        | fail("a name with a NUL character cannot be written as text", val("name", b))
+        name_text(b)
+
+  // The same for a global value or comdat, whose name can be demangled.
+  method global_name(b :~ maybe(Bytes)) :~ maybe(String):
+    match b
+    | b :: Bytes when demangle:
+        def k = name_key(b)
+        unless demangled.has_key(k)
+        | def s = (demangle :~ Function)(b)
+          demangled[k] := (if s is_a String | s | name(b))
+        demangled[k]
+    | ~else: name(b)
+
+  method comdat_text(b :~ Bytes) :~ String:
+    "$" ++ (global_name(b) || "\"\"")
+
+  //----------------------------------------------------------------------------
+  // Types and attributes
+
+  method type(t :~ Type) :~ String:
+    type_texts.get(t, #false)
+      || (block:
+            def s = type_text(t, fun(s): struct_name(s))
+            type_texts[t] := s
+            s)
+
+  // The text of a named or opaque struct, which is defined when it's first used.
+  // Opaque structs without names are all the same.
+  method struct_name(s :~ StructType) :~ String:
+    def k = if s.name | name_key(s.name) | #false
+    def text = "%" ++ (name(s.name) || "0")
+    match structs.get(k, #false)
+    | other :: StructType:
+        unless s == other
+        | fail("struct name already has a different definition", val("name", s.name))
+    | ~else:
+        structs[k] := s
+        struct_lines.add(text ++ " = type " ++ body_text(s, fun(s): struct_name(s)))
+        #void
+    text
+
+  method attrs(set :~ Set) :~ String:
+    attrs_text(set, #false, fun(t): type(t))
+
+  // Attributes with a space after them, if there are any.
+  method attrs_before(set :~ Set) :~ String:
+    if set.length() == 0 | "" | attrs(set) ++ " "
+
+  // The function attributes of a function, call, or global variable, as an
+  // attribute group with a space before it.
+  method fn_attrs(set :~ Set) :~ String:
+    if set.length() == 0
+    | ""
+    | unless groups.has_key(set)
+      | groups[set] := group_sets.add(set)
+      " #" +& groups[set]
+
+  //----------------------------------------------------------------------------
+  // Operands
+
+  method tvalue(v :~ TValue) :~ List:
+    [type(v.ty), " ", v.text]
+
+  method tvalues(vs :~ List) :~ List:
+    separated(for List (v in vs): tvalue(v), ", ")
+
+  // Metadata as an element of a node or an operand.
+  method metadata(v):
+    match v
+    | #false: "null"
+    | b :: Bytes: "!" ++ quoted(b)
+    | s :: ReadableString: "!" ++ quoted(to_bytes_like(s))
+    | m :: TMetadata: m.text
+    | v :: TValue: tvalue(v)
+    | ~else: fail("not metadata", val("value", v))
+
+  method node(v):
+    match v
+    | m :: TMetadata: m.text
+    | ~else: fail("not a metadata node", val("value", v))
+
+  // Pairs of kinds and nodes, with `sep` before each.
+  method attachments(pairs :~ List, sep :~ String) :~ List:
+    for List (Pair(kind, node) in pairs):
+      [sep ++ "!" ++ md_ident(to_bytes_like(kind)) ++ " ", node]
+
+  method instruction_attachments(md :~ Map) :~ List:
+    attachments(for List (kind in md.keys().sort()): Pair(kind, node(md[kind])), ", ")
+
+fun quoted_after(prefix :~ String, b :~ maybe(Bytes)) :~ String:
+  match b
+  | #false || #"": ""
+  | b :: Bytes: prefix ++ quoted(b)
+
+fun align_text(a :~ maybe(Int)) :~ String:
+  if a | ", align " +& a | ""
+
+fun atomic_text(o :~ Ordering, scope :~ String) :~ String:
+  if o == #'not_atomic | "" | syncscope_text(scope) ++ " " +& o
+
+//==============================================================================
+// Constants
+
+// The text of a number of a type, by its bits.
+fun number_text(t :~ Type, v :~ Int) :~ String:
+  match t
+  | it :: IntType: int_text(it, v)
+  | ByteType(width): to_string(wrap_signed(v, width))
+  | ~else: float_text(t, v)
+
+fun null_text(t :~ Type) :~ String:
+  match t
+  | _ :: (IntType || ByteType || FloatType): number_text(t, 0)
+  | _ :: PtrType: "null"
+  | #'token: "none"
+  | ~else: "zeroinitializer"
+
+// A shufflevector's mask, given the type of its operands.
+fun mask_text(st :~ State, mask :~ List, t :~ Type) :~ String:
+  def scalable = vector_of(who, t, "shufflevector").scalable
+  def text:
+    cond
+    | (for all (m in mask): !m): "poison"
+    | (for all (m in mask): m == 0): "zeroinitializer"
+    | scalable:
+        fail("a scalable shufflevector's mask is not all zero or poison", val("mask", mask))
+    | ~else:
+        "<" ++ join(for List (m in mask): if m | "i32 " +& m | "i32 poison", ", ") ++ ">"
+  st.type(VectorType(mask.length(), i32, ~scalable: scalable)) ++ " " ++ text
+
+//==============================================================================
+// Functions
+
+annot.macro 'Attachments': 'Map.of(String, TMetadata)'
+annot.macro 'Bundles': 'List.of([bytes_like, List.of(TValue)])'
+annot.macro 'FastMath': 'Set.of(FastMathFlag)'
+annot.macro 'Mask': 'List.of(maybe(Nat))'
+
+class TextFunctionPrinter(st :~ State, function :~ TGlobal, body :~ TBody):
+  extends FunctionVisitor
+  opaque
+  // The names of parameters, blocks, and instructions.
+  field names :~ Names: Names(#"")
+  field current :~ maybe(TBlock): #false
+  // The debug location's text, and the lines of debug records for the next
+  // instruction.
+  field loc: #false
+  field records :~ List: []
+
+  private method fresh(name :~ maybe(ImmutableBytes)) :~ maybe(ImmutableBytes):
+    match name
+    | #false || #"": #false
+    | b :: Bytes:
+        def nm = names.fresh(b)
+        names.set(nm, #true)
+        nm
+
+  private method type(t :~ Type) :~ String: st.type(t)
+  private method tv(v :~ TValue) :~ List: st.tvalue(v)
+  private method label(b :~ TBlock) :~ List: ["label ", b.label]
+  private method labels(bs :~ List) :~ List:
+    ["["] ++ separated(for List (b in bs): label(b), ", ") ++ ["]"]
+
+  // Adds an instruction, whose result has type `t`.
+  private method emit(t :~ Type, name :~ maybe(ImmutableBytes), metadata :~ Map, text :~ List):
+    def b :~ TBlock = current || fail("no insertion point")
+    def (result, nm):
+      if t == #'void
+      | values(#false, #false)
+      | def nm = fresh(name)
+        def id = Name("%", st.name(nm))
+        values(TValue(t, nm, id), id)
+    b.insts.add(
+      Pair(
+        nm,
+        [
+          & records, "  ", & if nm | [nm, " = "] | [], & text,
+          & st.instruction_attachments(metadata), & if loc | [", !dbg ", loc] | [],
+        ]))
+    records := []
+    result
+
+  // Adds a parameter's value to the namespace.
+  method add_param(name :~ maybe(ImmutableBytes), t :~ Type) :~ TValue:
+    def nm = fresh(name)
+    TValue(t, nm, Name("%", st.name(nm)))
+
+  override method param(index :: Nat) :: TValue:
+    body.params[index]
+
+  override method block(name :: maybe(bytes_like) = #false) :: TBlock:
+    def nm = fresh(name)
+    def b = TBlock(nm, Name("%", st.name(nm)))
+    body.blocks := body.blocks.add(b)
+    b
+
+  override method position_at_end(block :: TBlock):
+    current := block
+
+  override method forward(type :: Type) :: TValue:
+    def later = Later()
+    TForward(type, #false, later, later)
+
+  override method resolve(forward :: TForward, value :: TValue):
+    forward.later.text := value.text
+
+  //----------------------------------------------------------------------------
+  // Metadata and debug information
+
+  override method metadata_value(metadata) :: TValue:
+    TValue(#'metadata, #false, st.metadata(metadata))
+
+  override method di_arg_list(args :: List.of(TValue)) :: TMetadata:
+    TMetadata(["!DIArgList(", & st.tvalues(args), ")"])
+
+  override method set_debug_loc(
+    line,
+    column,
+    scope :: TMetadata,
+    ~inlined_at: inlined_at :: maybe(TMetadata) = #false,
+    ~implicit_code: implicit_code = #false,
+    ~atom_group: atom_group = 0,
+    ~atom_rank: atom_rank = 0,
+  ):
+    def fields:
+      (if line == 0 | [] | ["line: " +& line])
+        ++ (if column == 0 | [] | ["column: " +& column])
+        ++ [["scope: ", scope.text]]
+        ++ (if inlined_at | [["inlinedAt: ", st.node(inlined_at)]] | [])
+        ++ (if implicit_code | ["isImplicitCode: true"] | [])
+        ++ (if atom_group == 0 | [] | ["atomGroup: " +& atom_group])
+        ++ (if atom_rank == 0 | [] | ["atomRank: " +& atom_rank])
+    loc := ["!DILocation(", & separated(fields, ", "), ")"]
+
+  override method clear_debug_loc():
+    loc := #false
+
+  private method add_record(kind :~ String, operands :~ List) :~ Void:
+    records := records.add(["    #", kind, "(", & separated(operands, ", "), ")\n"])
+
+  override method dbg_value(value, variable, expression, location):
+    add_record(
+      "dbg_value",
+      [st.metadata(value), st.node(variable), st.node(expression), st.node(location)])
+
+  override method dbg_declare(value, variable, expression, location):
+    add_record(
+      "dbg_declare",
+      [st.metadata(value), st.node(variable), st.node(expression), st.node(location)])
+
+  override method dbg_declare_value(value, variable, expression, location):
+    add_record(
+      "dbg_declare_value",
+      [st.metadata(value), st.node(variable), st.node(expression), st.node(location)])
+
+  override method dbg_assign(
+    value, variable, expression, assign_id, address, address_expression, location,
+  ):
+    add_record(
+      "dbg_assign",
+      [
+        st.metadata(value), st.node(variable), st.node(expression), st.node(assign_id),
+        st.metadata(address), st.node(address_expression), st.node(location),
+      ])
+
+  override method dbg_label(label, location):
+    add_record("dbg_label", [st.node(label), st.node(location)])
+
+  //----------------------------------------------------------------------------
+  // Terminators
+
+  override method ret(value :: TValue, ~metadata: metadata :: Attachments = {}):
+    emit(#'void, #false, metadata, ["ret ", tv(value)])
+
+  override method ret_void(~metadata: metadata :: Attachments = {}):
+    emit(#'void, #false, metadata, ["ret void"])
+
+  override method br(dest :: TBlock, ~metadata: metadata :: Attachments = {}):
+    emit(#'void, #false, metadata, ["br ", label(dest)])
+
+  override method cond_br(
+    cond :: TValue,
+    then :: TBlock,
+    else :: TBlock,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(#'void, #false, metadata, ["br ", tv(cond), ", ", label(then), ", ", label(else)])
+
+  override method switch(
+    value :: TValue,
+    default :: TBlock,
+    cases :: List.of([TValue, TBlock]) = [],
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      #'void, #false, metadata,
+      [
+        "switch ", tv(value), ", ", label(default), " [",
+        & for List ([v, dest] in cases): ["\n    ", tv(v), ", ", label(dest)],
+        "\n  ]",
+      ])
+
+  override method indirect_br(
+    address :: TValue,
+    dests :: List.of(TBlock),
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(#'void, #false, metadata, ["indirectbr ", tv(address), ", ", & labels(dests)])
+
+  override method invoke(
+    ftype :: FunctionType,
+    callee :: TValue,
+    args :: List.of(TValue),
+    normal :: TBlock,
+    unwind :: TBlock,
+    ~cc: cc :: CallingConv = #'ccc,
+    ~attributes: attributes :: AttributeList = AttributeList(),
+    ~bundles: bundles :: Bundles = [],
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      ftype.ret, name, metadata,
+      [
+        "invoke", & call_text(cc, ftype, callee, args, attributes, bundles),
+        "\n          to ", label(normal), " unwind ", label(unwind),
+      ])
+
+  override method call_br(
+    ftype :: FunctionType,
+    callee :: TValue,
+    args :: List.of(TValue),
+    default :: TBlock,
+    indirect :: List.of(TBlock) = [],
+    ~cc: cc :: CallingConv = #'ccc,
+    ~attributes: attributes :: AttributeList = AttributeList(),
+    ~bundles: bundles :: Bundles = [],
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    def as = callee_addrspace(callee)
+    unless as == st.program_as
+    | fail("callbr's callee is not in the program address space", val("address space", as))
+    emit(
+      ftype.ret, name, metadata,
+      [
+        "callbr", & call_text(cc, ftype, callee, args, attributes, bundles),
+        "\n          to ", label(default), " ", & labels(indirect),
+      ])
+
+  override method resume(value :: TValue, ~metadata: metadata :: Attachments = {}):
+    emit(#'void, #false, metadata, ["resume ", tv(value)])
+
+  override method unreachable(~metadata: metadata :: Attachments = {}):
+    emit(#'void, #false, metadata, ["unreachable"])
+
+  override method catch_switch(
+    parent :: TValue,
+    handlers :: List.of(TBlock),
+    ~unwind: unwind :: maybe(TBlock) = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      #'token, name, metadata,
+      [
+        "catchswitch within ", parent.text, " ", & labels(handlers), " unwind ",
+        if unwind | label(unwind) | "to caller",
+      ])
+
+  override method catch_ret(
+    pad :: TValue, dest :: TBlock, ~metadata: metadata :: Attachments = {},
+  ):
+    emit(#'void, #false, metadata, ["catchret from ", pad.text, " to ", label(dest)])
+
+  override method cleanup_ret(
+    pad :: TValue,
+    ~unwind: unwind :: maybe(TBlock) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      #'void, #false, metadata,
+      ["cleanupret from ", pad.text, " unwind ", if unwind | label(unwind) | "to caller"])
+
+  //----------------------------------------------------------------------------
+  // Other instructions
+
+  override method binary(
+    op :: BinaryOp,
+    lhs :: TValue,
+    rhs :: TValue,
+    ~flags: flags :: Set.of(BinaryFlag) = Set{},
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      lhs.ty, name, metadata,
+      [
+        to_string(op) ++ binary_flags_text(flags) ++ fast_math_text(fast_math), " ", tv(lhs),
+        ", ", rhs.text,
+      ])
+
+  override method fneg(
+    value :: TValue,
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(value.ty, name, metadata, ["fneg" ++ fast_math_text(fast_math), " ", tv(value)])
+
+  override method cast(
+    op :: CastOp,
+    value :: TValue,
+    to :: Type,
+    ~flags: flags :: Set.of(CastFlag) = Set{},
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      to, name, metadata,
+      [
+        to_string(op) ++ fast_math_text(fast_math) ++ cast_flags_text(flags), " ", tv(value),
+        " to ", type(to),
+      ])
+
+  override method icmp(
+    pred :: ICmpPredicate,
+    lhs :: TValue,
+    rhs :: TValue,
+    ~samesign: samesign :: Boolean = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      cmp_result_type(lhs.ty), name, metadata,
+      ["icmp " ++ (if samesign | "samesign " | "") +& pred, " ", tv(lhs), ", ", rhs.text])
+
+  override method fcmp(
+    pred :: FCmpPredicate,
+    lhs :: TValue,
+    rhs :: TValue,
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      cmp_result_type(lhs.ty), name, metadata,
+      ["fcmp" ++ fast_math_text(fast_math) ++ " " +& pred, " ", tv(lhs), ", ", rhs.text])
+
+  override method select(
+    cond :: TValue,
+    then :: TValue,
+    else :: TValue,
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      then.ty, name, metadata,
+      ["select" ++ fast_math_text(fast_math), " ", & st.tvalues([cond, then, else])])
+
+  override method phi(
+    t :: Type,
+    incoming :: List.of([TValue, TBlock]) = [],
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      t, name, metadata,
+      [
+        "phi" ++ fast_math_text(fast_math), " ", type(t), " ",
+        & separated(for List ([v, b] in incoming): ["[ ", v.text, ", ", b.label, " ]"], ", "),
+      ])
+
+  override method alloca(
+    t :: Type,
+    ~count: count :: maybe(TValue) = #false,
+    ~align: align :: maybe(Alignment) = #false,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~inalloca: inalloca :: Boolean = #false,
+    ~swifterror: swifterror :: Boolean = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      PtrType(addrspace), name, metadata,
+      [
+        "alloca " ++ (if inalloca | "inalloca " | "") ++ (if swifterror | "swifterror " | ""),
+        type(t), & if count | [", ", tv(count)] | [], align_text(align),
+        if addrspace == 0 | "" | ", addrspace(" +& addrspace +& ")",
+      ])
+
+  override method load(
+    t :: Type,
+    ptr :: TValue,
+    ~align: align :: maybe(Alignment) = #false,
+    ~volatile: volatile :: Boolean = #false,
+    ~ordering: ordering :: Ordering = #'not_atomic,
+    ~syncscope: syncscope :: String = "",
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      t, name, metadata,
+      [
+        "load " ++ (if ordering == #'not_atomic | "" | "atomic ")
+          ++ (if volatile | "volatile " | ""),
+        type(t), ", ", tv(ptr), atomic_text(ordering, syncscope), align_text(align),
+      ])
+
+  override method store(
+    value :: TValue,
+    ptr :: TValue,
+    ~align: align :: maybe(Alignment) = #false,
+    ~volatile: volatile :: Boolean = #false,
+    ~ordering: ordering :: Ordering = #'not_atomic,
+    ~syncscope: syncscope :: String = "",
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      #'void, #false, metadata,
+      [
+        "store " ++ (if ordering == #'not_atomic | "" | "atomic ")
+          ++ (if volatile | "volatile " | ""),
+        tv(value), ", ", tv(ptr), atomic_text(ordering, syncscope), align_text(align),
+      ])
+
+  override method fence(
+    ordering :: Ordering,
+    ~syncscope: syncscope :: String = "",
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(#'void, #false, metadata, ["fence", atomic_text(ordering, syncscope)])
+
+  override method cmpxchg(
+    ptr :: TValue,
+    cmp :: TValue,
+    new :: TValue,
+    success :: Ordering,
+    failure :: Ordering,
+    ~weak: weak :: Boolean = #false,
+    ~volatile: volatile :: Boolean = #false,
+    ~syncscope: syncscope :: String = "",
+    ~align: align :: maybe(Alignment) = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      StructType([cmp.ty, i1]), name, metadata,
+      [
+        "cmpxchg " ++ (if weak | "weak " | "") ++ (if volatile | "volatile " | ""),
+        & st.tvalues([ptr, cmp, new]),
+        syncscope_text(syncscope) +& " " +& success +& " " +& failure,
+        align_text(align),
+      ])
+
+  override method atomic_rmw(
+    op :: RmwOp,
+    ptr :: TValue,
+    value :: TValue,
+    ordering :: Ordering,
+    ~volatile: volatile :: Boolean = #false,
+    ~syncscope: syncscope :: String = "",
+    ~align: align :: maybe(Alignment) = #false,
+    ~elementwise: elementwise :: Boolean = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      value.ty, name, metadata,
+      [
+        "atomicrmw " ++ (if volatile | "volatile " | "") ++ (if elementwise | "elementwise " | "")
+          +& op,
+        " ", & st.tvalues([ptr, value]), atomic_text(ordering, syncscope), align_text(align),
+      ])
+
+  override method gep(
+    source_type :: Type,
+    base :: TValue,
+    indices :: List.of(TValue),
+    ~flags: flags :: Set.of(GepFlag) = Set{},
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      gep_result_type(who, base.ty, for List (i in indices): i.ty), name, metadata,
+      [
+        "getelementptr" ++ gep_flags_text(flags), " ", type(source_type), ", ",
+        & st.tvalues([base, & indices]),
+      ])
+
+  private method callee_addrspace(callee :~ TValue) :~ Int:
+    match callee
+    | _ :: TInlineAsm: st.program_as
+    | ~else:
+        match callee.ty
+        | PtrType(addrspace): addrspace
+        | t: fail("callee is not a pointer", val("type", t))
+
+  // The parts of a call from its calling convention to its operand bundles.
+  private method call_text(
+    cc :~ CallingConv,
+    ftype :~ FunctionType,
+    callee :~ TValue,
+    args :~ List,
+    attributes :~ AttributeList,
+    bundles :~ List,
+    ~forwards_varargs: forwards_varargs :~ Boolean = #false,
+  ) :~ List:
+    def as = callee_addrspace(callee)
+    def params = ftype.params
+    def pattrs = attributes.params
+    def arg_texts:
+      for List (a :~ TValue in args, i in 0 ..):
+        [
+          type(if i < params.length() | params[i] | a.ty), " ",
+          if i < pattrs.length() | st.attrs_before(pattrs[i]) | "", a.text,
+        ]
+    def bundle_texts:
+      for List ([tag, inputs] in bundles):
+        [quoted(tag), "(", & st.tvalues(inputs), ")"]
+    [
+      if cc == #'ccc | " " | " " ++ cc_text(cc) ++ " ", st.attrs_before(attributes.ret),
+      if as == st.program_as | "" | "addrspace(" +& as +& ") ",
+      type(if ftype.vararg | ftype | ftype.ret), " ", callee.text, "(",
+      & separated(arg_texts ++ (if forwards_varargs | ["..."] | []), ", "), ")",
+      st.fn_attrs(attributes.function),
+      & if bundles == [] | [] | [" [ ", & separated(bundle_texts, ", "), " ]"],
+    ]
+
+  override method call(
+    ftype :: FunctionType,
+    callee :: TValue,
+    args :: List.of(TValue),
+    ~cc: cc :: CallingConv = #'ccc,
+    ~attributes: attributes :: AttributeList = AttributeList(),
+    ~tail: tail :: TailKind = #'none,
+    ~fast_math: fast_math :: FastMath = Set{},
+    ~bundles: bundles :: Bundles = [],
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    // The parser requires a `...` that says what the call does anyway.
+    def forwards_varargs:
+      tail == #'musttail && (function.value_type :~ FunctionType).vararg
+    emit(
+      ftype.ret, name, metadata,
+      [
+        (if tail == #'none | "" | tail +& " ") ++ "call" ++ fast_math_text(fast_math),
+        & call_text(
+          cc, ftype, callee, args, attributes, bundles, ~forwards_varargs: forwards_varargs),
+      ])
+
+  override method landing_pad(
+    t :: Type,
+    clauses :: List.of([matching(#'catch || #'filter), TValue]) = [],
+    ~cleanup: cleanup :: Boolean = #false,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      t, name, metadata,
+      [
+        "landingpad ", type(t), if cleanup | "\n          cleanup" | "",
+        & for List ([kind, v] in clauses): ["\n          " +& kind +& " ", tv(v)],
+      ])
+
+  private method pad_text(kind :~ String, parent :~ TValue, args :~ List) :~ List:
+    [kind ++ " within ", parent.text, " [", & st.tvalues(args), "]"]
+
+  override method catch_pad(
+    parent :: TValue,
+    args :: List.of(TValue) = [],
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(#'token, name, metadata, pad_text("catchpad", parent, args))
+
+  override method cleanup_pad(
+    parent :: TValue,
+    args :: List.of(TValue) = [],
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(#'token, name, metadata, pad_text("cleanuppad", parent, args))
+
+  override method extract_value(
+    agg :: TValue,
+    indices :: List.of(Nat),
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    def t:
+      for values(t :~ Type = agg.ty) (i in indices):
+        aggregate_element_type(t, i)
+          || fail(
+               "extractvalue index is not valid for the type",
+               val("index", i), val("type", t))
+    emit(t, name, metadata, ["extractvalue ", tv(agg), & for List (i in indices): ", " +& i])
+
+  override method insert_value(
+    agg :: TValue,
+    value :: TValue,
+    indices :: List.of(Nat),
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      agg.ty, name, metadata,
+      ["insertvalue ", & st.tvalues([agg, value]), & for List (i in indices): ", " +& i])
+
+  override method extract_element(
+    vec :: TValue,
+    index :: TValue,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      vector_of(who, vec.ty, "extractelement").element, name, metadata,
+      ["extractelement ", & st.tvalues([vec, index])])
+
+  override method insert_element(
+    vec :: TValue,
+    value :: TValue,
+    index :: TValue,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(vec.ty, name, metadata, ["insertelement ", & st.tvalues([vec, value, index])])
+
+  override method shuffle_vector(
+    v1 :: TValue,
+    v2 :: TValue,
+    mask :: Mask,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(
+      shuffle_result_type(who, v1.ty, mask), name, metadata,
+      ["shufflevector ", & st.tvalues([v1, v2]), ", ", mask_text(st, mask, v1.ty)])
+
+  override method va_arg(
+    t :: Type,
+    list :: TValue,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(t, name, metadata, ["va_arg ", tv(list), ", ", type(t)])
+
+  override method freeze(
+    value :: TValue,
+    ~name: name :: maybe(bytes_like) = #false,
+    ~metadata: metadata :: Attachments = {},
+  ):
+    emit(value.ty, name, metadata, ["freeze ", tv(value)])
+
+//==============================================================================
+// Modules
+
+class TextPrinter(private st :~ State):
+  extends ModuleVisitor
+  internal _TextPrinter
+
+  // The text is written to `out` by `finish`. A `demangle` function, as for
+  // `rhobin/disasm`, receives the name of a global value or comdat as a byte string
+  // and returns the string to write in its place, which needn't be valid IR, or
+  // anything else to write the name as it is.
+  constructor (
+    out :: Port.Output,
+    ~demangle: demangle :: maybe(Function.of_arity(1)) = #false,
+  ):
+    super()(State(out, demangle))
+
+  //----------------------------------------------------------------------------
+  // Properties of the module
+
+  override method set_source_filename(name :: bytes_like):
+    st.source_filename := name
+
+  override method set_triple(triple :: String):
+    st.triple := triple
+
+  // The text of calls and functions depends on the program address space, so
+  // this should come before them.
+  override method set_datalayout(datalayout :: String):
+    st.datalayout := datalayout
+    st.program_as := program_addrspace(datalayout)
+
+  override method module_asm(
+    asm :: bytes_like,
+    ~target_cpu: target_cpu :: String = "",
+    ~target_features: target_features :: String = "",
+  ):
+    unless asm == #""
+    | def props:
+        (if target_features == "" | [] | ["target_features: " ++ quoted_string(target_features)])
+          ++ (if target_cpu == "" | [] | ["target_cpu: " ++ quoted_string(target_cpu)])
+      // One string per line, since the parser ends each with a newline.
+      def n = asm.length()
+      def body = (if asm[n - 1] == 10 | asm.subbytes(0, n - 1) | asm)
+      def lines :~ PairList = rkt.#{regexp-split}(#"\n", body)
+      def sep = (if lines.length() == 1 | " " | "\n    ")
+      st.asm.add(
+        "module asm" ++ (if props == [] | "" | "(" ++ join(props, ", ") ++ ")")
+          ++ join(for List (l in lines): sep ++ quoted(l), ""))
+
+  override method comdat(name :: bytes_like, selection :: ComdatSelection = #'any):
+    st.comdats.add(st.comdat_text(name) ++ " = comdat " +& selection)
+
+  //----------------------------------------------------------------------------
+  // Global values
+
+  private method add_global(
+    list :~ Vec,
+    name :~ maybe(ImmutableBytes),
+    t :~ Type,
+    addrspace :~ Int,
+    lines :~ Function,
+  ) :~ TGlobal:
+    def nm = name != #"" && name
+    match nm
+    | b :: Bytes:
+        when st.global_names.get(b)
+        | fail("global value already exists", val("name", b))
+        st.global_names.set(b, #true)
+    | ~else: #void
+    def g = TGlobal(PtrType(addrspace), nm, Name("@", st.global_name(nm)), t, lines)
+    list.add(g)
+    g
+
+  override method global_variable(
+    name :: maybe(bytes_like),
+    type :: Type,
+    ~constant: constant :: Boolean = #false,
+    ~linkage: linkage :: Linkage = #'external,
+    ~visibility: visibility :: Visibility = #'default,
+    ~dll_storage: dll_storage :: DllStorage = #'default,
+    ~thread_local: thread_local :: ThreadLocal = #'none,
+    ~unnamed_addr: unnamed_addr :: UnnamedAddr = #'none,
+    ~externally_initialized: externally_initialized :: Boolean = #false,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~alignment: alignment :: maybe(Alignment) = #false,
+    ~section: section :: maybe(bytes_like) = #false,
+    ~comdat: comdat :: maybe(bytes_like) = #false,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~partition: partition :: bytes_like = #"",
+    ~sanitizer: sanitizer :: Set.of(SanitizerFlag) = Set{},
+    ~code_model: code_model :: maybe(CodeModel) = #false,
+    ~attributes: attributes :: Set.of(Attribute) = Set{},
+  ) :: TValue:
+    def flags:
+      [#'no_sanitize_address, #'no_sanitize_hwaddress, #'sanitize_memtag,
+       #'sanitize_address_dyninit]
+    // Now, rather than when the line is written, so that groups are numbered in
+    // the order of their first uses.
+    def group = st.fn_attrs(attributes)
+    add_global(
+      st.variables, name, type, addrspace,
+      fun(g :~ TGlobal):
+        [
+          g.text, " = ", if !g.value && linkage == #'external | "external " | "",
+          prefix_text(linkage, dso_local, visibility, dll_storage), tls_text(thread_local),
+          unnamed_addr_before(unnamed_addr),
+          if addrspace == 0 | "" | "addrspace(" +& addrspace +& ") ",
+          if externally_initialized | "externally_initialized " | "",
+          if constant | "constant " | "global ", st.type(type),
+          & if g.value | [" ", (g.value :~ TValue).text] | [], quoted_after(", section ", section),
+          quoted_after(", partition ", partition),
+          if code_model | ", code_model \"" +& code_model +& "\"" | "",
+          & for List (f in flags):
+            skip_when f !in sanitizer
+            ", " +& f,
+          if comdat | ", comdat(" ++ st.comdat_text(comdat) ++ ")" | "", align_text(alignment),
+          & st.attachments(g.attached, ", "), group,
+        ])
+
+  override method function(
+    name :: maybe(bytes_like),
+    type :: FunctionType,
+    ~linkage: linkage :: Linkage = #'external,
+    ~visibility: visibility :: Visibility = #'default,
+    ~dll_storage: dll_storage :: DllStorage = #'default,
+    ~cc: cc :: CallingConv = #'ccc,
+    ~attributes: attributes :: AttributeList = AttributeList(),
+    ~alignment: alignment :: maybe(Alignment) = #false,
+    ~preferred_alignment: preferred_alignment :: maybe(Alignment) = #false,
+    ~section: section :: maybe(bytes_like) = #false,
+    ~gc: gc :: maybe(String) = #false,
+    ~unnamed_addr: unnamed_addr :: UnnamedAddr = #'none,
+    ~comdat: comdat :: maybe(bytes_like) = #false,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~partition: partition :: bytes_like = #"",
+  ) :: TValue:
+    def pattrs = attributes.params
+    def group = st.fn_attrs(attributes.function)
+    fun lines(g :~ TGlobal):
+      def params:
+        for List (t in type.params, i in 0 ..):
+          def attrs = (if i < pattrs.length() | st.attrs(pattrs[i]) | "")
+          [
+            st.type(t), if attrs == "" | "" | " " ++ attrs,
+            & if g.body | [" ", (g.body :~ TBody).params[i].text] | [],
+          ]
+      fun constant(what :~ String, v :~ maybe(TValue)) :~ List:
+        if v | [what, st.tvalue(v)] | []
+      def attached = st.attachments(g.attached, " ")
+      [
+        & if g.body | ["define "] | ["declare", & attached, " "],
+        prefix_text(linkage, dso_local, visibility, dll_storage),
+        if cc == #'ccc | "" | cc_text(cc) ++ " ", st.attrs_before(attributes.ret),
+        st.type(type.ret), " ", g.text, "(",
+        & separated(params ++ (if type.vararg | ["..."] | []), ", "), ")",
+        if unnamed_addr == #'none | "" | " " ++ unnamed_addr_text(unnamed_addr),
+        if addrspace == st.program_as | "" | " addrspace(" +& addrspace +& ")",
+        group, quoted_after(" section ", section),
+        quoted_after(" partition ", partition),
+        if comdat | " comdat(" ++ st.comdat_text(comdat) ++ ")" | "",
+        if alignment | " align " +& alignment | "",
+        if preferred_alignment | " prefalign(" +& preferred_alignment +& ")" | "",
+        if gc | " gc " ++ quoted_string(gc) | "",
+        & constant(" prefix ", g.prefix), & constant(" prologue ", g.prologue),
+        & constant(" personality ", g.personality),
+        & if g.body | [& attached, " {\n", & body_lines(g.body), "}"] | [],
+      ]
+    add_global(st.functions, name, type, addrspace, lines)
+
+  override method alias(
+    name :: maybe(bytes_like),
+    type :: Type,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~linkage: linkage :: Linkage = #'external,
+    ~visibility: visibility :: Visibility = #'default,
+    ~dll_storage: dll_storage :: DllStorage = #'default,
+    ~thread_local: thread_local :: ThreadLocal = #'none,
+    ~unnamed_addr: unnamed_addr :: UnnamedAddr = #'none,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~partition: partition :: bytes_like = #"",
+  ) :: TValue:
+    add_global(
+      st.aliases, name, type, addrspace,
+      fun(g :~ TGlobal):
+        [
+          g.text, " = ", prefix_text(linkage, dso_local, visibility, dll_storage),
+          tls_text(thread_local), unnamed_addr_before(unnamed_addr), "alias ", st.type(type),
+          ", ", st.tvalue(g.value || fail("alias has no aliasee", val("name", g.name))),
+          quoted_after(", partition ", partition),
+        ])
+
+  // An ifunc is numbered after the aliases, and written with them.
+  override method ifunc(
+    name :: maybe(bytes_like),
+    type :: Type,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~linkage: linkage :: Linkage = #'external,
+    ~visibility: visibility :: Visibility = #'default,
+    ~dso_local: dso_local :: Boolean = #false,
+    ~partition: partition :: bytes_like = #"",
+  ) :: TValue:
+    add_global(
+      st.aliases, name, type, addrspace,
+      fun(g :~ TGlobal):
+        [
+          g.text, " = ", prefix_text(linkage, dso_local, visibility, #'default), "ifunc ",
+          st.type(type), ", ",
+          st.tvalue(g.value || fail("ifunc has no resolver", val("name", g.name))),
+          quoted_after(", partition ", partition), & st.attachments(g.attached, ", "),
+        ])
+
+  override method set_initializer(global :: TGlobal, value :: TValue):
+    global.value := value
+  override method set_aliasee(alias :: TGlobal, value :: TValue):
+    alias.value := value
+  override method set_resolver(ifunc :: TGlobal, value :: TValue):
+    ifunc.value := value
+  override method set_personality(function :: TGlobal, value :: TValue):
+    function.personality := value
+  override method set_prefix(function :: TGlobal, value :: TValue):
+    function.prefix := value
+  override method set_prologue(function :: TGlobal, value :: TValue):
+    function.prologue := value
+
+  override method attach_metadata(global :: TGlobal, kind :: String, node :: TMetadata):
+    global.attached := global.attached.add(Pair(kind, node.text))
+
+  override method define(
+    function :: TGlobal,
+    ~param_names: param_names :: maybe(List.of(maybe(bytes_like))) = #false,
+  ) :: FunctionVisitor:
+    when function.body
+    | fail("function is already defined", val("name", function.nm))
+    def params = (function.value_type :~ FunctionType).params
+    def names :~ List = param_names || (for List (_ in params): #false)
+    unless names.length() == params.length()
+    | fail(
+        "wrong number of parameter names",
+        val("parameter names", names.length()), val("parameters", params.length()))
+    def body = TBody([])
+    def fp = TextFunctionPrinter(st, function, body)
+    body.params := (for List (name in names, t in params): fp.add_param(name, t))
+    function.body := body
+    fp
+
+  //----------------------------------------------------------------------------
+  // Constants
+
+  private method tv(v :~ TValue) :~ List: st.tvalue(v)
+
+  // A constant of a type from the text of a number, or a splat of it.
+  private method number(t :~ Type, v :~ Int) :~ TValue:
+    match t
+    | VectorType(_, element):
+        TValue(t, #false, "splat (" ++ st.type(element) ++ " " ++ number_text(element, v) ++ ")")
+    | ~else:
+        if t == i64
+        | TInt64(t, #false, number_text(t, v), wrap_unsigned(v, 64))
+        | TValue(t, #false, number_text(t, v))
+
+  override method int(type :: IntType || VectorType, value :: Int) :: TValue:
+    number(type, value)
+
+  override method float(type :: FloatType || VectorType, value :: Nat) :: TValue:
+    number(type, value)
+
+  override method byte(type :: ByteType || VectorType, value :: Int) :: TValue:
+    number(type, value)
+
+  override method null(type :: Type) :: TValue:
+    if type == i64 | number(type, 0) | TValue(type, #false, null_text(type))
+
+  override method undef(type :: Type) :: TValue:
+    TValue(type, #false, "undef")
+
+  override method poison(type :: Type) :: TValue:
+    TValue(type, #false, "poison")
+
+  override method aggregate(
+    type :: StructType || ArrayType || VectorType,
+    elements :: List.of(TValue),
+  ) :: TValue:
+    def elts = st.tvalues(elements)
+    def text:
+      match type
+      | _ when elements == []: "zeroinitializer"
+      | s :: StructType: struct_pieces(s, elts)
+      | _ :: ArrayType: ["[", & elts, "]"]
+      | ~else: ["<", & elts, ">"]
+    TValue(type, #false, text)
+
+  override method data(type :: ArrayType || VectorType, elements :: List.of(Nat)) :: TValue:
+    def element = match type | ArrayType(_, t): t | VectorType(_, t): t
+    def text = st.type(element)
+    def elts = join(for List (e in elements): text ++ " " ++ number_text(element, e), ", ")
+    TValue(
+      type, #false,
+      cond
+      | elements == []: "zeroinitializer"
+      | type is_a ArrayType: "[" ++ elts ++ "]"
+      | ~else: "<" ++ elts ++ ">")
+
+  override method string(bytes :: bytes_like) :: TValue:
+    TValue(ArrayType(bytes.length(), i8), #false, "c" ++ quoted(bytes))
+
+  override method const_cast(op :: CastOp, value :: TValue, type :: Type) :: TValue:
+    TValue(type, #false, [to_string(op) ++ " (", tv(value), " to ", st.type(type), ")"])
+
+  override method const_binary(
+    op :: BinaryOp,
+    lhs :: TValue,
+    rhs :: TValue,
+    ~flags: flags :: Set.of(BinaryFlag) = Set{},
+  ) :: TValue:
+    TValue(
+      lhs.ty, #false,
+      [to_string(op) ++ binary_flags_text(flags) ++ " (", & st.tvalues([lhs, rhs]), ")"])
+
+  override method const_gep(
+    source_type :: Type,
+    base :: TValue,
+    indices :: List.of(TValue),
+    ~flags: flags :: Set.of(GepFlag) = Set{},
+    ~inrange: inrange :: maybe(InRange) = #false,
+  ) :: TValue:
+    def range:
+      match inrange
+      | r :: InRange: " inrange(" +& r.start +& ", " +& r.end +& ")"
+      | ~else: ""
+    TValue(
+      gep_result_type(who, base.ty, for List (i in indices): i.ty), #false,
+      [
+        "getelementptr" ++ gep_flags_text(flags) ++ range ++ " (", st.type(source_type), ", ",
+        & st.tvalues([base, & indices]), ")",
+      ])
+
+  override method const_extract_element(vec :: TValue, index :: TValue) :: TValue:
+    TValue(
+      vector_of(who, vec.ty, "extractelement").element, #false,
+      ["extractelement (", & st.tvalues([vec, index]), ")"])
+
+  override method const_insert_element(
+    vec :: TValue, value :: TValue, index :: TValue,
+  ) :: TValue:
+    TValue(vec.ty, #false, ["insertelement (", & st.tvalues([vec, value, index]), ")"])
+
+  override method const_shuffle_vector(v1 :: TValue, v2 :: TValue, mask :: Mask) :: TValue:
+    TValue(
+      shuffle_result_type(who, v1.ty, mask), #false,
+      ["shufflevector (", & st.tvalues([v1, v2]), ", ", mask_text(st, mask, v1.ty), ")"])
+
+  override method inline_asm(
+    type :: FunctionType,
+    asm :: bytes_like,
+    constraints :: String = "",
+    ~side_effects: side_effects :: Boolean = #false,
+    ~align_stack: align_stack :: Boolean = #false,
+    ~intel_dialect: intel_dialect :: Boolean = #false,
+    ~can_throw: can_throw :: Boolean = #false,
+  ) :: TValue:
+    TInlineAsm(
+      ptr, #false,
+      "asm" ++ (if side_effects | " sideeffect" | "") ++ (if align_stack | " alignstack" | "")
+        ++ (if intel_dialect | " inteldialect" | "") ++ (if can_throw | " unwind" | "")
+        ++ " " ++ quoted(asm) ++ ", " ++ quoted_string(constraints))
+
+  override method block_address(function :: TGlobal, block :: TBlock) :: TValue:
+    TValue(function.ty, #false, ["blockaddress(", function.text, ", ", block.label, ")"])
+
+  override method dso_local_equivalent(global :: TGlobal) :: TValue:
+    TValue(global.ty, #false, ["dso_local_equivalent ", global.text])
+
+  override method no_cfi(global :: TGlobal) :: TValue:
+    TValue(global.ty, #false, ["no_cfi ", global.text])
+
+  override method ptr_auth(
+    pointer :: TValue,
+    key :: Int.in(0, 0xFFFFFFFF),
+    ~discriminator: discriminator :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
+    ~addr_discriminator: addr_discriminator :: maybe(TValue) = #false,
+    ~deactivation_symbol: deactivation_symbol :: maybe(TValue) = #false,
+  ) :: TValue:
+    fun pointer_text(v): if v | tv(v) | "ptr null"
+    TValue(
+      pointer.ty, #false,
+      [
+        "ptrauth (", tv(pointer), ", i32 " +& key, ", i64 " +& wrap_signed(discriminator, 64),
+        ", ", pointer_text(addr_discriminator), ", ", pointer_text(deactivation_symbol), ")",
+      ])
+
+  //----------------------------------------------------------------------------
+  // Metadata
+
+  private method add_node(text) :~ TMetadata:
+    TMetadata("!" +& st.nodes.add(text))
+
+  override method md_tuple(
+    elements :: List, ~distinct: distinct :: Boolean = #false,
+  ) :: TMetadata:
+    add_node(
+      [
+        if distinct | "distinct !{" | "!{",
+        & separated(for List (e in elements): st.metadata(e), ", "), "}",
+      ])
+
+  override method di_node(
+    kind :~ String, code :~ Int, distinct :~ Boolean, flags :~ Int, fields :~ List,
+  ) :~ TMetadata:
+    def texts:
+      for List (f :~ DIField in fields):
+        def text = field_text(st, kind, f)
+        skip_when !text
+        if f.name == "" | text | [f.name ++ ": ", text]
+    add_node([if distinct | "distinct !" | "!", kind, "(", & separated(texts, ", "), ")"])
+
+  override method named_metadata(name :: bytes_like, nodes :: List.of(TMetadata)):
+    when name == #""
+    | fail("named metadata with an empty name cannot be written as text")
+    def k = name_key(name)
+    unless st.named_md.has_key(k)
+    | st.md_names := st.md_names.add(name)
+      st.named_md[k] := []
+    st.named_md[k] := (st.named_md[k] :~ List) ++ (for List (n in nodes): n.text)
+
+  override method forward_metadata() :: TMetadata:
+    TMetadata(Later())
+
+  override method resolve_metadata(forward :: TMetadata, node :: TMetadata):
+    match forward.text
+    | l :: Later when !l.text: l.text := node.text
+    | ~else: fail("not an unresolved forward reference", val("metadata", forward))
+
+  //----------------------------------------------------------------------------
+
+  // Writes the module to the port.
+  override method finish() :: Void:
+    when st.finished
+    | error(~who: "llvm.TextPrinter.finish", "module is already finished")
+    st.finished := #true
+    // The number of the first unnamed global value, by the order that they are
+    // written in.
+    for values(n = 0) (list :~ Vec in [st.variables, st.aliases, st.functions]):
+      number_names(n, for List (i in 0 .. list.count): (list.get(i) :~ TGlobal).text)
+    // The lines of global values, which can add types and attribute groups to
+    // the others.
+    fun global_lines(list :~ Vec) :~ List:
+      for List (i in 0 .. list.count):
+        def g :~ TGlobal = list.get(i)
+        g.lines(g)
+    def variables = global_lines(st.variables)
+    def aliases = global_lines(st.aliases)
+    def functions = global_lines(st.functions)
+    def aarch64 = st.triple.starts_with("aarch64") || st.triple.starts_with("arm64")
+    def groups:
+      for List (i in 0 .. st.group_sets.count):
+        def attrs:
+          attrs_text(st.group_sets.get(i), #true, fun(t): st.type(t), ~aarch64: aarch64)
+        "attributes #" +& i +& " = { " +& attrs +& " }"
+    // Always written, since a parser would otherwise use the name of its
+    // input instead of an empty name.
+    def header:
+      ["source_filename = " ++ quoted(st.source_filename)]
+        ++ (if st.datalayout == ""
+            | []
+            | ["target datalayout = " ++ quoted_string(st.datalayout)])
+        ++ (if st.triple == "" | [] | ["target triple = " ++ quoted_string(st.triple)])
+    def named:
+      for List (name in st.md_names):
+        ["!", md_ident(name), " = !{", & separated(st.named_md[name_key(name)], ", "), "}"]
+    def nodes:
+      for List (i in 0 .. st.nodes.count): ["!" +& i +& " = ", st.nodes.get(i)]
+    // Groups of lines, with an empty line between them.
+    def sections:
+      [header, st.asm.to_list(), st.struct_lines.to_list(), st.comdats.to_list(), variables,
+       aliases]
+        ++ (for List (f in functions): [f])
+        ++ [groups, named, nodes]
+    for values(first = #true) (lines :~ List in sections):
+      if lines == []
+      | first
+      | unless first
+        | st.out.write_string("\n")
+        for (l in lines):
+          write_piece(st.out, l)
+          st.out.write_string("\n")
+        #false
+    st.out.flush()
+
+// Numbers the `Name`s that have no text, from `n`, returning the next number.
+fun number_names(n :~ Int, names :~ List.of(Name)) :~ Int:
+  for values(n = n) (nm in names):
+    if nm.text
+    | n
+    | nm.number := n
+      n + 1
+
+fun prefix_text(
+  linkage :~ Linkage, dso_local :~ Boolean, visibility :~ Visibility, dll_storage :~ DllStorage,
+) :~ String:
+  linkage_text(linkage) ++ (if dso_local | "dso_local " | "") ++ visibility_text(visibility)
+    ++ dll_text(dll_storage)
+
+fun unnamed_addr_before(u :~ UnnamedAddr) :~ String:
+  match unnamed_addr_text(u)
+  | "": ""
+  | s: s ++ " "
+
+fun struct_pieces(s :~ StructType, elts :~ List):
+  def l = if s.packed | "<{ " | "{ "
+  def r = if s.packed | " }>" | " }"
+  [l, & elts, r]
+
+// The lines of a function's blocks.
+fun body_lines(b :~ TBody) :~ List:
+  when b.blocks == []
+  | fail("function has no blocks")
+  def n = number_names(0, for List (p in b.params): p.text)
+  for values(n = n) (bl in b.blocks):
+    number_names(
+      n,
+      [bl.label] ++ (for List (i in 0 .. bl.insts.count):
+                       def Pair(name, _) = bl.insts.get(i)
+                       skip_when !name
+                       name))
+  for List:
+    each bl in b.blocks
+    each i in 0 .. bl.insts.count + 1
+    if i == 0
+    | def label = [bl.label.text || to_string(bl.label.number), ":\n"]
+      if bl === b.blocks[0] | label | ["\n", & label]
+    | [(bl.insts.get(i - 1) :~ Pair).rest, "\n"]
+
+// The text of a field of a specialized node, or `#false` to omit it.
+fun field_text(st :~ State, node :~ String, f :~ DIField):
+  def v = f.value
+  fun integer() :~ maybe(Int):
+    match v
+    | n :: Int: n bits.and mask64
+    | c :: TInt64: c.value
+    | ~else: #false
+  // Metadata, where an integer stands for a constant.
+  fun metadata():
+    match v
+    | n :: Int: "i64 " +& n
+    | ~else: st.metadata(v)
+  fun number() :~ String:
+    when v is_a Int && (v :~ Int) > f.max
+    | fail(
+        "a node's " ++ f.name ++ " is too large for text",
+        val("node", node), val("value", v))
+    if v is_a Int | to_string(v) | f.prefix +& v
+  match f.kind
+  | #'md: v && metadata()
+  | #'md_req: metadata()
+  | #'md_nonnull || #'scope:
+      unless v
+      | fail("a node's " ++ f.name ++ " cannot be null in text", val("node", node))
+      metadata()
+  | #'size:
+      match integer()
+      | n :: Int: to_string(n)
+      | ~else: v && metadata()
+  | #'bound:
+      match integer()
+      | n :: Int: to_string(wrap_signed(n, 64))
+      | ~else: v && metadata()
+  | #'count:
+      match integer()
+      | n :: Int when wrap_signed(n, 64) >= -1: to_string(wrap_signed(n, 64))
+      | ~else: v && metadata()
+  | #'operands:
+      v != [] && ["{", & separated(for List (e in v :~ List): st.metadata(e), ", "), "}"]
+  | #'str: v != #"" && quoted(v)
+  | #'str_req: quoted(v)
+  | #'quoted: v && quoted(v)
+  | #'num: v != 0 && number()
+  | #'num_req: number()
+  | #'bool: v && "true"
+  | #'di_flags: v != Set{} && di_flags_text(v)
+  | #'sp_flags: sp_flags_text(v)
+  | #'text: v
+  | #'numbers: join(for List (n in v :~ List): to_string(n), ", ")

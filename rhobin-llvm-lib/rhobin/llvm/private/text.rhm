@@ -1,50 +1,50 @@
-#lang rhombus/static/and_meta
+#lang rhombus/static
 
-// The textual form of LLVM IR (that is, of `.ll` files, as `llvm-as` reads
-// them): the printer behind `Module.to_text` and `to_text`.
-//
-// The text follows the syntax of LLVM 23's parser (`LLParser.cpp`), but not
-// the exact output of its printer. In particular:
-//
-//  - Unnamed values are renumbered in the order that the parser requires:
-//    global variables, aliases, ifuncs, and functions in that order; within
-//    a function, its parameters, blocks, and instructions with results; and
-//    identified structs in the order of `Module.structs`. Metadata keeps the
-//    indices of `Module.metadata`.
-//  - The function attributes of a module's functions, calls, and global
-//    variables are attribute groups (`#0`), numbered in the order of first
-//    use; printed alone, without a module, they are written inline.
-//  - A debug location is written inline (`!dbg !DILocation(...)`), since
-//    the model doesn't keep it as a node.
-//  - Floating-point numbers are decimal when that is exact (for `half`,
-//    `bfloat`, `float`, and `double`), and otherwise hexadecimal (`f0x...`).
-//
-// Each name is written as an identifier when it is one, and quoted otherwise.
-// A demangler (see `Module.to_text`) replaces the names of global values and
-// comdats with whatever it returns, which needn't be valid IR.
+// The text of the parts of LLVM IR that are plain data (names, numbers,
+// enumerations, attributes, and types), in the syntax of LLVM 23's parser.
 
 import:
-  lib("racket/base.rkt") as rkt
   "codes.rhm" open
-  "dwarf.rhm" open
-  "model.rhm":
-    open
-    except: Function Block Alias IFunc
-  "model.rhm" as model
-  "types.rhm" open
+  "data.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/common/bytes_like open
 
 export:
-  Demangler
-  Printer
-  module_printer
-  standalone_printer
-  write_module
-  object_text
+  who
+  fail
+  val
+  quoted
+  quoted_string
+  name_text
+  md_ident
+  join
+  float_text
+  int_text
+  linkage_text
+  visibility_text
+  dll_text
+  tls_text
+  unnamed_addr_text
+  cc_text
+  fast_math_text
+  gep_flags_text
+  binary_flags_text
+  cast_flags_text
+  syncscope_text
+  di_flags_text
+  sp_flags_text
+  attrs_text
+  type_text
+  body_text
+  to_text
 
-// A demangler, as for `rhobin/disasm`: a function that receives a name as a
-// byte string and returns the string to write in its place, or anything else
-// to write the name as it is.
-annot.macro 'Demangler': 'maybe(Function.of_arity(1))'
+def who = "llvm.TextPrinter"
+
+fun fail(msg :~ String, detail, ...):
+  error(~who: who, msg, detail, ...)
+
+fun val(label :~ String, v):
+  error.val(~label: label, v)
 
 //==============================================================================
 // Strings and names
@@ -75,14 +75,11 @@ fun escape(b :~ Bytes) :~ String:
       | rkt.#{write-string}("\\" ++ hex2(c), out)
     out.get_string()
 
-fun utf8(s :~ String) :~ Bytes:
-  rkt.#{string->bytes/utf-8}(s)
-
 fun quoted(b :~ Bytes) :~ String:
   "\"" ++ escape(b) ++ "\""
 
 fun quoted_string(s :~ String) :~ String:
-  quoted(utf8(s))
+  quoted(to_bytes_like(s))
 
 fun is_alpha(c :~ Int) :~ Boolean:
   (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
@@ -115,13 +112,6 @@ fun md_ident(b :~ Bytes) :~ String:
 
 fun join(strs :~ List, sep :~ String) :~ String:
   String.join(strs, sep)
-
-fun pow2(n :~ Int) :~ Int:
-  1 bits.(<<) n
-
-// `v` as a signed `width`-bit number.
-fun signed(v :~ Int, width :~ Int) :~ Int:
-  if v >= pow2(width - 1) | v - pow2(width) | v
 
 //==============================================================================
 // Numbers
@@ -166,28 +156,11 @@ fun float_text(t :~ Type, raw :~ Int) :~ String:
 
 fun int_text(t :~ IntType, v :~ Int) :~ String:
   if t.bits == 1
-  | (if v == 0 | "false" | "true")
-  | to_string(signed(v, t.bits))
+  | (if v bits.and 1 == 0 | "false" | "true")
+  | to_string(wrap_signed(v, t.bits))
 
 //==============================================================================
 // Enumerations
-
-// The integer of which a shufflevector is a splat, if the shufflevector is
-// exactly what LLVM reads `splat (...)` of a nonzero integer as for a scalable
-// type; `#false` otherwise.
-fun splatted_int(k :~ ShuffleVectorConstant) :~ maybe(IntConstant):
-  match k.v1
-  | InsertElementConstant(PoisonConstant(t :: VectorType), e :: IntConstant, index):
-      all(
-        t.scalable,
-        e.type == t.element,
-        e.value != 0,
-        index == IntConstant(i64, 0),
-        k.v2 == PoisonConstant(t),
-        k.mask.length() == t.length,
-        for all (m in k.mask): m == 0)
-        && e
-  | ~else: #false
 
 fun linkage_text(l :~ Linkage) :~ String:
   if l == #'external | "" | to_string(l) ++ " "
@@ -238,23 +211,8 @@ fun cast_flags_text(flags :~ Set) :~ String:
 fun syncscope_text(s :~ String) :~ String:
   if s == "" | "" | " syncscope(" ++ quoted_string(s) ++ ")"
 
-fun is_void(i :~ Instruction) :~ Boolean:
-  match i
-  | _ :: (Ret || Br || CondBr || Switch || IndirectBr || Resume || Unreachable || Store || Fence):
-      #true
-  | _ :: (CatchRet || CleanupRet): #true
-  | c :: Call: c.type.ret == #'void
-  | c :: Invoke: c.type.ret == #'void
-  | c :: CallBr: c.type.ret == #'void
-  | ~else: #false
-
 //==============================================================================
 // Debug-info enumerations and flags
-
-fun dwarf_text(prefix :~ String, v) :~ String:
-  match v
-  | n :: Int: to_string(n)
-  | ~else: prefix +& v
 
 fun camel(sym :~ Symbol) :~ String:
   def parts :~ List = to_string(sym).split("_")
@@ -295,40 +253,6 @@ fun sp_flags_text(flags :~ Set) :~ String:
         skip_when !(f is_a Int)
         to_string(f)
     join(named.sort() ++ nums, " | ")
-
-fun emission_kind_text(k :~ DIEmissionKind) :~ String:
-  match k
-  | #'no_debug: "NoDebug"
-  | #'full_debug: "FullDebug"
-  | #'line_tables_only: "LineTablesOnly"
-  | #'debug_directives_only: "DebugDirectivesOnly"
-
-fun name_table_kind_text(k :~ DINameTableKind) :~ String:
-  match k
-  | #'default: "Default"
-  | #'gnu: "GNU"
-  | #'none: "None"
-  | #'apple: "Apple"
-
-fun checksum_kind_text(k :~ DIChecksumKind) :~ String:
-  match k
-  | #'md5: "CSK_MD5"
-  | #'sha1: "CSK_SHA1"
-  | #'sha256: "CSK_SHA256"
-
-fun fixed_point_kind_text(k :~ DIFixedPointKind) :~ String:
-  match k
-  | #'binary: "Binary"
-  | #'decimal: "Decimal"
-  | #'rational: "Rational"
-
-// The fields of a specialized node, in order.
-class Fields(mutable items :~ List):
-  constructor (): super([])
-  method add(name :~ String, text :~ String) :~ Void:
-    items := items.add(name ++ ": " ++ text)
-  method text() :~ String:
-    join(items, ", ")
 
 //==============================================================================
 // Attributes
@@ -447,1516 +371,118 @@ def value_attr_kinds :~ Set:
     #'dereferenceable, #'dereferenceable_or_null, #'initializes, #'memory, #'nofpclass, #'range,
     #'vscale_range}
 
-// The order of attributes: other attributes by kind code, then string
-// attributes by key, as the encoder sorts them.
-fun attr_code(a) :~ Int:
+// The text of an attribute, in an attribute group or inline.
+fun attr_text(
+  a, in_group :~ Boolean, type_text :~ Function.of_arity(1), ~aarch64: aarch64 :~ Boolean,
+) :~ String:
+  fun fail_attr(msg, v):
+    fail(msg, val("value", v), val("attribute", a))
   match a
-  | k :: IntAttr: encode_attr_kind(k.kind)
-  | k :: TypeAttr: encode_attr_kind(k.kind)
-  | k :: RangeAttr: encode_attr_kind(k.kind)
-  | k :: RangeListAttr: encode_attr_kind(k.kind)
-  | k: encode_attr_kind(k)
-
-fun attr_less(a, b) :~ Boolean:
-  match a
-  | sa :: StringAttr:
-      match b
-      | sb :: StringAttr: (sa.key :~ Bytes) < (sb.key :~ Bytes)
-      | ~else: #false
-  | ~else:
-      match b
-      | _ :: StringAttr: #true
-      | ~else: attr_code(a) < attr_code(b)
-
-fun sorted_attrs(s :~ Set) :~ List:
-  (for List (a in s): a).sort(attr_less)
-
-//==============================================================================
-// The local context of a function: the numbers of its unnamed locals, the
-// numbers of its blocks and instructions (or `#false` for those that aren't
-// numbered), and the definitions of its locals, for inferring their types.
-
-class Numbering(nums :~ Map, block_nums :~ List, inst_nums :~ List)
-
-class FnCtx(
-  fn,
-  numbering :~ Numbering,
-  defs :~ Map,
-  types :~ MutableMap,
-  pending :~ MutableSet,
-)
-
-//==============================================================================
-// The printer, with the context of a module (or none).
-
-// The program address space of a data layout, which is the default for
-// functions and calls. (LLVM's parser doesn't take the defaults for global
-// variables and allocas from the data layout; they are always 0.)
-fun program_addrspace(dl :~ String) :~ Int:
-  for values(r = 0) (part :~ String in dl.split("-")):
-    if part.length() > 1 && part.substring(0, 1) == "P"
-    | String.to_int(part.substring(1, part.length())) || r
-    | r
-
-class Printer(
-  who :~ String,
-  // The structs, by name, and the numbers of unnamed ones (or `#false` for
-  // no module).
-  structs :~ Map,
-  struct_nums :~ maybe(Map),
-  // The types of global values and the numbers of unnamed ones, by name key
-  // (or `#false` for no module).
-  globals :~ maybe(Map),
-  global_nums :~ maybe(Map),
-  functions :~ Map,
-  demangle,
-  program_as :~ Int,
-  aarch64 :~ Boolean,
-  // Whether function attributes are written as attribute groups.
-  use_groups :~ Boolean,
-):
-  field demangled :~ MutableMap = MutableMap()
-  field groups :~ MutableMap = MutableMap()
-  field group_list :~ List = []
-  field numberings :~ MutableMap = MutableMap()
-
-  method fail(msg :~ String, & details):
-    error(
-      ~who: who, msg,
-      & for List (d in details):
-        match d
-        | [label :: String, v]: error.val(~label: label, v)
-        | v: error.val(v))
-
-  //----------------------------------------------------------------------------
-  // Names
-
-  method gname(name) :~ String:
-    match name
-    | n :: Int:
-        match global_nums
-        | nums :: Map:
-            "@" +& (nums.get(n, #false) || fail("undefined global value", ["name", n]))
-        | ~else: "@" +& n
-    | b :: Bytes:
-        check_name(b, "global value")
-        "@" ++ (demangled_name(b) || name_text(b))
-
-  method demangled_name(b :~ Bytes) :~ maybe(String):
-    match demangle
-    | #false: #false
-    | d :: Function:
-        if demangled.has_key(b)
-        | demangled[b]
-        | def s:
-            match d(b)
-            | s :: String: s
-            | ~else: #false
-          demangled[b] := s
-          s
-    | ~else: #false
-
-  // A parser takes an empty name for no name, and ends a name at a NUL.
-  method check_name(b :~ Bytes, what :~ String) :~ Void:
-    when b.length() == 0
-    | fail("the name of a " ++ what ++ " is empty", ["name", b])
-    for (c in b):
-      when c == 0
-      | fail("the name of a " ++ what ++ " contains a NUL byte", ["name", b])
-
-  method sname(name) :~ String:
-    match name
-    | n :: Int:
-        match struct_nums
-        | nums :: Map:
-            "%" +& (nums.get(n, #false) || fail("undefined identified struct", ["name", n]))
-        | ~else: "%" +& n
-    | b :: Bytes:
-        check_name(b, "struct")
-        "%" ++ name_text(b)
-
-  method comdat_text(b :~ Bytes) :~ String:
-    "$" ++ (demangled_name(b) || (if b.length() == 0 | "\"\"" | name_text(b)))
-
-  //----------------------------------------------------------------------------
-  // Types
-
-  method type(t :~ Type) :~ String:
-    match t
-    | it :: IntType: "i" +& it.bits
-    | bt :: ByteType: "b" +& bt.bits
-    | p :: PtrType:
-        if p.addrspace == 0 | "ptr" | "ptr addrspace(" +& p.addrspace +& ")"
-    | f :: FunctionType:
-        def params :~ List:
-          (for List (p in f.params): type(p)) ++ (if f.vararg | ["..."] | [])
-        type(f.ret) ++ " (" ++ join(params, ", ") ++ ")"
-    | s :: StructType: struct_body(s.elements, s.packed)
-    | n :: NamedType: sname(n.name)
-    | a :: ArrayType: "[" +& a.length +& " x " ++ type(a.element) ++ "]"
-    | v :: VectorType:
-        "<" ++ (if v.scalable | "vscale x " | "") +& v.length +& " x " ++ type(v.element) ++ ">"
-    | tt :: TargetExtType:
-        "target(" ++ join(
-          [quoted_string(tt.name)]
-            ++ (for List (p in tt.types): type(p))
-            ++ (for List (n in tt.ints): to_string(n)),
-          ", ") ++ ")"
-    | ~else: to_string(t)
-
-  method struct_body(elements :~ List, packed :~ Boolean) :~ String:
-    def inner:
-      if elements.length() == 0
-      | "{}"
-      | "{ " ++ join(for List (e in elements): type(e), ", ") ++ " }"
-    if packed | "<" ++ inner ++ ">" | inner
-
-  method is_packed(t :~ Type) :~ Boolean:
-    match t
-    | s :: StructType: s.packed
-    | n :: NamedType:
-        match structs.get(n.name, #false)
-        | ns :: NamedStruct: ns.packed
-        | ~else: #false
-    | ~else: #false
-
-  //----------------------------------------------------------------------------
-  // Constants
-
-  method global_type(name) :~ Type:
-    match globals
-    | m :: Map:
-        m.get(name_key(name), #false) || fail("undefined global value", ["name", name])
-    | ~else: ptr
-
-  method const_type(c :~ Constant) :~ Type:
-    constant_type(c, fun (name): global_type(name), ~who: who)
-
-  method tconst(c :~ Constant) :~ String:
-    type(const_type(c)) ++ " " ++ const(c)
-
-  method splat(t :~ VectorType, s :~ String) :~ String:
-    "splat (" ++ type(t.element) ++ " " ++ s ++ ")"
-
-  method const(c :~ Constant) :~ String:
-    match c
-    | g :: GlobalRef: gname(g.name)
-    | k :: IntConstant:
-        match k.type
-        | v :: VectorType: splat(v, int_text(v.element, k.value))
-        | t :: IntType: int_text(t, k.value)
-    | k :: FloatConstant:
-        match k.type
-        | v :: VectorType: splat(v, float_text(v.element, k.bits))
-        | t: float_text(t, k.bits)
-    | k :: ByteConstant:
-        match k.type
-        | v :: VectorType: splat(v, to_string(signed(k.value, byte_width(v))))
-        | t :: ByteType: to_string(signed(k.value, t.bits))
-    | k :: NullConstant:
-        match k.type
-        | _ :: PtrType: "null"
-        | #'token: "none"
-        | ~else: "zeroinitializer"
-    | _ :: UndefConstant: "undef"
-    | _ :: PoisonConstant: "poison"
-    | k :: AggregateConstant:
-        def elts :~ List = for List (e in k.elements): tconst(e)
-        match k.type
-        | _ :: ArrayType:
-            if elts.length() == 0 | "zeroinitializer" | "[" ++ join(elts, ", ") ++ "]"
-        | _ :: VectorType: "<" ++ join(elts, ", ") ++ ">"
-        | t:
-            def inner:
-              if elts.length() == 0 | "{}" | "{ " ++ join(elts, ", ") ++ " }"
-            if is_packed(t) | "<" ++ inner ++ ">" | inner
-    | k :: DataConstant:
-        def (et :~ Type, vector):
-          match k.type
-          | a :: ArrayType: values(a.element, #false)
-          | v :: VectorType: values(v.element, #true)
-        if !vector && et == i8
-        | def bs = Bytes.make(k.elements.length(), 0)
-          for (e in k.elements, j in 0..): bs[j] := e
-          "c" ++ quoted(bs)
-        | def elts :~ List:
-            for List (e in k.elements):
-              type(et) ++ " "
-                ++ (match et
-                    | it :: IntType: int_text(it, e)
-                    | bt :: ByteType: to_string(signed(e, bt.bits))
-                    | ~else: float_text(et, e))
-          if vector
-          | "<" ++ join(elts, ", ") ++ ">"
-          | "[" ++ join(elts, ", ") ++ "]"
-    | k :: StringConstant: "c" ++ quoted(k.bytes)
-    | k :: CastConstant:
-        to_string(k.op) ++ " (" ++ tconst(k.value) ++ " to " ++ type(k.type) ++ ")"
-    | k :: BinaryConstant:
-        to_string(k.op) ++ binary_flags_text(k.flags)
-          ++ " (" ++ tconst(k.lhs) ++ ", " ++ tconst(k.rhs) ++ ")"
-    | k :: GepConstant:
-        "getelementptr" ++ gep_flags_text(k.flags)
-          ++ (match k.inrange
-              | r :: InRange: " inrange(" +& r.start +& ", " +& r.end +& ")"
-              | ~else: "")
-          ++ " ("
-          ++ join(
-            [type(k.source_type), tconst(k.base), & for List (i in k.indices): tconst(i)],
-            ", ")
-          ++ ")"
-    | k :: ExtractElementConstant:
-        "extractelement (" ++ tconst(k.vec) ++ ", " ++ tconst(k.index) ++ ")"
-    | k :: InsertElementConstant:
-        "insertelement (" ++ tconst(k.vec) ++ ", " ++ tconst(k.value) ++ ", " ++ tconst(k.index)
-          ++ ")"
-    | k :: ShuffleVectorConstant:
-        match splatted_int(k)
-        | e :: IntConstant: "splat (" ++ tconst(e) ++ ")"
-        | ~else:
-            "shufflevector (" ++ tconst(k.v1) ++ ", " ++ tconst(k.v2) ++ ", "
-              ++ shuffle_mask(k.mask, const_type(k.v1)) ++ ")"
-    | k :: InlineAsm:
-        "asm" ++ (if k.side_effects | " sideeffect" | "")
-          ++ (if k.align_stack | " alignstack" | "")
-          ++ (if k.intel_dialect | " inteldialect" | "")
-          ++ (if k.can_throw | " unwind" | "")
-          ++ " " ++ quoted(k.asm) ++ ", " ++ quoted_string(k.constraints)
-    | k :: BlockAddressConstant:
-        "blockaddress(" ++ gname(k.function.name) ++ ", "
-          ++ block_ref(k.function.name, k.block) ++ ")"
-    | k :: DsoLocalEquivalent: "dso_local_equivalent " ++ gname(k.global.name)
-    | k :: NoCfiConstant: "no_cfi " ++ gname(k.global.name)
-    | k :: PtrAuthConstant:
-        "ptrauth (" ++ join(
-          [tconst(k.pointer), "i32 " +& k.key, "i64 " +& signed(k.discriminator, 64),
-           tconst(k.addr_discriminator), tconst(k.deactivation_symbol)],
-          ", ") ++ ")"
-
-  // A shufflevector's mask, given the type of the first operand.
-  method shuffle_mask(mask :~ List, t :~ Type) :~ String:
-    def scalable = t is_a VectorType && (t :~ VectorType).scalable
-    def text:
-      cond
-      | (for all (m in mask): !m): "poison"
-      | (for all (m in mask): m == 0): "zeroinitializer"
-      | scalable:
-          fail("a scalable shufflevector's mask is not all zero or poison", ["mask", mask])
-      | ~else:
-          "<" ++ join(for List (m in mask): if m | "i32 " +& m | "i32 poison", ", ") ++ ">"
-    type(VectorType(mask.length(), i32, ~scalable: scalable)) ++ " " ++ text
-
-  // A block of another function, for a block address.
-  method block_ref(fname, block) :~ String:
-    match block
-    | b :: Bytes:
-        check_name(b, "block")
-        "%" ++ name_text(b)
-    | n :: Int:
-        match functions.get(name_key(fname), #false)
-        | f :: model.Function:
-            "%" +& ((numbering(f).nums.get(n, #false))
-                      || fail("undefined block", ["block", n], ["function", fname]))
-        | ~else: "%" +& n
-
-  //----------------------------------------------------------------------------
-  // Locals
-
-  method numbering(f :~ model.Function) :~ Numbering:
-    def key = name_key(f.name)
-    match numberings.get(key, #false)
-    | n :: Numbering: n
-    | ~else:
-        def n = number_function(f)
-        numberings[key] := n
-        n
-
-  method number_function(f :~ model.Function) :~ Numbering:
-    def nums = MutableMap()
-    def mutable next = 0
-    fun take(name) :~ maybe(Int):
-      match name
-      | k :: Int:
-          when nums.has_key(k)
-          | fail("local is defined twice", ["name", k], ["function", f.name])
-          nums[k] := next
-          next := next + 1
-          next - 1
-      | #false:
-          next := next + 1
-          next - 1
-      | ~else: #false
-    for (n in f.param_names):
-      when n is_a Int
-      | take(n)
-    def (block_nums :~ List, inst_nums :~ List):
-      for values(bs :~ List = [], is :~ List = []) (b :~ model.Block in f.blocks):
-        def bn = if b.name is_a Int | take(b.name) | #false
-        def ins:
-          for List (i :~ Instruction in b.instructions):
-            if is_void(i) | #false | take(i.name)
-        values(bs.add(bn), is.add(ins))
-    Numbering(nums.snapshot(), block_nums, inst_nums)
-
-  method fn_ctx(f :~ model.Function) :~ FnCtx:
-    def defs = MutableMap()
-    for (n in f.param_names, t in f.type.params):
-      defs[name_key(n)] := t
-    for (b :~ model.Block in f.blocks):
-      for (i :~ Instruction in b.instructions):
-        match i.name
-        | #false: #void
-        | n: defs[name_key(n)] := i
-    FnCtx(f, numbering(f), defs.snapshot(), MutableMap(), MutableSet())
-
-  method local(name, fc :~ maybe(FnCtx)) :~ String:
-    match name
-    | b :: Bytes:
-        check_name(b, "local")
-        "%" ++ name_text(b)
-    | n :: Int:
-        match fc
-        | fc :: FnCtx:
-            "%" +& (fc.numbering.nums.get(n, #false) || fail("undefined local", ["name", n]))
-        | ~else: "%" +& n
-
-  method local_type(name, fc :~ maybe(FnCtx)) :~ Type:
-    match fc
-    | fc :: FnCtx:
-        def key = name_key(name)
-        match fc.types.get(key, #false)
-        | t :: Type: t
-        | ~else:
-            match fc.defs.get(key, #false)
-            | i :: Instruction:
-                when key in fc.pending
-                | fail("the type of a local depends on itself", ["name", name])
-                fc.pending.add(key)
-                def t = result_type(i, fun (v): type_of(v, fc), structs, ~who: who)
-                fc.pending.remove(key)
-                fc.types[key] := t
-                t
-            | t :: Type: t
-            | ~else: fail("undefined local", ["name", name])
-    | ~else:
-        fail("the type of a local is unknown without its function", ["name", name])
-
-  method type_of(v :~ Value, fc :~ maybe(FnCtx)) :~ Type:
-    value_type(
-      v, fun (n): local_type(n, fc), fun (name): global_type(name),
-      ~who: who)
-
-  method value(v :~ Value, fc :~ maybe(FnCtx)) :~ String:
-    match v
-    | l :: LocalRef: local(l.name, fc)
-    | m :: MetadataValue: md_operand(m.md, fc)
-    | c :: Constant: const(c)
-
-  method tvalue(v :~ Value, fc :~ maybe(FnCtx)) :~ String:
-    type(type_of(v, fc)) ++ " " ++ value(v, fc)
-
-  method label(name, fc :~ maybe(FnCtx)) :~ String:
-    "label " ++ local(name, fc)
-
-  //----------------------------------------------------------------------------
-  // Metadata as operands
-
-  method md_operand(md, fc :~ maybe(FnCtx)) :~ String:
-    match md
-    | b :: Bytes: "!" ++ quoted(b)
-    | n :: Int: "!" +& n
-    | c :: Constant: tconst(c)
-    | l :: LocalRef: tvalue(l, fc)
-    | a :: DIArgList:
-        "!DIArgList(" ++ join(for List (x in a.args): tvalue(x, fc), ", ") ++ ")"
-
-  method md_element(e) :~ String:
-    match e
-    | #false: "null"
-    | b :: Bytes: "!" ++ quoted(b)
-    | n :: Int: "!" +& n
-    | c :: Constant: tconst(c)
-
-  // The attachments of an instruction (a node for each kind) or of a global
-  // value (a list of them for each kind).
-  method attachments(md :~ Map, sep :~ String) :~ String:
-    def keys :~ List = md.keys().sort()
-    join(
-      for List:
-        each k :~ String in keys
-        def nodes = md[k]
-        each n in (if nodes is_a List | nodes | [nodes]) :~ List
-        sep ++ "!" ++ md_ident(utf8(k)) ++ " !" +& n,
-      "")
-
-  method di_location(dl :~ DebugLoc) :~ String:
-    def f = Fields()
-    when dl.line != 0 | f.add("line", to_string(dl.line))
-    when dl.column != 0 | f.add("column", to_string(dl.column))
-    f.add("scope", "!" +& dl.scope)
-    when dl.inlined_at | f.add("inlinedAt", "!" +& dl.inlined_at)
-    when dl.implicit_code | f.add("isImplicitCode", "true")
-    when dl.atom_group != 0 | f.add("atomGroup", to_string(dl.atom_group))
-    when dl.atom_rank != 0 | f.add("atomRank", to_string(dl.atom_rank))
-    "!DILocation(" ++ f.text() ++ ")"
-
-  method debug_record(r :~ DebugRecord, fc :~ maybe(FnCtx)) :~ String:
-    match r
-    | d :: DbgValue:
-        "#dbg_value(" ++ md_operand(d.value, fc) +& ", !" +& d.variable +& ", !" +& d.expression
-          +& ", !" +& d.location +& ")"
-    | d :: DbgDeclare:
-        "#dbg_declare(" ++ md_operand(d.value, fc) +& ", !" +& d.variable +& ", !" +& d.expression
-          +& ", !" +& d.location +& ")"
-    | d :: DbgDeclareValue:
-        "#dbg_declare_value(" ++ md_operand(d.value, fc) +& ", !" +& d.variable +& ", !"
-          +& d.expression +& ", !" +& d.location +& ")"
-    | d :: DbgAssign:
-        "#dbg_assign(" ++ md_operand(d.value, fc) +& ", !" +& d.variable +& ", !" +& d.expression
-          +& ", !" +& d.assign_id +& ", " ++ md_operand(d.address, fc) +& ", !"
-          +& d.address_expression +& ", !" +& d.location +& ")"
-    | d :: DbgLabel: "#dbg_label(!" +& d.label +& ", !" +& d.location +& ")"
-
-  //----------------------------------------------------------------------------
-  // Attributes
-
-  method attr(a, in_group :~ Boolean) :~ String:
-    def fail_attr = fun (msg, v): fail(msg, ["value", v], ["attribute", a])
-    match a
-    | s :: StringAttr:
-        quoted(s.key) ++ (if (s.value :~ Bytes).length() == 0 | "" | "=" ++ quoted(s.value))
-    | k :: IntAttr:
-        def v = k.value
-        match k.kind
-        | #'align: (if in_group | "align=" +& v | "align " +& v)
-        | #'alignstack: (if in_group | "alignstack=" +& v | "alignstack(" +& v +& ")")
-        | #'dereferenceable: "dereferenceable(" +& v +& ")"
-        | #'dereferenceable_or_null: "dereferenceable_or_null(" +& v +& ")"
-        | #'dead_on_return:
-            match v
-            | 0: fail_attr("dead_on_return attribute has no size", v)
-            | 0xFFFFFFFFFFFFFFFF: "dead_on_return"
-            | ~else: "dead_on_return(" +& v +& ")"
-        | #'allocsize:
-            def n = v bits.and 0xFFFFFFFF
-            "allocsize(" +& (v bits.(>>) 32) +& (if n == 0xFFFFFFFF | "" | "," +& n) +& ")"
-        | #'vscale_range:
-            "vscale_range(" +& (v bits.(>>) 32) +& "," +& (v bits.and 0xFFFFFFFF) +& ")"
-        | #'uwtable:
-            match v
-            | 1: "uwtable(sync)"
-            | 2: "uwtable(async)"
-            | ~else: fail_attr("uwtable attribute has an invalid kind", v)
-        | #'allockind: allockind_text(v)
-        | #'memory: memory_text(v, aarch64, fail_attr)
-        | #'captures: captures_text(v, fail_attr)
-        | #'nofpclass: nofpclass_text(v, fail_attr)
-        | #'denormal_fpenv: denormal_text(v, fail_attr)
-        | ~else: fail("attribute cannot be written as text", ["attribute", a])
-    | k :: TypeAttr:
-        match k.type
-        | t :: Type when k.kind in type_attr_kinds: to_string(k.kind) ++ "(" ++ type(t) ++ ")"
-        | _ :: Type: fail("attribute cannot be written as text", ["attribute", a])
-        | ~else: fail("type attribute without a type cannot be written as text", ["attribute", a])
-    | k :: RangeAttr when k.kind == #'range:
-        "range(i" +& k.bits +& " " +& k.signed_lower +& ", " +& k.signed_upper +& ")"
-    | k :: RangeListAttr when k.kind == #'initializes && k.ranges.length() > 0:
-        "initializes("
-          ++ join(
-            for List (r :~ Pair in k.ranges):
-              "(" +& signed(r.first, k.bits) +& ", " +& signed(r.rest, k.bits) +& ")",
-            ", ")
-          ++ ")"
-    | k :: Int: fail("attribute of an unknown kind cannot be written as text", ["kind", k])
-    | _ :: (RangeAttr || RangeListAttr):
-        fail("attribute cannot be written as text", ["attribute", a])
-    | k when k in type_attr_kinds:
-        fail("type attribute without a type cannot be written as text", ["attribute", a])
-    | k when k in value_attr_kinds:
-        fail("attribute without a value cannot be written as text", ["attribute", a])
-    | k: to_string(k)
-
-  // An inline set of attributes.
-  method attrs(s :~ Set) :~ String:
-    join(for List (a in sorted_attrs(s)): attr(a, #false), " ")
-
-  // Joins the nonempty strings with spaces.
-  method words(strs :~ List) :~ String:
-    join(for List (s :~ String in strs): skip_when s == ""; s, " ")
-
-  // The function attributes of a function, call, or global variable: an
-  // attribute group (with a leading space), or inline.
-  method fn_attrs(s :~ Set) :~ String:
-    cond
-    | s.length() == 0: ""
-    | use_groups:
-        def id:
-          match groups.get(s, #false)
-          | id :: Int: id
-          | ~else:
-              def id = group_list.length()
-              groups[s] := id
-              group_list := group_list.add(s)
-              id
-        " #" +& id
-    | ~else:
-        " " ++ join(for List (a in sorted_attrs(s)): attr(a, #false), " ")
-
-  method write_groups(out :~ Port.Output) :~ Void:
-    when group_list.length() > 0
-    | out.write_string("\n")
-    for (s :~ Set in group_list, i in 0..):
-      out.write_string(
-        "attributes #" +& i +& " = { "
-          ++ join(for List (a in sorted_attrs(s)): attr(a, #true), " ")
-          ++ " }\n")
-
-  //----------------------------------------------------------------------------
-  // Instructions
-
-  // The parts of a call, invoke, or callbr from its calling convention to its
-  // operand bundles.
-  method call_text(
-    cc :~ CallingConv,
-    ftype :~ FunctionType,
-    callee :~ Value,
-    args :~ List,
-    attributes :~ AttributeList,
-    bundles :~ List,
-    fc :~ maybe(FnCtx),
-    ~addrspace: addrspace :~ Boolean = #true,
-    ~forwards_varargs: forwards_varargs :~ Boolean = #false,
-  ) :~ String:
-    def callee_text:
-      match callee
-      | a :: InlineAsm: const(a)
-      | ~else: value(callee, fc)
-    def callee_as:
-      match callee
-      | _ :: InlineAsm: program_as
-      | ~else:
-          match type_of(callee, fc)
-          | p :: PtrType: p.addrspace
-          | t: fail("callee is not a pointer", ["type", t])
-    def as_text:
-      cond
-      | callee_as == program_as: ""
-      | addrspace: " addrspace(" +& callee_as +& ")"
-      | ~else:
-          fail(
-            "callbr's callee is not in the program address space",
-            ["address space", callee_as])
-    def params :~ List = ftype.params
-    def arg_texts :~ List:
-      for List (a in args, i in 0..):
-        def t = if i < params.length() | params[i] | type_of(a, fc)
-        def pattrs :~ List = attributes.params
-        words([type(t), if i < pattrs.length() | attrs(pattrs[i]) | "", value(a, fc)])
-    "" ++ (if cc == #'ccc | "" | " " ++ cc_text(cc))
-      ++ (if attributes.ret.length() == 0 | "" | " " ++ attrs(attributes.ret))
-      ++ as_text
-      ++ " " ++ (if ftype.vararg | type(ftype) | type(ftype.ret))
-      ++ " " ++ callee_text ++ "("
-      ++ join(arg_texts ++ (if forwards_varargs | ["..."] | []), ", ") ++ ")"
-      ++ fn_attrs(attributes.function)
-      ++ bundles_text(bundles, fc)
-
-  method bundles_text(bundles :~ List, fc :~ maybe(FnCtx)) :~ String:
-    if bundles.length() == 0
-    | ""
-    | " [ "
+  | s :: StringAttr:
+      quoted(s.key) ++ (if (s.value :~ Bytes).length() == 0 | "" | "=" ++ quoted(s.value))
+  | k :: IntAttr:
+      def v = k.value
+      match k.kind
+      | #'align: (if in_group | "align=" +& v | "align " +& v)
+      | #'alignstack: (if in_group | "alignstack=" +& v | "alignstack(" +& v +& ")")
+      | #'dereferenceable: "dereferenceable(" +& v +& ")"
+      | #'dereferenceable_or_null: "dereferenceable_or_null(" +& v +& ")"
+      | #'dead_on_return:
+          match v
+          | 0: fail_attr("dead_on_return attribute has no size", v)
+          | 0xFFFFFFFFFFFFFFFF: "dead_on_return"
+          | ~else: "dead_on_return(" +& v +& ")"
+      | #'allocsize:
+          def n = v bits.and 0xFFFFFFFF
+          "allocsize(" +& (v bits.(>>) 32) +& (if n == 0xFFFFFFFF | "" | "," +& n) +& ")"
+      | #'vscale_range:
+          "vscale_range(" +& (v bits.(>>) 32) +& "," +& (v bits.and 0xFFFFFFFF) +& ")"
+      | #'uwtable:
+          match v
+          | 1: "uwtable(sync)"
+          | 2: "uwtable(async)"
+          | ~else: fail_attr("uwtable attribute has an invalid kind", v)
+      | #'allockind: allockind_text(v)
+      | #'memory: memory_text(v, aarch64, fail_attr)
+      | #'captures: captures_text(v, fail_attr)
+      | #'nofpclass: nofpclass_text(v, fail_attr)
+      | #'denormal_fpenv: denormal_text(v, fail_attr)
+      | ~else: fail("attribute cannot be written as text", val("attribute", a))
+  | k :: TypeAttr:
+      match k.type
+      | t :: Type when k.kind in type_attr_kinds: to_string(k.kind) ++ "(" ++ type_text(t) ++ ")"
+      | _ :: Type: fail("attribute cannot be written as text", val("attribute", a))
+      | ~else: fail("type attribute without a type cannot be written as text", val("attribute", a))
+  | k :: RangeAttr when k.kind == #'range:
+      "range(i" +& k.bits +& " " +& k.signed_lower +& ", " +& k.signed_upper +& ")"
+  | k :: RangeListAttr when k.kind == #'initializes && k.ranges.length() > 0:
+      "initializes("
         ++ join(
-          for List (b :~ OperandBundle in bundles):
-            quoted(b.tag) ++ "(" ++ join(for List (v in b.inputs): tvalue(v, fc), ", ") ++ ")",
+          for List (r :~ Pair in k.ranges):
+            "(" +& wrap_signed(r.first, k.bits) +& ", " +& wrap_signed(r.rest, k.bits) +& ")",
           ", ")
-        ++ " ]"
+        ++ ")"
+  | k :: Int: fail("attribute of an unknown kind cannot be written as text", val("kind", k))
+  | _ :: (RangeAttr || RangeListAttr):
+      fail("attribute cannot be written as text", val("attribute", a))
+  | k when k in type_attr_kinds:
+      fail("type attribute without a type cannot be written as text", val("attribute", a))
+  | k when k in value_attr_kinds:
+      fail("attribute without a value cannot be written as text", val("attribute", a))
+  | k: to_string(k)
 
-  method align_text(a :~ maybe(Int)) :~ String:
-    if a | ", align " +& a | ""
-
-  method atomic_text(o :~ Ordering, scope :~ String) :~ String:
-    if o == #'not_atomic | "" | syncscope_text(scope) ++ " " +& o
-
-  method inst_body(i :~ Instruction, fc :~ maybe(FnCtx)) :~ String:
-    match i
-    | r :: Ret:
-        match r.value
-        | #false: "ret void"
-        | v: "ret " ++ tvalue(v, fc)
-    | b :: Br: "br " ++ label(b.dest, fc)
-    | b :: CondBr:
-        "br " ++ tvalue(b.cond, fc) ++ ", " ++ label(b.then, fc) ++ ", " ++ label(b.else, fc)
-    | s :: Switch:
-        "switch " ++ tvalue(s.value, fc) ++ ", " ++ label(s.default, fc) ++ " ["
-          ++ join(
-            for List (c :~ SwitchCase in s.cases):
-              "\n    " ++ tconst(c.value) ++ ", " ++ label(c.dest, fc),
-            "")
-          ++ "\n  ]"
-    | b :: IndirectBr:
-        "indirectbr " ++ tvalue(b.address, fc) ++ ", ["
-          ++ join(for List (d in b.dests): label(d, fc), ", ") ++ "]"
-    | c :: Invoke:
-        "invoke"
-          ++ call_text(c.cc, c.type, c.callee, c.args, c.attributes, c.bundles, fc)
-          ++ "\n          to " ++ label(c.normal, fc) ++ " unwind " ++ label(c.unwind, fc)
-    | r :: Resume: "resume " ++ tvalue(r.value, fc)
-    | _ :: Unreachable: "unreachable"
-    | b :: Binary:
-        to_string(b.op) ++ binary_flags_text(b.flags) ++ fast_math_text(b.fast_math)
-          ++ " " ++ tvalue(b.lhs, fc) ++ ", " ++ value(b.rhs, fc)
-    | n :: FNeg: "fneg" ++ fast_math_text(n.fast_math) ++ " " ++ tvalue(n.value, fc)
-    | c :: Cast:
-        to_string(c.op) ++ fast_math_text(c.fast_math) ++ cast_flags_text(c.flags)
-          ++ " " ++ tvalue(c.value, fc) ++ " to " ++ type(c.type)
-    | c :: ICmp:
-        "icmp" ++ (if c.samesign | " samesign" | "") +& " " +& c.pred
-          ++ " " ++ tvalue(c.lhs, fc) ++ ", " ++ value(c.rhs, fc)
-    | c :: FCmp:
-        "fcmp" ++ fast_math_text(c.fast_math) +& " " +& c.pred
-          ++ " " ++ tvalue(c.lhs, fc) ++ ", " ++ value(c.rhs, fc)
-    | s :: Select:
-        "select" ++ fast_math_text(s.fast_math) ++ " " ++ tvalue(s.cond, fc) ++ ", "
-          ++ tvalue(s.then, fc) ++ ", " ++ tvalue(s.else, fc)
-    | p :: Phi:
-        "phi" ++ fast_math_text(p.fast_math) ++ " " ++ type(p.type) ++ " "
-          ++ join(
-            for List (inc :~ PhiIncoming in p.incoming):
-              "[ " ++ value(inc.value, fc) ++ ", " ++ local(inc.block, fc) ++ " ]",
-            ", ")
-    | a :: Alloca:
-        "alloca" ++ (if a.inalloca | " inalloca" | "") ++ (if a.swifterror | " swifterror" | "")
-          ++ " " ++ type(a.type)
-          ++ (if a.count == IntConstant(i32, 1) | "" | ", " ++ tvalue(a.count, fc))
-          ++ align_text(a.align)
-          ++ (if a.addrspace == 0 | "" | ", addrspace(" +& a.addrspace +& ")")
-    | l :: Load:
-        "load" ++ (if l.ordering != #'not_atomic | " atomic" | "")
-          ++ (if l.volatile | " volatile" | "")
-          ++ " " ++ type(l.type) ++ ", " ++ tvalue(l.ptr, fc)
-          ++ atomic_text(l.ordering, l.syncscope) ++ align_text(l.align)
-    | s :: Store:
-        "store" ++ (if s.ordering != #'not_atomic | " atomic" | "")
-          ++ (if s.volatile | " volatile" | "")
-          ++ " " ++ tvalue(s.value, fc) ++ ", " ++ tvalue(s.ptr, fc)
-          ++ atomic_text(s.ordering, s.syncscope) ++ align_text(s.align)
-    | f :: Fence: "fence" ++ atomic_text(f.ordering, f.syncscope)
-    | c :: CmpXchg:
-        "cmpxchg" ++ (if c.weak | " weak" | "") ++ (if c.volatile | " volatile" | "")
-          ++ " " ++ tvalue(c.ptr, fc) ++ ", " ++ tvalue(c.cmp, fc) ++ ", " ++ tvalue(c.new, fc)
-          ++ syncscope_text(c.syncscope) +& " " +& c.success +& " " +& c.failure
-          ++ align_text(c.align)
-    | r :: AtomicRmw:
-        "atomicrmw" ++ (if r.volatile | " volatile" | "")
-          ++ (if r.elementwise | " elementwise" | "")
-          +& " " +& r.op ++ " " ++ tvalue(r.ptr, fc) ++ ", " ++ tvalue(r.value, fc)
-          ++ atomic_text(r.ordering, r.syncscope) ++ align_text(r.align)
-    | g :: Gep:
-        "getelementptr" ++ gep_flags_text(g.flags) ++ " " ++ type(g.source_type) ++ ", "
-          ++ join([tvalue(g.base, fc)] ++ (for List (x in g.indices): tvalue(x, fc)), ", ")
-    | c :: Call:
-        def tail = if c.tail == #'none | "" | to_string(c.tail) ++ " "
-        // The parser requires a `...` that says what the call does anyway.
-        def forwards_varargs:
-          match fc
-          | fc :: FnCtx: c.tail == #'musttail && (fc.fn :~ model.Function).type.vararg
-          | ~else: #false
-        tail ++ "call" ++ fast_math_text(c.fast_math)
-          ++ call_text(
-            c.cc, c.type, c.callee, c.args, c.attributes, c.bundles, fc,
-            ~forwards_varargs: forwards_varargs)
-    | l :: LandingPad:
-        "landingpad " ++ type(l.type)
-          ++ (if l.cleanup | "\n          cleanup" | "")
-          ++ join(
-            for List (cl in l.clauses):
-              match cl
-              | c :: CatchClause: "\n          catch " ++ tvalue(c.value, fc)
-              | f :: FilterClause: "\n          filter " ++ tvalue(f.value, fc),
-            "")
-    | e :: ExtractValue:
-        "extractvalue " ++ tvalue(e.agg, fc) ++ ", "
-          ++ join(for List (n in e.indices): to_string(n), ", ")
-    | e :: InsertValue:
-        "insertvalue " ++ tvalue(e.agg, fc) ++ ", " ++ tvalue(e.value, fc) ++ ", "
-          ++ join(for List (n in e.indices): to_string(n), ", ")
-    | e :: ExtractElement: "extractelement " ++ tvalue(e.vec, fc) ++ ", " ++ tvalue(e.index, fc)
-    | e :: InsertElement:
-        "insertelement " ++ tvalue(e.vec, fc) ++ ", " ++ tvalue(e.value, fc) ++ ", "
-          ++ tvalue(e.index, fc)
-    | s :: ShuffleVector:
-        "shufflevector " ++ tvalue(s.v1, fc) ++ ", " ++ tvalue(s.v2, fc) ++ ", "
-          ++ shuffle_mask(s.mask, type_of(s.v1, fc))
-    | v :: VaArg: "va_arg " ++ tvalue(v.list, fc) ++ ", " ++ type(v.type)
-    | f :: Freeze: "freeze " ++ tvalue(f.value, fc)
-    | c :: CatchSwitch:
-        "catchswitch within " ++ value(c.parent, fc) ++ " ["
-          ++ join(for List (h in c.handlers): label(h, fc), ", ") ++ "] unwind "
-          ++ (match c.unwind | #false: "to caller" | u: label(u, fc))
-    | c :: CatchPad:
-        "catchpad within " ++ value(c.parent, fc) ++ " ["
-          ++ join(for List (a in c.args): tvalue(a, fc), ", ") ++ "]"
-    | c :: CleanupPad:
-        "cleanuppad within " ++ value(c.parent, fc) ++ " ["
-          ++ join(for List (a in c.args): tvalue(a, fc), ", ") ++ "]"
-    | c :: CatchRet: "catchret from " ++ value(c.pad, fc) ++ " to " ++ label(c.dest, fc)
-    | c :: CleanupRet:
-        "cleanupret from " ++ value(c.pad, fc) ++ " unwind "
-          ++ (match c.unwind | #false: "to caller" | u: label(u, fc))
-    | c :: CallBr:
-        "callbr"
-          ++ call_text(
-            c.cc, c.type, c.callee, c.args, c.attributes, c.bundles, fc,
-            ~addrspace: #false)
-          ++ "\n          to " ++ label(c.default, fc) ++ " ["
-          ++ join(for List (d in c.indirect): label(d, fc), ", ") ++ "]"
-
-  // An instruction (with its debug records on the lines before it), indented
-  // as in a block; `slot` is its number, if it has one.
-  method inst(
-    i :~ Instruction,
-    fc :~ maybe(FnCtx),
-    slot :~ maybe(Int),
-    ~indent: indent :~ Boolean = #true,
-  ) :~ String:
-    def records:
-      join(
-        for List (r in i.debug_records):
-          "" ++ (if indent | "    " | "") ++ debug_record(r, fc) ++ "\n",
-        "")
-    def lhs:
-      if is_void(i)
-      | when i.name
-        | fail("an instruction without a result has a name", ["name", i.name])
-        ""
-      | match i.name
-        | b :: Bytes: local(b, fc) ++ " = "
-        | n :: Int: "%" +& (slot || n) +& " = "
-        | #false: (if slot | "%" +& slot +& " = " | "")
-    records ++ (if indent | "  " | "") ++ lhs ++ inst_body(i, fc)
-      ++ attachments(i.metadata, ", ")
-      ++ (match i.debug_loc
-          | dl :: DebugLoc: ", !dbg " ++ di_location(dl)
-          | ~else: "")
-
-  //----------------------------------------------------------------------------
-  // Global values
-
-  method dso_text(d :~ Boolean) :~ String:
-    if d | "dso_local " | ""
-
-  method global_var(g :~ GlobalVariable) :~ String:
-    gname(g.name) ++ " = "
-      ++ (if !g.initializer && g.linkage == #'external | "external " | "")
-      ++ linkage_text(g.linkage) ++ dso_text(g.dso_local) ++ visibility_text(g.visibility)
-      ++ dll_text(g.dll_storage) ++ tls_text(g.thread_local)
-      ++ (match unnamed_addr_text(g.unnamed_addr) | "": "" | s: s ++ " ")
-      ++ (if g.addrspace == 0 | "" | "addrspace(" +& g.addrspace +& ") ")
-      ++ (if g.externally_initialized | "externally_initialized " | "")
-      ++ (if g.constant | "constant " | "global ") ++ type(g.type)
-      ++ (match g.initializer | c :: Constant: " " ++ const(c) | ~else: "")
-      ++ (match g.section | s :: Bytes: ", section " ++ quoted(s) | ~else: "")
-      ++ (if (g.partition :~ Bytes).length() == 0 | "" | ", partition " ++ quoted(g.partition))
-      ++ (match g.code_model | #false: "" | m: ", code_model \"" +& m +& "\"")
-      ++ join(
-        for List (f in [#'no_sanitize_address, #'no_sanitize_hwaddress, #'sanitize_memtag,
-                        #'sanitize_address_dyninit]):
-          skip_when !(f in g.sanitizer)
-          ", " +& f,
-        "")
-      ++ (match g.comdat | c :: Bytes: ", comdat(" ++ comdat_text(c) ++ ")" | ~else: "")
-      ++ align_text(g.alignment)
-      ++ attachments(g.metadata, ", ")
-      ++ fn_attrs(g.attributes)
-
-  method check_aliasee_as(what :~ String, c :~ Constant, as :~ Int) :~ Void:
-    match const_type(c)
-    | p :: PtrType when p.addrspace == as: #void
-    | t:
-        fail(
-          what ++ " is not a pointer in the address space of its global value",
-          ["type", t], ["address space", as])
-
-  method alias(a :~ model.Alias) :~ String:
-    check_aliasee_as("aliasee", a.aliasee, a.addrspace)
-    gname(a.name) ++ " = "
-      ++ linkage_text(a.linkage) ++ dso_text(a.dso_local) ++ visibility_text(a.visibility)
-      ++ dll_text(a.dll_storage) ++ tls_text(a.thread_local)
-      ++ (match unnamed_addr_text(a.unnamed_addr) | "": "" | s: s ++ " ")
-      ++ "alias " ++ type(a.type) ++ ", " ++ tconst(a.aliasee)
-      ++ (if (a.partition :~ Bytes).length() == 0 | "" | ", partition " ++ quoted(a.partition))
-
-  method ifunc(f :~ model.IFunc) :~ String:
-    check_aliasee_as("resolver", f.resolver, f.addrspace)
-    gname(f.name) ++ " = "
-      ++ linkage_text(f.linkage) ++ dso_text(f.dso_local) ++ visibility_text(f.visibility)
-      ++ "ifunc " ++ type(f.type) ++ ", " ++ tconst(f.resolver)
-      ++ (if (f.partition :~ Bytes).length() == 0 | "" | ", partition " ++ quoted(f.partition))
-      ++ attachments(f.metadata, ", ")
-
-  method function_header(f :~ model.Function, fc :~ maybe(FnCtx)) :~ String:
-    def al :~ AttributeList = f.attributes
-    def pattrs :~ List = al.params
-    def params :~ List:
-      (for List (t in f.type.params, i in 0..):
-         words(
-           [type(t),
-            if i < pattrs.length() | attrs(pattrs[i]) | "",
-            if f.is_declaration | "" | local(f.param_names[i], fc)]))
-        ++ (if f.type.vararg | ["..."] | [])
-    "" ++ (if f.is_declaration | "declare" ++ attachments(f.metadata, " ") ++ " " | "define ")
-      ++ linkage_text(f.linkage) ++ dso_text(f.dso_local) ++ visibility_text(f.visibility)
-      ++ dll_text(f.dll_storage)
-      ++ (if f.cc == #'ccc | "" | cc_text(f.cc) ++ " ")
-      ++ (if al.ret.length() == 0 | "" | attrs(al.ret) ++ " ")
-      ++ type(f.type.ret) ++ " " ++ gname(f.name) ++ "(" ++ join(params, ", ") ++ ")"
-      ++ (match unnamed_addr_text(f.unnamed_addr) | "": "" | s: " " ++ s)
-      ++ (if f.addrspace == program_as | "" | " addrspace(" +& f.addrspace +& ")")
-      ++ fn_attrs(al.function)
-      ++ (match f.section | s :: Bytes: " section " ++ quoted(s) | ~else: "")
-      ++ (if (f.partition :~ Bytes).length() == 0 | "" | " partition " ++ quoted(f.partition))
-      ++ (match f.comdat | c :: Bytes: " comdat(" ++ comdat_text(c) ++ ")" | ~else: "")
-      ++ (if f.alignment | " align " +& f.alignment | "")
-      ++ (if f.preferred_alignment | " prefalign(" +& f.preferred_alignment +& ")" | "")
-      ++ (match f.gc | s :: String: " gc " ++ quoted_string(s) | ~else: "")
-      ++ (match f.prefix | c :: Constant: " prefix " ++ tconst(c) | ~else: "")
-      ++ (match f.prologue | c :: Constant: " prologue " ++ tconst(c) | ~else: "")
-      ++ (match f.personality | c :: Constant: " personality " ++ tconst(c) | ~else: "")
-      ++ (if f.is_declaration | "" | attachments(f.metadata, " "))
-
-  method block_label(b :~ model.Block, slot :~ maybe(Int)) :~ String:
-    match b.name
-    | n :: Bytes:
-        check_name(n, "block")
-        name_text(n) ++ ":"
-    | n :: Int: to_string(slot || n) ++ ":"
-
-  method write_function(f :~ model.Function, out :~ Port.Output) :~ Void:
-    if f.is_declaration
-    | out.write_string(function_header(f, #false) ++ "\n")
-    | def fc = fn_ctx(f)
-      out.write_string(function_header(f, fc) ++ " {\n")
-      for (b :~ model.Block in f.blocks,
-           bn in fc.numbering.block_nums,
-           ins :~ List in fc.numbering.inst_nums,
-           j in 0..):
-        when j > 0 | out.write_string("\n")
-        out.write_string(block_label(b, bn) ++ "\n")
-        for (i :~ Instruction in b.instructions, slot in ins):
-          out.write_string(inst(i, fc, slot) ++ "\n")
-      out.write_string("}\n")
-
-  //----------------------------------------------------------------------------
-  // Metadata nodes
-
-  method md_node(n) :~ String:
-    def f = Fields()
-    fun md(name :~ String, v) :~ Void:
-      when v | f.add(name, md_element(v))
-    fun md_req(name :~ String, v) :~ Void:
-      f.add(name, md_element(v))
-    fun md_nonnull(name :~ String, v) :~ Void:
-      unless v
-      | fail("a node's " ++ name ++ " cannot be null in text", ["node", n])
-      f.add(name, md_element(v))
-    fun str(name :~ String, b :~ Bytes) :~ Void:
-      when b.length() > 0 | f.add(name, quoted(b))
-    fun str_req(name :~ String, b :~ Bytes) :~ Void:
-      f.add(name, quoted(b))
-    fun uint(name :~ String, v :~ Int) :~ Void:
-      when v != 0 | f.add(name, to_string(v))
-    fun int(name :~ String, v :~ Int) :~ Void:
-      when v != 0 | f.add(name, to_string(v))
-    fun bool(name :~ String, v :~ Boolean) :~ Void:
-      when v | f.add(name, "true")
-    fun flags(name :~ String, s :~ Set) :~ Void:
-      when s.length() > 0 | f.add(name, di_flags_text(s))
-    // A size or offset: a number as an unsigned integer.
-    fun umd(name :~ String, v) :~ Void:
-      match v
-      | #false: #void
-      | k :: IntConstant when k.type == i64: f.add(name, to_string(k.value))
-      | ~else: f.add(name, md_element(v))
-    // A bound or count: a number as a signed integer, unless the parser would
-    // reject it as less than `min`.
-    fun smd(name :~ String, v, ~min: min = #false) :~ Void:
-      match v
-      | #false: #void
-      | k :: IntConstant when k.type == i64 && (!min || k.signed_value >= min):
-          f.add(name, to_string(k.signed_value))
-      | ~else: f.add(name, md_element(v))
-    // A number, where the parser rejects one that's greater than `max`.
-    fun limit(name :~ String, v, max :~ Int) :~ Void:
-      when v is_a Int && v > max
-      | fail("a node's " ++ name ++ " is too large for text", ["value", v], ["node", n])
-    fun dwarf(name :~ String, prefix :~ String, v, max :~ Int) :~ Void:
-      limit(name, v, max)
-      when v != 0 | f.add(name, dwarf_text(prefix, v))
-    fun apint(name :~ String, v :~ IntConstant, is_unsigned :~ Boolean) :~ Void:
-      f.add(name, to_string(if is_unsigned | v.value | v.signed_value))
-    fun node(kind :~ String, distinct :~ Boolean) :~ String:
-      "" ++ (if distinct | "distinct " | "") ++ "!" ++ kind ++ "(" ++ f.text() ++ ")"
-    match n
-    | t :: MDNode:
-        "" ++ (if t.distinct | "distinct " | "")
-          ++ "!{" ++ join(for List (e in t.elements): md_element(e), ", ") ++ "}"
-    | d :: DILocation:
-        uint("line", d.line)
-        uint("column", d.column)
-        md_nonnull("scope", d.scope)
-        md("inlinedAt", d.inlined_at)
-        bool("isImplicitCode", d.is_implicit_code)
-        uint("atomGroup", d.atom_group)
-        uint("atomRank", d.atom_rank)
-        node("DILocation", d.distinct)
-    | d :: GenericDINode:
-        f.add("tag", dwarf_text("DW_TAG_", d.tag))
-        str("header", d.header)
-        when d.operands.length() > 0
-        | f.add("operands", "{" ++ join(for List (e in d.operands): md_element(e), ", ") ++ "}")
-        node("GenericDINode", d.distinct)
-    | d :: DISubrange:
-        smd("count", d.count, ~min: -1)
-        smd("lowerBound", d.lower_bound)
-        smd("upperBound", d.upper_bound)
-        smd("stride", d.stride)
-        node("DISubrange", d.distinct)
-    | d :: DIGenericSubrange:
-        // The parser would make an expression of a plain number.
-        md("count", d.count)
-        md("lowerBound", d.lower_bound)
-        md("upperBound", d.upper_bound)
-        md("stride", d.stride)
-        node("DIGenericSubrange", d.distinct)
-    | d :: DIEnumerator:
-        str_req("name", d.name)
-        apint("value", d.value, d.is_unsigned)
-        bool("isUnsigned", d.is_unsigned)
-        node("DIEnumerator", d.distinct)
-    | d :: DIBasicType:
-        when d.tag != #'base_type | f.add("tag", dwarf_text("DW_TAG_", d.tag))
-        str("name", d.name)
-        md("file", d.file)
-        uint("line", d.line)
-        md("scope", d.scope)
-        umd("size", d.size)
-        uint("align", d.align)
-        uint("dataSize", d.data_size)
-        dwarf("encoding", "DW_ATE_", d.encoding, 0xFF)
-        uint("num_extra_inhabitants", d.num_extra_inhabitants)
-        flags("flags", d.flags)
-        node("DIBasicType", d.distinct)
-    | d :: DIFixedPointType:
-        when d.tag != #'base_type | f.add("tag", dwarf_text("DW_TAG_", d.tag))
-        str("name", d.name)
-        md("file", d.file)
-        uint("line", d.line)
-        md("scope", d.scope)
-        umd("size", d.size)
-        uint("align", d.align)
-        dwarf("encoding", "DW_ATE_", d.encoding, 0xFF)
-        flags("flags", d.flags)
-        f.add("kind", fixed_point_kind_text(d.kind))
-        int("factor", d.factor)
-        def is_unsigned = d.encoding != #'signed_fixed
-        apint("numerator", d.numerator, is_unsigned)
-        apint("denominator", d.denominator, is_unsigned)
-        node("DIFixedPointType", d.distinct)
-    | d :: DIStringType:
-        when d.tag != #'string_type | f.add("tag", dwarf_text("DW_TAG_", d.tag))
-        str("name", d.name)
-        md("stringLength", d.string_length)
-        md("stringLengthExpression", d.string_length_expression)
-        md("stringLocationExpression", d.string_location_expression)
-        umd("size", d.size)
-        uint("align", d.align)
-        dwarf("encoding", "DW_ATE_", d.encoding, 0xFF)
-        node("DIStringType", d.distinct)
-    | d :: DIDerivedType:
-        f.add("tag", dwarf_text("DW_TAG_", d.tag))
-        str("name", d.name)
-        md("file", d.file)
-        uint("line", d.line)
-        md("scope", d.scope)
-        md_req("baseType", d.base_type)
-        umd("size", d.size)
-        uint("align", d.align)
-        umd("offset", d.offset)
-        flags("flags", d.flags)
-        md("extraData", d.extra_data)
-        match d.dwarf_address_space
-        | n :: Int: f.add("dwarfAddressSpace", to_string(n))
-        | ~else: #void
-        md("annotations", d.annotations)
-        match d.ptr_auth
-        | p :: DIPtrAuthData:
-            limit("ptrAuthKey", p.key, 7)
-            f.add("ptrAuthKey", to_string(p.key))
-            f.add("ptrAuthIsAddressDiscriminated", if p.is_address_discriminated | "true" | "false")
-            f.add("ptrAuthExtraDiscriminator", to_string(p.extra_discriminator))
-            f.add("ptrAuthIsaPointer", if p.isa_pointer | "true" | "false")
-            f.add(
-              "ptrAuthAuthenticatesNullValues",
-              if p.authenticates_null_values | "true" | "false")
-        | ~else: #void
-        node("DIDerivedType", d.distinct)
-    | d :: DISubrangeType:
-        str("name", d.name)
-        md("file", d.file)
-        uint("line", d.line)
-        md("scope", d.scope)
-        md("baseType", d.base_type)
-        umd("size", d.size)
-        uint("align", d.align)
-        flags("flags", d.flags)
-        smd("lowerBound", d.lower_bound)
-        smd("upperBound", d.upper_bound)
-        smd("stride", d.stride)
-        smd("bias", d.bias)
-        node("DISubrangeType", d.distinct)
-    | d :: DICompositeType:
-        f.add("tag", dwarf_text("DW_TAG_", d.tag))
-        str("name", d.name)
-        md("file", d.file)
-        uint("line", d.line)
-        md("scope", d.scope)
-        md("baseType", d.base_type)
-        umd("size", d.size)
-        uint("align", d.align)
-        umd("offset", d.offset)
-        flags("flags", d.flags)
-        md("elements", d.elements)
-        dwarf("runtimeLang", "DW_LANG_", d.runtime_lang, 0xFFFF)
-        match d.enum_kind
-        | #false: #void
-        | k:
-            limit("enumKind", k, 1)
-            f.add("enumKind", dwarf_text("DW_APPLE_ENUM_KIND_", k))
-        md("vtableHolder", d.vtable_holder)
-        md("templateParams", d.template_params)
-        str("identifier", d.identifier)
-        md("discriminator", d.discriminator)
-        md("dataLocation", d.data_location)
-        md("associated", d.associated)
-        md("allocated", d.allocated)
-        smd("rank", d.rank)
-        md("annotations", d.annotations)
-        uint("num_extra_inhabitants", d.num_extra_inhabitants)
-        md("specification", d.specification)
-        md("bitStride", d.bit_stride)
-        node("DICompositeType", d.distinct)
-    | d :: DISubroutineType:
-        flags("flags", d.flags)
-        dwarf("cc", "DW_CC_", d.cc, 0xFF)
-        md_req("types", d.types)
-        node("DISubroutineType", d.distinct)
-    | d :: DIFile:
-        str_req("filename", d.filename)
-        str_req("directory", d.directory)
-        match d.checksum_kind
-        | #false: #void
-        | k:
-            f.add("checksumkind", checksum_kind_text(k))
-            f.add("checksum", quoted(d.checksum))
-        match d.source
-        | s :: Bytes: f.add("source", quoted(s))
-        | ~else: #void
-        node("DIFile", d.distinct)
-    | d :: DICompileUnit:
-        match d.language
-        | #false: #void
-        | l: f.add("language", dwarf_text("DW_LANG_", l))
-        match d.source_language_name
-        | #false: #void
-        | l:
-            f.add("sourceLanguageName", dwarf_text("DW_LNAME_", l))
-            uint("sourceLanguageVersion", d.source_language_version)
-        md_nonnull("file", d.file)
-        str("producer", d.producer)
-        bool("isOptimized", d.is_optimized)
-        str("flags", d.flags)
-        uint("runtimeVersion", d.runtime_version)
-        str("splitDebugFilename", d.split_debug_filename)
-        f.add("emissionKind", emission_kind_text(d.emission_kind))
-        md("enums", d.enums)
-        md("retainedTypes", d.retained_types)
-        md("globals", d.globals)
-        md("imports", d.imports)
-        md("macros", d.macros)
-        uint("dwoId", d.dwo_id)
-        unless d.split_debug_inlining | f.add("splitDebugInlining", "false")
-        bool("debugInfoForProfiling", d.debug_info_for_profiling)
-        when d.name_table_kind != #'default
-        | f.add("nameTableKind", name_table_kind_text(d.name_table_kind))
-        bool("rangesBaseAddress", d.ranges_base_address)
-        str("sysroot", d.sysroot)
-        str("sdk", d.sdk)
-        match d.dialect
-        | #false: #void
-        | k: f.add("dialect", dwarf_text("DW_LLVM_LANG_DIALECT_", k))
-        node("DICompileUnit", #true)
-    | d :: DISubprogram:
-        md("scope", d.scope)
-        str("name", d.name)
-        str("linkageName", d.linkage_name)
-        md("file", d.file)
-        uint("line", d.line)
-        md_nonnull("type", d.type)
-        uint("scopeLine", d.scope_line)
-        md("containingType", d.containing_type)
-        uint("virtualIndex", d.virtual_index)
-        int("thisAdjustment", d.this_adjustment)
-        flags("flags", d.flags)
-        f.add("spFlags", sp_flags_text(d.sp_flags))
-        md("unit", d.unit)
-        md("templateParams", d.template_params)
-        md("declaration", d.declaration)
-        md("retainedNodes", d.retained_nodes)
-        md("thrownTypes", d.thrown_types)
-        md("annotations", d.annotations)
-        str("targetFuncName", d.target_func_name)
-        bool("keyInstructions", d.key_instructions)
-        node("DISubprogram", d.distinct)
-    | d :: DILexicalBlock:
-        md_nonnull("scope", d.scope)
-        md("file", d.file)
-        uint("line", d.line)
-        uint("column", d.column)
-        node("DILexicalBlock", d.distinct)
-    | d :: DILexicalBlockFile:
-        md_nonnull("scope", d.scope)
-        md("file", d.file)
-        f.add("discriminator", to_string(d.discriminator))
-        node("DILexicalBlockFile", d.distinct)
-    | d :: DICommonBlock:
-        md_req("scope", d.scope)
-        md("declaration", d.declaration)
-        str("name", d.name)
-        md("file", d.file)
-        uint("line", d.line)
-        node("DICommonBlock", d.distinct)
-    | d :: DINamespace:
-        md_req("scope", d.scope)
-        str("name", d.name)
-        bool("exportSymbols", d.export_symbols)
-        node("DINamespace", d.distinct)
-    | d :: DIMacro:
-        limit("type", d.type, 0xFF)
-        f.add("type", dwarf_text("DW_MACINFO_", d.type))
-        uint("line", d.line)
-        str_req("name", d.name)
-        str("value", d.value)
-        node("DIMacro", d.distinct)
-    | d :: DIMacroFile:
-        limit("type", d.type, 0xFF)
-        when d.type != #'start_file | f.add("type", dwarf_text("DW_MACINFO_", d.type))
-        uint("line", d.line)
-        md_req("file", d.file)
-        md("nodes", d.nodes)
-        node("DIMacroFile", d.distinct)
-    | d :: DIModule:
-        md_req("scope", d.scope)
-        str_req("name", d.name)
-        str("configMacros", d.config_macros)
-        str("includePath", d.include_path)
-        str("apinotes", d.apinotes)
-        md("file", d.file)
-        uint("line", d.line)
-        bool("isDecl", d.is_decl)
-        node("DIModule", d.distinct)
-    | _ :: DIAssignID: "distinct !DIAssignID()"
-    | d :: DITemplateTypeParameter:
-        str("name", d.name)
-        md_req("type", d.type)
-        bool("defaulted", d.defaulted)
-        node("DITemplateTypeParameter", d.distinct)
-    | d :: DITemplateValueParameter:
-        when d.tag != #'template_value_parameter | f.add("tag", dwarf_text("DW_TAG_", d.tag))
-        str("name", d.name)
-        md("type", d.type)
-        bool("defaulted", d.defaulted)
-        md_req("value", d.value)
-        node("DITemplateValueParameter", d.distinct)
-    | d :: DIGlobalVariable:
-        str("name", d.name)
-        md("scope", d.scope)
-        str("linkageName", d.linkage_name)
-        md("file", d.file)
-        uint("line", d.line)
-        md("type", d.type)
-        bool("isLocal", d.is_local)
-        unless d.is_definition | f.add("isDefinition", "false")
-        md("templateParams", d.template_params)
-        md("declaration", d.declaration)
-        uint("align", d.align)
-        md("annotations", d.annotations)
-        node("DIGlobalVariable", d.distinct)
-    | d :: DILocalVariable:
-        md_nonnull("scope", d.scope)
-        str("name", d.name)
-        uint("arg", d.arg)
-        md("file", d.file)
-        uint("line", d.line)
-        md("type", d.type)
-        flags("flags", d.flags)
-        uint("align", d.align)
-        md("annotations", d.annotations)
-        node("DILocalVariable", d.distinct)
-    | d :: DILabel:
-        md_nonnull("scope", d.scope)
-        str_req("name", d.name)
-        md_req("file", d.file)
-        f.add("line", to_string(d.line))
-        limit("column", d.column, 0xFFFF)
-        uint("column", d.column)
-        bool("isArtificial", d.is_artificial)
-        match d.coro_suspend_idx
-        | n :: Int: f.add("coroSuspendIdx", to_string(n))
-        | ~else: #void
-        node("DILabel", d.distinct)
-    | d :: DIExpression:
-        "" ++ (if d.distinct | "distinct " | "")
-          ++ "!DIExpression(" ++ join(for List (e in d.elements): to_string(e), ", ") ++ ")"
-    | d :: DIGlobalVariableExpression:
-        md_req("var", d.var)
-        md_req("expr", d.expr)
-        node("DIGlobalVariableExpression", d.distinct)
-    | d :: DIObjCProperty:
-        str("name", d.name)
-        md("file", d.file)
-        uint("line", d.line)
-        str("setter", d.setter)
-        str("getter", d.getter)
-        uint("attributes", d.attributes)
-        md("type", d.type)
-        node("DIObjCProperty", d.distinct)
-    | d :: DIImportedEntity:
-        f.add("tag", dwarf_text("DW_TAG_", d.tag))
-        md_req("scope", d.scope)
-        md("entity", d.entity)
-        md("file", d.file)
-        uint("line", d.line)
-        str("name", d.name)
-        md("elements", d.elements)
-        node("DIImportedEntity", d.distinct)
-
-  //----------------------------------------------------------------------------
-  // Other module-level entities
-
-  method comdat(c :~ Comdat) :~ String:
-    comdat_text(c.name) ++ " = comdat " +& c.selection
-
-  method named_struct(s :~ NamedStruct) :~ String:
-    sname(s.name) ++ " = type "
-      ++ (match s.body
-          | elts :: List: struct_body(elts, s.packed)
-          | ~else: "opaque")
-
-  method module_asm(a :~ AsmFragment) :~ String:
-    def props :~ List:
-      (if a.target_features == "" | [] | ["target_features: " ++ quoted_string(a.target_features)])
-        ++ (if a.target_cpu == "" | [] | ["target_cpu: " ++ quoted_string(a.target_cpu)])
-    def asm :~ Bytes = a.asm
-    // The parser ends each string with a newline.
-    def body :~ Bytes:
-      if asm.length() > 0 && asm[asm.length() - 1] == 10
-      | rkt.subbytes(asm, 0, asm.length() - 1)
-      | asm
-    def lines :~ List:
-      def (ls :~ List, start):
-        for values(ls :~ List = [], start = 0) (c in body, i in 0..):
-          if c == 10
-          | values(ls.add(rkt.subbytes(body, start, i)), i + 1)
-          | values(ls, start)
-      ls.add(rkt.subbytes(body, start, body.length()))
-    // One string per line, each on a line of its own unless there's only
-    // one.
-    def sep = if lines.length() == 1 | " " | "\n    "
-    "module asm" ++ (if props.length() == 0 | "" | "(" ++ join(props, ", ") ++ ")")
-      ++ join(for List (l in lines): sep ++ quoted(l), "")
-
-  method named_metadata(nm :~ NamedMetadata) :~ String:
-    when (nm.name :~ Bytes).length() == 0
-    | fail("named metadata with an empty name cannot be written as text")
-    "!" ++ md_ident(nm.name) ++ " = !{" ++ join(for List (n in nm.nodes): "!" +& n, ", ") ++ "}"
+fun attrs_text(
+  set :~ Set, in_group :~ Boolean, type_text :~ Function.of_arity(1),
+  ~aarch64: aarch64 :~ Boolean = #false,
+) :~ String:
+  join(
+    for List (a in sorted_attributes(set)): attr_text(a, in_group, type_text, ~aarch64: aarch64),
+    " ")
 
 //==============================================================================
-// Contexts
+// Types
 
-fun global_tables(
-  who :~ String, globals :~ List, functions :~ List, aliases :~ List, ifuncs :~ List,
-) :~ values(Map, Map, Map):
-  def types = MutableMap()
-  def nums = MutableMap()
-  def mutable next = 0
-  fun add(name, t) :~ Void:
-    types[name_key(name)] := t
-    match name
-    | n :: Int:
-        when nums.has_key(n)
-        | error(~who: who, "global value is defined twice", error.val(~label: "name", n))
-        nums[n] := next
-        next := next + 1
-    | ~else: #void
-  for (g :~ GlobalVariable in globals): add(g.name, PtrType(g.addrspace))
-  for (a :~ model.Alias in aliases): add(a.name, PtrType(a.addrspace))
-  for (f :~ model.IFunc in ifuncs): add(f.name, PtrType(f.addrspace))
-  for (f :~ model.Function in functions): add(f.name, PtrType(f.addrspace))
-  def fns:
-    for Map (f :~ model.Function in functions):
-      values(name_key(f.name), f)
-  values(types.snapshot(), nums.snapshot(), fns)
+// The text of a type, where `struct_name` gives that of a struct that is named
+// or opaque.
+fun type_text(t :~ Type, struct_name :~ Function.of_arity(1)) :~ String:
+  fun text(t :~ Type) :~ String:
+    type_text(t, struct_name)
+  match t
+  | IntType(width): "i" +& width
+  | ByteType(width): "b" +& width
+  | PtrType(0): "ptr"
+  | PtrType(addrspace): "ptr addrspace(" +& addrspace +& ")"
+  | f :: FunctionType:
+      def params = (for List (p in f.params): text(p)) ++ (if f.vararg | ["..."] | [])
+      text(f.ret) ++ " (" ++ join(params, ", ") ++ ")"
+  | s :: StructType:
+      if s.name || !s.elements
+      | struct_name(s)
+      | body_text(s, struct_name)
+  | ArrayType(n, element): "[" +& n +& " x " ++ text(element) ++ "]"
+  | v :: VectorType:
+      "<" ++ (if v.scalable | "vscale x " | "") +& v.length +& " x " ++ text(v.element) ++ ">"
+  | TargetExtType(name, types, ints):
+      def parts:
+        [quoted_string(name)] ++ (for List (t in types): text(t))
+          ++ (for List (n in ints): to_string(n))
+      "target(" ++ join(parts, ", ") ++ ")"
+  | ~else: to_string(t)
 
-fun struct_numbers(who :~ String, structs :~ List) :~ Map:
-  for values(m :~ Map = {}) (s :~ NamedStruct in structs):
-    match s.name
-    | n :: Int:
-        when m.has_key(n)
-        | error(~who: who, "identified struct is defined twice", error.val(~label: "name", n))
-        m ++ {n: m.length()}
-    | ~else: m
+// The elements of a struct, in its definition or as a literal struct.
+fun body_text(s :~ StructType, struct_name :~ Function.of_arity(1)) :~ String:
+  match s.elements
+  | #false: "opaque"
+  | elts:
+      def text = join(for List (e in elts :~ List): type_text(e, struct_name), ", ")
+      def braced = if text == "" | "{}" | "{ " ++ text ++ " }"
+      if s.packed | "<" ++ braced ++ ">" | braced
 
-fun is_aarch64(triple :~ String) :~ Boolean:
-  triple.starts_with("aarch64") || triple.starts_with("arm64")
-
-fun module_printer(
-  who :~ String,
-  ~triple: triple :~ String,
-  ~datalayout: datalayout :~ String,
-  ~structs: structs :~ List,
-  ~globals: globals :~ List,
-  ~functions: functions :~ List,
-  ~aliases: aliases :~ List,
-  ~ifuncs: ifuncs :~ List,
-  ~demangle: demangle,
-  ~use_groups: use_groups :~ Boolean,
-) :~ Printer:
-  def (types, nums, fns) = global_tables(who, globals, functions, aliases, ifuncs)
-  Printer(
-    who, struct_table(structs), struct_numbers(who, structs), types, nums, fns, demangle,
-    program_addrspace(datalayout), is_aarch64(triple), use_groups)
-
-fun standalone_printer(who :~ String, demangle) :~ Printer:
-  Printer(who, {}, #false, #false, #false, {}, demangle, 0, #false, #false)
-
-//==============================================================================
-// Modules
-
-fun write_module(
-  out :~ Port.Output,
-  ~source_filename: source_filename :~ Bytes,
-  ~triple: triple :~ String,
-  ~datalayout: datalayout :~ String,
-  ~asm: asm :~ List,
-  ~structs: structs :~ List,
-  ~comdats: comdats :~ List,
-  ~globals: globals :~ List,
-  ~functions: functions :~ List,
-  ~aliases: aliases :~ List,
-  ~ifuncs: ifuncs :~ List,
-  ~metadata: metadata :~ List,
-  ~named_metadata: named_metadata :~ List,
-  ~demangle: demangle,
-  ~who: who :~ String,
-) :~ Void:
-  def p:
-    module_printer(
-      who,
-      ~triple: triple, ~datalayout: datalayout, ~structs: structs, ~globals: globals,
-      ~functions: functions, ~aliases: aliases, ~ifuncs: ifuncs, ~demangle: demangle,
-      ~use_groups: #true)
-  fun line(s :~ String) :~ Void:
-    rkt.#{write-string}(s, out)
-    rkt.#{newline}(out)
-  fun section(items :~ List, f) :~ Void:
-    when items.length() > 0
-    | line("")
-      for (x in items): line(f(x))
-  // Always printed, since a parser would otherwise use the name of its
-  // input instead of an empty name.
-  line("source_filename = " ++ quoted(source_filename))
-  when datalayout != ""
-  | line("target datalayout = " ++ quoted_string(datalayout))
-  when triple != ""
-  | line("target triple = " ++ quoted_string(triple))
-  section(
-    for List (a :~ AsmFragment in asm):
-      skip_when (a.asm :~ Bytes).length() == 0
-      a,
-    fun (x): p.module_asm(x))
-  section(structs, fun (x): p.named_struct(x))
-  section(comdats, fun (x): p.comdat(x))
-  section(globals, fun (x): p.global_var(x))
-  section(
-    aliases ++ ifuncs,
-    fun (x):
-      match x
-      | a :: model.Alias: p.alias(a)
-      | f: p.ifunc(f))
-  for (f :~ model.Function in functions):
-    line("")
-    p.write_function(f, out)
-  p.write_groups(out)
-  section(named_metadata, fun (x): p.named_metadata(x))
-  when metadata.length() > 0
-  | line("")
-    for (n in metadata, i in 0..):
-      line("!" +& i +& " = " ++ p.md_node(n))
-
-//==============================================================================
-// Other objects, alone or in the context of a module (given by the printer)
-// and a function.
-
-fun object_text(p :~ Printer, v, fn :~ maybe(model.Function)) :~ String:
-  def fc = fn && p.fn_ctx(fn)
-  // The numbers of a block and of its instructions in `fn`, if it's there.
-  fun block_slots(b) :~ values(maybe(Int), maybe(List)):
-    match fc
-    | fc :: FnCtx:
-        for values(bn = #false, ins = #false) (x in (fn :~ model.Function).blocks,
-                                               n in fc.numbering.block_nums,
-                                               is in fc.numbering.inst_nums):
-          if !ins && x === b | values(n, is) | values(bn, ins)
-    | ~else: values(#false, #false)
-  fun slot_of(i) :~ maybe(Int):
-    match fc
-    | fc :: FnCtx:
-        for values(r = #false) (b :~ model.Block in (fn :~ model.Function).blocks,
-                                ins :~ List in fc.numbering.inst_nums):
-          for values(r = r) (x in b.instructions, s in ins):
-            if !r && x === i | s | r
-    | ~else: #false
-  match v
-  | t :: Type: p.type(t)
-  | s :: NamedStruct: p.named_struct(s)
-  | i :: Instruction: p.inst(i, fc, slot_of(i), ~indent: #false)
-  | b :: model.Block:
-      def (bn, ins) = block_slots(b)
-      def slots :~ List = ins || (for List (_ in b.instructions): #false)
-      join(
-        [p.block_label(b, bn), & for List (i in b.instructions, s in slots): p.inst(i, fc, s)],
-        "\n")
-  | f :: model.Function:
-      def out = Port.Output.open_string()
-      p.write_function(f, out)
-      // Without the blank line that separates it from what precedes it in
-      // a module, or its final newline.
-      def s = out.get_string()
-      def n = s.length()
-      def start = if n > 0 && s[0] == Char"\n" | 1 | 0
-      s.substring(start, if n > start && s[n - 1] == Char"\n" | n - 1 | n)
-  | g :: GlobalVariable: p.global_var(g)
-  | a :: model.Alias: p.alias(a)
-  | f :: model.IFunc: p.ifunc(f)
-  | c :: Comdat: p.comdat(c)
-  | a :: AsmFragment: p.module_asm(a)
-  | nm :: NamedMetadata: p.named_metadata(nm)
-  | dl :: DebugLoc: p.di_location(dl)
-  | r :: DebugRecord: p.debug_record(r, fc)
-  | n :: (MDNode || SpecializedMDNode): p.md_node(n)
-  | a :: DIArgList: p.md_operand(a, fc)
-  | v :: Value: p.tvalue(v, fc)
-  | a :: (IntAttr || StringAttr || TypeAttr || RangeAttr || RangeListAttr): p.attr(a, #false)
-  | a :: Symbol when a is_a AttrKind: p.attr(a, #false)
-  | ~else:
-      p.fail("not a type, value, instruction, or other object of the IR model", ["value", v])
+// The text of a type alone, in which a named struct is its name.
+fun to_text(t :: Type) :: String:
+  type_text(
+    t,
+    fun(s :~ StructType):
+      match s.name
+      | b :: Bytes: "%" ++ name_text(b)
+      | ~else: "opaque")

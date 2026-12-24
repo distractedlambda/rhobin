@@ -53,8 +53,8 @@ rhobin-<name>-lib/
   - Give `raco test` one file or directory, or pass `--configure-runtime`: with several, it
     otherwise skips Rhombus's runtime configuration, and tests that match how an error message
     prints a value (such as `#'trunc`) fail.
-  - The llvm tests also check the encoder against LLVM itself (`opt -passes=verify` and
-    `llvm-dis`), and the textual IR printer too (reassembling its text with `llvm-as` and
+  - The llvm tests also check the builders' bitcode against LLVM itself (`opt -passes=verify`
+    and `llvm-dis`), and the text printer's IR too (reassembling its text with `llvm-as` and
     comparing what `llvm-dis` prints), when those tools are on `PATH`, and silently skip
     those checks otherwise.
     `rhobin-llvm-lib` follows the bitcode of one LLVM release (currently 23, whose

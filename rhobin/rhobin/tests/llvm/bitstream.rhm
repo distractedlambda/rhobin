@@ -5,9 +5,9 @@
 // integer helpers, and errors.
 
 import:
+  "common.rhm" open
   lib("racket/base.rkt") as rkt
   rhobin/llvm/private/bitstream open
-  "common.rhm" open
 
 def hello = fixture_bytes("hello.bc")
 def tree = read_bitcode(hello)
@@ -71,25 +71,28 @@ check [tree[0].id, tree[1].id, tree[tree.length() - 1].id] ~is [13, 8, 23]
 check chars(records(tree[0], 1)[0]).substring(0, 4) ~is "LLVM"
 check fields(records(tree[0], 2)[0]) ~is [0]
 
-def module = tree[1]
+def module_block = tree[1]
 
 // VERSION [2] comes first.
-check module.items[0] ~is Record(1, [2])
+check module_block.items[0] ~is Record(1, [2])
 
 // The type table's NUMENTRY counts the rest of its records.
 check:
-  def types = the_block(module.items, 17)
+  def types = the_block(module_block.items, 17)
   fields(records(types, 1)[0]) == [types.items.length() - 1]
   ~is #true
 
 // Three GLOBALVAR records, two FUNCTION records, and one function block.
 check:
-  [records(module, 7).length(), records(module, 8).length(), blocks(module.items, 12).length()]
+  [
+    records(module_block, 7).length(),
+    records(module_block, 8).length(),
+    blocks(module_block.items, 12).length()]
   ~is [3, 2, 1]
 
 // The module's constants: the C string and the 128-bit WIDE_INTEGER.
 check:
-  def constants = the_block(module.items, 11)
+  def constants = the_block(module_block.items, 11)
   [chars(records(constants, 9)[0]),
    wide_value(records(constants, 5)[0].fields, 128)]
   ~is ["Hello, world!", (1 bits.(<<) 127) - 1]
@@ -97,7 +100,7 @@ check:
 // The function's value symbol table: ENTRY [valueid, chars...] for the
 // arguments and named instructions, and BBENTRY for the block.
 check:
-  def vst = the_block(the_block(module.items, 12).items, 14)
+  def vst = the_block(the_block(module_block.items, 12).items, 14)
   [for Set (r in records(vst, 1)): chars(r, 1),
    for List (r in records(vst, 2)): chars(r, 1)]
   ~is [{"argc", "argv", "call", "old", "new"}, ["entry"]]
@@ -106,7 +109,7 @@ check:
 // holds the strings' lengths as vbr6 values in a nested bitstream, and then
 // the characters.
 check:
-  def strings = records(the_block(module.items, 15), 35)[0]
+  def strings = records(the_block(module_block.items, 15), 35)[0]
   def [count, offset] = fields(strings)
   def blob :~ Bytes = strings.blob
   def r = BitReader(blob, 0, offset)
@@ -385,8 +388,8 @@ check:
 check read_bitcode(#"") ~throws "not an LLVM bitcode file"
 check read_bitcode(#"BC\xC0\xDF") ~throws "not an LLVM bitcode file"
 check:
-  read_bitcode(#"", ~who: "llvm.Module.from_bytes")
-  ~throws "llvm.Module.from_bytes: not an LLVM bitcode file"
+  read_bitcode(#"", ~who: "llvm.decode")
+  ~throws "llvm.decode: not an LLVM bitcode file"
 check:
   read_bitcode(hello.subbytes(0, hello.length() - 2))
   ~throws "bitcode length is not a multiple of 4"

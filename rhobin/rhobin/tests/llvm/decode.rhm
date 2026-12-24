@@ -1,1819 +1,306 @@
 #lang rhombus/static
 
-// The decoder: every fixture decodes, and its structure matches what
-// `llvm-dis` prints for it (when `llvm-dis` is on PATH); properties of each
-// kind of instruction, constant, attribute, global value, and metadata form;
-// unnamed values' numbers; and errors for unsupported features and for
-// malformed input.
+// The decoder: the calls that it makes, and its errors for unsupported features
+// and malformed input. (What it decodes from each fixture is compared with what
+// LLVM does in `roundtrip.rhm`.)
 
 import:
+  "common.rhm" open
   lib("racket/base.rkt") as rkt
-  lib("racket/string.rkt") as rstring
   rhobin/llvm
   rhobin/llvm/private/bitstream as bs
-  "common.rhm" open
 
-fun decode(name :: String) :: llvm.Module:
-  llvm.Module.from_bytes(fixture_bytes(name))
-
-def good_fixtures:
-  ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
-   "exceptions.bc", "local-metadata.bc", "extras.bc", "types.bc", "ifunc.bc",
-   "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc", "debug-info.bc",
-   "debug.bc", "debug-O0.bc", "struct-order.bc", "vector-constants.bc", "vtables-cfi.bc"]
-
-def modules :: Map:
-  for Map (name in good_fixtures):
-    values(name, decode(name))
-
-// A name given to the helpers below as a model name, so that a string
-// stands for its UTF-8 encoding.
-fun model_name(name :: llvm.GlobalName) :: llvm.GlobalName:
-  name
-
-fun function(m :: llvm.Module, name) :: llvm.Function:
-  def n = model_name(name)
-  (for any (f :: llvm.Function in m.functions):
-     f.name == n && f)
-    || error("no function", name)
-
-fun global(m :: llvm.Module, name) :: llvm.GlobalVariable:
-  def n = model_name(name)
-  (for any (g :: llvm.GlobalVariable in m.globals):
-     g.name == n && g)
-    || error("no global", name)
-
-// The instruction named `name` in a function.
-fun inst(f :: llvm.Function, name) :: llvm.Instruction:
-  def n = model_name(name)
-  (for any (b :: llvm.Block in f.blocks):
-     for any (i :: llvm.Instruction in b.instructions):
-       i.name == n && i)
-    || error("no instruction", name)
-
-fun insts(f :: llvm.Function) :: List:
-  for List:
-    each b :: llvm.Block in f.blocks
-    each i in b.instructions
-    i
-
-// Every instruction of a module.
-fun all_insts(m :: llvm.Module) :: List:
-  for List:
-    each f :: llvm.Function in m.functions
-    each i in insts(f)
-    i
-
-def all_fast_math = {#'reassoc, #'nnan, #'ninf, #'nsz, #'arcp, #'contract, #'afn}
-
-def i1 = llvm.i1
 def i8 = llvm.i8
 def i32 = llvm.i32
 def i64 = llvm.i64
 def ptr = llvm.ptr
 
-fun local(n) :: llvm.LocalRef:
-  llvm.LocalRef(n)
+// The recorded calls of a method.
+fun calls_of(calls :: List, name :: Symbol) :: List.of(List):
+  for List (c :~ List in calls):
+    skip_when c[0] != name
+    c
 
-fun int(t, v) :: llvm.IntConstant:
-  llvm.IntConstant(t, v)
+// Whether there's a call of a method with only the given keyword arguments.
+fun has_call(calls :: List, name :: Symbol, options :: Map) :: Boolean:
+  [name, options] in calls
 
-//==============================================================================
-// Comparison with llvm-dis. From its output, the structure that should
-// match: the names of global variables, aliases, ifuncs, and functions (and
-// which are definitions); for each definition, its blocks' names and, for each
-// instruction, its result's name and opcode; the identified structs, named
-// metadata, and the number of metadata nodes.
-
-class Shape(
-  globals :: List,
-  aliases :: List,
-  ifuncs :: List,
-  functions :: List,
-  bodies :: Map,
-  named_structs :: List,
-  unnamed_structs :: List,
-  named_metadata :: List,
-  nodes :: Int,
-)
-
-// A name as printed after `@`, `%`, or `!`, as a model name: a number, or
-// else a byte string, with the escapes of a quoted name (`\\` and `\XX`)
-// decoded.
-fun parse_name(s :: String) :: llvm.GlobalName:
-  def quoted = s.length() > 1 && s[0] == Char"\""
-  def t = if quoted | s.substring(1, s.length() - 1) | s
-  match !quoted && rkt.#{string->number}(t, 10)
-  | n :: Nat: n
-  | ~else:
-      def b = t.utf8_bytes()
-      def out = Port.Output.open_bytes()
-      def backslash = Char"\\".to_int()
-      recur loop(i = 0):
-        cond
-        | i >= b.length(): #void
-        | b[i] == backslash && i + 1 < b.length() && b[i + 1] == backslash:
-            out.write_bytes(#"\\")
-            loop(i + 2)
-        | b[i] == backslash && i + 2 < b.length():
-            def code = String.to_int(b.subbytes(i + 1, i + 3).utf8_string(), ~radix: 16)
-            out.write_bytes(Bytes.make(1, code))
-            loop(i + 3)
-        | ~else:
-            out.write_bytes(b.subbytes(i, i + 1))
-            loop(i + 1)
-      out.get_bytes().snapshot()
-
-// The name at the start of `s` (after its sigil), up to a character that
-// can't be in an unquoted name.
-fun leading_name(s :: String) :: llvm.GlobalName:
-  def end:
-    if s[0] == Char"\""
-    | (for any (i in 1 .. s.length()): s[i] == Char"\"" && i + 1) || s.length()
-    | (for any (i in 0 .. s.length()):
-         def c = s[i]
-         !(Char.is_alphabetic(c) || Char.is_numeric(c) || c == Char"." || c == Char"_"
-             || c == Char"$" || c == Char"-")
-           && i)
-        || s.length()
-  parse_name(s.substring(0, end))
-
-fun starts(s :: String, prefix :: String) :: Boolean:
-  s.length() >= prefix.length() && s.substring(0, prefix.length()) == prefix
-
-fun after(s :: String, sep :: String) :: String:
-  def i = (for any (i in 0 .. s.length() - sep.length() + 1):
-             s.substring(i, i + sep.length()) == sep && i)
-    || error("no separator", sep, s)
-  s.substring(i + sep.length(), s.length())
-
-fun dis_shape(text :: String) :: Shape:
-  def lines :: List = text.split("\n")
-  def mutable globals :: List = []
-  def mutable aliases :: List = []
-  def mutable ifuncs :: List = []
-  def mutable functions :: List = []
-  def mutable bodies :: Map = {}
-  def mutable named_structs :: List = []
-  def mutable unnamed_structs :: List = []
-  def mutable named_md :: List = []
-  def mutable nodes = 0
-  def mutable cur = #false
-  def mutable blocks :: List = []
-  def mutable block_insts :: List = []
-  def mutable block_name = #false
-  fun end_block():
-    when block_name || block_insts != []
-    | blocks := blocks.add(Pair(block_name, block_insts))
-    block_insts := []
-    block_name := #false
-  for (line :: String in lines):
-    cond
-    | cur:
-        cond
-        | line == "}":
-            end_block()
-            bodies := bodies ++ { cur: blocks }
-            cur := #false
-            blocks := []
-        | line == "" || starts(line, "  ]") || starts(line, "    ") || starts(line, ";"): #void
-        | starts(line, "  "):
-            def body = line.substring(2, line.length())
-            def (name, rest):
-              if starts(body, "%") && (rstring.#{string-contains?}(body, " = "))
-              | values(leading_name(body.substring(1, body.length())), after(body, " = "))
-              | values(#false, body)
-            def words :: List = rest.split(" ")
-            def op:
-              match words[0]
-              | "tail" || "musttail" || "notail": words[1]
-              | w: w
-            block_insts := block_insts.add(Pair(name, op))
-        | ~else:
-            end_block()
-            block_name := leading_name(line)
-    | starts(line, "define "):
-        def name = leading_name(after(line, " @"))
-        functions := functions.add(Pair(name, #true))
-        cur := name
-    | starts(line, "declare "):
-        functions := functions.add(Pair(leading_name(after(line, " @")), #false))
-    | starts(line, "@"):
-        def name = leading_name(line.substring(1, line.length()))
-        // The first keyword that says what the global value is.
-        def kind:
-          for any (w in after(line, " = ").split(" ")):
-            (w == "alias" || w == "ifunc" || w == "global" || w == "constant") && w
-        match kind
-        | "alias": aliases := aliases.add(name)
-        | "ifunc": ifuncs := ifuncs.add(name)
-        | ~else: globals := globals.add(name)
-    | starts(line, "%") && rstring.#{string-contains?}(line, " = type "):
-        match leading_name(line.substring(1, line.length()))
-        | n :: Nat: unnamed_structs := unnamed_structs.add(n)
-        | n: named_structs := named_structs.add(n)
-    | starts(line, "!"):
-        match leading_name(line.substring(1, line.length()))
-        | n :: Nat: nodes := nodes + 1
-        | n: named_md := named_md.add(n)
-    | ~else: #void
-  Shape(
-    globals, aliases, ifuncs, functions, bodies, named_structs, unnamed_structs, named_md, nodes)
-
-fun opcode(i :: llvm.Instruction) :: String:
-  match i
-  | b :: llvm.Binary: to_string(b.op)
-  | c :: llvm.Cast: to_string(c.op)
-  | _ :: llvm.Ret: "ret"
-  | _ :: (llvm.Br || llvm.CondBr): "br"
-  | _ :: llvm.Switch: "switch"
-  | _ :: llvm.IndirectBr: "indirectbr"
-  | _ :: llvm.Invoke: "invoke"
-  | _ :: llvm.Resume: "resume"
-  | _ :: llvm.Unreachable: "unreachable"
-  | _ :: llvm.FNeg: "fneg"
-  | _ :: llvm.ICmp: "icmp"
-  | _ :: llvm.FCmp: "fcmp"
-  | _ :: llvm.Select: "select"
-  | _ :: llvm.Phi: "phi"
-  | _ :: llvm.Alloca: "alloca"
-  | _ :: llvm.Load: "load"
-  | _ :: llvm.Store: "store"
-  | _ :: llvm.Fence: "fence"
-  | _ :: llvm.CmpXchg: "cmpxchg"
-  | _ :: llvm.AtomicRmw: "atomicrmw"
-  | _ :: llvm.Gep: "getelementptr"
-  | _ :: llvm.Call: "call"
-  | _ :: llvm.LandingPad: "landingpad"
-  | _ :: llvm.ExtractValue: "extractvalue"
-  | _ :: llvm.InsertValue: "insertvalue"
-  | _ :: llvm.ExtractElement: "extractelement"
-  | _ :: llvm.InsertElement: "insertelement"
-  | _ :: llvm.ShuffleVector: "shufflevector"
-  | _ :: llvm.VaArg: "va_arg"
-  | _ :: llvm.Freeze: "freeze"
-  | _ :: llvm.CatchSwitch: "catchswitch"
-  | _ :: llvm.CatchPad: "catchpad"
-  | _ :: llvm.CleanupPad: "cleanuppad"
-  | _ :: llvm.CatchRet: "catchret"
-  | _ :: llvm.CleanupRet: "cleanupret"
-  | _ :: llvm.CallBr: "callbr"
-
-fun model_shape(m :: llvm.Module) :: Shape:
-  Shape(
-    for List (g :: llvm.GlobalVariable in m.globals): g.name,
-    for List (a :: llvm.Alias in m.aliases): a.name,
-    for List (i :: llvm.IFunc in m.ifuncs): i.name,
-    for List (f :: llvm.Function in m.functions): Pair(f.name, !f.is_declaration),
-    for Map (f :: llvm.Function in m.functions):
-      skip_when f.is_declaration
-      values(
-        f.name,
-        for List (b :: llvm.Block in f.blocks, j in 0 ..):
-          Pair(
-            // llvm-dis leaves out the label of an unnamed entry block.
-            if j == 0 && b.name is_a Nat | #false | b.name,
-            for List (i :: llvm.Instruction in b.instructions):
-              Pair(i.name, opcode(i)))),
-    for List (s :: llvm.NamedStruct in m.structs):
-      skip_when !(s.name is_a Bytes)
-      s.name,
-    for List (s :: llvm.NamedStruct in m.structs):
-      skip_when s.name is_a Bytes
-      s.name,
-    for List (nm :: llvm.NamedMetadata in m.named_metadata): nm.name,
-    // llvm-dis prints each DIExpression where it's used, not as a node; and
-    // it prints each instruction's debug location as a uniqued DILocation,
-    // which is a node unless an equal one already is.
-    block:
-      fun key(line, column, scope, inlined_at, implicit, group, rank):
-        [line, column, scope, inlined_at, implicit, group, rank]
-      def node_keys:
-        for Set (n in m.metadata):
-          skip_when !(n is_a llvm.DILocation) || (n :~ llvm.DILocation).distinct
-          def l :: llvm.DILocation = n
-          key(
-            l.line, l.column, l.scope, l.inlined_at, l.is_implicit_code, l.atom_group,
-            l.atom_rank)
-      def loc_keys:
-        for Set:
-          each f :: llvm.Function: m.functions
-          each b :: llvm.Block: f.blocks
-          each i :: llvm.Instruction: b.instructions
-          def dl = i.debug_loc
-          skip_when !dl
-          def d :: llvm.DebugLoc = dl
-          key(
-            d.line, d.column, d.scope, d.inlined_at, d.implicit_code, d.atom_group,
-            d.atom_rank)
-      def nodes:
-        for values(k = 0) (n in m.metadata):
-          if n is_a llvm.DIExpression | k | k + 1
-      nodes + (for values(k = 0) (l in loc_keys): if l in node_keys | k | k + 1))
-
-def llvm_dis = find_tool("llvm-dis")
-
-fun check_against_llvm_dis(name :: String):
-  match llvm_dis
-  | exe :: Path:
-      def text = run_tool(exe, ["-o", "-", "-"], ~input: fixture_bytes(name))
-      unless text
-      | error("llvm-dis failed", name)
-      def expected = dis_shape(Bytes.utf8_string(text))
-      def actual = model_shape(modules[name])
-      check:
-        actual.globals
-        ~is expected.globals
-      check:
-        actual.aliases
-        ~is expected.aliases
-      check:
-        actual.ifuncs
-        ~is expected.ifuncs
-      check:
-        actual.functions
-        ~is expected.functions
-      check:
-        actual.bodies
-        ~is expected.bodies
-      check:
-        actual.named_structs
-        ~is expected.named_structs
-      // Numbered structs come in the order that llvm-dis finds them.
-      check:
-        actual.unnamed_structs
-        ~is expected.unnamed_structs
-      check:
-        actual.named_metadata
-        ~is expected.named_metadata
-      check:
-        actual.nodes
-        ~is expected.nodes
-  | ~else: #void
-
-for (name in good_fixtures):
-  check_against_llvm_dis(name)
+// The initializer of a global variable.
+fun initializer(calls :: List, name :: String):
+  for any (c :~ List in calls_of(calls, #'set_initializer)):
+    c[1] == name && c[2]
 
 //==============================================================================
-// Modules
+// Calls
 
+// The order of the calls: properties, global values, metadata, and then bodies.
 block:
-  def m :: llvm.Module = modules["hello.bc"]
-  check m.source_filename ~is #"hello.c"
-  check m.triple ~is "aarch64-unknown-linux-gnu"
-  check m.datalayout ~is "e-m:e-i64:64-i128:128-n32:64-S128"
-  check m.asm ~is []
-  check m.named_metadata ~is [llvm.NamedMetadata("llvm.ident", [0])]
-  check m.metadata[0] ~is llvm.MDNode(["rhobin test fixture"])
+  def bstr:
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        def f = mb.function("f", fn(i32, [i32, ptr]), ~linkage: #'internal)
+        def g = mb.global_variable("g", i32, ~alignment: 4)
+        mb.comdat("c", #'largest)
+        mb.set_triple("aarch64-unknown-linux-gnu")
+        mb.set_datalayout("e-P1")
+        mb.module_asm("nop", ~target_cpu: "generic")
+        def a = mb.alias("a", i32)
+        mb.set_aliasee(a, g)
+        mb.set_initializer(g, mb.int(i32, 5))
+        mb.set_personality(f, mb.function(#false, fn(i32, [])))
+        def self = mb.forward_metadata()
+        def loop = mb.md_tuple([self, "x", mb.int(i32, 7), #false], ~distinct: #true)
+        mb.resolve_metadata(self, loop)
+        mb.named_metadata("n", [loop])
+        mb.attach_metadata(g, "type", loop)
+        def fb = mb.define(f, ~param_names: ["x"  , #false])
+        def [x, p] = fb.params
+        def entry = fb.block("entry")
+        def next = fb.block()
+        fb.position_at_end(entry)
+        // The address of the block is used before the block is visited.
+        fb.store(mb.block_address(f, next), p)
+        fb.br(next)
+        fb.position_at_end(next)
+        def later = fb.forward(i32)
+        def i = fb.phi(i32, [[x, entry], [later, next]], ~name: "i")
+        fb.set_debug_loc(1, 2, loop)
+        def j = fb.binary(#'add, i, mb.int(i32, 0))
+        fb.resolve(later, j)
+        fb.clear_debug_loc()
+        fb.load(i32, p, ~align: 4, ~metadata: {"range": loop})
+        fb.set_debug_loc(3, 4, loop)
+        fb.switch(j, entry, [[mb.int(i32, 1), next]]))
+  // LLVM's reader would reject the branch to the entry block, but it's valid
+  // bitcode.
+  def calls = record_calls(bstr)
   check:
-    global(m, "wide").initializer
-    ~is int(llvm.IntType(128), (1 bits.(<<) 127) - 1)
-  check:
-    global(m, "greeting").initializer
-    ~is llvm.StringConstant(#"Hello, world!\0".snapshot())
+    calls
+    ~is [
+      [#'set_source_filename, #"<stdin>"],
+      [#'set_triple, "aarch64-unknown-linux-gnu"],
+      [#'set_datalayout, "e-P1"],
+      [#'module_asm, #"nop\n", {#'~target_cpu: "generic"}],
+      [#'comdat, #"c", #'largest],
+      [#'function, #"f", fn(i32, [i32, ptr]), {#'~linkage: #'internal, #'~dso_local: #true}],
+      [#'global_variable, #"g", i32, {#'~alignment: 4}],
+      [#'alias, #"a", i32],
+      [#'function, #false, fn(i32, [])],
+      [#'set_personality, "@f", "@0"],
+      [#'set_initializer, "@g", [#'int, i32, 5]],
+      [#'set_aliasee, "@a", "@g"],
+      [#'md_tuple, ["?0", #"x", [#'int, i32, 7], #false], {#'~distinct: #true}],
+      [#'resolve_metadata, "?0", "!0"],
+      [#'named_metadata, #"n", ["!0"]],
+      [#'attach_metadata, "@g", "type", "!0"],
+      [#'define, "@f", ["%x", "%0"]],
+      [#'position_at_end, "^entry"],
+      [#'store, [#'block_address, "@f", "^0"], "%0"],
+      [#'br, "^0"],
+      [#'position_at_end, "^0"],
+      [#'phi, i32, [["%x", "^entry"], ["?0", "^0"]], {#'~name: #"i"}],
+      [#'set_debug_loc, 1, 2, "!0"],
+      [#'binary, #'add, "%i", [#'int, i32, 0]],
+      [#'resolve, "?0", "%1"],
+      [#'clear_debug_loc],
+      [#'load, i32, "%0", {#'~align: 4, #'~metadata: {"range": "!0"}}],
+      [#'set_debug_loc, 3, 4, "!0"],
+      [#'switch, "%1", "^entry", [[[#'int, i32, 1], "^0"]]],
+      [#'finish],
+    ]
+  // Without the bodies.
+  def skipping = Recorder()
+  skipping.bodies := #false
+  check llvm.decode(Port.Input.open_bytes(bstr), skipping) ~is calls.take(16)
 
-// `read` agrees with `from_bytes`.
-check:
-  llvm.Module.read(Port.Input.open_bytes(fixture_bytes("hello.bc")))
-  ~is modules["hello.bc"]
+// A visitor needn't override anything, whether or not it skips functions.
+class Bodies():
+  extends llvm.ModuleVisitor
+  override method define(function, ~param_names: param_names = #false):
+    llvm.FunctionVisitor()
+  override method finish(): "finished"
 
-//==============================================================================
-// Instructions
+for (name in fixture_names):
+  def bstr = fixture_bytes(name)
+  check llvm.decode(bstr, llvm.ModuleVisitor()) ~is #void
+  check llvm.decode(bstr, Bodies()) ~is "finished"
 
+// Zeros of scalar types are numbers rather than nulls, and integers and bytes
+// are unsigned, whatever their widths.
 block:
-  def m :: llvm.Module = modules["instructions.bc"]
-  def arith = function(m, "arith")
-  check arith.param_names ~is [#"a", #"b", #"x", #"y", #"v"]
-  check:
-    inst(arith, "add")
-    ~is llvm.Binary(#'add, local("a"), local("b"), ~name: "add")
-  check (inst(arith, "sub") :~ llvm.Binary).flags ~is {#'nuw, #'nsw}
-  check (inst(arith, "shl") :~ llvm.Binary).rhs ~is int(i32, 3)
-  check (inst(arith, "udiv") :~ llvm.Binary).flags ~is {#'exact}
-  check (inst(arith, "or") :~ llvm.Binary).flags ~is {#'disjoint}
-  check (inst(arith, "xor") :~ llvm.Binary).rhs ~is int(i32, -1)
-  check:
-    (inst(arith, "vadd") :~ llvm.Binary).rhs
-    ~is llvm.DataConstant(llvm.VectorType(4, i32), [1, 1, 1, 1])
-  check (inst(arith, "fadd") :~ llvm.Binary).fast_math ~is all_fast_math
-  check (inst(arith, "fsub") :~ llvm.Binary).fast_math ~is {#'nnan, #'ninf}
-  check (inst(arith, "frem") :~ llvm.Binary).op ~is #'frem
-  check (inst(arith, "fneg") :~ llvm.FNeg).fast_math ~is {#'nnan}
-
-  def casts = function(m, "casts")
-  check:
-    for List (i :: llvm.Cast in insts(casts).take(18)): i.op
-    ~is [#'trunc, #'trunc, #'zext, #'zext, #'sext, #'fptoui, #'fptosi, #'uitofp, #'uitofp,
-         #'sitofp, #'fptrunc, #'fpext, #'ptrtoint, #'inttoptr, #'bitcast, #'addrspacecast,
-         #'ptrtoaddr, #'uitofp]
-  check (inst(casts, 2) :~ llvm.Cast).flags ~is {#'nuw, #'nsw}
-  check (inst(casts, 4) :~ llvm.Cast).flags ~is {#'nneg}
-  check (inst(casts, 8) :~ llvm.Cast).flags ~is {#'nneg}
-  check (inst(casts, 10) :~ llvm.Cast).fast_math ~is {#'ninf}
-  check (inst(casts, 16) :~ llvm.Cast).type ~is llvm.PtrType(1)
-  check (inst(casts, 18) :~ llvm.Cast) ~is llvm.Cast(#'uitofp, local("j"), #'float, ~flags: {#'nneg}, ~fast_math: {#'ninf}, ~name: 18)
-
-  def compares = function(m, "compares")
-  check (inst(compares, "ugt") :~ llvm.ICmp).samesign ~is #true
-  check (inst(compares, "ne") :~ llvm.ICmp).samesign ~is #false
-  check:
-    for List (i in insts(compares).take(26)):
-      match i
-      | c :: llvm.ICmp: c.pred
-      | c :: llvm.FCmp: c.pred
-    ~is [#'eq, #'ne, #'ugt, #'uge, #'ult, #'ule, #'sgt, #'sge, #'slt, #'sle,
-         #'false, #'oeq, #'ogt, #'oge, #'olt, #'ole, #'one, #'ord, #'uno, #'ueq, #'ugt, #'uge,
-         #'ult, #'ule, #'une, #'true]
-  check (inst(compares, "f2") :~ llvm.FCmp).fast_math ~is {#'nnan}
-  check:
-    inst(compares, "vc")
-    ~is llvm.FCmp(
-      #'olt, local("v"), llvm.NullConstant(llvm.VectorType(4, #'float)),
-      ~fast_math: all_fast_math, ~name: "vc")
-  check:
-    inst(compares, "sel")
-    ~is llvm.Select(local("eq"), local("a"), local("b"), ~name: "sel")
-  check (inst(compares, "fsel") :~ llvm.Select).fast_math ~is {#'nnan}
-
-  def control = function(m, "control")
-  check:
-    for List (b :: llvm.Block in control.blocks): b.name
-    ~is [#"entry", #"zero", #"one", #"loop", #"default"]
-  check:
-    (control.blocks[0] :~ llvm.Block).instructions
-    ~is [llvm.Switch(
-           local("n"), "default",
-           [llvm.SwitchCase(int(i32, 0), "zero"), llvm.SwitchCase(int(i32, 1), "one"),
-            llvm.SwitchCase(int(i32, -7), "one")])]
-  check:
-    (control.blocks[2] :~ llvm.Block).instructions
-    ~is [llvm.IndirectBr(local("addr"), ["zero", "default"])]
-  // A phi's operand refers to a later instruction.
-  check:
-    inst(control, "i")
-    ~is llvm.Phi(
-      i32, [llvm.PhiIncoming(int(i32, 0), "zero"), llvm.PhiIncoming(local("next"), "loop")],
-      ~name: "i")
-  check:
-    (control.blocks[3] :~ llvm.Block).instructions[3]
-    ~is llvm.CondBr(local("done"), "default", "loop")
-  check (inst(function(m, "fphi"), "p") :~ llvm.Phi).fast_math ~is {#'nnan}
-
-  // Unnamed parameters, blocks, and instructions share one counter.
-  def unnamed = function(m, "unnamed")
-  check unnamed.param_names ~is [0, 1]
-  check:
-    for List (b :: llvm.Block in unnamed.blocks): b.name
-    ~is [2, 4, #"named"]
-  check:
-    for List (i :: llvm.Instruction in insts(unnamed)): i.name
-    ~is [3, #false, #false, 5, #false, #false, 6, #false]
-  check (inst(unnamed, 3) :~ llvm.Binary).lhs ~is local(0)
-  check:
-    (unnamed.blocks[1] :~ llvm.Block).instructions[0]
-    ~is llvm.Store(local(3), local(1), ~align: 4)
-
-  def memory = function(m, "memory")
-  check inst(memory, "a1") ~is llvm.Alloca(i32, ~align: 4, ~name: "a1")
-  check (inst(memory, "a3") :~ llvm.Alloca).count ~is local("n")
-  check (inst(memory, "a4") :~ llvm.Alloca).addrspace ~is 5
-  check (inst(memory, "a4") :~ llvm.Alloca).count ~is int(i32, 4)
-  check (inst(memory, "a5") :~ llvm.Alloca).inalloca ~is #true
-  check (inst(memory, "a6") :~ llvm.Alloca).swifterror ~is #true
-  check (inst(memory, "l2") :~ llvm.Load).volatile ~is #true
-  check (inst(memory, "l3") :~ llvm.Load).ordering ~is #'unordered
-  check:
-    inst(memory, "l4")
-    ~is llvm.Load(
-      i32, local("p"), ~align: 4, ~volatile: #true, ~ordering: #'acquire,
-      ~syncscope: "singlethread", ~name: "l4")
-  check (inst(memory, "l5") :~ llvm.Load).syncscope ~is "agent"
-  def stores = for List (i in insts(memory)):
-    skip_when !(i is_a llvm.Store)
-    i
-  check:
-    stores
-    ~is [llvm.Store(local("v"), local("p"), ~align: 4),
-         llvm.Store(local("v"), local("p"), ~align: 2, ~volatile: #true),
-         llvm.Store(local("v"), local("p"), ~align: 4, ~ordering: #'monotonic),
-         llvm.Store(
-           local("v"), local("p"), ~align: 4, ~volatile: #true, ~ordering: #'release,
-           ~syncscope: "agent")]
-  check:
-    for List (i in insts(memory)):
-      skip_when !(i is_a llvm.Fence)
-      i
-    ~is [llvm.Fence(#'acquire), llvm.Fence(#'release, ~syncscope: "singlethread"),
-         llvm.Fence(#'acq_rel), llvm.Fence(#'seq_cst, ~syncscope: "agent")]
-  check:
-    inst(memory, "x2")
-    ~is llvm.CmpXchg(
-      local("p"), int(i32, 0), local("v"), #'acq_rel, #'monotonic, ~weak: #true,
-      ~volatile: #true, ~syncscope: "singlethread", ~align: 8, ~name: "x2")
-  check:
-    for List (i in insts(memory)):
-      skip_when !(i is_a llvm.AtomicRmw)
-      (i :~ llvm.AtomicRmw).op
-    ~is [#'xchg, #'add, #'sub, #'and, #'nand, #'or, #'xor, #'max, #'min, #'umax, #'umin,
-         #'uinc_wrap, #'udec_wrap, #'usub_cond, #'usub_sat, #'fadd, #'fsub, #'fmax, #'fmin,
-         #'fmaximum, #'fminimum, #'fmaximumnum, #'fminimumnum]
-  check:
-    inst(memory, "r11")
-    ~is llvm.AtomicRmw(
-      #'uinc_wrap, local("p"), local("v"), #'seq_cst, ~volatile: #true, ~syncscope: "agent",
-      ~align: 8, ~name: "r11")
-  check (inst(memory, "f0") :~ llvm.AtomicRmw).value ~is llvm.FloatConstant(#'float, 0x3F800000)
-
-  def geps = function(m, "geps")
-  check:
-    inst(geps, "g2")
-    ~is llvm.Gep(
-      llvm.NamedType("pair"), local("p"), [local("i"), int(i32, 1)], ~flags: {#'inbounds},
-      ~name: "g2")
-  check (inst(geps, "g3") :~ llvm.Gep).flags ~is {#'nusw, #'nuw}
-  check (inst(geps, "g4") :~ llvm.Gep).flags ~is {#'inbounds, #'nuw}
-  check (inst(geps, "g7") :~ llvm.Gep).indices ~is []
-
-  def aggregates = function(m, "aggregates")
-  check inst(aggregates, "e1") ~is llvm.ExtractValue(local("s"), [1], ~name: "e1")
-  check:
-    inst(aggregates, "i2")
-    ~is llvm.InsertValue(
-      llvm.PoisonConstant(llvm.StructType([i32, llvm.StructType([i8, i64])])),
-      int(i64, 3), [1, 1], ~name: "i2")
-  check (inst(aggregates, "e3") :~ llvm.ExtractValue).indices ~is [1, 0]
-  check:
-    inst(aggregates, "x2")
-    ~is llvm.InsertElement(local("v"), int(i32, 9), int(i64, 0), ~name: "x2")
-  check (inst(aggregates, "s1") :~ llvm.ShuffleVector).mask ~is [3, #false]
-  check (inst(aggregates, "s2") :~ llvm.ShuffleVector).mask ~is [0, 1, 2, 3, 4, 5, 6, 7]
-  check (inst(aggregates, "s3") :~ llvm.ShuffleVector).mask ~is [0, 0, 0, 0]
-  check (inst(aggregates, "s4") :~ llvm.ShuffleVector).mask ~is [0, 0, 0, 0]
-  check (inst(aggregates, "s5") :~ llvm.ShuffleVector).mask ~is [#false, #false, #false]
-  check inst(aggregates, "fr") ~is llvm.Freeze(local("e2"), ~name: "fr")
-
-  def calls = function(m, "calls")
-  def callee_type = llvm.FunctionType(i32, [i32, ptr])
-  check:
-    inst(calls, "c1")
-    ~is llvm.Call(callee_type, llvm.GlobalRef("callee"), [local("a"), local("p")], ~name: "c1")
-  check:
-    inst(calls, "c2")
-    ~is llvm.Call(
-      callee_type, llvm.GlobalRef("callee"), [int(i32, 1), llvm.NullConstant(ptr)],
-      ~cc: #'fastcc, ~tail: #'tail, ~name: "c2")
-  check (inst(calls, "c3") :~ llvm.Call).tail ~is #'notail
-  check (inst(calls, "c3") :~ llvm.Call).attributes ~is llvm.AttributeList(~function: {#'nounwind})
-  check (inst(calls, "c4") :~ llvm.Call).fast_math ~is {#'nnan}
-  check (inst(calls, "c5") :~ llvm.Call).callee ~is local("p")
-  check:
-    (inst(calls, "c6") :~ llvm.Call).callee
-    ~is llvm.InlineAsm(llvm.FunctionType(i32, [i32]), "mov $0, $1", "=r,r", ~side_effects: #true)
-  check:
-    (inst(calls, "c7") :~ llvm.Call).callee
-    ~is llvm.InlineAsm(
-      llvm.FunctionType(i32, []), "nop", "=r", ~align_stack: #true, ~intel_dialect: #true)
-  check:
-    (inst(calls, "c8") :~ llvm.Call).bundles
-    ~is [llvm.OperandBundle("deopt", [local("a"), int(i32, 7)]), llvm.OperandBundle("custom")]
-  check:
-    (insts(calls)[3] :~ llvm.Call).args
-    ~is [local("a"), local("p"), llvm.FloatConstant(#'float, 0x3F800000)]
-  check:
-    (insts(calls)[8] :~ llvm.Call).bundles
-    ~is [llvm.OperandBundle("align", [local("p"), int(i64, 8)]),
-         llvm.OperandBundle("nonnull", [local("p")])]
-  check inst(calls, "va") ~is llvm.VaArg(i32, local("ap"), ~name: "va")
-  check (inst(function(m, "forward"), "r") :~ llvm.Call).tail ~is #'musttail
-
-  def exceptions = function(m, "exceptions")
-  check exceptions.personality ~is llvm.GlobalRef("__gxx_personality_v0")
-  check:
-    inst(exceptions, "r")
-    ~is llvm.Invoke(
-      callee_type, llvm.GlobalRef("callee"), [int(i32, 1), local("p")], "ok", "bad",
-      ~bundles: [llvm.OperandBundle("deopt", [int(i32, 1)])], ~name: "r")
-  check:
-    inst(exceptions, "lp")
-    ~is llvm.LandingPad(
-      llvm.StructType([ptr, i32]),
-      [llvm.CatchClause(llvm.GlobalRef("g")),
-       llvm.FilterClause(llvm.AggregateConstant(llvm.ArrayType(1, ptr), [llvm.GlobalRef("g")]))],
-      ~cleanup: #true, ~name: "lp")
-  check (exceptions.blocks[3] :~ llvm.Block).instructions[1] ~is llvm.Resume(local("lp2"))
-  check (inst(exceptions, "r2") :~ llvm.Invoke).cc ~is #'coldcc
-
-//==============================================================================
-// Constants
-
-block:
-  def m :: llvm.Module = modules["constants.bc"]
-  fun init(name) :: llvm.Constant:
-    global(m, name).initializer
-  check init("i1") ~is int(i1, 1)
-  check init("i8") ~is int(i8, 255)
-  check (init("i8") :~ llvm.IntConstant).signed_value ~is -1
-  check init("i16") ~is int(llvm.i16, 1234)
-  // LLVM writes integer zeros as null constants.
-  check init("i32.zero") ~is int(i32, 0)
-  check (init("i32.neg") :~ llvm.IntConstant).signed_value ~is -(1 bits.(<<) 31)
-  check (init("i64") :~ llvm.IntConstant).signed_value ~is -(1 bits.(<<) 63)
-  check init("i64.max") ~is int(i64, (1 bits.(<<) 63) - 1)
-  check (init("i128") :~ llvm.IntConstant).signed_value ~is -(1 bits.(<<) 127)
-  check init("i128.big") ~is int(llvm.IntType(128), 1 bits.(<<) 64)
-  check init("i200") ~is int(llvm.IntType(200), -1)
-  check init("i33") ~is int(llvm.IntType(33), 1 bits.(<<) 32)
-  check init("half") ~is llvm.FloatConstant(#'half, 0x3C00)
-  check init("bfloat") ~is llvm.FloatConstant(#'bfloat, 0x3F80)
-  check init("float") ~is llvm.FloatConstant(#'float, 0x3FC00000)
-  check init("float.zero") ~is llvm.FloatConstant(#'float, 0)
-  check init("float.negzero") ~is llvm.FloatConstant(#'float, 0x80000000)
-  check init("double") ~is llvm.FloatConstant(#'double, 0xC002000000000000)
-  check init("x86_fp80") ~is llvm.FloatConstant(#'x86_fp80, 0x4000C000000000000000)
-  check init("fp128") ~is llvm.FloatConstant(#'fp128, 0x40008000000000000000000000000000)
-  check init("ppc_fp128") ~is llvm.FloatConstant(#'ppc_fp128, 0x3FF0000000000000)
-  check init("ptr.null") ~is llvm.NullConstant(ptr)
-  check init("ptr.as") ~is llvm.NullConstant(llvm.PtrType(2))
-  check init("zero.struct") ~is llvm.NullConstant(llvm.NamedType("struct"))
-  check init("zero.array") ~is llvm.NullConstant(llvm.ArrayType(4, i32))
-  check init("zero.vector") ~is llvm.NullConstant(llvm.VectorType(4, #'float))
-  check init("undef") ~is llvm.UndefConstant(i32)
-  check init("poison") ~is llvm.PoisonConstant(i32)
-  check:
-    init("struct")
-    ~is llvm.AggregateConstant(
-      llvm.NamedType("struct"), [int(i8, 1), int(i32, 2), llvm.GlobalRef("i32.zero")])
-  check:
-    init("literal")
-    ~is llvm.AggregateConstant(
-      llvm.StructType([i32, #'float]), [int(i32, 3), llvm.FloatConstant(#'float, 0x40800000)])
-  check:
-    (init("packed") :~ llvm.AggregateConstant).type
-    ~is llvm.StructType([i8, llvm.i16], ~packed: #true)
-  check:
-    init("array.nested")
-    ~is llvm.AggregateConstant(
-      llvm.ArrayType(2, llvm.ArrayType(2, i32)),
-      [llvm.DataConstant(llvm.ArrayType(2, i32), [1, 2]),
-       llvm.DataConstant(llvm.ArrayType(2, i32), [3, 4])])
-  check:
-    init("array.mixed")
-    ~is llvm.AggregateConstant(
-      llvm.ArrayType(2, llvm.NamedType("struct")),
-      [llvm.AggregateConstant(
-         llvm.NamedType("struct"), [int(i8, 7), llvm.UndefConstant(i32), llvm.NullConstant(ptr)]),
-       llvm.NullConstant(llvm.NamedType("struct"))])
-  check init("data.i8") ~is llvm.StringConstant(#"\1\2\3".snapshot())
-  check init("data.i16") ~is llvm.DataConstant(llvm.ArrayType(3, llvm.i16), [1, 0xFFFE, 3])
-  check init("data.i64") ~is llvm.DataConstant(llvm.ArrayType(2, i64), [(1 bits.(<<) 64) - 1, 2])
-  check:
-    init("data.float")
-    ~is llvm.DataConstant(llvm.ArrayType(2, #'float), [0x3F800000, 0x40000000])
-  check:
-    init("data.double")
-    ~is llvm.DataConstant(llvm.ArrayType(2, #'double), [0x3FF0000000000000, 1 bits.(<<) 63])
-  check init("data.half") ~is llvm.DataConstant(llvm.ArrayType(2, #'half), [0x3C00, 0x4000])
-  check init("data.vector") ~is llvm.DataConstant(llvm.VectorType(4, i32), [1, 2, 3, 4])
-  check:
-    init("vector.ptrs")
-    ~is llvm.AggregateConstant(llvm.VectorType(2, ptr), [llvm.GlobalRef("i8"), llvm.NullConstant(ptr)])
-  check init("string") ~is llvm.StringConstant(#"hello\0".snapshot())
-  check init("string.nonul") ~is llvm.StringConstant(#"hello".snapshot())
-  check init("string.inner") ~is llvm.StringConstant(#"a\0b\0".snapshot())
-  check init("string.empty") ~is llvm.NullConstant(llvm.ArrayType(0, i8))
-  check init("empty.struct") ~is llvm.NullConstant(llvm.StructType([]))
-  check:
-    init("cast.ptrtoint")
-    ~is llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("i32.zero"), i64)
-  check:
-    init("cast.addrspace")
-    ~is llvm.CastConstant(#'addrspacecast, llvm.GlobalRef("i32.zero"), llvm.PtrType(2))
-  def ptrtoint_i8 = llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("i8"), i64)
-  check init("binop") ~is llvm.BinaryConstant(#'add, ptrtoint_i8, int(i64, 1))
-  check:
-    init("binop.nsw")
-    ~is llvm.BinaryConstant(
-      #'sub, ptrtoint_i8, llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("i16"), i64),
-      ~flags: {#'nuw, #'nsw})
-  check init("binop.xor") ~is llvm.BinaryConstant(#'xor, ptrtoint_i8, int(i64, -1))
-  check init("gep") ~is llvm.GepConstant(i8, llvm.GlobalRef("data.i8"), [int(i64, 1)])
-  check:
-    init("gep.inbounds")
-    ~is llvm.GepConstant(
-      llvm.NamedType("struct"), llvm.GlobalRef("struct"), [int(i64, 0), int(i32, 2)],
-      ~flags: {#'inbounds})
-  check (init("gep.flags") :~ llvm.GepConstant).flags ~is {#'nusw, #'nuw}
-  check:
-    init("gep.vector")
-    ~is llvm.GepConstant(
-      i8, llvm.AggregateConstant(llvm.VectorType(2, ptr), [llvm.GlobalRef("i8"), llvm.GlobalRef("i16")]),
-      [llvm.DataConstant(llvm.VectorType(2, i64), [1, 2])])
-  // Constants that refer to later globals, and to themselves through a
-  // global.
-  check init("forward") ~is llvm.GlobalRef("later")
-  check:
-    init("later")
-    ~is llvm.AggregateConstant(
-      llvm.ArrayType(2, ptr),
-      [llvm.GlobalRef("forward"), llvm.GepConstant(i8, llvm.GlobalRef("forward"), [int(i64, 8)])])
-  check init("self") ~is llvm.GlobalRef("self")
-  // Constants in a function's own constants block.
-  def f = function(m, "local_constants")
-  check (inst(f, "a") :~ llvm.Binary).rhs ~is int(i32, 100000)
-  check (inst(f, "b") :~ llvm.Binary).rhs ~is llvm.FloatConstant(#'float, 0x3DCCCCCD)
-  check:
-    (inst(f, "d") :~ llvm.ICmp).lhs
-    ~is llvm.GepConstant(i8, llvm.GlobalRef("i8"), [int(i64, 2)])
-  check (inst(f, "j") :~ llvm.Binary).rhs ~is int(llvm.IntType(128), -1)
-  check (inst(f, "k") :~ llvm.Binary).lhs ~is llvm.FloatConstant(#'x86_fp80, 0x3FFF8000000000000000)
-  check:
-    (inst(f, "l") :~ llvm.ExtractElement).vec
-    ~is llvm.AggregateConstant(
-      llvm.VectorType(4, #'float),
-      [llvm.FloatConstant(#'float, 0x3F800000), llvm.PoisonConstant(#'float),
-       llvm.UndefConstant(#'float), llvm.FloatConstant(#'float, 0x40000000)])
-
-//==============================================================================
-// Global values, types, and attributes
-
-block:
-  def m :: llvm.Module = modules["globals.bc"]
-  check m.asm ~is [llvm.AsmFragment("  .text\n  .globl asm_symbol\n")]
-  check:
-    m.comdats
-    ~is [llvm.Comdat("any", #'any), llvm.Comdat("exact", #'exactmatch),
-         llvm.Comdat("largest", #'largest), llvm.Comdat("nodup", #'nodeduplicate),
-         llvm.Comdat("same", #'samesize)]
-  // Structs in the order that llvm-dis finds them, with unnamed ones numbered
-  // in that order (the type table lists %1 first).
-  check:
-    m.structs
-    ~is [llvm.NamedStruct("opaque"),
-         llvm.NamedStruct("node", ~body: [i32, ptr, llvm.NamedType("node.inner")]),
-         llvm.NamedStruct("node.inner", ~body: [i8, i32], ~packed: #true),
-         llvm.NamedStruct(0, ~body: [i64, llvm.NamedType(1)]),
-         llvm.NamedStruct(1, ~body: [#'float]),
-         llvm.NamedStruct("list", ~body: [ptr, llvm.NamedType("list.body")]),
-         llvm.NamedStruct("list.body", ~body: [llvm.ArrayType(2, llvm.NamedType("list.body2"))]),
-         llvm.NamedStruct("list.body2", ~body: [llvm.i16])]
-  fun linkage(name) :: llvm.Linkage:
-    global(m, name).linkage
-  check:
-    for List (n in ["external", "internal", "private", "appending", "linkonce", "linkonce_odr",
-                    "weak", "weak_odr", "common", "extern_weak", "available"]):
-      linkage(n)
-    ~is [#'external, #'internal, #'private, #'appending, #'linkonce, #'linkonce_odr, #'weak,
-         #'weak_odr, #'common, #'extern_weak, #'available_externally]
-  check global(m, "linkonce").comdat ~is #"any"
-  check global(m, "dllexport").comdat ~is #"same"
-  check global(m, "external").initializer ~is int(i32, 1)
-  check global(m, "extern_weak").initializer ~is #false
-  check global(m, "declared").type ~is llvm.NamedType("opaque")
-  check global(m, "private").constant ~is #true
-  check global(m, "hidden").visibility ~is #'hidden
-  check global(m, "protected").visibility ~is #'protected
-  check global(m, "dllimport").dll_storage ~is #'dllimport
-  check global(m, "dllexport").dll_storage ~is #'dllexport
-  check:
-    for List (n in ["external", "tls", "tls.ld", "tls.ie", "tls.le"]): global(m, n).thread_local
-    ~is [#'none, #'general, #'localdynamic, #'initialexec, #'localexec]
-  check global(m, "ua").unnamed_addr ~is #'global
-  check global(m, "lua").unnamed_addr ~is #'local
-  check global(m, "ext_init").externally_initialized ~is #true
-  check global(m, "aligned").alignment ~is 32
-  check global(m, "common").alignment ~is 4
-  check global(m, "external").alignment ~is #false
-  check global(m, "sectioned").section ~is #"mysection"
-  check global(m, "sectioned2").section ~is #"mysection"
-  check global(m, "sectioned2").alignment ~is 8
-  check global(m, "gc.root").section ~is #"other"
-  check global(m, "addrspace").addrspace ~is 3
-  check global(m, "dso").dso_local ~is #true
-  check global(m, "external").dso_local ~is #false
-  // LLVM's implicit dso_local, for local linkage and non-default visibility.
-  check global(m, "internal").dso_local ~is #true
-  check global(m, "hidden").dso_local ~is #true
-  // Unnamed globals, aliases, and functions are numbered in that order.
-  check global(m, 0).initializer ~is int(i32, 25)
-  check global(m, 1).initializer ~is llvm.GlobalRef(0)
-  check:
-    m.aliases[0]
-    ~is llvm.Alias("alias", i32, llvm.GlobalRef("external"))
-  check:
-    for List (a :: llvm.Alias in m.aliases): a.name
-    ~is [#"alias", #"alias.internal", #"alias.hidden", #"alias.tls", #"alias.ua", #"alias.gep",
-         #"alias.as", 2, #"alias.dllexport"]
-  check (m.aliases[1] :~ llvm.Alias).linkage ~is #'internal
-  check (m.aliases[2] :~ llvm.Alias).visibility ~is #'hidden
-  check (m.aliases[3] :~ llvm.Alias).thread_local ~is #'localdynamic
-  check (m.aliases[4] :~ llvm.Alias).unnamed_addr ~is #'global
-  check (m.aliases[4] :~ llvm.Alias).linkage ~is #'weak
-  check:
-    (m.aliases[5] :~ llvm.Alias).aliasee
-    ~is llvm.GepConstant(i8, llvm.GlobalRef("external"), [int(i64, 1)])
-  check (m.aliases[6] :~ llvm.Alias).addrspace ~is 3
-  check (m.aliases[7] :~ llvm.Alias).aliasee ~is llvm.GlobalRef(0)
-  check (m.aliases[8] :~ llvm.Alias).dll_storage ~is #'dllexport
-  check function(m, "weak_fn").linkage ~is #'extern_weak
-  check function(m, "imported").dll_storage ~is #'dllimport
-  def with_gc = function(m, "with_gc")
-  check [with_gc.gc, with_gc.section, with_gc.alignment] ~is ["shadow-stack", #"text.gc", 16]
-  check function(m, "with_gc2").gc ~is "statepoint-example"
-  check [function(m, "same_gc").gc, function(m, "same_gc").comdat] ~is ["shadow-stack", #"any"]
-  check:
-    [function(m, "internal_fn").cc, function(m, "internal_fn").unnamed_addr]
-    ~is [#'fastcc, #'global]
-  check function(m, "private_fn").unnamed_addr ~is #'local
-  check [function(m, "hidden_fn").cc, function(m, "hidden_fn").visibility] ~is [#'coldcc, #'hidden]
-  check function(m, "protected_fn").cc ~is #'intel_ocl_bicc
-  check function(m, "exported").dll_storage ~is #'dllexport
-  check function(m, "linkonce_fn").comdat ~is #"exact"
-  check function(m, 3).linkage ~is #'internal
-  check (insts(function(m, "unnamed_user"))[0] :~ llvm.Call).callee ~is llvm.GlobalRef(3)
-  check [function(m, "dso_fn").dso_local, function(m, "dso_fn").addrspace] ~is [#true, 1]
-  // Attributes of every kind.
-  def attrs = function(m, "attrs").attributes
-  check:
-    attrs.function
-    ~is {#'nounwind, #'ssp, llvm.IntAttr(#'uwtable, 1), llvm.IntAttr(#'memory, (2 bits.(<<) 56) + 3),
-         llvm.IntAttr(#'alignstack, 16), llvm.IntAttr(#'allockind, 17),
-         llvm.IntAttr(#'vscale_range, (1 bits.(<<) 32) + 16),
-         llvm.StringAttr("frame-pointer", "non-leaf"), llvm.StringAttr("no-trapping-math")}
-  check attrs.ret ~is {#'noundef, llvm.RangeAttr(#'range, 32, 0, 10)}
-  check attrs.params.length() ~is 13
-  check:
-    attrs.params[0]
-    ~is {#'noalias, #'noundef, #'nonnull, #'readonly, llvm.IntAttr(#'align, 8),
-         llvm.IntAttr(#'captures, 0), llvm.IntAttr(#'dereferenceable, 16)}
-  check:
-    attrs.params[1]
-    ~is {llvm.TypeAttr(#'byval, llvm.NamedType("node")), llvm.IntAttr(#'align, 4)}
-  check attrs.params[2] ~is Set{}
-  check attrs.params[3] ~is {llvm.TypeAttr(#'byref, i32)}
-  check attrs.params[6] ~is {#'signext, llvm.RangeAttr(#'range, 32, -5, 5)}
-  check:
-    attrs.params[7]
-    ~is {llvm.RangeAttr(#'range, 128, -(1 bits.(<<) 127), (1 bits.(<<) 127) - 1)}
-  check:
-    attrs.params[8]
-    ~is {llvm.RangeListAttr(#'initializes, 64, [Pair(0, 4), Pair(8, 12)])}
-  check:
-    attrs.params[9]
-    ~is {llvm.RangeListAttr(#'initializes, 64, [Pair(0, 8)]), #'dead_on_unwind, #'writable}
-  check attrs.params[10] ~is {llvm.IntAttr(#'nofpclass, 519)}
-  check:
-    attrs.params[12]
-    ~is {llvm.IntAttr(#'dereferenceable_or_null, 8), llvm.TypeAttr(#'preallocated, i32)}
-  check:
-    function(m, "sret_fn").attributes
-    ~is llvm.AttributeList(~params: [{llvm.TypeAttr(#'sret, llvm.NamedType(0))}])
-  check:
-    function(m, "alloc").attributes.function
-    ~is {#'mustprogress, llvm.IntAttr(#'allocsize, 1), llvm.StringAttr("alloc-family", "malloc")}
-  def call_attrs = insts(function(m, "call_attrs"))
-  check:
-    (call_attrs[0] :~ llvm.Call).attributes
-    ~is llvm.AttributeList(
-      ~function: {#'builtin, #'nounwind, llvm.IntAttr(#'memory, 2 bits.(<<) 56)},
-      ~ret: {#'noalias}, ~params: [{#'noundef}])
-  check:
-    (call_attrs[1] :~ llvm.Call).attributes
-    ~is llvm.AttributeList(~function: {llvm.StringAttr("call-string", "x")})
-  check:
-    (call_attrs[2] :~ llvm.Call).attributes
-    ~is llvm.AttributeList(~params: [{llvm.TypeAttr(#'elementtype, i32)}])
-
-//==============================================================================
-// Ifuncs, partitions, other extras of global values, and module asm
-// properties
-
-block:
-  def m :: llvm.Module = modules["extras.bc"]
-  // Fragments with different properties stay apart, and lines with the same
-  // ones are joined.
-  check:
-    m.asm
-    ~is [llvm.AsmFragment("  .text\n"),
-         llvm.AsmFragment(
-           "  crc32b w0, w0, w1\n  crc32h w0, w0, w1\n",
-           ~target_cpu: "cortex-a57", ~target_features: "+crc"),
-         llvm.AsmFragment("  ptrue p0.b\n", ~target_features: "+sve"),
-         llvm.AsmFragment("  nop\n")]
-  check:
-    m.ifuncs
-    ~is [llvm.IFunc("f.ifunc", llvm.FunctionType(#'void), llvm.GlobalRef("resolver")),
-         llvm.IFunc(
-           "local.ifunc", llvm.FunctionType(i32, [i32]), llvm.GlobalRef("resolver"),
-           ~linkage: #'internal, ~dso_local: #true, ~metadata: {"custom": 0}),
-         llvm.IFunc(
-           "part.ifunc", llvm.FunctionType(#'void), llvm.GlobalRef("resolver"),
-           ~linkage: #'weak_odr, ~visibility: #'hidden, ~dso_local: #true,
-           ~partition: "part3"),
-         // Numbered after the unnamed global variable.
-         llvm.IFunc(
-           1, llvm.FunctionType(#'void), llvm.GlobalRef("resolver"),
-           ~visibility: #'protected, ~dso_local: #true)]
-  check global(m, "g").partition ~is #"part1"
-  check global(m, "large").partition ~is #"part2"
-  check global(m, "kernel").partition ~is #""
-  check (m.aliases[0] :~ llvm.Alias).partition ~is #"part1"
-  check function(m, "both").partition ~is #"part1"
-  check function(m, "decl").partition ~is #"part4"
-  check global(m, "sanitized").sanitizer ~is {#'no_sanitize_address, #'no_sanitize_hwaddress}
-  check global(m, "tagged").sanitizer ~is {#'sanitize_memtag, #'sanitize_address_dyninit}
-  check global(m, "g").sanitizer ~is Set{}
-  check:
-    for List (n in ["g", 0, "small", "kernel", "all", "large"]): global(m, n).code_model
-    ~is [#false, #'tiny, #'small, #'kernel, #'medium, #'large]
-  check:
-    global(m, "attrs").attributes
-    ~is {llvm.StringAttr("bss-section", "my_bss"), llvm.StringAttr("data-section", "my_data")}
-  check:
-    global(m, "all")
-    ~is llvm.GlobalVariable(
-      "all", i64,
-      ~initializer: int(i64, 5), ~section: "data.all", ~partition: "p", ~alignment: 8,
-      ~code_model: #'medium, ~sanitizer: {#'no_sanitize_address},
-      ~attributes: {llvm.StringAttr("rodata-section", "ro")})
-  check global(m, "g").attributes ~is Set{}
-  check function(m, "prefixed").prefix ~is int(i32, 123)
-  check function(m, "prefixed").prologue ~is #false
-  check:
-    function(m, "prologued").prologue
-    ~is llvm.AggregateConstant(llvm.NamedType("pair"), [int(i32, 7), llvm.GlobalRef("g")])
-  def both = function(m, "both")
-  check [both.prefix, both.prologue] ~is [llvm.StringConstant(#"ab".snapshot()), int(i8, 144)]
-  check [both.alignment, both.preferred_alignment] ~is [16, 32]
-  check function(m, "resolver").preferred_alignment ~is #false
-  check function(m, "resolver").personality ~is llvm.GlobalRef("g")
-  check function(m, "decl").prefix ~is int(i64, 1)
-
-// From C: an ifunc, the ifunc of a multiversioned function, and the
-// attributes of section pragmas.
-block:
-  def m :: llvm.Module = modules["ifunc.bc"]
-  check:
-    for List (i :: llvm.IFunc in m.ifuncs): [i.name, i.resolver, i.linkage]
-    ~is [[#"add", llvm.GlobalRef("resolve_add"), #'external],
-         [#"scale", llvm.GlobalRef("scale.resolver"), #'weak_odr]]
-  check:
-    global(m, "counter").attributes
-    ~is {llvm.StringAttr("bss-section", "my_bss"), llvm.StringAttr("data-section", "my_data"),
-         llvm.StringAttr("rodata-section", "my_rodata")}
-  check function(m, "scale.resolver").comdat ~is #"scale.resolver"
-
-// From C under AddressSanitizer: a global that is exempt from it.
-block:
-  def m :: llvm.Module = modules["sanitizer.bc"]
-  check global(m, "exempt").sanitizer ~is {#'no_sanitize_address}
-  check global(m, "checked").sanitizer ~is Set{}
-
-//==============================================================================
-// Bytes, x86_amx, and target extension types
-
-block:
-  def m :: llvm.Module = modules["types.bc"]
+  def i128 = llvm.IntType(128)
   def b8 = llvm.ByteType(8)
-  def b32 = llvm.ByteType(32)
   def b128 = llvm.ByteType(128)
-  fun init(name) :: llvm.Constant:
-    global(m, name).initializer
-  // Bytes are unsigned, like integers.
-  check init("b8") ~is llvm.ByteConstant(b8, 255)
-  check init("b1") ~is llvm.ByteConstant(llvm.ByteType(1), 1)
-  check init("b128") ~is llvm.ByteConstant(b128, -2)
-  check (init("b128") :~ llvm.ByteConstant).value ~is (1 bits.(<<) 128) - 2
-  // A zero decodes as a byte constant, as an integer zero does.
-  check init("bzero") ~is llvm.ByteConstant(b32, 0)
-  // Strings of b8 decode as data.
-  check init("cstring") ~is llvm.DataConstant(llvm.ArrayType(4, b8), [97, 98, 99, 0])
-  check init("string") ~is llvm.DataConstant(llvm.ArrayType(3, b8), [97, 0, 98])
+  def bstr:
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        for (c in [mb.int(i32, 0), mb.float(#'double, 0), mb.byte(b8, 0), mb.null(ptr),
+                   mb.int(llvm.i1, 1), mb.int(i8, -1), mb.int(i64, -2), mb.int(i128, -1),
+                   mb.byte(b8, 200), mb.byte(b128, -1)],
+             i in 0 ..):
+          mb.set_initializer(mb.global_variable("g" +& i, c.type), c))
   check:
-    init("data")
-    ~is llvm.DataConstant(llvm.ArrayType(2, llvm.ByteType(16)), [1, 0xFFFF])
-  check init("splat") ~is llvm.ByteConstant(llvm.VectorType(4, b32), 7)
-  check:
-    init("bvec")
-    ~is llvm.DataConstant(llvm.VectorType(2, llvm.ByteType(64)), [1, (1 bits.(<<) 64) - 1])
-  check:
-    init("wide_vec")
-    ~is llvm.AggregateConstant(
-      llvm.VectorType(2, b128), [llvm.ByteConstant(b128, 1), llvm.ByteConstant(b128, -1)])
-  check:
-    global(m, "image").type
-    ~is llvm.TargetExtType("spirv.Image", [#'void], [1, 2])
-  check init("event") ~is llvm.NullConstant(llvm.TargetExtType("spirv.Event"))
-  check:
-    init("tvec")
-    ~is llvm.NullConstant(llvm.VectorType(2, llvm.TargetExtType("llvm.test.vectorelement")))
-  check:
-    m.structs
-    ~is [llvm.NamedStruct("withamx", ~body: [#'x86_amx, i32])]
-  check:
-    function(m, "llvm.x86.tileloadd64.internal").type.ret
-    ~is #'x86_amx
-  check:
-    function(m, "target").type.params[0]
-    ~is llvm.TargetExtType("custom", [i32, llvm.NamedType("withamx")], [0, 0xFFFFFFFF])
-  check:
-    inst(function(m, "target"), "s")
-    ~is llvm.Select(
-      local("c"), llvm.UndefConstant(llvm.TargetExtType("custom")),
-      llvm.PoisonConstant(llvm.TargetExtType("custom")),
-      ~name: "s")
-  check:
-    inst(function(m, "bytes"), "c")
-    ~is llvm.Cast(#'bitcast, local("v"), llvm.VectorType(4, b8), ~name: "c")
+    for List (c :~ List in calls_of(record_calls(bstr), #'set_initializer)): c[2]
+    ~is [
+      [#'int, i32, 0], [#'float, #'double, 0], [#'byte, b8, 0], [#'null, ptr],
+      [#'int, llvm.i1, 1], [#'int, i8, 0xFF], [#'int, i64, 2 ** 64 - 2],
+      [#'int, i128, 2 ** 128 - 1], [#'byte, b8, 200], [#'byte, b128, 2 ** 128 - 1]
+    ]
 
-// Unnamed structs are numbered in the order in which `llvm-dis` finds them:
-// here, that of their first uses in different kinds of places, which the
-// lengths of their arrays give.
+// The metadata attachments of functions are visited even if their bodies, which
+// contain them, are skipped.
 block:
-  def m :: llvm.Module = modules["struct-order.bc"]
-  check:
-    m.structs
-    ~is for List (i in 0 .. 21):
-          llvm.NamedStruct(i, ~body: [llvm.ArrayType(i, i8)])
+  fun skip_bodies(bstr :: Bytes) :: List:
+    def skipping = Recorder()
+    skipping.bodies := #false
+    llvm.decode(bstr, skipping)
+  // Without the nodes, whose numbers can differ.
+  fun attached(calls :: List) :: List:
+    for List (c :~ List in calls_of(calls, #'attach_metadata)): c.take(3)
+  for (name in fixture_names):
+    def bstr = fixture_bytes(name)
+    check attached(skip_bodies(bstr)) ~is attached(record_calls(bstr))
+  // LLVM writes the nodes that only one function uses in that function's block.
+  match assemble(
+          @str|{
+            define void @f(i32 %x) !foo !0 !foo !2 {
+              call void @use(metadata i32 %x), !bar !3
+              ret void
+            }
+            define void @g() !foo !4 {
+              ret void
+            }
+            define void @h() {
+              ret void, !bar !5
+            }
+            declare void @use(metadata)
+            !0 = !{!1, i32 7}
+            !1 = !{!"one"}
+            !2 = distinct !{!2}
+            !3 = !{!"three"}
+            !4 = !{!"four"}
+            !5 = !{!"five"}
+          }|, ~verify: #false)
+  | bstr :: Bytes:
+      def calls = skip_bodies(bstr)
+      check:
+        for List (c :~ List in calls):
+          skip_when c[0] !in [#'md_tuple, #'attach_metadata]
+          c
+        ~is [
+          [#'md_tuple, ["?0"], {#'~distinct: #true}],
+          [#'md_tuple, [#"one"]],
+          [#'md_tuple, ["!1", [#'int, i32, 7]]],
+          [#'md_tuple, [#"three"]],
+          [#'attach_metadata, "@f", "foo", "!2"],
+          [#'attach_metadata, "@f", "foo", "!0"],
+          [#'md_tuple, [#"four"]],
+          [#'attach_metadata, "@g", "foo", "!4"]
+        ]
+  | ~else: check find_tool("llvm-as") ~is #false
 
-//==============================================================================
-// Metadata
-
-block:
-  def m :: llvm.Module = modules["metadata.bc"]
-  def md = m.metadata
-  fun node(i) :: llvm.MDNode:
-    md[i]
-  check:
-    for List (nm :: llvm.NamedMetadata in m.named_metadata): nm.name
-    ~is [#"llvm.ident", #"named.empty", #"named.many", #"llvm.module.flags"]
-  def named :: Map.of(String, List) = for Map (nm :: llvm.NamedMetadata in m.named_metadata): values(nm.name.utf8_string(), nm.nodes)
-  check node(named["llvm.ident"][0]) ~is llvm.MDNode(["metadata fixture"])
-  check named["named.empty"] ~is []
-  def many = named["named.many"]
-  check many.length() ~is 4
-  check many[2] ~is many[3]
-  check node(many[1]) ~is llvm.MDNode([])
-  def distinct_named = node(many[2])
-  check distinct_named.distinct ~is #true
-  check distinct_named.elements[0] ~is #"distinct named"
-  check node(distinct_named.elements[1]) ~is llvm.MDNode(["forward reference target"])
-  check:
-    for List (n in named["llvm.module.flags"]): node(n)
-    ~is [llvm.MDNode([int(i32, 1), "wchar_size", int(i32, 4)]),
-         llvm.MDNode([int(i32, 7), "frame-pointer", int(i32, 1)])]
-  // Attachments to global variables and function declarations.
-  def counter = global(m, "counter")
-  check counter.metadata.keys().sort() ~is ["annotation", "custom"]
-  check node(counter.metadata["annotation"][0]) ~is llvm.MDNode(["annotation text"])
-  check node(counter.metadata["custom"][0]) ~is llvm.MDNode([], ~distinct: #true)
-  check global(m, "other").metadata ~is { "custom": counter.metadata["custom"] }
-  def external = function(m, "external")
-  check:
-    node(external.metadata["custom"][0])
-    ~is llvm.MDNode(["declaration", #false, counter.metadata["custom"][0]])
-  // Attachments to a function definition and its instructions.
-  def attached = function(m, "attached")
-  check attached.metadata["annotation"] ~is counter.metadata["annotation"]
-  check:
-    node(attached.metadata["custom"][0])
-    ~is llvm.MDNode(
-      ["definition", int(i64, -1), llvm.FloatConstant(#'float, 0x3FC00000),
-       llvm.GlobalRef("counter"), llvm.NullConstant(ptr)])
-  def v = inst(attached, "v")
-  check v.metadata.keys().sort() ~is ["noundef", "range", "tbaa"]
-  check node(v.metadata["noundef"]) ~is llvm.MDNode([])
-  check node(v.metadata["range"]) ~is llvm.MDNode([int(i32, 0), int(i32, 100)])
-  def tbaa = node(v.metadata["tbaa"])
-  check tbaa.elements[0] ~is tbaa.elements[1]
-  check tbaa.elements[2] ~is int(i64, 0)
-  def int_node = node(tbaa.elements[0])
-  check int_node.elements[0] ~is #"int"
-  check node(node(int_node.elements[1]).elements[1]) ~is llvm.MDNode(["Simple C/C++ TBAA"])
-  // A self-referential node is distinct.
-  def next = inst(attached, "next")
-  check node(next.metadata["custom"]) ~is llvm.MDNode([next.metadata["custom"]], ~distinct: #true)
-  def br = (attached.blocks[1] :~ llvm.Block).instructions[3]
-  def loop = node(br.metadata["llvm.loop"])
-  check loop.distinct ~is #true
-  check loop.elements[0] ~is br.metadata["llvm.loop"]
-  check node(loop.elements[1]) ~is llvm.MDNode(["llvm.loop.mustprogress"])
-  check:
-    node(br.metadata["prof"])
-    ~is llvm.MDNode(["branch_weights", int(i32, 1), int(i32, 2000)])
-  // Metadata as call arguments.
-  def calls = for List (i in insts(attached)):
-    skip_when !(i is_a llvm.Call)
-    i :~ llvm.Call
-  check (calls[0] :~ llvm.Call).args ~is [llvm.MetadataValue("a string")]
-  def arg_node = ((calls[1] :~ llvm.Call).args[0] :~ llvm.MetadataValue).md
-  check node(arg_node) ~is llvm.MDNode(["call argument node"])
-  check (calls[2] :~ llvm.Call).args ~is [llvm.MetadataValue(int(i32, 42))]
-  def bar_args = (calls[3] :~ llvm.Call).args
-  check bar_args[1] ~is llvm.MetadataValue(llvm.GlobalRef("counter"))
-  // Nodes that only one function uses come from that function's metadata
-  // block, after the module's nodes.
-  def local_node = node((bar_args[0] :~ llvm.MetadataValue).md)
-  check local_node.elements[0] ~is #"function-local node"
-  def only_attached = (calls[4] :~ llvm.Call).metadata["local"]
-  check local_node.elements[1] ~is only_attached
-  check:
-    node(only_attached)
-    ~is llvm.MDNode(["only used in @attached", node(only_attached).elements[1]])
-  check node(node(only_attached).elements[1]) ~is llvm.MDNode(["another local string"])
-  def second = (insts(function(m, "second"))[0] :~ llvm.Call).metadata["local"]
-  check node(second) ~is llvm.MDNode(["only used in @second"], ~distinct: #true)
-  check second ~is md.length() - 1
-
-//==============================================================================
-// Function-local metadata and debug information
-
-block:
-  def m :: llvm.Module = modules["local-metadata.bc"]
-  def calls = for List (i in insts(function(m, "f"))):
-    skip_when !(i is_a llvm.Call)
-    i :~ llvm.Call
-  fun args(k) :: List:
-    (calls[k] :~ llvm.Call).args
-  fun md(v) :: llvm.MetadataValue:
-    llvm.MetadataValue(v)
-  check args(0) ~is [md(local("x"))]
-  check args(1) ~is [md(local("p"))]
-  // A later instruction, before its definition.
-  check args(2) ~is [md(local("later"))]
-  def x_one = md(llvm.DIArgList([local("x"), int(i32, 1)]))
-  check args(3) ~is [x_one, x_one]
-  check args(4) ~is [md(llvm.DIArgList([local("later"), llvm.NullConstant(ptr)]))]
-  check args(5) ~is [md(llvm.DIArgList())]
-  check:
-    (calls[6] :~ llvm.Call).bundles
-    ~is [llvm.OperandBundle("tag", [md(local("x")), md(llvm.DIArgList([local("p")]))])]
-  check args(7) ~is [md(local("later"))]
-  check args(8) ~is [md(int(i32, 7))]
-  // Metadata as a variadic argument.
-  check args(9) ~is [local("later"), md(9)]
-  check m.metadata[9] ~is llvm.MDNode(["nine"])
+// Function-local metadata.
+check:
+  for List (c :~ List in calls_of(record_calls(fixture_bytes("local-metadata.bc")), #'call)):
+    c.drop(2)
+  ~is [
+    ["@llvm.foo", [[#'metadata_value, "%x"]]],
+    ["@llvm.foo", [[#'metadata_value, "%p"]]],
+    // A later instruction, before its definition.
+    ["@llvm.foo", [[#'metadata_value, "?0"]]],
+    ["@llvm.bar",
+     [[#'metadata_value, [#'di_arg_list, ["%x", [#'int, i32, 1]]]],
+      [#'metadata_value, [#'di_arg_list, ["%x", [#'int, i32, 1]]]]]],
+    ["@llvm.foo", [[#'metadata_value, [#'di_arg_list, ["?0", [#'null, ptr]]]]]],
+    ["@llvm.foo", [[#'metadata_value, [#'di_arg_list, []]]]],
+    ["@g", [],
+     {#'~bundles: [[#"tag",
+                    [[#'metadata_value, "%x"], [#'metadata_value, [#'di_arg_list, ["%p"]]]]]]}],
+    ["@llvm.foo", [[#'metadata_value, "%later"]]],
+    ["@llvm.foo", [[#'metadata_value, [#'int, i32, 7]]]],
+    // Metadata as a variadic argument.
+    ["@llvm.va", ["%later", [#'metadata_value, "!9"]]],
+  ]
 
 // Debug locations, whose scopes are plain nodes in the function's metadata
-// block (so `llvm-dis`, which drops them, can't be compared with).
-block:
-  def m = decode("debug-loc.bc")
-  def md = m.metadata
-  check md.length() ~is 3
-  fun index(node) :: Nat:
-    (for any (n in md, i in 0 ..): n == node && i) || error("no node", node)
-  def scope = index(llvm.MDNode([]))
-  def distinct = index(llvm.MDNode([], ~distinct: #true))
-  def first = llvm.DebugLoc(1, 2, scope)
-  def implicit:
-    llvm.DebugLoc(3, 0, distinct, ~implicit_code: #true, ~atom_group: 5, ~atom_rank: 2)
-  check:
-    for List (i :: llvm.Instruction in insts(function(m, "f"))): i.debug_loc
-    ~is [first, first, #false, first, implicit, implicit, implicit,
-         llvm.DebugLoc(
-           0xFFFFFFFF, 0xFFFF, scope,
-           ~inlined_at: index(llvm.MDNode(["not a DILocation"])))]
-
-// Code compiled with `clang -g`: at -O2, debug values (including one of a
-// DIArgList), assignments, and locations inlined from `square`; at -O0,
-// declarations.
-block:
-  def m :: llvm.Module = modules["debug.bc"]
-  def md = m.metadata
-  def body = all_insts(m)
-  fun records(pred) :: List:
-    for List:
-      each i :: llvm.Instruction: body
-      each r: i.debug_records
-      skip_when !pred(r)
-      r
-  check:
-    for any (i :: llvm.Instruction in insts(function(m, "norm2"))): i.debug_loc && #true
-    ~is #true
-  check:
-    for any (i :: llvm.Instruction in body):
-      match i.debug_loc
-      | dl :: llvm.DebugLoc: dl.inlined_at && md[dl.scope] is_a llvm.DISubprogram
-      | ~else: #false
-    ~is #true
-  check:
-    for any (r :: llvm.DbgValue in records(fun (r): r is_a llvm.DbgValue)):
-      r.value is_a llvm.DIArgList
-    ~is #true
-  check:
-    for all (r :: llvm.DbgValue in records(fun (r): r is_a llvm.DbgValue)):
-      md[r.variable] is_a llvm.DILocalVariable && md[r.expression] is_a llvm.DIExpression
-        && md[r.location] is_a llvm.DILocation
-    ~is #true
-  check (records(fun (r): r is_a llvm.DbgAssign).length() > 0) ~is #true
-  check:
-    for all (r :: llvm.DbgAssign in records(fun (r): r is_a llvm.DbgAssign)):
-      md[r.assign_id] is_a llvm.DIAssignID
-    ~is #true
-  def m0 :: llvm.Module = modules["debug-O0.bc"]
-  check:
-    for Set:
-      each i :: llvm.Instruction: all_insts(m0)
-      each r: i.debug_records
-      skip_when !(r is_a llvm.DbgDeclare)
-      (m0.metadata[(r :~ llvm.DbgDeclare).variable] :~ llvm.DILocalVariable).name
-    ~is {#"p", #"xs", #"n", #"total", #"i", #"buf", #"a", #"b", #"d", #"unused", #"local", #"v"}
-
-//==============================================================================
-// Debug-info metadata
-
-block:
-  def m :: llvm.Module = modules["debug-info.bc"]
-  def md = m.metadata
-  def named :: Map.of(String, List):
-    for Map (nm :: llvm.NamedMetadata in m.named_metadata): values(nm.name.utf8_string(), nm.nodes)
-  fun tuple(i) :: List:
-    (md[i] :~ llvm.MDNode).elements
-  // Global variables' attachments lead to their variables, and from there
-  // to the compile unit and the file.
-  def counter_gve :: llvm.DIGlobalVariableExpression = md[global(m, "counter").metadata["dbg"][0]]
-  check md[counter_gve.expr] ~is llvm.DIExpression()
-  def counter :: llvm.DIGlobalVariable = md[counter_gve.var]
-  def [cu_i, cu2_i] = named["llvm.dbg.cu"]
-  def cu :: llvm.DICompileUnit = md[cu_i]
-  def file = cu.file
-  def int_type = counter.type
-  check:
-    counter
-    ~is llvm.DIGlobalVariable(
-      ~name: "counter", ~scope: cu_i, ~file: file, ~line: 1, ~type: int_type, ~align: 32,
-      ~distinct: #true)
-  check:
-    md[file]
-    ~is llvm.DIFile(
-      "debug-info.c", "/src",
-      ~checksum_kind: #'md5, ~checksum: "0123456789abcdef0123456789abcdef",
-      ~source: "int counter;\n")
-  check md[int_type] ~is llvm.DIBasicType(~name: "int", ~size: int(i64, 32), ~encoding: #'signed)
-  check:
-    cu
-    ~is llvm.DICompileUnit(
-      file,
-      ~language: #'C11, ~producer: "clang version 23.1.5", ~is_optimized: #true,
-      ~flags: "-O1 -g", ~split_debug_filename: "debug-info.dwo", ~emission_kind: #'full_debug,
-      ~enums: cu.enums, ~retained_types: cu.retained_types, ~globals: cu.globals,
-      ~imports: cu.imports, ~macros: cu.macros, ~dwo_id: 1234567890123,
-      ~split_debug_inlining: #false, ~debug_info_for_profiling: #true, ~name_table_kind: #'gnu,
-      ~ranges_base_address: #true, ~sysroot: "/", ~sdk: "MacOSX.sdk")
-  // A versioned language, and a source that is empty rather than absent.
-  def cu2 :: llvm.DICompileUnit = md[cu2_i]
-  check:
-    cu2
-    ~is llvm.DICompileUnit(
-      cu2.file,
-      ~source_language_name: #'C_plus_plus, ~source_language_version: 201703,
-      ~emission_kind: #'line_tables_only, ~name_table_kind: #'none)
-  check md[cu2.file] ~is llvm.DIFile("empty-source.c", "", ~source: "")
-  // An enumeration, with enumerators of the widths that llvm-as gives them.
-  def color :: llvm.DICompositeType = md[tuple(cu.enums)[0]]
-  check:
-    color
-    ~is llvm.DICompositeType(
-      #'enumeration_type,
-      ~name: "color", ~file: file, ~line: 3, ~base_type: color.base_type, ~size: int(i64, 32),
-      ~align: 32, ~flags: {#'enum_class}, ~elements: color.elements,
-      ~identifier: "_ZTS5color", ~enum_kind: #'Open)
-  check:
-    md[color.base_type]
-    ~is llvm.DIBasicType(
-      ~name: "unsigned int", ~size: int(i64, 32), ~encoding: #'unsigned, ~flags: {#'big_endian},
-      ~num_extra_inhabitants: 1, ~data_size: 32)
-  check:
-    for List (e in tuple(color.elements)): md[e]
-    ~is [llvm.DIEnumerator("red", int(llvm.IntType(1), 0), ~is_unsigned: #true),
-         llvm.DIEnumerator("green", int(llvm.IntType(1), -1)),
-         llvm.DIEnumerator("wide", int(llvm.IntType(98), 123456789012345678901234567890))]
-  // Retained types: a pointer, a struct with template parameters, and a
-  // typedef with annotations.
-  def [ptr_i, pair_i, typedef_i] = tuple(cu.retained_types)
-  check:
-    md[ptr_i]
-    ~is llvm.DIDerivedType(
-      #'pointer_type, int_type, ~size: int(i64, 64), ~align: 64, ~dwarf_address_space: 1)
-  def pair :: llvm.DICompositeType = md[pair_i]
-  check [pair.identifier, pair.size, pair.line] ~is [#"_ZTS4pair", int(i64, 64), 5]
-  def [first_i, second_i] = tuple(pair.elements)
-  check:
-    md[first_i]
-    ~is llvm.DIDerivedType(
-      #'member, int_type,
-      ~name: "first", ~scope: pair_i, ~file: file, ~line: 6, ~size: int(i64, 32),
-      ~flags: {#'public})
-  check:
-    md[second_i]
-    ~is llvm.DIDerivedType(
-      #'member, int_type,
-      ~name: "second", ~scope: pair_i, ~file: file, ~line: 7, ~size: int(i64, 32),
-      ~offset: int(i64, 32), ~flags: {#'protected, #'bit_field}, ~extra_data: int(i64, 32))
-  check:
-    for List (p in tuple(pair.template_params)): md[p]
-    ~is [llvm.DITemplateTypeParameter(int_type, ~name: "T", ~defaulted: #true),
-         llvm.DITemplateValueParameter(int(i32, 3), ~name: "N", ~type: int_type)]
-  def typedef :: llvm.DIDerivedType = md[typedef_i]
-  check [typedef.tag, typedef.name, typedef.base_type] ~is [#'typedef, #"pair_t", pair_i]
-  check md[tuple(typedef.annotations)[0]] ~is llvm.MDNode(["annotation", int(i32, 1)])
-  // Imports and macros.
-  def imp :: llvm.DIImportedEntity = md[tuple(cu.imports)[0]]
-  check:
-    imp
-    ~is llvm.DIImportedEntity(
-      #'imported_module, cu_i,
-      ~entity: imp.entity, ~file: file, ~line: 11, ~name: "renamed",
-      ~elements: imp.elements)
-  def ns = imp.entity
-  check md[ns] ~is llvm.DINamespace(#false, ~name: "ns", ~export_symbols: #true)
-  def macro_file :: llvm.DIMacroFile = md[tuple(cu.macros)[0]]
-  check macro_file ~is llvm.DIMacroFile(file, ~nodes: macro_file.nodes)
-  check:
-    for List (n in tuple(macro_file.nodes)): md[n]
-    ~is [llvm.DIMacro(#'define, "ANSWER", ~line: 1, ~value: "42"),
-         llvm.DIMacro(#'undef, "OTHER", ~line: 2)]
-  // A global variable with a constant expression.
-  def answer_gve :: llvm.DIGlobalVariableExpression = md[tuple(cu.globals)[1]]
-  check md[answer_gve.expr] ~is llvm.DIExpression([0x10, 42, 0x9F])
-  def answer :: llvm.DIGlobalVariable = md[answer_gve.var]
-  check:
-    answer
-    ~is llvm.DIGlobalVariable(
-      ~name: "answer", ~linkage_name: "_answer", ~scope: ns, ~file: file, ~line: 17,
-      ~type: answer.type, ~is_local: #true, ~template_params: pair.template_params,
-      ~declaration: answer.declaration, ~annotations: typedef.annotations, ~distinct: #true)
-  check md[answer.type] ~is llvm.DIDerivedType(#'const_type, int_type)
-  check (md[answer.declaration] :~ llvm.DIDerivedType).flags ~is {#'static_member}
-  // Subprograms: definitions (from the attachments of their functions) and a
-  // declaration.
-  def square_i = function(m, "square").metadata["dbg"][0]
-  def square :: llvm.DISubprogram = md[square_i]
-  check:
-    square
-    ~is llvm.DISubprogram(
-      square.type,
-      ~name: "square", ~linkage_name: "square", ~scope: file, ~file: file, ~line: 13,
-      ~scope_line: 13, ~flags: {#'prototyped}, ~sp_flags: {#'definition, #'optimized},
-      ~unit: cu_i, ~retained_nodes: square.retained_nodes, ~thrown_types: square.thrown_types,
-      ~annotations: typedef.annotations, ~target_func_name: "target", ~key_instructions: #true,
-      ~distinct: #true)
-  def square_type :: llvm.DISubroutineType = md[square.type]
-  check square_type ~is llvm.DISubroutineType(square_type.types, ~cc: #'normal)
-  check tuple(square_type.types) ~is [int_type, int_type]
-  check:
-    for List (n in tuple(square.retained_nodes)): md[n]
-    ~is [llvm.DILocalVariable(
-           square_i,
-           ~name: "x", ~arg: 1, ~file: file, ~line: 13, ~type: int_type,
-           ~flags: {#'artificial, #'object_pointer}, ~align: 32),
-         llvm.DILabel(
-           square_i, "done", file, 15,
-           ~column: 3, ~is_artificial: #true, ~coro_suspend_idx: 7)]
-  def helper_i = function(m, "helper").metadata["dbg"][0]
-  def helper :: llvm.DISubprogram = md[helper_i]
-  check:
-    [helper.sp_flags, helper.scope_line, helper.scope]
-    ~is [{#'definition, #'local_to_unit}, 22, ns]
-  def helper_type :: llvm.DISubroutineType = md[helper.type]
-  check helper_type ~is llvm.DISubroutineType(helper_type.types, ~flags: {#'no_return})
-  check tuple(helper_type.types) ~is [#false]
-  def external :: llvm.DISubprogram = md[function(m, "external").metadata["dbg"][0]]
-  check:
-    external
-    ~is llvm.DISubprogram(
-      square.type,
-      ~name: "external", ~scope: pair_i, ~file: file, ~line: 19, ~containing_type: pair_i,
-      ~virtual_index: 2, ~this_adjustment: -8, ~flags: {#'prototyped},
-      ~sp_flags: {#'pure_virtual})
-  // The other nodes, in the order of `!debug.extra`.
-  def x = named["debug.extra"]
-  def [loc, inlined, lex_block, block_file, generic, subrange, n_var, expr, generic_subrange,
-       string_type, rational, decimal, subrange_type, common, di_module, prop, unspecified,
-       variants, _, _, imported, inheritance, template_template, macro_file2, array,
-       auth] = x
-  check md[loc] ~is llvm.DILocation(square_i, ~line: 14, ~column: 10)
-  check:
-    md[inlined]
-    ~is llvm.DILocation(
-      lex_block,
-      ~line: 30, ~column: 2, ~inlined_at: loc, ~is_implicit_code: #true, ~atom_group: 5,
-      ~atom_rank: 2, ~distinct: #true)
-  check:
-    md[lex_block]
-    ~is llvm.DILexicalBlock(helper_i, ~file: file, ~line: 22, ~column: 7, ~distinct: #true)
-  check md[block_file] ~is llvm.DILexicalBlockFile(lex_block, 4, ~file: file)
-  check:
-    md[generic]
-    ~is llvm.GenericDINode(#'entry_point, ~header: "header", ~operands: [int_type, #false, "op"])
-  check:
-    md[subrange]
-    ~is llvm.DISubrange(~count: n_var, ~lower_bound: int(i64, 1), ~stride: int(i64, 4))
-  check:
-    md[n_var]
-    ~is llvm.DILocalVariable(square_i, ~name: "n", ~file: file, ~line: 13, ~type: int_type)
-  check md[expr] ~is llvm.DIExpression([0x97, 0x06, 0x1000, 0, 32])
-  check:
-    md[generic_subrange]
-    ~is llvm.DIGenericSubrange(~count: expr, ~lower_bound: expr, ~stride: expr)
-  check:
-    md[string_type]
-    ~is llvm.DIStringType(
-      ~name: "character(*)", ~string_length: n_var, ~string_length_expression: expr,
-      ~string_location_expression: expr, ~size: int(i64, 32), ~align: 8, ~encoding: #'UTF)
-  check:
-    md[rational]
-    ~is llvm.DIFixedPointType(
-      ~name: "fp_rational", ~scope: cu_i, ~file: file, ~line: 2, ~size: int(i64, 32),
-      ~align: 32, ~encoding: #'unsigned_fixed, ~kind: #'rational,
-      ~numerator: int(llvm.IntType(11), 1234), ~denominator: int(llvm.IntType(13), 5678))
-  check:
-    md[decimal]
-    ~is llvm.DIFixedPointType(
-      ~name: "fp_decimal", ~size: int(i64, 32), ~encoding: #'signed_fixed,
-      ~flags: {#'artificial}, ~kind: #'decimal, ~factor: -4)
-  check:
-    md[subrange_type]
-    ~is llvm.DISubrangeType(
-      ~name: "small", ~scope: cu_i, ~file: file, ~line: 3, ~size: int(i64, 8), ~align: 8,
-      ~flags: {#'artificial}, ~base_type: int_type, ~lower_bound: int(i64, -5),
-      ~upper_bound: int(i64, 5), ~stride: expr, ~bias: int(i64, 1))
-  def point_var = (md[global(m, "point").metadata["dbg"][0]] :~ llvm.DIGlobalVariableExpression).var
-  check:
-    md[common]
-    ~is llvm.DICommonBlock(square_i, ~declaration: point_var, ~name: "block", ~file: file, ~line: 4)
-  check:
-    md[di_module]
-    ~is llvm.DIModule(
-      #false, "Module",
-      ~config_macros: "-DX", ~include_path: "/inc", ~apinotes: "m.apinotes", ~file: file,
-      ~line: 9, ~is_decl: #true)
-  check:
-    md[prop]
-    ~is llvm.DIObjCProperty(
-      ~name: "prop", ~file: file, ~line: 5, ~setter: "setProp:", ~getter: "prop",
-      ~attributes: 7, ~type: int_type)
-  check:
-    md[unspecified]
-    ~is llvm.DIBasicType(~tag: #'unspecified_type, ~name: "decltype(nullptr)")
-  check:
-    md[variants]
-    ~is llvm.DICompositeType(
-      #'variant_part,
-      ~name: "variants", ~scope: pair_i, ~file: file, ~size: int(i64, 64),
-      ~flags: {#'fwd_decl, #'multiple_inheritance}, ~runtime_lang: #'Rust,
-      ~vtable_holder: pair_i, ~discriminator: first_i, ~num_extra_inhabitants: 3,
-      ~specification: pair_i)
-  check:
-    md[imported]
-    ~is llvm.DIImportedEntity(
-      #'imported_declaration, ns, ~entity: function(m, "external").metadata["dbg"][0])
-  check:
-    md[inheritance]
-    ~is llvm.DIDerivedType(
-      #'inheritance, variants,
-      ~scope: pair_i, ~flags: {#'private, #'virtual}, ~extra_data: int(i32, 0))
-  check:
-    md[template_template]
-    ~is llvm.DITemplateValueParameter(
-      "pair", ~tag: #'GNU_template_template_param, ~name: "TT")
-  check md[macro_file2] ~is llvm.DIMacroFile(cu2.file, ~line: 7, ~nodes: imp.elements)
-  check:
-    md[array]
-    ~is llvm.DICompositeType(
-      #'array_type,
-      ~base_type: int_type, ~elements: (md[array] :~ llvm.DICompositeType).elements,
-      ~data_location: expr, ~associated: expr, ~allocated: expr, ~rank: int(i64, 2),
-      ~bit_stride: int(i64, 16))
-  check:
-    md[auth]
-    ~is llvm.DIDerivedType(
-      #'LLVM_ptrauth_type, ptr_i,
-      ~ptr_auth: llvm.DIPtrAuthData(
-        2,
-        ~is_address_discriminated: #true, ~extra_discriminator: 1234, ~isa_pointer: #true,
-        ~authenticates_null_values: #true))
-  // A node that only one function uses comes from its function's block.
-  def local = inst(function(m, "square"), "r").metadata["custom"]
-  check:
-    md[tuple(local)[0]]
-    ~is llvm.DIBasicType(
-      ~name: "only used in @square", ~size: int(i64, 8), ~encoding: #'signed_char)
-  check local >= md.length() - 2 ~is #true
-
-//==============================================================================
-// Compiled C and C++
-
-block:
-  def m :: llvm.Module = modules["program.bc"]
-  check function(m, "sum").param_names ~is [0, 1]
-  def classify = function(m, "classify")
-  check classify.attributes.ret ~is {llvm.RangeAttr(#'range, 32, 0, 6)}
-  def init = function(m, "init")
-  check:
-    for any (a in init.attributes.params[0]):
-      a is_a llvm.RangeListAttr && (a :~ llvm.RangeListAttr).kind == #'initializes
-    ~is #true
-  // TBAA and loop metadata.
-  def loads = for List (i in all_insts(m)):
-    skip_when !(i is_a llvm.Load)
-    i
-  check:
-    for any (i :: llvm.Instruction in loads): i.metadata.has_key("tbaa")
-    ~is #true
-  check:
-    for any (i :: llvm.Instruction in all_insts(m)):
-      i.metadata.has_key("llvm.loop")
-    ~is #true
-  check:
-    for any (i in all_insts(m)):
-      i is_a llvm.VaArg || (i is_a llvm.Call && (i :~ llvm.Call).callee == llvm.GlobalRef("llvm.va_start.p0"))
-    ~is #true
-
-block:
-  def m :: llvm.Module = modules["exceptions.bc"]
-  def all = all_insts(m)
-  check (for any (i in all): i is_a llvm.Invoke) ~is #true
-  check (for any (i in all): i is_a llvm.Resume) ~is #true
-  def pads = for List (i in all):
-    skip_when !(i is_a llvm.LandingPad)
-    i :~ llvm.LandingPad
-  check (for any (p :: llvm.LandingPad in pads): p.cleanup) ~is #true
-  check:
-    for any (p :: llvm.LandingPad in pads):
-      p.clauses == [llvm.CatchClause(llvm.GlobalRef("_ZTISt13runtime_error")),
-                    llvm.CatchClause(llvm.NullConstant(ptr))]
-    ~is #true
-  check:
-    (function(m, "_Z4safei").personality)
-    ~is llvm.GlobalRef("__gxx_personality_v0")
-  check (for any (c :: llvm.Comdat in m.comdats): c.name == #"_Z5twiceIiET_S0_") ~is #true
-  check function(m, "_Z5twiceIiET_S0_").comdat ~is #"_Z5twiceIiET_S0_"
-  check function(m, "_Z5twiceIiET_S0_").linkage ~is #'linkonce_odr
-
-//==============================================================================
-// Funclet-based exception handling, block addresses, callbr, inrange, and
-// the constants of global values
-
-def token_none = llvm.NullConstant(#'token)
-
-fun blockaddress(f, b) :: llvm.BlockAddressConstant:
-  llvm.BlockAddressConstant(llvm.GlobalRef(f), b)
-
-block:
-  def m :: llvm.Module = modules["special.bc"]
-  def vt_type = llvm.StructType([llvm.ArrayType(4, ptr), llvm.ArrayType(2, ptr)])
-  check:
-    global(m, "vptr").initializer
-    ~is llvm.GepConstant(
-      vt_type, llvm.GlobalRef("vt"), [int(i64, 0), int(i32, 0), int(i64, 1)],
-      ~flags: {#'inbounds}, ~inrange: llvm.InRange(-8, 24))
-  check:
-    global(m, "vptr2").initializer
-    ~is llvm.GepConstant(
-      vt_type, llvm.GlobalRef("vt"), [int(i64, 0), int(i32, 1), int(i64, 0)],
-      ~inrange: llvm.InRange(0, 16, ~bits: 64))
-  check global(m, "equiv").initializer ~is llvm.DsoLocalEquivalent(llvm.GlobalRef("callee"))
-  check global(m, "nocfi").initializer ~is llvm.NoCfiConstant(llvm.GlobalRef("callee"))
-  check global(m, "auth").initializer ~is llvm.PtrAuthConstant(llvm.GlobalRef("g"), 2)
-  check:
-    global(m, "auth_full").initializer
-    ~is llvm.PtrAuthConstant(
-      llvm.GlobalRef("g"), 1,
-      ~discriminator: 1234, ~addr_discriminator: llvm.GlobalRef("disc"),
-      ~deactivation_symbol: llvm.GlobalRef("ds"))
-  // Blocks of a function whose body comes later, from an initializer and
-  // from another function.
-  check:
-    global(m, "targets").initializer
-    ~is llvm.AggregateConstant(
-      llvm.ArrayType(2, ptr), [blockaddress("later", "one"), blockaddress("later", "two")])
-  check insts(function(m, "earlier")) ~is [llvm.Ret(blockaddress("later", "two"))]
-  check:
-    insts(function(m, "later"))[0]
-    ~is llvm.IndirectBr(local("p"), ["one", "two"])
-  def f = function(m, "funclets")
-  check:
-    insts(f)
-    ~is [llvm.Invoke(llvm.FunctionType(#'void), llvm.GlobalRef("callee"), [], "done", "dispatch"),
-         llvm.CatchSwitch(token_none, ["handler"], ~unwind: "cleanup", ~name: "cs"),
-         llvm.CatchPad(
-           local("cs"), [llvm.NullConstant(ptr), int(i32, 64), llvm.NullConstant(ptr)],
-           ~name: "cp"),
-         llvm.CatchRet(local("cp"), "done"),
-         llvm.CleanupPad(token_none, [int(i32, 7), llvm.GlobalRef("g")], ~name: "cl"),
-         llvm.CleanupRet(local("cl")),
-         llvm.Ret()]
-  check:
-    insts(function(m, "asm_goto"))[0]
-    ~is llvm.CallBr(
-      llvm.FunctionType(#'void),
-      llvm.InlineAsm(llvm.FunctionType(#'void), "b ${0:l}", "!i", ~side_effects: #true),
-      [], "fallthrough", ["taken"])
-
-fun of_class(lst :: List, pred) :: List:
-  for List (x in lst):
-    skip_when !pred(x)
-    x
-
-// Windows C++: catchswitches (including a nested one, and ones with several
-// handlers), catchpads with the type descriptors of their handlers,
-// cleanuppads, catchrets, cleanuprets with and without unwind destinations,
-// and calls in funclets with "funclet" operand bundles.
-block:
-  def m :: llvm.Module = modules["funclets.bc"]
-  def f = function(m, "?handle@@YAHH@Z")
-  check f.personality ~is llvm.GlobalRef("__CxxFrameHandler3")
-  def all = all_insts(m)
-  def switches = of_class(all, fun (i): i is_a llvm.CatchSwitch)
-  check:
-    for any (cs :: llvm.CatchSwitch in switches):
-      cs.parent == token_none && cs.handlers.length() == 2 && !cs.unwind
-    ~is #true
-  check:
-    for any (cs :: llvm.CatchSwitch in switches): cs.parent is_a llvm.LocalRef
-    ~is #true
-  check:
-    for any (cp :: llvm.CatchPad in of_class(all, fun (i): i is_a llvm.CatchPad)):
-      cp.args.length() == 3 && cp.args[0] == llvm.GlobalRef("??_R0H@8")
-    ~is #true
-  check (for any (i in all): i is_a llvm.CleanupPad) ~is #true
-  check (for any (i in all): i is_a llvm.CatchRet) ~is #true
-  def rets = of_class(all, fun (i): i is_a llvm.CleanupRet)
-  check (for any (r :: llvm.CleanupRet in rets): r.unwind is_a llvm.LocalName) ~is #true
-  check (for any (r :: llvm.CleanupRet in rets): !r.unwind) ~is #true
-  check:
-    for any (i in all):
-      match i
-      | c :: (llvm.Call || llvm.Invoke):
-          for any (b :: llvm.OperandBundle in (if c is_a llvm.Call
-                                               | (c :~ llvm.Call).bundles
-                                               | (c :~ llvm.Invoke).bundles)):
-            b.tag == #"funclet"
-      | ~else: #false
-    ~is #true
-
-// GNU C: a static table of labels' addresses, and so of the blocks of a
-// function whose body comes later; labels' addresses as instructions'
-// operands; and asm goto.
-block:
-  def m :: llvm.Module = modules["labels.bc"]
-  def run = function(m, "run")
-  def table = global(m, "run.table").initializer :~ llvm.AggregateConstant
-  def targets:
-    for List (e in table.elements):
-      match e
-      | ba :: llvm.BlockAddressConstant when ba.function == llvm.GlobalRef("run"): ba.block
-      | ~else: error("not a blockaddress of @run", e)
-  check targets.length() ~is 4
-  def names = for List (b :: llvm.Block in run.blocks): b.name
-  check (for all (t in targets): t in names.drop(1)) ~is #true
-  check:
-    for any (i in insts(run)):
-      i is_a llvm.IndirectBr
-        && (for Set (d in (i :~ llvm.IndirectBr).dests): d) == (for Set (t in targets): t)
-    ~is #true
-  check:
-    for any (i in insts(function(m, "jump"))):
-      i is_a llvm.Select && (i :~ llvm.Select).then is_a llvm.BlockAddressConstant
-    ~is #true
-  def cb :: llvm.CallBr:
-    (for any (i in insts(function(m, "check_bit"))): i is_a llvm.CallBr && i)
-      || error("no callbr")
-  check cb.indirect.length() ~is 2
-  check cb.name is_a llvm.LocalName ~is #true
-  check (cb.callee :~ llvm.InlineAsm).constraints ~is "=r,r,i,!i,!i"
-
-// Optimized C++ with virtual functions: stores of vtable pointers, which are
-// GEPs with inrange.
-block:
-  def m :: llvm.Module = modules["vtables.bc"]
-  def geps:
-    for List (i in all_insts(m)):
-      skip_when !(i is_a llvm.Store && (i :~ llvm.Store).value is_a llvm.GepConstant)
-      (i :~ llvm.Store).value :~ llvm.GepConstant
-  check (for any (g :: llvm.GepConstant in geps): g.inrange && #true) ~is #true
-  check:
-    for all (g :: llvm.GepConstant in geps):
-      !g.inrange
-        || ((g.inrange :~ llvm.InRange).bits == 64
-              && (g.inrange :~ llvm.InRange).start < 0
-              && (g.base :~ llvm.GlobalRef).name is_a Bytes
-              && ((g.base :~ llvm.GlobalRef).name :~ Bytes).subbytes(0, 4) is_now #"_ZTV")
-    ~is #true
-
-// The same C++, with the types of its vtables: each has several `!type`
-// attachments, whose nodes are a type's offset in the vtable and its name.
-block:
-  def m :: llvm.Module = modules["vtables-cfi.bc"]
-  def vtables:
-    for List (g :: llvm.GlobalVariable in m.globals):
-      skip_when !("type" in g.metadata)
-      g
-  check vtables.length() > 1 ~is #true
-  for (g :: llvm.GlobalVariable in vtables):
-    def nodes :: List.of(Nat) = g.metadata["type"]
-    check nodes.length() > 1 ~is #true
-    check:
-      for all (n in nodes):
-        match m.metadata[n]
-        | llvm.MDNode([llvm.IntConstant(_, _), _]): #true
-        | ~else: #false
-      ~is #true
-
-// Vector constant expressions.
-block:
-  def m :: llvm.Module = modules["vector-constants.bc"]
-  fun returned(name) :: llvm.Constant:
-    match insts(function(m, name)).last
-    | llvm.Ret(value :: llvm.Constant): value
-  def i16 = llvm.i16
-  def address = llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("g"), i64)
-  def ones_and_twos = llvm.DataConstant(llvm.VectorType(2, i64), [1, 2])
-  fun sv(n, t) :: llvm.VectorType:
-    llvm.VectorType(n, t, ~scalable: #true)
-  fun first(t :: llvm.VectorType, value, ~index = int(i64, 0)) :: llvm.InsertElementConstant:
-    llvm.InsertElementConstant(llvm.PoisonConstant(t), value, index)
-  fun splat(t :: llvm.VectorType, value) :: llvm.ShuffleVectorConstant:
-    llvm.ShuffleVectorConstant(
-      first(t, value), llvm.PoisonConstant(t), for List (_ in 0 .. t.length): 0)
-  check:
-    global(m, "at_address").initializer
-    ~is llvm.ExtractElementConstant(ones_and_twos, address)
-  check:
-    (insts(function(m, "splat_int"))[0] :~ llvm.Binary).rhs
-    ~is splat(sv(4, i32), int(i32, 7))
-  check returned("splat_ptr") ~is splat(sv(2, ptr), llvm.GlobalRef("g"))
-  check:
-    returned("insert_second")
-    ~is llvm.InsertElementConstant(splat(sv(2, i64), int(i64, 1)), int(i64, 5), int(i64, 1))
-  check:
-    returned("insert_at_address")
-    ~is llvm.InsertElementConstant(ones_and_twos, int(i64, 9), address)
-  check:
-    returned("extract_of_cast")
-    ~is llvm.ExtractElementConstant(
-      llvm.CastConstant(#'bitcast, splat(sv(2, i64), int(i64, 5)), sv(4, i32)), int(i32, 1))
-  // Its mask is longer than its operands.
-  check:
-    returned("widen")
-    ~is llvm.ShuffleVectorConstant(
-      first(sv(2, i16), int(i16, -3), ~index: int(i32, 0)), llvm.PoisonConstant(sv(2, i16)),
-      [0, 0, 0, 0, 0, 0, 0, 0])
+// block (so `llvm-dis`, which drops them, can't be compared with). One that is
+// repeated isn't set again.
+check:
+  for List (c :~ List in record_calls(fixture_bytes("debug-loc.bc"))):
+    skip_when !(c[0] in [#'set_debug_loc, #'clear_debug_loc, #'md_tuple, #'ret])
+    c
+  ~is [
+    [#'md_tuple, [], {#'~distinct: #true}],
+    [#'md_tuple, []],
+    [#'md_tuple, [#"not a DILocation"]],
+    [#'set_debug_loc, 1, 2, "!1"],
+    [#'clear_debug_loc],
+    [#'set_debug_loc, 1, 2, "!1"],
+    [#'set_debug_loc, 3, 0, "!0",
+     {#'~implicit_code: #true, #'~atom_group: 5, #'~atom_rank: 2}],
+    [#'set_debug_loc, 0xFFFFFFFF, 0xFFFF, "!1", {#'~inlined_at: "!2"}],
+    [#'ret, "%e"],
+  ]
 
 //==============================================================================
 // Errors: malformed input
 
-fun from_bytes(bstr :: Bytes):
-  llvm.Module.from_bytes(bstr)
-
-// A rewrite that keeps everything gives the same module.
-check from_bytes(rewrite("instructions.bc", fun (r, ids): r)) ~is modules["instructions.bc"]
+// A rewrite that keeps everything gives the same calls.
+check:
+  record_calls(rewrite("instructions.bc", fun(r, ids): r))
+  ~is record_calls(fixture_bytes("instructions.bc"))
 
 check:
-  from_bytes(rewrite("hello.bc", fun (r :: bs.Record, ids):
-                                   if r.code == 1 && ids == [8] | bs.Record(1, [1]) | r))
-  ~throws values("llvm.Module.from_bytes: unsupported bitcode version", "version: 1")
+  record_calls(rewrite(
+    "hello.bc",
+    fun(r :: bs.Record, ids):
+      if r.code == 1 && ids == [8] | bs.Record(1, [1]) | r))
+  ~throws values("llvm.decode: unsupported bitcode version", "version: 1")
 
 check:
-  from_bytes(rewrite("hello.bc", fun (r :: bs.Record, ids):
-                                   if r.code == 1 && ids == [8] | bs.Record(1, [3]) | r))
+  record_calls(rewrite(
+    "hello.bc",
+    fun(r :: bs.Record, ids):
+      if r.code == 1 && ids == [8] | bs.Record(1, [3]) | r))
   ~throws "unsupported bitcode version"
 
 // The IDENTIFICATION block's EPOCH.
 check:
-  from_bytes(
-    rewrite("hello.bc", fun (r :: bs.Record, ids):
-                          if r.code == 2 && ids == [13] | bs.Record(2, [1]) | r))
-  ~throws values("llvm.Module.from_bytes: unsupported bitcode epoch", "epoch: 1")
+  record_calls(
+    rewrite(
+      "hello.bc",
+      fun(r :: bs.Record, ids):
+        if r.code == 2 && ids == [13] | bs.Record(2, [1]) | r))
+  ~throws values("llvm.decode: unsupported bitcode epoch", "epoch: 1")
 
 // Constant expressions that older versions of LLVM wrote, but LLVM 23 no
 // longer has: `mul` (for the `add` of `@binop`), `zext` (for the
 // `ptrtoint`s), and `fneg`.
 block:
   fun constants_rewrite(f):
-    from_bytes(
+    record_calls(
       rewrite(
         "constants.bc",
-        fun (r :: bs.Record, ids):
+        fun(r :: bs.Record, ids):
           if ids == [8, 11] | f(r) | r))
   check:
-    constants_rewrite(fun (r :: bs.Record):
+    constants_rewrite(fun(r :: bs.Record):
                         if r.code == 10 && r.fields[0] == 0
                         | bs.Record(10, [2, r.fields[1], r.fields[2]])
                         | r)
-    ~throws values("llvm.Module.from_bytes: unsupported constant expression", "op: #'mul")
+    ~throws values("llvm.decode: unsupported constant expression", "op: #'mul")
   check:
-    constants_rewrite(fun (r :: bs.Record):
+    constants_rewrite(fun(r :: bs.Record):
                         if r.code == 11 && r.fields[0] == 9
                         | bs.Record(11, [1, r.fields[1], r.fields[2]])
                         | r)
-    ~throws values("llvm.Module.from_bytes: unsupported constant expression", "op: #'zext")
+    ~throws values("llvm.decode: unsupported constant expression", "op: #'zext")
   check:
-    constants_rewrite(fun (r :: bs.Record):
+    constants_rewrite(fun(r :: bs.Record):
                         if r.code == 10 && r.fields[0] == 0
                         | bs.Record(25, [0, r.fields[1]])
                         | r)
-    ~throws values("llvm.Module.from_bytes: unsupported constant expression", "op: #'fneg")
+    ~throws values("llvm.decode: unsupported constant expression", "op: #'fneg")
 
 // Block addresses, inrange, ptrauth, and callbr: older forms and malformed
 // records, by rewriting `special.bc`, in whose module block (8) the
@@ -1822,11 +309,11 @@ block:
   fun special(code, f, ~in: block_ids = [8, 11]) :: Bytes:
     rewrite(
       "special.bc",
-      fun (r :: bs.Record, ids): if r.code == code && ids == block_ids | f(r) | r)
+      fun(r :: bs.Record, ids): if r.code == code && ids == block_ids | f(r) | r)
   fun set_field(r :: bs.Record, j, v) :: bs.Record:
     bs.Record(r.code, for List (x in r.fields, i in 0 ..): if i == j | v | x)
   fun setter(j, v):
-    fun (r): set_field(r, j, v)
+    fun(r): set_field(r, j, v)
   // The value IDs of @callee and @g, from the dso_local_equivalent of
   // @callee and the ptrauth of @g.
   def records:
@@ -1841,149 +328,154 @@ block:
   def g_id = (for any (r :: bs.Record in records): r.code == 34 && r.fields[0])
   // blockaddress: [fnty, fn, block index].
   check:
-    from_bytes(special(21, setter(2, 0)))
-    ~throws "llvm.Module.from_bytes: blockaddress of a function's entry block"
+    record_calls(special(21, setter(2, 0)))
+    ~throws "llvm.decode: blockaddress of a function's entry block"
   check:
-    from_bytes(special(21, setter(2, 3)))
-    ~throws values("llvm.Module.from_bytes: invalid block index in a blockaddress", "block: 3")
+    record_calls(special(21, setter(2, 3)))
+    ~throws values("llvm.decode: invalid block index in a blockaddress", "block: 3")
   check:
-    from_bytes(special(21, setter(1, callee_id)))
-    ~throws "llvm.Module.from_bytes: blockaddress of a function declaration"
+    record_calls(special(21, setter(1, callee_id)))
+    ~throws "llvm.decode: blockaddress of a function declaration"
   check:
-    from_bytes(special(21, setter(1, g_id)))
-    ~throws "llvm.Module.from_bytes: blockaddress of a value that is not a function"
+    record_calls(special(21, setter(1, g_id)))
+    ~throws "llvm.decode: blockaddress of a value that is not a function"
   check:
-    from_bytes(special(27, setter(1, 1000)))
-    ~throws "llvm.Module.from_bytes: dso_local_equivalent constant of a value that is not a global"
+    record_calls(special(27, setter(1, 1000)))
+    ~throws "llvm.decode: dso_local_equivalent constant of a value that is not a global"
   // The older ptrauth record, without a deactivation symbol, which is then
   // null.
   check:
-    def m = from_bytes(special(34, fun (r :: bs.Record): bs.Record(33, r.fields.take(4))))
-    [global(m, "auth").initializer, global(m, "auth_full").initializer]
-    ~is [llvm.PtrAuthConstant(llvm.GlobalRef("g"), 2),
-         llvm.PtrAuthConstant(
-           llvm.GlobalRef("g"), 1,
-           ~discriminator: 1234, ~addr_discriminator: llvm.GlobalRef("disc"))]
+    def calls = record_calls(special(34, fun(r :: bs.Record): bs.Record(33, r.fields.take(4))))
+    [initializer(calls, "@auth"), initializer(calls, "@auth_full")]
+    ~is [[#'ptr_auth, "@g", 2, {#'~addr_discriminator: [#'null, ptr]}],
+         [#'ptr_auth, "@g", 1, {#'~discriminator: 1234, #'~addr_discriminator: "@disc"}]]
   // A ptrauth key that is the discriminator (an i64), and an address
   // discriminator that is the key (an i32).
   check:
-    from_bytes(special(34, fun (r :: bs.Record): set_field(r, 1, r.fields[2])))
-    ~throws "llvm.Module.from_bytes: ptrauth key is not an i32 constant"
+    record_calls(special(34, fun(r :: bs.Record): set_field(r, 1, r.fields[2])))
+    ~throws "llvm.decode: ptrauth key is not an i32 constant"
   check:
-    from_bytes(special(34, fun (r :: bs.Record): set_field(r, 3, r.fields[1])))
-    ~throws "llvm.Module.from_bytes: ptrauth constant operand is not a pointer"
+    record_calls(special(34, fun(r :: bs.Record): set_field(r, 3, r.fields[1])))
+    ~throws "llvm.decode: ptrauth constant operand is not a pointer"
   // inrange: [srcty, flags, width, lower, upper, (ty, id)*]. An empty one is
   // unsupported, and LLVM's reader drops the older form, an index.
   def vt_type = llvm.StructType([llvm.ArrayType(4, ptr), llvm.ArrayType(2, ptr)])
   check:
-    from_bytes(special(31, fun (r :: bs.Record): set_field(r, 3, r.fields[4])))
-    ~throws "llvm.Module.from_bytes: unsupported inrange that is empty or wraps around"
+    record_calls(special(31, fun(r :: bs.Record): set_field(r, 3, r.fields[4])))
+    ~throws "llvm.decode: unsupported inrange that is empty or wraps around"
   check:
-    from_bytes(special(31, setter(2, 0)))
-    ~throws "llvm.Module.from_bytes: invalid inrange width"
+    record_calls(special(31, setter(2, 0)))
+    ~throws "llvm.decode: invalid inrange width"
   check:
-    def m:
-      from_bytes(
+    def calls:
+      record_calls(
         special(
           31,
-          fun (r :: bs.Record):
+          fun(r :: bs.Record):
             def inbounds = (r.fields[1] :~ Int) bits.and 1
             bs.Record(24, [r.fields[0], 2 + inbounds] ++ r.fields.drop(5).to_list())))
-    [global(m, "vptr").initializer, global(m, "vptr2").initializer]
-    ~is [llvm.GepConstant(
-           vt_type, llvm.GlobalRef("vt"), [int(i64, 0), int(i32, 0), int(i64, 1)],
-           ~flags: {#'inbounds}),
-         llvm.GepConstant(vt_type, llvm.GlobalRef("vt"), [int(i64, 0), int(i32, 1), int(i64, 0)])]
+    [initializer(calls, "@vptr"), initializer(calls, "@vptr2")]
+    ~is [[#'const_gep, vt_type, "@vt", [[#'int, i64, 0], [#'int, i32, 0], [#'int, i64, 1]],
+          {#'~flags: {#'inbounds}}],
+         [#'const_gep, vt_type, "@vt", [[#'int, i64, 0], [#'int, i32, 1], [#'int, i64, 0]]]]
   // A GEP whose source type, a vector or a named struct of one, is made
   // scalable.
-  for (source in [llvm.VectorType(4, i32), llvm.NamedType("s")]):
+  for (source in [llvm.VectorType(4, i32),
+                  llvm.StructType([llvm.VectorType(4, i32)], ~name: "s")]):
+    def bstr:
+      module(
+        fun(mb :: llvm.ModuleBuilder):
+          def g = mb.global_variable("g", ptr)
+          mb.set_initializer(g, mb.const_gep(source, g, [mb.int(i64, 1)])))
     check:
-      def bstr:
-        llvm.Module(
-          ~structs: [llvm.NamedStruct("s", ~body: [llvm.VectorType(4, i32)])],
-          ~globals: [
-            llvm.GlobalVariable(
-              "g", ptr,
-              ~initializer: llvm.GepConstant(source, llvm.GlobalRef("g"), [int(i64, 1)]))])
-          .to_bytes()
-      from_bytes(
+      record_calls(
         rewrite(
           bstr,
-          fun (r :: bs.Record, ids):
+          fun(r :: bs.Record, ids):
             if ids == [8, 17] && r.code == 12 | bs.Record(12, r.fields.to_list().add(1)) | r))
-      ~throws "llvm.Module.from_bytes: unsupported GEP constant with a scalable source type"
+      ~throws "llvm.decode: unsupported GEP constant with a scalable source type"
   // A callbr of inline asm without label constraints, whose indirect
   // destinations older versions of LLVM passed as blockaddress arguments.
   check:
-    from_bytes(
+    record_calls(
       special(
         30,
-        fun (r :: bs.Record): bs.Record(30, for List (x in r.fields): if x == 33 | 105 | x),
+        fun(r :: bs.Record): bs.Record(30, for List (x in r.fields): if x == 33 | 105 | x),
         ~in: [8, 12, 11]))
-    ~throws "llvm.Module.from_bytes: unsupported callbr with blockaddress arguments"
+    ~throws "llvm.decode: unsupported callbr with blockaddress arguments"
   // catchswitch: [parent, n, handler*, unwind?]; catchpad and cleanuppad:
   // [parent, n, (value and type)*]; cleanupret: [pad, unwind?]; and callbr:
   // [attrs, flags, default, n, indirect*, fnty, callee, args...].
   check:
-    from_bytes(special(52, setter(1, 5), ~in: [8, 12]))
-    ~throws "llvm.Module.from_bytes: catchswitch record is too short"
+    record_calls(special(52, setter(1, 5), ~in: [8, 12]))
+    ~throws "llvm.decode: catchswitch record is too short"
   check:
-    from_bytes(special(51, setter(1, 3), ~in: [8, 12]))
-    ~throws "llvm.Module.from_bytes: catchpad or cleanuppad record is too short"
+    record_calls(special(51, setter(1, 3), ~in: [8, 12]))
+    ~throws "llvm.decode: catchpad or cleanuppad record is too short"
   check:
-    from_bytes(
+    record_calls(
       special(
-        48, fun (r :: bs.Record): bs.Record(48, r.fields.to_list() ++ [0, 0]), ~in: [8, 12]))
-    ~throws "llvm.Module.from_bytes: instruction record has extra fields"
+        48, fun(r :: bs.Record): bs.Record(48, r.fields.to_list() ++ [0, 0]), ~in: [8, 12]))
+    ~throws "llvm.decode: instruction record has extra fields"
   check:
-    from_bytes(special(57, setter(1, 1), ~in: [8, 12]))
-    ~throws "llvm.Module.from_bytes: unsupported callbr without an explicit function type"
+    record_calls(special(57, setter(1, 1), ~in: [8, 12]))
+    ~throws "llvm.decode: unsupported callbr without an explicit function type"
   check:
-    from_bytes(special(57, setter(1, (1 bits.(<<) 15) + (1 bits.(<<) 14)), ~in: [8, 12]))
-    ~throws "llvm.Module.from_bytes: invalid callbr flags"
+    record_calls(special(57, setter(1, (1 bits.(<<) 15) + (1 bits.(<<) 14)), ~in: [8, 12]))
+    ~throws "llvm.decode: invalid callbr flags"
 
 // Other unsupported features, which LLVM 23 can't write (or rarely does).
 block:
   fun module_rewrite(name, f):
-    from_bytes(rewrite(name, fun (r :: bs.Record, ids): if ids == [8] | f(r) | r))
+    record_calls(rewrite(name, fun(r :: bs.Record, ids): if ids == [8] | f(r) | r))
   // A legacy linkage, which implies a comdat.
   check:
-    module_rewrite("globals.bc", fun (r :: bs.Record):
-                                   if r.code == 7
-                                   | bs.Record(7, for List (x in r.fields, i in 0 ..): if i == 5 | 1 | x)
-                                   | r)
-    ~throws values("llvm.Module.from_bytes: unsupported legacy linkage", "linkage: 1")
+    module_rewrite(
+      "globals.bc",
+      fun(r :: bs.Record):
+        if r.code == 7
+        | bs.Record(7, for List (x in r.fields, i in 0 ..): if i == 5 | 1 | x)
+        | r)
+    ~throws values("llvm.decode: unsupported legacy linkage", "linkage: 1")
   check:
-    module_rewrite("hello.bc", fun (r :: bs.Record):
-                                 if r.code == 2 | bs.Record(6, [104, 105]) | r)
-    ~throws "llvm.Module.from_bytes: unsupported dependent library record"
+    module_rewrite(
+      "hello.bc",
+      fun(r :: bs.Record):
+        if r.code == 2 | bs.Record(6, [104, 105]) | r)
+    ~throws "llvm.decode: unsupported dependent library record"
   check:
-    module_rewrite("hello.bc", fun (r :: bs.Record):
-                                 if r.code == 2 | bs.Record(9, [0, 0, 0]) | r)
-    ~throws "llvm.Module.from_bytes: unsupported old-style alias record"
+    module_rewrite(
+      "hello.bc",
+      fun(r :: bs.Record):
+        if r.code == 2 | bs.Record(9, [0, 0, 0]) | r)
+    ~throws "llvm.decode: unsupported old-style alias record"
   // Typed pointers.
   check:
-    from_bytes(
-      rewrite("hello.bc", fun (r :: bs.Record, ids):
-                            if ids == [8, 17] && r.code == 25 | bs.Record(8, [0, 0]) | r))
-    ~throws "llvm.Module.from_bytes: unsupported typed pointers"
+    record_calls(
+      rewrite(
+        "hello.bc",
+        fun(r :: bs.Record, ids):
+          if ids == [8, 17] && r.code == 25 | bs.Record(8, [0, 0]) | r))
+    ~throws "llvm.decode: unsupported typed pointers"
   // Constant expressions that LLVM 23 no longer has, by record code.
   for (code in [13, 17], what in ["select", "comparison"]):
     check:
-      from_bytes(
-        rewrite("constants.bc", fun (r :: bs.Record, ids):
-                                  if ids == [8, 11] && r.code == 10
-                                  | bs.Record(code, [0, 0, 0, 0])
-                                  | r))
-      ~throws values("llvm.Module.from_bytes: unsupported", what +& " constant expression")
+      record_calls(
+        rewrite(
+          "constants.bc",
+          fun(r :: bs.Record, ids):
+            if ids == [8, 11] && r.code == 10
+            | bs.Record(code, [0, 0, 0, 0])
+            | r))
+      ~throws values("llvm.decode: unsupported", what +& " constant expression")
   // Several modules in one file.
   check:
     def tops = bs.read_bitcode(fixture_bytes("hello.bc"))
     def mods = for List (b in tops):
       skip_when !(b is_a bs.Block && (b :~ bs.Block).id == 8)
       b
-    from_bytes(bs.write_bitcode(tops ++ mods))
-    ~throws "llvm.Module.from_bytes: unsupported bitcode file with several modules"
+    record_calls(bs.write_bitcode(tops ++ mods))
+    ~throws "llvm.decode: unsupported bitcode file with several modules"
 
 // Function-local metadata and debug information.
 block:
@@ -1994,43 +486,51 @@ block:
   // the fourth gets the type of the fifth.
   block:
     def mutable values :: List.of(Array) = []
-    rewrite("local-metadata.bc", fun (r :: bs.Record, ids):
-                                   when ids == md_ids && r.code == 2
-                                   | values := values.add(r.fields)
-                                   r)
+    rewrite(
+      "local-metadata.bc",
+      fun(r :: bs.Record, ids):
+        when ids == md_ids && r.code == 2
+        | values := values.add(r.fields)
+        r)
     check:
-      from_bytes(
-        rewrite("local-metadata.bc", fun (r :: bs.Record, ids):
-                                       if ids == md_ids && r.code == 2 && r.fields == values[3]
-                                       | bs.Record(2, [values[4][0], r.fields[1]])
-                                       | r))
-      ~throws "metadata value's type differs from its local's"
+      record_calls(
+        rewrite(
+          "local-metadata.bc",
+          fun(r :: bs.Record, ids):
+            if ids == md_ids && r.code == 2 && r.fields == values[3]
+            | bs.Record(2, [values[4][0], r.fields[1]])
+            | r))
+      ~throws "operand of the wrong type"
   check:
-    from_bytes(
-      rewrite("local-metadata.bc", fun (r :: bs.Record, ids):
-                                     if ids == md_ids && r.code == 46 | bs.Record(46, [1000]) | r))
+    record_calls(
+      rewrite(
+        "local-metadata.bc",
+        fun(r :: bs.Record, ids):
+          if ids == md_ids && r.code == 46 | bs.Record(46, [1000]) | r))
     ~throws "invalid metadata ID in a DIArgList"
   // A DEBUG_LOC record needs a scope, and has 4, 5, or 7 fields, the last of
   // which (the atom rank) has 3 bits.
   fun debug_loc_rewrite(f):
-    from_bytes(
-      rewrite("debug-loc.bc", fun (r :: bs.Record, ids):
-                                if ids == fn_ids && r.code == 35 | f(r.fields) | r))
+    record_calls(
+      rewrite(
+        "debug-loc.bc",
+        fun(r :: bs.Record, ids):
+          if ids == fn_ids && r.code == 35 | f(r.fields) | r))
   check:
-    debug_loc_rewrite(fun (f :: Array): bs.Record(35, [f[0], f[1], 0, f[3], f[4], f[5], f[6]]))
+    debug_loc_rewrite(fun(f :: Array): bs.Record(35, [f[0], f[1], 0, f[3], f[4], f[5], f[6]]))
     ~throws "debug location without a scope"
   check:
-    debug_loc_rewrite(fun (f :: Array): bs.Record(35, [f[0], f[1], f[2], f[3], f[4], f[5]]))
+    debug_loc_rewrite(fun(f :: Array): bs.Record(35, [f[0], f[1], f[2], f[3], f[4], f[5]]))
     ~throws "debug location record has the wrong number of fields"
   check:
-    debug_loc_rewrite(fun (f :: Array): bs.Record(35, [f[0], f[1], f[2], f[3], f[4], f[5], 8]))
+    debug_loc_rewrite(fun(f :: Array): bs.Record(35, [f[0], f[1], f[2], f[3], f[4], f[5], 8]))
     ~throws "debug location's atom group or rank is too large"
   // As in LLVM, a column beyond 16 bits is 0 (unknown), and the optional
   // fields default to 0.
   check:
-    def m = debug_loc_rewrite(fun (f :: Array): bs.Record(35, [f[0], 0x10000, f[2], f[3]]))
-    (insts((m :~ llvm.Module).functions[0])[0] :~ llvm.Instruction).debug_loc
-    ~is llvm.DebugLoc(1, 0, 1)
+    def calls = debug_loc_rewrite(fun(f :: Array): bs.Record(35, [f[0], 0x10000, f[2], f[3]]))
+    calls_of(calls, #'set_debug_loc)[0]
+    ~is [#'set_debug_loc, 1, 0, "!1"]
   // A debug location must follow an instruction.
   check:
     def tops = bs.read_bitcode(fixture_bytes("debug-loc.bc"))
@@ -2047,42 +547,44 @@ block:
               bs.Block(b.id, sub.take(k) ++ [bs.Record(33)] ++ sub.drop(k))
             | bs.Block(b.id, sub)
         | r: r
-    from_bytes(bs.write_bitcode(walk(tops, [])))
+    record_calls(bs.write_bitcode(walk(tops, [])))
     ~throws "debug location or record before the function's first instruction"
   // A simple debug value can't refer to a later value, and other debug
   // records refer to nodes by their metadata IDs.
-  def dbg_module:
-    llvm.Module(
-      ~functions: [
-        llvm.Function(
-          "f", llvm.FunctionType(#'void, [i32]),
-          ~param_names: ["x"],
-          ~blocks: [
-            llvm.Block(
-              "entry",
-              [llvm.Ret(
-                 ~debug_records: [
-                   llvm.DbgValue(local("x"), 0, 0, 0),
-                   llvm.DbgLabel(0, 0)])])])],
-      ~metadata: [llvm.MDNode([])])
-  def bstr = dbg_module.to_bytes()
-  check from_bytes(bstr) ~is dbg_module
+  def bstr:
+    function(
+      #'void, [i32],
+      fun(mb :: llvm.ModuleBuilder, fb :: llvm.FunctionBuilder):
+        def node = mb.md_tuple([])
+        fb.dbg_value(fb.params[0], node, node, node)
+        fb.dbg_label(node, node)
+        fb.ret_void())
   check:
-    from_bytes(
-      rewrite(bstr, fun (r :: bs.Record, ids):
-                            if ids == fn_ids && r.code == 64
-                            | bs.Record(64, [r.fields[0], r.fields[1], r.fields[2], 0])
-                            | r))
+    record_calls(bstr).drop(5)
+    ~is [[#'dbg_value, "%0", "!0", "!0", "!0"], [#'dbg_label, "!0", "!0"], [#'ret_void],
+         [#'finish]]
+  check:
+    record_calls(
+      rewrite(
+        bstr,
+        fun(r :: bs.Record, ids):
+          if ids == fn_ids && r.code == 64
+          | bs.Record(64, [r.fields[0], r.fields[1], r.fields[2], 0])
+          | r))
     ~throws "forward reference in a simple debug value record"
   check:
-    from_bytes(
-      rewrite(bstr, fun (r :: bs.Record, ids):
-                            if ids == fn_ids && r.code == 65 | bs.Record(65, [0]) | r))
+    record_calls(
+      rewrite(
+        bstr,
+        fun(r :: bs.Record, ids):
+          if ids == fn_ids && r.code == 65 | bs.Record(65, [0]) | r))
     ~throws "debug label record has the wrong number of fields"
   check:
-    from_bytes(
-      rewrite(bstr, fun (r :: bs.Record, ids):
-                            if ids == fn_ids && r.code == 65 | bs.Record(65, [0, 5]) | r))
+    record_calls(
+      rewrite(
+        bstr,
+        fun(r :: bs.Record, ids):
+          if ids == fn_ids && r.code == 65 | bs.Record(65, [0, 5]) | r))
     ~throws "invalid metadata ID in a debug record's label"
 
 // Metadata attachments, several of which can be of a kind on a global value,
@@ -2091,290 +593,283 @@ block:
   // Module (GLOBAL_DECL_ATTACHMENT) and function (METADATA_ATTACHMENT) records.
   def global_ids = [8, 15]
   def fn_ids = [8, 12, 16]
-  def m:
-    llvm.Module(
-      ~globals: [
-        llvm.GlobalVariable("a", i32, ~metadata: {"x": 0}),
-        llvm.GlobalVariable("b", i32, ~metadata: {"y": 1})],
-      ~functions: [
-        llvm.Function(
-          "f", llvm.FunctionType(#'void),
-          ~metadata: {"x": 0},
-          ~blocks: [llvm.Block("entry", [llvm.Ret(~metadata: {"y": 1})])])],
-      ~metadata: [llvm.MDNode([]), llvm.MDNode([], ~distinct: #true)])
-  def bstr = m.to_bytes()
-  fun attachments_rewrite(block_ids, f) :: llvm.Module:
-    from_bytes(
+  def bstr:
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        def one = mb.md_tuple([])
+        def two = mb.md_tuple([], ~distinct: #true)
+        mb.attach_metadata(mb.global_variable("a", i32), "x", one)
+        mb.attach_metadata(mb.global_variable("b", i32), "y", two)
+        def f = mb.function("f", fn(#'void, []))
+        mb.attach_metadata(f, "x", one)
+        def fb = mb.define(f)
+        fb.position_at_end(fb.block())
+        fb.ret_void(~metadata: {"y": two}))
+  // The attachments of a global value, as pairs of kinds and nodes.
+  fun attached(calls :: List, name :: String) :: List:
+    for List (c :~ List in calls_of(calls, #'attach_metadata)):
+      skip_when c[1] != name
+      [c[2], c[3]]
+  fun attachments_rewrite(block_ids, f) :: List:
+    record_calls(
       rewrite(
         bstr,
-        fun (r :: bs.Record, ids):
+        fun(r :: bs.Record, ids):
           if ids == block_ids && (r.code == 36 || r.code == 11)
           | bs.Record(r.code, f(r.fields.to_list()))
           | r))
-  check from_bytes(bstr) ~is m
+  check attached(record_calls(bstr), "@a") ~is [["x", "!0"]]
+  check attached(record_calls(bstr), "@f") ~is [["x", "!0"]]
+  check calls_of(record_calls(bstr), #'ret_void) ~is [[#'ret_void, {#'~metadata: {"y": "!1"}}]]
   // Two records for one global add up.
   check:
-    def m = attachments_rewrite(global_ids, fun (fs :: List): fs.set(0, 0))
-    [global(m, "a").metadata, global(m, "b").metadata]
-    ~is [{"x": [0], "y": [1]}, {}]
+    def calls = attachments_rewrite(global_ids, fun(fs :: List): fs.set(0, 0))
+    [attached(calls, "@a"), attached(calls, "@b")]
+    ~is [[["x", "!0"], ["y", "!1"]], []]
   // Those of a kind keep their order, within a record and across records.
   check:
     def mutable x = #false
-    def m:
+    def calls:
       attachments_rewrite(
         global_ids,
-        fun ([_, kind, node] :: List):
+        fun([_, kind, node] :: List):
           x := x || kind
           [0, x, 1 - node, x, node])
-    global(m, "a").metadata
-    ~is {"x": [1, 0, 0, 1]}
+    attached(calls, "@a")
+    ~is [["x", "!1"], ["x", "!0"], ["x", "!0"], ["x", "!1"]]
   check:
-    def m = attachments_rewrite(fn_ids, fun (fs :: List): if fs.length() == 2 | fs ++ fs | fs)
-    function(m, "f").metadata
-    ~is {"x": [0, 0]}
+    attached(
+      attachments_rewrite(fn_ids, fun(fs :: List): if fs.length() == 2 | fs ++ fs | fs), "@f")
+    ~is [["x", "!0"], ["x", "!0"]]
   check:
-    attachments_rewrite(fn_ids, fun (fs :: List): if fs.length() == 3 | fs ++ fs.rest | fs)
-    ~throws "llvm.Module.from_bytes: duplicate metadata attachment"
+    attachments_rewrite(fn_ids, fun(fs :: List): if fs.length() == 3 | fs ++ fs.rest | fs)
+    ~throws "llvm.decode: duplicate metadata attachment"
 
 // Constants as metadata, whose records hold their types as well, and the
 // names of metadata kinds and synchronization scopes.
 block:
-  fun atomic(scope :: String) :: llvm.Load:
-    llvm.Load(
-      i32, local("p"), ~align: 4, ~ordering: #'seq_cst, ~syncscope: scope,
-      ~name: scope ++ "_")
-  def m:
-    llvm.Module(
-      ~globals: [llvm.GlobalVariable("a", i32, ~metadata: {"x": 0, "y": 0})],
-      ~functions: [
-        llvm.Function(
-          "f", llvm.FunctionType(#'void, [ptr]),
-          ~param_names: ["p"],
-          ~blocks: [
-            llvm.Block(
-              "entry",
-              [atomic(""), atomic("singlethread"), atomic("agent"), llvm.Ret()])])],
-      ~metadata: [llvm.MDNode([int(i32, 1), int(i64, 2)])])
-  def bstr = m.to_bytes()
-  check from_bytes(bstr) ~is m
-  fun records_rewrite(block_ids, code, f) :: llvm.Module:
-    from_bytes(
+  def bstr:
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        def node = mb.md_tuple([mb.int(i32, 1), mb.int(i64, 2)])
+        def a = mb.global_variable("a", i32)
+        mb.attach_metadata(a, "x", node)
+        mb.attach_metadata(a, "y", node)
+        def fb = mb.define(mb.function("f", fn(#'void, [ptr])))
+        fb.position_at_end(fb.block())
+        for (scope in ["", "singlethread", "agent"]):
+          fb.load(i32, fb.params[0], ~align: 4, ~ordering: #'seq_cst, ~syncscope: scope)
+        fb.ret_void())
+  // The sync scopes of the loads.
+  fun scopes(calls :: List) :: List:
+    for List (c :~ List in calls_of(calls, #'load)):
+      (c[3] :~ Map).get(#'~syncscope, "")
+  check scopes(record_calls(bstr)) ~is ["", "singlethread", "agent"]
+  fun records_rewrite(block_ids, code, f) :: List:
+    record_calls(
       rewrite(
         bstr,
-        fun (r :: bs.Record, ids):
+        fun(r :: bs.Record, ids):
           if ids == block_ids && r.code == code | f(r.fields.to_list()) | r))
   // VALUE [type, value], with the first one's type for both.
   check:
     def mutable type = #false
     records_rewrite(
       [8, 15], 2,
-      fun ([t, id]):
+      fun([t, id]):
         unless type
         | type := t
         bs.Record(2, [type, id]))
-    ~throws "llvm.Module.from_bytes: metadata value's type differs from its constant's"
+    ~throws "llvm.decode: metadata value's type differs from its constant's"
   // KIND [id, name...], with an ID of 0 for every kind.
   check:
-    records_rewrite([8, 22], 6, fun (fs :: List): bs.Record(6, fs.set(0, 0)))
-    ~throws "llvm.Module.from_bytes: duplicate metadata kind"
+    records_rewrite([8, 22], 6, fun(fs :: List): bs.Record(6, fs.set(0, 0)))
+    ~throws "llvm.decode: duplicate metadata kind"
   check:
-    records_rewrite([8, 22], 6, fun (fs): bs.Record(7, fs))
-    ~throws "llvm.Module.from_bytes: unknown metadata kind record"
+    records_rewrite([8, 22], 6, fun(fs): bs.Record(7, fs))
+    ~throws "llvm.decode: unknown metadata kind record"
   // As in LLVM, the names of the first two scopes don't matter.
   check:
-    def f = function(records_rewrite([8, 26], 1, fun (fs): bs.Record(1, [122, 122])), "f")
-    for List (i in 0 .. 3):
-      (f.blocks[0].instructions[i] :~ llvm.Load).syncscope
+    scopes(records_rewrite([8, 26], 1, fun(fs): bs.Record(1, [122, 122])))
     ~is ["", "singlethread", "zz"]
   check:
-    records_rewrite([8, 26], 1, fun (fs): bs.Record(2, fs))
-    ~throws "llvm.Module.from_bytes: unknown sync scope record"
+    records_rewrite([8, 26], 1, fun(fs): bs.Record(2, fs))
+    ~throws "llvm.decode: unknown sync scope record"
   // An atomic load's last field is its scope.
   check:
-    records_rewrite([8, 12], 41, fun (fs :: List): bs.Record(41, fs.set(fs.length() - 1, 3)))
-    ~throws values("llvm.Module.from_bytes: invalid sync scope ID", "ID: 3")
+    records_rewrite([8, 12], 41, fun(fs :: List): bs.Record(41, fs.set(fs.length() - 1, 3)))
+    ~throws values("llvm.decode: invalid sync scope ID", "ID: 3")
 
 // A function's symbol table names only its own values and blocks. (LLVM
 // rejects IDs out of range, but renames any global that is named here.)
 block:
   def bstr:
-    llvm.Module(
-      ~functions: [
-        llvm.Function(
-          "f", llvm.FunctionType(i32, [i32]),
-          ~param_names: ["x"],
-          ~blocks: [
-            llvm.Block(
-              "entry",
-              [llvm.Binary(#'add, local("x"), int(i32, 7), ~name: "y"),
-               llvm.Ret(local("y"))])])])
-      .to_bytes()
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        def fb = mb.define(mb.function("f", fn(i32, [i32])), ~param_names: ["x"])
+        fb.position_at_end(fb.block("entry"))
+        fb.ret(fb.binary(#'add, fb.params[0], mb.int(i32, 7), ~name: "y")))
   // The value IDs are 0 for @f, 1 for %x, 2 for the constant, and 3 for %y.
   // `code` is that of values' names (1) or blocks' (2).
-  fun rename(code, id, fields) :: llvm.Function:
-    function(
-      from_bytes(
-        rewrite(
-          bstr,
-          fun (r :: bs.Record, ids):
-            if ids == [8, 12, 14] && r.code == code && r.fields[0] == id
-            | bs.Record(code, fields)
-            | r)),
-      "f")
-  check rename(1, 3, [3, 122]).blocks[0].instructions[0].name ~is #"z"
+  fun rename(code, id, fields) :: List:
+    record_calls(
+      rewrite(
+        bstr,
+        fun(r :: bs.Record, ids):
+          if ids == [8, 12, 14] && r.code == code && r.fields[0] == id
+          | bs.Record(code, fields)
+          | r))
+  check calls_of(rename(1, 3, [3, 122]), #'ret) ~is [[#'ret, "%z"]]
   for (id in [0, 2, 4, 1 bits.(<<) 64]):
     check:
       rename(1, 3, [id, 122])
-      ~throws values("llvm.Module.from_bytes: invalid value ID in a function's symbol table",
+      ~throws values("llvm.decode: invalid value ID in a function's symbol table",
                      "value ID: " +& id)
   check:
     rename(1, 3, [4])
-    ~throws "llvm.Module.from_bytes: invalid value ID in a function's symbol table"
+    ~throws "llvm.decode: invalid value ID in a function's symbol table"
   check:
     rename(2, 0, [1, 122])
-    ~throws "llvm.Module.from_bytes: invalid block index in a function's symbol table"
+    ~throws "llvm.decode: invalid block index in a function's symbol table"
   check:
     rename(1, 3, [3, 122, 0, 122])
-    ~throws "llvm.Module.from_bytes: value name contains a NUL character"
+    ~throws "llvm.decode: value name contains a NUL character"
   // An empty name is no name.
   check:
-    def f = rename(1, 1, [1])
-    [f.param_names, f.blocks[0].name]
-    ~is [[0], #"entry"]
-  check rename(2, 0, [0]).blocks[0].name ~is 0
+    rename(1, 1, [1]).drop(2).take(2)
+    ~is [[#'define, "@f", ["%0"]], [#'position_at_end, "^entry"]]
+  check calls_of(rename(2, 0, [0]), #'position_at_end) ~is [[#'position_at_end, "^0"]]
   check:
     def bstr:
-      llvm.Module(
-        ~structs: [llvm.NamedStruct("s", ~body: [i32])],
-        ~globals: [llvm.GlobalVariable("g", llvm.NamedType("s"))])
-        .to_bytes()
-    from_bytes(
-      rewrite(
-        bstr,
-        fun (r :: bs.Record, ids): if ids == [8, 17] && r.code == 19 | bs.Record(19) | r))
-    ~is llvm.Module(
-          ~structs: [llvm.NamedStruct(0, ~body: [i32])],
-          ~globals: [llvm.GlobalVariable("g", llvm.NamedType(0))])
+      module(
+        fun(mb :: llvm.ModuleBuilder):
+          mb.global_variable("g", llvm.StructType([i32], ~name: "s")))
+    calls_of(
+      record_calls(
+        rewrite(
+          bstr,
+          fun(r :: bs.Record, ids): if ids == [8, 17] && r.code == 19 | bs.Record(19) | r)),
+      #'global_variable)
+    ~is [[#'global_variable, #"g", llvm.StructType([i32])]]
 
 // Module asm properties, ifuncs, and the extras of global values.
 block:
   // Replaces the field `i` of records with the code `code` in the module
   // block for which `pred` holds.
-  fun set_field(name, code, i, v, ~when: pred = fun (f :: List): #true):
-    from_bytes(
+  fun set_field(name, code, i, v, ~when: pred = fun(f :: List): #true):
+    record_calls(
       rewrite(
         name,
-        fun (r :: bs.Record, ids):
+        fun(r :: bs.Record, ids):
           def f = r.fields.to_list()
           if ids == [8] && r.code == code && f.length() > i && pred(f)
           | bs.Record(code, f.set(i, v))
           | r))
   fun property(chars :: Bytes):
-    from_bytes(
+    record_calls(
       rewrite(
         "hello.bc",
-        fun (r :: bs.Record, ids):
+        fun(r :: bs.Record, ids):
           if ids == [8] && r.code == 2 | bs.Record(19, for List (c in chars): c) | r))
   check:
     property(#"target_cpu generic")
-    ~throws "llvm.Module.from_bytes: module asm property not followed by module asm"
-  check property(#"bogus x") ~throws "llvm.Module.from_bytes: unknown module asm property"
-  check property(#"target_cpu") ~throws "llvm.Module.from_bytes: module asm property has no separator"
+    ~throws "llvm.decode: module asm property not followed by module asm"
+  check property(#"bogus x") ~throws "llvm.decode: unknown module asm property"
+  check property(#"target_cpu") ~throws "llvm.decode: module asm property has no separator"
   // Without its asm, a fragment's properties run into the next one's.
   check:
-    from_bytes(
+    record_calls(
       rewrite(
         "extras.bc",
-        fun (r :: bs.Record, ids):
+        fun(r :: bs.Record, ids):
           if ids == [8] && r.code == 4 | bs.Record(13, [0]) | r))
-    ~throws "llvm.Module.from_bytes: duplicate module asm property"
+    ~throws "llvm.decode: duplicate module asm property"
   check:
-    set_field("extras.bc", 7, 16, 1 bits.(<<) 20, ~when: fun (f :: List): f[17] != 0)
-    ~throws "llvm.Module.from_bytes: partition extends past the end of the string table"
+    set_field("extras.bc", 7, 16, 1 bits.(<<) 20, ~when: fun(f :: List): f[17] != 0)
+    ~throws "llvm.decode: partition extends past the end of the string table"
   check:
-    set_field("extras.bc", 8, 19, 1 bits.(<<) 20, ~when: fun (f :: List): f[20] != 0)
-    ~throws "llvm.Module.from_bytes: partition extends past the end of the string table"
+    set_field("extras.bc", 8, 19, 1 bits.(<<) 20, ~when: fun(f :: List): f[20] != 0)
+    ~throws "llvm.decode: partition extends past the end of the string table"
   check:
-    set_field("extras.bc", 18, 8, 1 bits.(<<) 20, ~when: fun (f :: List): f[9] != 0)
-    ~throws "llvm.Module.from_bytes: partition extends past the end of the string table"
+    set_field("extras.bc", 18, 8, 1 bits.(<<) 20, ~when: fun(f :: List): f[9] != 0)
+    ~throws "llvm.decode: partition extends past the end of the string table"
   check:
     set_field("extras.bc", 7, 18, 16)
-    ~throws "llvm.Module.from_bytes: unknown sanitizer metadata"
+    ~throws "llvm.decode: unknown sanitizer metadata"
   check:
     set_field("extras.bc", 7, 19, 6)
-    ~throws "llvm.Module.from_bytes: unknown code model"
+    ~throws "llvm.decode: unknown code model"
   check:
     set_field("extras.bc", 8, 21, 40)
-    ~throws "llvm.Module.from_bytes: function preferred alignment is too large"
+    ~throws "llvm.decode: function preferred alignment is too large"
   check:
     set_field("extras.bc", 8, 15, 1 bits.(<<) 20)
-    ~throws "llvm.Module.from_bytes: invalid value ID for prefix data"
+    ~throws "llvm.decode: invalid value ID in prefix data"
   check:
     set_field("extras.bc", 18, 4, 1 bits.(<<) 20)
-    ~throws "llvm.Module.from_bytes: invalid value ID for an ifunc resolver"
+    ~throws "llvm.decode: invalid value ID in an ifunc resolver"
   // A global variable's attributes are those of a function (index
-  // 0xFFFFFFFF) only; the encoder numbers the variable's list 1 and the
+  // 0xFFFFFFFF) only; the builder numbers the variable's list 1 and the
   // function's 2.
   check:
     def bstr:
-      llvm.Module(
-        ~globals: [llvm.GlobalVariable("g", i32, ~attributes: {llvm.StringAttr("a")})],
-        ~functions: [
-          llvm.Function(
-            "f", llvm.FunctionType(#'void, [i32]),
-            ~attributes: llvm.AttributeList(~params: [{#'noundef}]))])
-        .to_bytes()
-    from_bytes(
+      module(
+        fun(mb :: llvm.ModuleBuilder):
+          mb.global_variable("g", i32, ~attributes: {llvm.StringAttr("a")})
+          mb.function(
+            "f", fn(#'void, [i32]),
+            ~attributes: llvm.AttributeList(~params: [{#'noundef}])))
+    record_calls(
       rewrite(
         bstr,
-        fun (r :: bs.Record, ids):
+        fun(r :: bs.Record, ids):
           if ids == [8] && r.code == 7 | bs.Record(7, r.fields.to_list().set(14, 2)) | r))
     ~throws "global variable's attributes include return or parameter attributes"
 
 // Bytes, x86_amx, and target extension types.
 block:
   fun types_rewrite(f):
-    from_bytes(rewrite("types.bc", fun (r :: bs.Record, ids): if ids == [8, 17] | f(r) | r))
+    record_calls(rewrite("types.bc", fun(r :: bs.Record, ids): if ids == [8, 17] | f(r) | r))
   fun rename(from :: String, to :: String):
     types_rewrite(
-      fun (r :: bs.Record):
+      fun(r :: bs.Record):
         if r.code == 19 && r.fields.to_list() == (for List (c in from.utf8_bytes()): c)
         | bs.Record(19, for List (c in to.utf8_bytes()): c)
         | r)
   check:
-    types_rewrite(fun (r :: bs.Record): if r.code == 27 | bs.Record(27, [0]) | r)
-    ~throws "llvm.Module.from_bytes: invalid byte type width"
+    types_rewrite(fun(r :: bs.Record): if r.code == 27 | bs.Record(27, [0]) | r)
+    ~throws "llvm.decode: invalid byte type width"
   // The tuple type, without its integer parameter.
   check:
     types_rewrite(
-      fun (r :: bs.Record):
+      fun(r :: bs.Record):
         if r.code == 26 && r.fields.length() == 3 && r.fields[0] == 1
         | bs.Record(26, [1, r.fields[1]])
         | r)
-    ~throws "llvm.Module.from_bytes: wrong number of parameters for a target extension type"
+    ~throws "wrong number of parameters for the target extension type"
   check:
     types_rewrite(
-      fun (r :: bs.Record):
+      fun(r :: bs.Record):
         if r.code == 26 && r.fields.length() == 1 | bs.Record(26, [0, 1 bits.(<<) 32]) | r)
-    ~throws "llvm.Module.from_bytes: target extension type's integer parameter is too large"
+    ~throws "llvm.decode: target extension type's integer parameter is too large"
   check:
-    types_rewrite(fun (r :: bs.Record): if r.code == 26 | bs.Record(26, [5]) | r)
-    ~throws "llvm.Module.from_bytes: target extension type record has too many type parameters"
+    types_rewrite(fun(r :: bs.Record): if r.code == 26 | bs.Record(26, [5]) | r)
+    ~throws "llvm.decode: target extension type record has too many type parameters"
   // Target extension types without a zeroinitializer, or that can't be
   // vector elements.
   check:
     rename("spirv.Event", "custom.Event")
-    ~throws "llvm.Module.from_bytes: invalid type for a null constant"
+    ~throws "llvm.decode: invalid type for a null constant"
   check:
     rename("llvm.test.vectorelement", "llvm.test.other")
-    ~throws "llvm.Module.from_bytes: invalid vector type"
+    ~throws "target extension type cannot be a vector element"
   check:
-    from_bytes(
+    record_calls(
       rewrite(
         "constants.bc",
-        fun (r :: bs.Record, ids):
+        fun(r :: bs.Record, ids):
           if ids == [8, 11] && r.code == 4 | bs.Record(35, r.fields.to_list()) | r))
-    ~throws "llvm.Module.from_bytes: byte constant of a non-byte type"
+    ~throws "llvm.decode: byte constant of a non-byte type"
 
 // Debug-info records: the old layouts that LLVM upgrades by rewriting them
 // (unsupported), those that only leave out fields, and invalid fields.
@@ -2382,12 +877,12 @@ block:
   // Decodes debug-info.bc with the first record of `code` in the module's
   // metadata block replaced by `f` of its fields (a record, or the fields of
   // one with the same code).
-  fun di_rewrite(code :: Int, f) :: llvm.Module:
+  fun di_rewrite(code :: Int, f) :: List:
     def mutable done = #false
-    from_bytes(
+    record_calls(
       rewrite(
         "debug-info.bc",
-        fun (r :: bs.Record, ids):
+        fun(r :: bs.Record, ids):
           if ids == [8, 15] && r.code == code && !done
           | done := #true
             match f(for List (x in r.fields): x)
@@ -2395,101 +890,103 @@ block:
             | fields: bs.Record(code, fields)
           | r))
   fun di_unsupported(code, f, what):
-    check di_rewrite(code, f) ~throws values("llvm.Module.from_bytes: unsupported", what)
+    check di_rewrite(code, f) ~throws values("llvm.decode: unsupported", what)
   fun di_invalid(code, f, what):
-    check di_rewrite(code, f) ~throws values("llvm.Module.from_bytes: ", what)
-  fun nodes_of(m :: llvm.Module, pred) :: List:
-    for List (n in m.metadata):
-      skip_when !pred(n)
-      n
+    check di_rewrite(code, f) ~throws values("llvm.decode: ", what)
+  // The keyword arguments of a call.
+  fun options(c :: List) :: Map:
+    match c[c.length() - 1]
+    | m :: Map: m
+    | ~else: {}
   // Old layouts that LLVM rewrites.
-  di_unsupported(21, fun (fs :: List): fs.set(0, 3), "old-style DISubprogram")
-  di_unsupported(27, fun (fs :: List): fs.set(0, 3), "old-style DIGlobalVariable")
-  di_unsupported(29, fun (fs :: List): fs.set(0, 4), "old-style DIExpression")
-  di_unsupported(28, fun (fs :: List): fs.set(0, 0), "old-style DILocalVariable")
-  di_unsupported(24, fun (fs :: List): [fs[0], fs[1], 0, fs[2], 0], "old-style DINamespace")
-  di_unsupported(20, fun (fs :: List): fs.set(11, 1), "old-style list of a compile unit")
+  di_unsupported(21, fun(fs :: List): fs.set(0, 3), "old-style DISubprogram")
+  di_unsupported(27, fun(fs :: List): fs.set(0, 3), "old-style DIGlobalVariable")
+  di_unsupported(29, fun(fs :: List): fs.set(0, 4), "old-style DIExpression")
+  di_unsupported(28, fun(fs :: List): fs.set(0, 0), "old-style DILocalVariable")
+  di_unsupported(24, fun(fs :: List): [fs[0], fs[1], 0, fs[2], 0], "old-style DINamespace")
+  di_unsupported(20, fun(fs :: List): fs.set(11, 1), "old-style list of a compile unit")
   di_unsupported(
-    18, fun (fs :: List): fs.set(0, (fs[0] :~ Int) bits.and 5), "old-style type references")
+    18, fun(fs :: List): fs.set(0, (fs[0] :~ Int) bits.and 5), "old-style type references")
   // What LLVM's reader does differently from its writer.
-  di_unsupported(37, fun (fs :: List): fs.set(2, 0), "DIGlobalVariableExpression without")
-  di_unsupported(15, fun (fs :: List): fs.set(6, 1 bits.(<<) 21), "DIBasicType with DIFlags bit 21")
+  di_unsupported(37, fun(fs :: List): fs.set(2, 0), "DIGlobalVariableExpression without")
+  di_unsupported(15, fun(fs :: List): fs.set(6, 1 bits.(<<) 21), "DIBasicType with DIFlags bit 21")
   di_unsupported(
-    17, fun (fs :: List): fs.take(13).add(5), "DIDerivedType record field that LLVM ignores")
+    17, fun(fs :: List): fs.take(13).add(5), "DIDerivedType record field that LLVM ignores")
   // Layouts that only leave out fields.
   block:
     // A size as a number, and no flags or later fields.
-    def m = di_rewrite(15, fun (fs :: List): [0, fs[1], fs[2], 32, 0, 7])
+    def calls = di_rewrite(15, fun(fs :: List): [0, fs[1], fs[2], 32, 0, 7])
     check:
-      nodes_of(
-        m, fun (n): n is_a llvm.DIBasicType && (n :~ llvm.DIBasicType).name == #"unsigned int")
-      ~is [llvm.DIBasicType(~name: "unsigned int", ~size: int(i64, 32), ~encoding: #'unsigned)]
+      has_call(
+        calls, #'di_basic_type,
+        {#'~tag: #'base_type, #'~name: #"unsigned int", #'~size: [#'int, i64, 32],
+         #'~encoding: #'unsigned})
+      ~is #true
   block:
     // DISubranges of versions 0 and 1, with numbers for the bounds. A
     // negative number `v` was written as the complement of `v`, shifted left
     // by a bit, plus 1.
-    fun subranges(bound :: Int):
-      nodes_of(
-        di_rewrite(13, fun (fs :: List): [1, 7, bound]),
-        fun (n): n is_a llvm.DISubrange && (n :~ llvm.DISubrange).count == int(i64, 7))
     for ((field, bound) in {0: 0, 6: 3, 1: -1, 5: -3, (1 bits.(<<) 64) - 1: -(1 bits.(<<) 63)}):
       check:
-        subranges(field)
-        ~is [llvm.DISubrange(~count: int(i64, 7), ~lower_bound: int(i64, bound), ~distinct: #true)]
-    def m1 = di_rewrite(13, fun (fs :: List): [2, fs[1], 10])
+        has_call(
+          di_rewrite(13, fun(fs :: List): [1, 7, field]), #'di_subrange,
+          {#'~count: [#'int, i64, 7], #'~lower_bound: [#'int, i64, bound], #'~distinct: #true})
+        ~is #true
     check:
-      nodes_of(
-        m1, fun (n): n is_a llvm.DISubrange && (n :~ llvm.DISubrange).lower_bound == int(i64, 5))
-        .length()
-      ~is 1
+      for any (c in calls_of(di_rewrite(13, fun(fs :: List): [2, fs[1], 10]), #'di_subrange)):
+        options(c).get(#'~lower_bound, #false) == [#'int, i64, 5]
+      ~is #true
   block:
     // Enumerators of 64 bits, with numbers rotated in the same way.
-    fun enumerators(flags :: Int, value :: Int):
-      nodes_of(
-        di_rewrite(14, fun (fs :: List): [flags, value, 0]),
-        fun (n): n is_a llvm.DIEnumerator && (n :~ llvm.DIEnumerator).name == #"")
-    check enumerators(0, 1) ~is [llvm.DIEnumerator("", int(i64, -1))]
-    check enumerators(0, 9) ~is [llvm.DIEnumerator("", int(i64, -5))]
+    fun enumerator(flags :: Int, value :: Int) :: List:
+      calls_of(di_rewrite(14, fun(fs :: List): [flags, value, 0]), #'di_enumerator)[0]
+    check enumerator(0, 1) ~is [#'di_enumerator, #"", -1, {#'~bits: 64}]
+    check enumerator(0, 9) ~is [#'di_enumerator, #"", -5, {#'~bits: 64}]
     check:
-      enumerators(3, 14)
-      ~is [llvm.DIEnumerator("", int(i64, 7), ~is_unsigned: #true, ~distinct: #true)]
+      enumerator(3, 14)
+      ~is [#'di_enumerator, #"", 7, {#'~bits: 64, #'~is_unsigned: #true, #'~distinct: #true}]
   block:
     // LLVM moves the old `main_subprogram` bit of DIFlags into DISPFlags.
-    def m = di_rewrite(
-      21, fun (fs :: List): fs.set(11, (fs[11] :~ Int) bits.or (1 bits.(<<) 21)))
-    def square :: llvm.DISubprogram = m.metadata[function(m, "square").metadata["dbg"][0]]
-    check square.flags ~is {#'prototyped}
-    check square.sp_flags ~is {#'definition, #'optimized, #'main_subprogram}
-  block:
-    // A DIAssignID, which must be distinct.
-    def m = di_rewrite(23, fun (fs): bs.Record(47, [1]))
-    check (for any (n in m.metadata): n is_a llvm.DIAssignID) ~is #true
+    def calls:
+      calls_of(
+        di_rewrite(21, fun(fs :: List): fs.set(11, (fs[11] :~ Int) bits.or (1 bits.(<<) 21))),
+        #'di_subprogram)
+    check:
+      for any (c in calls):
+        def o = options(c)
+        o.get(#'~flags, #false) == {#'prototyped}
+          && o.get(#'~sp_flags, #false) == {#'definition, #'optimized, #'main_subprogram}
+      ~is #true
+  // A DIAssignID, which must be distinct.
+  check:
+    calls_of(di_rewrite(23, fun(fs): bs.Record(47, [1])), #'di_assign_id)
+    ~is [[#'di_assign_id]]
   // Invalid fields.
-  di_invalid(7, fun (fs :: List): fs.set(2, 65536), "DILocation record field is out of range")
-  di_invalid(7, fun (fs :: List): fs.add(0), "DILocation record has the wrong number of fields")
-  di_invalid(12, fun (fs :: List): fs.set(2, 1), "GenericDINode record has an unknown version")
+  di_invalid(7, fun(fs :: List): fs.set(2, 65536), "DILocation record field is out of range")
+  di_invalid(7, fun(fs :: List): fs.add(0), "DILocation record has the wrong number of fields")
+  di_invalid(12, fun(fs :: List): fs.set(2, 1), "GenericDINode record has an unknown version")
   di_invalid(
-    31, fun (fs :: List): fs.set(1, 0x10000), "DIImportedEntity record field is out of range")
-  di_invalid(23, fun (fs): bs.Record(47, [2]), "DIAssignID record is not distinct")
-  di_invalid(16, fun (fs :: List): fs.set(3, 0), "DIFile record has a checksum without both")
-  di_invalid(16, fun (fs :: List): fs.set(3, 4), "unknown checksum kind in a DIFile")
-  di_invalid(17, fun (fs :: List): fs.set(2, fs[6]), "DIDerivedType record field is not a string")
-  di_invalid(22, fun (fs :: List): fs.set(0, 2), "DILexicalBlock record field 0 is not 0 or 1")
-  di_invalid(24, fun (fs :: List): fs.set(0, 4), "DINamespace record has unknown flags")
-  di_invalid(20, fun (fs :: List): fs.set(8, 4), "unknown emission kind in a DICompileUnit")
+    31, fun(fs :: List): fs.set(1, 0x10000), "DIImportedEntity record field is out of range")
+  di_invalid(23, fun(fs): bs.Record(47, [2]), "DIAssignID record is not distinct")
+  di_invalid(16, fun(fs :: List): fs.set(3, 0), "DIFile record has a checksum without both")
+  di_invalid(16, fun(fs :: List): fs.set(3, 4), "unknown checksum kind in a DIFile")
+  di_invalid(17, fun(fs :: List): fs.set(2, fs[6]), "DIDerivedType record field is not a string")
+  di_invalid(22, fun(fs :: List): fs.set(0, 2), "DILexicalBlock record field 0 is not 0 or 1")
+  di_invalid(24, fun(fs :: List): fs.set(0, 4), "DINamespace record has unknown flags")
+  di_invalid(20, fun(fs :: List): fs.set(8, 4), "unknown emission kind in a DICompileUnit")
   di_invalid(
-    20, fun (fs :: List): fs.set(22, 1),
+    20, fun(fs :: List): fs.set(22, 1),
     "DICompileUnit record has a version for an unversioned language")
 
-check from_bytes(#"") ~throws "llvm.Module.from_bytes"
-check from_bytes(#"BC\xC0\xDE") ~throws "llvm.Module.from_bytes: no module block"
-check from_bytes(#"not bitcode at all") ~throws "llvm.Module.from_bytes"
+check record_calls(#"") ~throws "llvm.decode"
+check record_calls(#"BC\xC0\xDE") ~throws "llvm.decode: no module block"
+check record_calls(#"not bitcode at all") ~throws "llvm.decode"
 
 // Every truncation fails with a decoder error.
 block:
   def bstr = fixture_bytes("hello.bc")
   for (i in 0 .. bstr.length() div 3):
-    check from_bytes(rkt.subbytes(bstr, 0, 3 * i)) ~throws "llvm.Module.from_bytes:"
+    check record_calls(rkt.subbytes(bstr, 0, 3 * i)) ~throws "llvm.decode:"
 
 // Changing or dropping a field of any record either decodes or fails with a
 // decoder error, never another exception. The mutations are pseudo-random,
@@ -2520,7 +1017,7 @@ block:
       def bstr:
         rewrite(
           name,
-          fun (r :: bs.Record, ids):
+          fun(r :: bs.Record, ids):
             k := k + 1
             if k == target
             | bs.Record(
@@ -2532,9 +1029,12 @@ block:
             | r)
       def ok:
         try:
-          from_bytes(bstr)
+          record_calls(bstr)
           #true
           ~catch e :: Exn:
+            // The constructors of types check them.
             def msg = Exn.message(e)
-            msg.length() > 23 && msg.substring(0, 23) == "llvm.Module.from_bytes:"
+            for any (who in ["llvm.decode", "llvm.FunctionType", "llvm.StructType",
+                             "llvm.ArrayType", "llvm.VectorType", "llvm.TargetExtType"]):
+              msg.starts_with(who ++ ":")
       check ok ~is #true

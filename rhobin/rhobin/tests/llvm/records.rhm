@@ -6,10 +6,10 @@
 // malformed records of every kind, which must fail with the decoder's errors.
 
 import:
+  "common.rhm" open
   rhobin/llvm
   rhobin/llvm/private/bitstream as bs
   rhobin/llvm/private/codes open
-  "common.rhm" open
 
 def i1 = llvm.i1
 def i8 = llvm.i8
@@ -17,29 +17,24 @@ def i32 = llvm.i32
 def i64 = llvm.i64
 def ptr = llvm.ptr
 
-fun local(n) :: llvm.LocalRef:
-  llvm.LocalRef(n)
-
-fun int(t, v) :: llvm.IntConstant:
-  llvm.IntConstant(t, v)
-
 fun chars(s :: Bytes) :: List:
   for List (c in s): c
 
 //==============================================================================
 // Older forms
 
-// Decodes the bitcode of `m`, rewritten to have records of an older form,
-// whose module encodes to bitcode that `llvm-dis` prints like the original.
-// Each of `edits` is a list of a block's ID and those of the ones around it
-// (but for the module's), the code of the records to replace in it, and a
-// function from the list of a record's fields to a record or a list of them.
-fun decode_old(m :: llvm.Module, & edits :: List) :: llvm.Module:
+// The calls that decoding `bstr` makes, once it's rewritten to have records of
+// an older form, which must be the same module to `llvm-dis` after it's
+// re-encoded. Each of `edits` is a list of a block's ID and those of the ones
+// around it (but for the module's), the code of the records to replace in it,
+// and a function from the list of a record's fields to a record or a list of
+// them.
+fun old_calls(bstr :: Bytes, & edits :: List) :: List:
   def mutable used :: Set = Set{}
   def old:
     rewrite(
-      m.to_bytes(),
-      fun (r :: bs.Record, ids :: List):
+      bstr,
+      fun(r :: bs.Record, ids :: List):
         def f:
           for any ([block_ids, code, f] in edits):
             [module_block_id, & block_ids] == ids && code == r.code && f
@@ -48,193 +43,199 @@ fun decode_old(m :: llvm.Module, & edits :: List) :: llvm.Module:
           (f :~ Function)(r.fields.to_list())
         | r)
   check used.length() ~is edits.length()
-  def decoded = llvm.Module.from_bytes(old)
-  check disassemble(decoded.to_bytes().snapshot()) ~is disassemble(old)
-  decoded
+  check disassemble(reencode(old)) ~is disassemble(old)
+  record_calls(old)
 
-fun one_function(type, param_names, insts :: List, ~datalayout: datalayout = "") :: llvm.Module:
-  llvm.Module(
-    ~datalayout: datalayout,
-    ~functions: [
-      llvm.Function(
-        "f", type,
-        ~param_names: param_names,
-        ~blocks: [llvm.Block("entry", insts)])])
+// Checks that rewritten bitcode is the same module.
+fun check_old(bstr :: Bytes, & edits :: List):
+  check old_calls(bstr, & edits) ~is record_calls(bstr)
 
 // SELECT, whose condition is always an `i1`, and which is otherwise like a
 // VSELECT without fast-math flags or forward references.
-block:
-  def m:
-    one_function(
-      llvm.FunctionType(i32, [i1, i32, i32]), ["c", "x", "y"],
-      [llvm.Select(local("c"), local("x"), local("y"), ~name: "s"), llvm.Ret(local("s"))])
-  check:
-    decode_old(
-      m,
-      [[function_block_id], func_code_inst_vselect, fun (fs): bs.Record(func_code_inst_select, fs)])
-    ~is m
+check_old(
+  function(
+    i32, [i1, i32, i32],
+    fun(_, fb :: llvm.FunctionBuilder):
+      def [c, x, y] = fb.params
+      fb.ret(fb.select(c, x, y))),
+  [[function_block_id], func_code_inst_vselect, fun(fs): bs.Record(func_code_inst_select, fs)])
 
 // A shufflevector's mask as an integer constant of a vector type, which LLVM
 // can represent splats with.
 block:
   def v = llvm.VectorType(2, i32)
-  def m:
-    one_function(
-      llvm.FunctionType(v, [v]), ["v"],
-      [llvm.ShuffleVector(local("v"), local("v"), [3, 3], ~name: "s"), llvm.Ret(local("s"))])
-  check:
-    decode_old(
-      m,
-      [[function_block_id, constants_block_id], cst_code_data,
-       fun (_): bs.Record(cst_code_integer, [bs.encode_signed(3)])])
-    ~is m
+  check_old(
+    function(
+      v, [v],
+      fun(_, fb :: llvm.FunctionBuilder):
+        def [x] = fb.params
+        fb.ret(fb.shuffle_vector(x, x, [3, 3]))),
+    [[function_block_id, constants_block_id], cst_code_data,
+     fun(_): bs.Record(cst_code_integer, [bs.encode_signed(3)])])
 
 // Constant GEPs without flags: [source type, (type, value)*].
 block:
-  fun gep_module(flags) :: llvm.Module:
-    llvm.Module(
-      ~globals: [
-        llvm.GlobalVariable(
-          "g", ptr,
-          ~initializer: llvm.GepConstant(i8, llvm.GlobalRef("g"), [int(i64, 4)], ~flags: flags))])
+  fun gep_module(flags) :: Bytes:
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        def g = mb.global_variable("g", ptr)
+        mb.set_initializer(g, mb.const_gep(i8, g, [mb.int(i64, 4)], ~flags: flags)))
   for ([code, flags] in [[cst_code_ce_gep_old, Set{}],
                          [cst_code_ce_inbounds_gep, Set{#'inbounds}]]):
     check:
-      decode_old(
+      old_calls(
         gep_module(Set{}),
         [[constants_block_id], cst_code_ce_gep,
-         fun ([source, _, & operands]): bs.Record(code, [source, & operands])])
-      ~is gep_module(flags)
+         fun([source, _, & operands]): bs.Record(code, [source, & operands])])
+      ~is record_calls(gep_module(flags))
 
 // Constant extractelements and insertelements without their indices' types.
-block:
-  def v = llvm.PoisonConstant(llvm.VectorType(2, i32, ~scalable: #true))
-  def address = llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("g"), i64)
-  def m:
-    llvm.Module(
-      ~globals: [
-        llvm.GlobalVariable("g", i32, ~initializer: llvm.ExtractElementConstant(v, address))],
-      ~functions: [
-        llvm.Function(
-          "f", llvm.FunctionType(v.type),
-          ~blocks: [
-            llvm.Block(
-              "entry", [llvm.Ret(llvm.InsertElementConstant(v, int(i32, 1), address))])])])
-  check:
-    decode_old(
-      m,
-      [[constants_block_id], cst_code_ce_extractelt,
-       fun ([type, vec, _, index] :: List): bs.Record(cst_code_ce_extractelt, [type, vec, index])],
-      [[function_block_id, constants_block_id], cst_code_ce_insertelt,
-       fun ([vec, value, _, index] :: List):
-         bs.Record(cst_code_ce_insertelt, [vec, value, index])])
-    ~is m
+check_old(
+  module(
+    fun(mb :: llvm.ModuleBuilder):
+      def t = llvm.VectorType(2, i32, ~scalable: #true)
+      def v = mb.poison(t)
+      def g = mb.global_variable("g", i32)
+      def address = mb.const_cast(#'ptrtoint, g, i64)
+      mb.set_initializer(g, mb.const_extract_element(v, address))
+      def fb = mb.define(mb.function("f", fn(t, [])))
+      fb.position_at_end(fb.block())
+      fb.ret(mb.const_insert_element(v, mb.int(i32, 1), address))),
+  [[constants_block_id], cst_code_ce_extractelt,
+   fun([type, vec, _, index] :: List): bs.Record(cst_code_ce_extractelt, [type, vec, index])],
+  [[function_block_id, constants_block_id], cst_code_ce_insertelt,
+   fun([vec, value, _, index] :: List):
+     bs.Record(cst_code_ce_insertelt, [vec, value, index])])
 
 // Module asm in several records, some without a newline at the end.
 check:
-  decode_old(
-    llvm.Module(~asm: [llvm.AsmFragment("nop\n")]),
+  old_calls(
+    module(fun(mb :: llvm.ModuleBuilder): mb.module_asm("nop")),
     [[], module_code_asm,
-     fun (_):
+     fun(_):
        for List (s in [#"a", #"", #"b\n", #"c"]):
          bs.Record(module_code_asm, chars(s))])
-    .asm
-  ~is [llvm.AsmFragment("a\nb\nc\n")]
+  ~is [
+    [#'set_source_filename, #"<stdin>"],
+    [#'module_asm, #"a"], [#'module_asm, #""], [#'module_asm, #"b\n"], [#'module_asm, #"c"]]
 
 // A function without an address space, which is then the data layout's for
 // programs.
-check:
-  decode_old(
-    one_function(llvm.FunctionType(#'void), [], [llvm.Ret()], ~datalayout: "e-P2-A5"),
-    [[], module_code_function, fun (fs :: List): bs.Record(module_code_function, fs.take(18))])
-    .functions[0].addrspace
-  ~is 2
+block:
+  fun as_module(addrspace) :: Bytes:
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        mb.set_datalayout("e-P2-A5")
+        mb.function("f", fn(#'void, []), ~addrspace: addrspace))
+  check:
+    old_calls(
+      as_module(0),
+      [[], module_code_function, fun(fs :: List): bs.Record(module_code_function, fs.take(18))])
+    ~is record_calls(as_module(2))
 
 // Metadata strings as records of their own, and a kind in the module's
 // metadata block.
 block:
-  def m:
-    llvm.Module(
-      ~globals: [llvm.GlobalVariable("g", i32, ~metadata: {"custom": 0})],
-      ~metadata: [llvm.MDNode([#"one", #"two"])])
   def mutable kind = #false
-  check:
-    decode_old(
-      m,
-      [[metadata_kind_block_id], metadata_kind,
-       fun ([id, & name] :: List):
-         def r = bs.Record(metadata_kind, [id, & name])
-         if name == chars(#"custom")
-         | kind := r
-           []
-         | r],
-      [[metadata_block_id], metadata_strings,
-       fun (_):
-         [kind,
-          bs.Record(metadata_string_old, chars(#"one")),
-          bs.Record(metadata_string_old, chars(#"two"))]])
-    ~is m
+  check_old(
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        mb.attach_metadata(
+          mb.global_variable("g", i32), "custom", mb.md_tuple([#"one", #"two"]))),
+    [[metadata_kind_block_id], metadata_kind,
+     fun([id, & name] :: List):
+       def r = bs.Record(metadata_kind, [id, & name])
+       if name == chars(#"custom")
+       | kind := r
+         []
+       | r],
+    [[metadata_block_id], metadata_strings,
+     fun(_):
+       [kind,
+        bs.Record(metadata_string_old, chars(#"one")),
+        bs.Record(metadata_string_old, chars(#"two"))]])
 
 // MMX's type, which is now a vector.
-check:
-  decode_old(
-    llvm.Module(~globals: [llvm.GlobalVariable("g", i64)]),
-    [[type_block_id_new], type_code_integer, fun (_): bs.Record(type_code_x86_mmx)])
-    .globals[0].type
-  ~is llvm.VectorType(1, i64)
+block:
+  fun type_module(t) :: Bytes:
+    module(fun(mb :: llvm.ModuleBuilder): mb.global_variable("g", t))
+  check:
+    old_calls(
+      type_module(i64),
+      [[type_block_id_new], type_code_integer, fun(_): bs.Record(type_code_x86_mmx)])
+    ~is record_calls(type_module(llvm.VectorType(1, i64)))
 
 // The shorter records that older versions of LLVM wrote for debug information,
-// which leave out fields that are defaults here: each has a node, its record's
-// code, and the lengths of the shorter ones.
-fun check_shorter(n, code, edits :: List.of(Function)):
-  def m:
-    llvm.Module(
-      ~metadata: [
-        n, llvm.DIFile("a.c", "/tmp"), llvm.DIBasicType(~name: "int", ~size: int(i64, 32))],
-      ~named_metadata: [llvm.NamedMetadata("nodes", [0, 1, 2])])
+// which leave out fields that are defaults here. Each has a node, made by a
+// function from a builder, a file, and a type; its record's code; and the lengths
+// of the shorter ones.
+fun check_shorter(make :: Function.of_arity(3), code, edits :: List.of(Function)):
+  def bstr:
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        def file = mb.di_file("a.c", "/tmp")
+        def type = mb.di_basic_type(~name: "int", ~size: 32)
+        mb.named_metadata("nodes", [make(mb, file, type), file, type]))
   for (f in edits):
-    check:
-      decode_old(m, [[metadata_block_id], code, fun (fs): bs.Record(code, f(fs))])
-      ~is m
+    check_old(bstr, [[metadata_block_id], code, fun(fs): bs.Record(code, f(fs))])
 fun lengths(& ns) :: List:
   for List (n in ns):
-    fun (fs :: List): fs.take(n)
+    fun(fs :: List): fs.take(n)
 fun without(i :: Int):
-  fun (fs :: List): fs.take(i) ++ fs.drop(i + 1)
-check_shorter(llvm.DILocation(1, ~line: 5, ~column: 6), metadata_location, lengths(5, 6))
+  fun(fs :: List): fs.take(i) ++ fs.drop(i + 1)
 check_shorter(
-  llvm.DICompositeType(#'structure_type, ~name: "s", ~file: 1, ~line: 3, ~size: int(i64, 64)),
+  fun(mb :: llvm.ModuleBuilder, file, _): mb.di_location(file, ~line: 5, ~column: 6),
+  metadata_location, lengths(5, 6))
+check_shorter(
+  fun(mb :: llvm.ModuleBuilder, file, _):
+    mb.di_composite_type(#'structure_type, ~name: "s", ~file: file, ~line: 3, ~size: 64),
   metadata_composite_type, lengths(16, 17, 18, 19, 20, 21, 22, 23, 24, 25))
 check_shorter(
-  llvm.DISubroutineType(#false, ~flags: {#'prototyped}), metadata_subroutine_type, lengths(3))
+  fun(mb :: llvm.ModuleBuilder, _, _): mb.di_subroutine_type(#false, ~flags: {#'prototyped}),
+  metadata_subroutine_type, lengths(3))
 check_shorter(
-  llvm.DICompileUnit(1, ~language: #'C11, ~producer: "p", ~emission_kind: #'full_debug),
+  fun(mb :: llvm.ModuleBuilder, file, _):
+    mb.di_compile_unit(file, ~language: #'C11, ~producer: "p", ~emission_kind: #'full_debug),
   metadata_compile_unit, lengths(14, 15, 16, 17, 18, 19, 20, 21, 22, 23))
 check_shorter(
-  llvm.DISubprogram(#false, ~name: "f", ~file: 1, ~line: 3, ~this_adjustment: -8),
-  metadata_subprogram, lengths(18, 19, 20) ++ [fun (fs :: List): fs.take(21).add(0)])
+  fun(mb :: llvm.ModuleBuilder, file, _):
+    mb.di_subprogram(#false, ~name: "f", ~file: file, ~line: 3, ~this_adjustment: -8),
+  metadata_subprogram, lengths(18, 19, 20) ++ [fun(fs :: List): fs.take(21).add(0)])
 check_shorter(
-  llvm.DIDerivedType(#'pointer_type, 2, ~name: "p", ~size: int(i64, 64)),
+  fun(mb :: llvm.ModuleBuilder, _, type):
+    mb.di_derived_type(#'pointer_type, type, ~name: "p", ~size: 64),
   metadata_derived_type, lengths(12, 13, 14))
 check_shorter(
-  llvm.DIStringType(~name: "s", ~size: int(i64, 32), ~align: 8, ~encoding: #'ASCII),
+  fun(mb :: llvm.ModuleBuilder, _, _):
+    mb.di_string_type(~name: "s", ~size: 32, ~align: 8, ~encoding: #'ASCII),
   metadata_string_type, [without(5)])
 check_shorter(
-  llvm.DITemplateTypeParameter(2, ~name: "T"), metadata_template_type, lengths(3))
+  fun(mb :: llvm.ModuleBuilder, _, type): mb.di_template_type_parameter(type, ~name: "T"),
+  metadata_template_type, lengths(3))
 check_shorter(
-  llvm.DITemplateValueParameter(int(i32, 7), ~name: "N", ~type: 2),
+  fun(mb :: llvm.ModuleBuilder, _, type):
+    mb.di_template_value_parameter(mb.int(i32, 7), ~name: "N", ~type: type),
   metadata_template_value, [without(4)])
 check_shorter(
-  llvm.DIGlobalVariable(~name: "g", ~file: 1, ~line: 3, ~type: 2), metadata_global_var, lengths(12))
+  fun(mb :: llvm.ModuleBuilder, file, type):
+    mb.di_global_variable(~name: "g", ~file: file, ~line: 3, ~type: type),
+  metadata_global_var, lengths(12))
 check_shorter(
-  llvm.DILocalVariable(1, ~name: "x", ~line: 3, ~type: 2, ~arg: 1), metadata_local_var, lengths(9))
-check_shorter(llvm.DILabel(1, "l", 1, 3), metadata_label, lengths(5, 6))
+  fun(mb :: llvm.ModuleBuilder, file, type):
+    mb.di_local_variable(file, ~name: "x", ~line: 3, ~type: type, ~arg: 1),
+  metadata_local_var, lengths(9))
 check_shorter(
-  llvm.DIImportedEntity(#'imported_module, 1, ~name: "n"), metadata_imported_entity, lengths(6, 7))
+  fun(mb :: llvm.ModuleBuilder, file, _): mb.di_label(file, "l", file, 3),
+  metadata_label, lengths(5, 6))
+check_shorter(
+  fun(mb :: llvm.ModuleBuilder, file, _):
+    mb.di_imported_entity(#'imported_module, file, ~name: "n"),
+  metadata_imported_entity, lengths(6, 7))
 // A DIModule's record had no file at first, but a field that LLVM ignores.
 check_shorter(
-  llvm.DIModule(#false, "m", ~include_path: "inc"), metadata_module,
-  lengths(8) ++ [fun ([distinct, _, & fs] :: List): [distinct, & fs.take(5), 0]])
+  fun(mb :: llvm.ModuleBuilder, _, _): mb.di_module(#false, "m", ~include_path: "inc"),
+  metadata_module,
+  lengths(8) ++ [fun([distinct, _, & fs] :: List): [distinct, & fs.take(5), 0]])
 
 //==============================================================================
 // Malformed records
@@ -275,15 +276,16 @@ fun types(& rows) :: bs.Block:
   def n:
     for values(n = 0) (row in rows):
       match row
-      | [code, & _] when code != type_code_struct_name && code != type_code_numentry: n + 1
+      | [code, & _] when code != type_code_struct_name: n + 1
       | ~else: n
   bc_block(type_block_id_new, [type_code_numentry, n], & rows)
 
 fun module_bytes(rows :: List) :: Bytes:
   bs.write_bitcode([bs.Block(module_block_id, items(rows))])
 
+// Bodies aren't skipped, unlike by a plain visitor.
 fun check_malformed(bstr :: Bytes, what):
-  check llvm.Module.from_bytes(bstr) ~throws ("llvm.Module.from_bytes: " +& what)
+  check record_calls(bstr) ~throws ("llvm.decode: " +& what)
 
 def version = [module_code_version, 2]
 
@@ -291,14 +293,14 @@ def version = [module_code_version, 2]
 fun with_types(& rows) :: Bytes:
   module_bytes([version, types(& type_rows), & rows])
 
-check llvm.Module.from_bytes(with_types()) ~is llvm.Module(~structs: [llvm.NamedStruct("s")])
+check record_calls(with_types()) ~is []
 
 // GLOBALVAR and FUNCTION records, up to the comdat, and the other fields'
 // defaults.
-fun globalvar(fields :: Map = {}) :: List:
+fun variable_record(fields :: Map = {}) :: List:
   record_row(
     [module_code_globalvar, 0, 0, i32_t, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], fields)
-fun function(fields :: Map = {}) :: List:
+fun function_record(fields :: Map = {}) :: List:
   record_row(
     [module_code_function, 0, 0, fn_t, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], fields)
 fun record_row(default :: List, fields :: Map) :: List:
@@ -310,29 +312,31 @@ check_malformed(module_bytes([]), "no version record in the module")
 check_malformed(module_bytes([[module_code_triple]]), "module records before the version record")
 for ([rows, what] in [
        [[[99]], "unknown module record"],
-       [[globalvar({2: void_t})], "invalid type of a global variable"],
-       [[globalvar({8: 3})], "unknown visibility"],
-       [[globalvar({9: 5})], "unknown thread-local mode"],
-       [[globalvar({10: 3})], "unknown unnamed_addr kind"],
-       [[globalvar({13: 1})], "invalid comdat index"],
-       [[function({3: 1024})], "invalid calling convention"],
-       [[function({10: 1})], "invalid GC name index"],
-       [[function({18: 0x1000000})], "function address space is too large"],
-       [[globalvar(), bc_block(constants_block_id), globalvar()],
+       [[variable_record({2: void_t})], "invalid type of a global variable"],
+       [[variable_record({8: 3})], "unknown visibility"],
+       [[variable_record({9: 5})], "unknown thread-local mode"],
+       [[variable_record({10: 3})], "unknown unnamed_addr kind"],
+       [[variable_record({13: 1})], "invalid comdat index"],
+       [[function_record({3: 1024, 4: 1})], "invalid calling convention"],
+       [[function_record({4: 1, 10: 1})], "invalid GC name index"],
+       [[function_record({4: 1, 18: 0x1000000})], "function address space is too large"],
+       [[variable_record(), bc_block(constants_block_id), variable_record()],
         "global value record after the module's constants, metadata, or functions"],
-       [[function()], "missing function bodies"],
+       [[function_record()], "missing function bodies"],
        [[bc_block(function_block_id, [func_code_declareblocks, 1])],
         "more function blocks than function definitions"],
        [[bc_block(operand_bundle_tags_block_id, [9])], "unknown operand bundle tag record"]]):
   check_malformed(with_types(& rows), what)
 block:
   // The string table holds a single name, which both globals have.
-  def named = globalvar({1: 1})
-  check_malformed(
-    bs.write_bitcode(
-      [bs.Block(module_block_id, items([version, types(& type_rows), named, named])),
-       bs.Block(strtab_block_id, [bs.Record(strtab_blob, [], ~blob: #"g")])]),
-    "duplicate global name")
+  def named = variable_record({1: 1})
+  // Not the decoder's error.
+  check:
+    reencode(
+      bs.write_bitcode(
+        [bs.Block(module_block_id, items([version, types(& type_rows), named, named])),
+         bs.Block(strtab_block_id, [bs.Record(strtab_blob, [], ~blob: #"g")])]))
+    ~throws "llvm.ModuleBuilder.global_variable: global value already exists"
 
 check_malformed(
   bs.write_bitcode([bc_block(identification_block_id, [3, 0]), bc_block(module_block_id, version)]),
@@ -343,9 +347,6 @@ for ([rows, what] in [
        [[[type_code_numentry, 1]], "several NUMENTRY records in the type block"],
        [[[99]], "unknown type record"],
        [[[type_code_integer, 0]], "invalid integer type width"],
-       [[[type_code_void], [type_code_array, 2, 0]], "invalid array element type"],
-       [[[type_code_void], [type_code_function, 0, 0, 0]], "invalid function parameter type"],
-       [[[type_code_void], [type_code_struct_anon, 0, 0]], "invalid element type of"],
        [[[type_code_integer, 8], [type_code_vector, 2, 0, 1, 0]],
         "vector type record has the wrong number of fields"],
        [[[type_code_array, 2, 1], [type_code_integer, 8]],
@@ -358,6 +359,12 @@ for ([rows, what] in [
         "struct name record not followed by an identified struct"],
        [[bs.Block(99, [])], "block inside the type block"]]):
   check_malformed(module_bytes([version, types(& rows)]), what)
+// These are the errors of the types' constructors.
+for ([row, what] in [
+       [[type_code_array, 2, 0], "llvm.ArrayType: invalid element type of an array"],
+       [[type_code_function, 0, 0, 0], "llvm.FunctionType: invalid function parameter type"],
+       [[type_code_struct_anon, 0, 0], "llvm.StructType: invalid element type of a struct"]]):
+  check record_calls(module_bytes([version, types([type_code_void], row)])) ~throws what
 check_malformed(
   module_bytes([version, bc_block(type_block_id_new, [type_code_void])]),
   "type block does not start with its number of entries")
@@ -393,8 +400,9 @@ block:
       bc_block(paramattr_block_id, [paramattr_code_entry, 1])),
     "several attribute blocks")
 
-// Constants, after a global variable (whose value ID is 0), with the type that
-// a SETTYPE record gives them.
+// Constants, after a global variable (whose value ID is 0) that has them as its
+// initializer, since a constant is only decoded when it's used. A SETTYPE record
+// gives them their type.
 for ([type, row, what] in [
        [float_t, [cst_code_integer, 2], "integer constant of a non-integer type"],
        [float_t, [cst_code_wide_integer, 2, 0], "integer constant of a non-integer type"],
@@ -429,7 +437,7 @@ for ([type, row, what] in [
        [i32_t, [cst_code_ce_insertelt, 0, 0, ptr_t, 0], "insertelement operand is not a vector"],
        [i32_t, [cst_code_ce_shufflevec, 0, 0], "shufflevector constant record"],
        [i32_t, [cst_code_ce_shufvec_ex, ptr_t, 0, 0], "shufflevector constant record"],
-       [i32_t, [cst_code_ce_shufflevec, 0, 0, 0], "shufflevector mask operand is not a vector"],
+       [i32_t, [cst_code_ce_shufflevec, 0, 0, 0], "shufflevector mask is not a constant vector"],
        [ptr_t, [cst_code_inlineasm, i32_t, 0, 0, 0], "inline asm type is not a function type"],
        [ptr_t, [cst_code_inlineasm, void_fn_t, 16, 0, 0], "unknown inline asm flags"],
        [ptr_t, [cst_code_inlineasm, void_fn_t, 0, 9, 0], "inline asm record is too short"],
@@ -440,7 +448,10 @@ for ([type, row, what] in [
        [i32_t, [cst_code_ptrauth2, 0, 0, 0, 0, 0], "ptrauth constant of the wrong type"],
        [i32_t, [99], "unknown constant record"]]):
   check_malformed(
-    with_types(globalvar(), bc_block(constants_block_id, [cst_code_settype, type], row)), what)
+    with_types(
+      variable_record({2: type, 4: 2}),
+      bc_block(constants_block_id, [cst_code_settype, type], row)),
+    what)
 
 // Vector constant expressions of null vectors (whose value ID is 1).
 for ([type, row, what] in [
@@ -452,16 +463,17 @@ for ([type, row, what] in [
        [i32_t, [cst_code_ce_shufflevec, 0, 0, 1], "shufflevector operand is not a vector"]]):
   check_malformed(
     with_types(
-      globalvar(),
+      variable_record({2: type, 4: 3}),
       bc_block(
         constants_block_id,
         [cst_code_settype, vector_t], [cst_code_null], [cst_code_settype, type], row)),
     what)
 
 // Metadata, after a global variable and an alias, whose value IDs are 0 and 1.
+// The node after it is for values, which are only decoded when they're used.
 for ([row, what] in [
-       [[metadata_value, void_t, 0], "invalid type of a metadata value"],
-       [[metadata_value, ptr_t, 2], "invalid value ID in metadata"],
+       [[metadata_value, void_t, 0], "metadata value's type differs from its constant's"],
+       [[metadata_value, ptr_t, 2], "function-local metadata in a node"],
        [[metadata_old_node, 0], "unsupported old-style metadata record"],
        [[metadata_name, 0x6E], "metadata name not followed by named metadata"],
        [[metadata_named_node], "named metadata without a name"],
@@ -481,9 +493,9 @@ for ([row, what] in [
        [[metadata_expression, 8], "DIExpression record has an unknown version"]]):
   check_malformed(
     with_types(
-      globalvar(),
+      variable_record(),
       [module_code_alias, 0, 0, i32_t, 0, 0, 0],
-      bc_block(metadata_block_id, row)),
+      bc_block(metadata_block_id, row, [metadata_node, 1])),
     what)
 check_malformed(
   with_types(bc_block(metadata_block_id, [metadata_name, 0x6E], [metadata_node])),
@@ -494,14 +506,14 @@ def [x, f, p, v]:
   [1, 2, 3, 4]
 fun function_bytes(nblocks, rows :: List) :: Bytes:
   with_types(
-    function(), bc_block(function_block_id, [func_code_declareblocks, nblocks], & rows))
+    function_record(), bc_block(function_block_id, [func_code_declareblocks, nblocks], & rows))
 
 // An instruction (whose value ID, if any, is 5) before a `ret`. Its operands
 // are relative to that ID.
 def [rx, rf, rp, rv]:
   [5 - x, 5 - f, 5 - p, 5 - v]
 def ret = [func_code_inst_ret, rx]
-check llvm.Module.from_bytes(function_bytes(1, [ret])) ~is_a llvm.Module
+check record_calls(function_bytes(1, [ret])) ~is_a List
 for ([row, what] in [
        [[99], "unknown instruction record"],
        [[func_code_inst_store_old, rp, rx, 0, 0], "unsupported old-style instruction record"],
@@ -592,23 +604,23 @@ for ([nblocks, rows, what] in [
        [1, [bc_block(metadata_block_id, [metadata_value, i32_t, x], [metadata_node, 1]), ret],
         "function-local metadata in a node"],
        [1, [bc_block(constants_block_id, [cst_code_settype, ptrs_t], [cst_code_aggregate, 0, p]),
-            ret],
-        "constant refers to a value that is not a constant"],
+            [func_code_inst_freeze, 1]],
+        "a constant refers to a value that is not a constant"],
        [1, [ret, bc_block(value_symtab_block_id, [9])], "unknown function symbol table record"],
        [1, [ret, bc_block(metadata_attachment_id, [9])], "unknown metadata attachment record"],
-       [1, [ret, bc_block(metadata_attachment_id, [metadata_attachment, 1, 0, 0])],
+       [1, [ret, bc_block(metadata_attachment_id, [metadata_attachment, 1])],
         "invalid instruction index in a metadata attachment"],
        [1, [ret,
             bc_block(metadata_attachment_id, [metadata_attachment, 0], [metadata_attachment, 0])],
         "several metadata attachment records for an instruction"]]):
   check_malformed(function_bytes(nblocks, rows), what)
 check_malformed(
-  with_types(function(), bc_block(function_block_id, ret)),
+  with_types(function_record(), bc_block(function_block_id, ret)),
   "function block without a DECLAREBLOCKS record")
 
 check_malformed(
   with_types(
-    function(),
+    function_record(),
     bc_block(metadata_kind_block_id, [metadata_kind, 0, 0x6B]),
     bc_block(
       function_block_id,
@@ -622,7 +634,7 @@ for (rows in [[[func_code_operand_bundle, 0], ret],
               [ret, [func_code_operand_bundle, 0]]]):
   check_malformed(
     with_types(
-      function(),
+      function_record(),
       bc_block(operand_bundle_tags_block_id, [operand_bundle_tag, 0x74]),
       bc_block(function_block_id, [func_code_declareblocks, 1], & rows)),
     "operand bundle not followed by a call, invoke, or callbr")

@@ -1,0 +1,31 @@
+#lang rhombus/static
+
+import:
+  "data.rhm" open
+  rhobin/common/bytes_like open
+
+export:
+  Names
+
+// The names of a namespace, each mapped (by its `name_key`) to what it names.
+class Names(table :~ MutableMap, sep :~ Bytes, mutable last_unique :~ Nat):
+  constructor (sep :~ Bytes):
+    super(MutableMap{}, sep, 0)
+
+  // What a name names, or `#false`.
+  method get(name :~ Bytes):
+    table.get(name_key(name), #false)
+
+  method set(name :~ Bytes, v) :~ Void:
+    table[name_key(name)] := v
+
+  // A name that is not in the namespace yet: the `base` if it's free, and
+  // otherwise the `base` followed by `sep` and a number, as LLVM makes names
+  // unique.
+  method fresh(base :~ ImmutableBytes) :~ ImmutableBytes:
+    if table.has_key(name_key(base))
+    | recur loop ():
+        last_unique := last_unique + 1
+        def name = to_bytes_like(base ++ sep ++ to_bytes_like(to_string(last_unique)))
+        if table.has_key(name_key(name)) | loop() | name
+    | base

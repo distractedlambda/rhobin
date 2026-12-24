@@ -1,0 +1,808 @@
+#lang rhombus/static
+
+// The state of a module that is being built: the tables of everything that
+// bitcode refers to by number, and the handles that stand for values, blocks,
+// and metadata until they have numbers.
+//
+// Types, attributes, sections, metadata kinds, and the like are numbered at
+// once, since the order of their tables is free. Values, blocks, and metadata
+// are numbered only when the module is written (see `write.rhm`): their IDs
+// depend on what comes before them, and in LLVM's bitcode, all the types come
+// before the functions that use them. So a record that refers to them holds
+// their handles until then.
+//
+// Functions here take the `who` of the errors that they report, which is the
+// builder method that was called.
+
+import:
+  "bitstream.rhm" as bs
+  "codes.rhm" open
+  "data.rhm" open
+  "names.rhm" open
+  "vec.rhm" open
+  "visitor.rhm" open
+  rhobin/common/bytes_like open
+
+export:
+  fail
+  val
+  // Handles
+  EValue
+  Const
+  Global
+  Local
+  Forward
+  MDValue
+  EBlock
+  EMetadata
+  MDString
+  MDNode
+  MDConst
+  MDForward
+  MDArgList
+  NodeID
+  follow
+  follow_md
+  // Functions' bodies
+  Body
+  Inst
+  Record
+  Loc
+  Rel
+  SignedRel
+  Abs
+  OptionalID
+  RelMD
+  ExtraMD
+  // Tables
+  Tables
+  type_id
+  attr_list_id
+  range_fields
+  section_id
+  gc_id
+  comdat_id
+  kind_id
+  attachments
+  tag_id
+  scope_id
+  // Constants
+  new_const
+  const_int
+  const_null
+  const_data
+  mask_constant
+  as_constant
+  check_gep_indices
+  // Metadata
+  md_node
+  md_const
+  md_element
+  md_operand
+  as_node
+
+fun fail(who :~ String, msg :~ String, detail, ...):
+  error(~who: who, msg, detail, ...)
+
+fun val(label :~ String, v):
+  error.val(~label: label, v)
+
+//==============================================================================
+// Handles
+
+// Distinguishes handles by a number, for hashing records that contain them.
+def mutable last_uid :~ Int = 0
+
+fun new_uid() :~ Int:
+  last_uid := last_uid + 1
+  last_uid
+
+// The base of values, blocks, and metadata, which belong to a module.
+class Handle(tables :~ Any):
+  nonfinal
+  opaque
+  field uid :~ Int: new_uid()
+  // The value ID, metadata ID, or block index, assigned when writing.
+  field id :~ Int: -1
+
+class EValue(ty :~ Type, tid :~ Int):
+  nonfinal
+  opaque
+  extends Handle
+  implements Value
+  override property type: ty
+  override property name: #false
+
+// A constant other than a global value, by its record.
+class Const(
+  code :~ Int,
+  // Numbers and handles, or a byte string for a string's characters.
+  fields :~ List || Bytes,
+  // The value of an integer constant, or of each element of a splat of one.
+  int :~ maybe(Int),
+):
+  opaque
+  extends EValue
+  // The module or function (by a number that no other has) whose table of
+  // constants it was last added to; 0 is the module's.
+  field table :~ Int: -1
+  // Whether it contains the address of a block.
+  field has_block :~ Boolean:
+    code == cst_code_blockaddress
+      || (match fields
+          | l :: List:
+              for any (f in l):
+                match f
+                | c :: Const: c.has_block
+                | ~else: #false
+          | ~else: #false)
+
+class EMetadata():
+  nonfinal
+  opaque
+  extends Handle
+  implements Metadata
+
+class MDString(bytes :~ ImmutableBytes):
+  opaque
+  extends EMetadata
+
+class MDConst(value :~ EValue):
+  opaque
+  extends EMetadata
+
+// A node, by its record: numbers, `NodeID`s, and metadata (as one more than its
+// ID) or `#false` for null (as 0).
+class MDNode(code :~ Int, fields :~ List):
+  opaque
+  extends EMetadata
+
+class NodeID(md :~ EMetadata)
+
+class MDForward():
+  opaque
+  extends EMetadata
+  field target :~ maybe(EMetadata): #false
+
+// Metadata as a value, where `md` can be function-local metadata: a local
+// value, or an `MDArgList`.
+class MDValue(md :~ EMetadata || EValue):
+  opaque
+  extends EValue
+
+//==============================================================================
+// Functions and their bodies
+
+// The fields of an instruction's record are numbers and:
+//
+//  - a value, written as its ID relative to that of the instruction's own
+//    result, and followed by its type if it's a forward reference;
+//  - a `Rel` of a value, without the type;
+//  - a `SignedRel` of a value, the same but as a signed number;
+//  - an `Abs` of a value, as its ID;
+//  - a `RelMD` of metadata, as its ID relative to that of the result;
+//  - an `ExtraMD` of metadata, the same but as a variadic argument;
+//  - a block, as its index.
+//
+// Those of a global value are numbers, `Abs`es and `OptionalID`s, and byte
+// strings (which go into the string table). Those of a debug record are numbers
+// and metadata, as its ID.
+//
+// Metadata here can be a local value, which then stands for itself as metadata.
+class Rel(v :~ EValue)
+class SignedRel(v :~ EValue)
+class Abs(v :~ EValue)
+// Written as one more than the value's ID, or as 0 if there is none.
+class OptionalID(v :~ maybe(EValue))
+class RelMD(md :~ EMetadata || EValue)
+class ExtraMD(md :~ EMetadata || EValue, tid :~ Int)
+
+class Record(code :~ Int, fields :~ List)
+
+// A debug location.
+class Loc(
+  line :~ Int,
+  column :~ Int,
+  scope :~ EMetadata,
+  inlined_at :~ maybe(EMetadata),
+  implicit_code :~ Boolean,
+  atom_group :~ Int,
+  atom_rank :~ Int,
+):
+  method same(o :~ Loc) :~ Boolean:
+    all(
+      line == o.line,
+      column == o.column,
+      scope === o.scope,
+      inlined_at === o.inlined_at,
+      implicit_code == o.implicit_code,
+      atom_group == o.atom_group,
+      atom_rank == o.atom_rank)
+
+class.together:
+  // A global variable, function, alias, or ifunc, according to the `code` of its
+  // record, of which `record` gives the fields after the name when writing.
+  class Global(code :~ Int, nm :~ maybe(ImmutableBytes), value_type :~ Type, record :~ Function):
+    opaque
+    extends EValue
+    override property name: nm
+    // The initializer, aliasee, or resolver.
+    field value :~ maybe(EValue): #false
+    field personality :~ maybe(EValue): #false
+    field prefix :~ maybe(EValue): #false
+    field prologue :~ maybe(EValue): #false
+    // Pairs of kinds and nodes.
+    field attached :~ List: []
+    // For a function that is defined.
+    field body :~ maybe(Body): #false
+    // The functions whose instructions use the addresses of this one's blocks.
+    field address_users :~ List: []
+
+  // A parameter or the result of an instruction.
+  class Local(body :~ Body, nm :~ maybe(ImmutableBytes)):
+    opaque
+    extends EValue
+    override property name: nm
+    // The instruction, unless it's a parameter.
+    field inst :~ maybe(Inst): #false
+
+  class Forward(body :~ Body):
+    opaque
+    extends EValue
+    field target :~ maybe(EValue): #false
+
+  class EBlock(body :~ Body, nm :~ maybe(ImmutableBytes)):
+    opaque
+    extends Handle
+    implements Block
+    override property name: nm
+    // Instructions are linked in both directions.
+    field first :~ maybe(Inst): #false
+    field last :~ maybe(Inst): #false
+
+  // The `args` are constants as metadata, or local values.
+  class MDArgList(body :~ Body, args :~ List.of(EMetadata || EValue)):
+    opaque
+    extends EMetadata
+
+  class Inst(
+    mutable record :~ Record,
+    is_terminator :~ Boolean,
+    result :~ maybe(Local),
+    // The records of operand bundles, which come before.
+    bundles :~ List.of(Record),
+    // Pairs of kinds and nodes.
+    attached :~ List,
+    loc :~ maybe(Loc),
+    debug_records :~ List.of(Record),
+  ):
+    opaque
+    field prev :~ maybe(Inst): #false
+    field next :~ maybe(Inst): #false
+
+  class Body(tables, function :~ Global):
+    opaque
+    field params :~ List.of(Local): []
+    field blocks :~ List.of(EBlock): []
+    // The names of parameters, blocks, and instructions.
+    field names :~ Names: Names(#"")
+    // The forward references that aren't resolved.
+    field unresolved :~ MutableSet: MutableSet.by(===){}
+    // The insertion point: a block, and the instruction before which to insert,
+    // or `#false` to insert at the block's end.
+    field block :~ maybe(EBlock): #false
+    field before :~ maybe(Inst): #false
+    field loc :~ maybe(Loc): #false
+    // Debug records for the next instruction.
+    field pending :~ List.of(Record): []
+    // The constants that only this function uses.
+    field consts :~ Vec: Vec()
+
+// The target of a resolved forward reference, or else the value itself.
+fun follow(v :~ EValue) :~ EValue:
+  match v
+  | f :: Forward when f.target: follow(f.target)
+  | ~else: v
+
+fun follow_md(m :~ EMetadata) :~ EMetadata:
+  match m
+  | f :: MDForward when f.target: follow_md(f.target)
+  | ~else: m
+
+//==============================================================================
+// Tables
+
+// Records that are merged with equal ones, where handles are equal only to
+// themselves. They are keyed by hashes of all their fields, since Racket's own
+// hash function skips parts of a long list.
+class Interned(table :~ MutableMap):
+  constructor (): super(MutableMap{})
+
+  method intern(code :~ Int, tid :~ Int, fields :~ List, make :~ Function):
+    def h:
+      for values(h = code * 0x10000 + tid) (f in fields):
+        def n :~ Int:
+          match f
+          | n :: Int: n
+          | x :: Handle: x.uid
+          | NodeID(md): md.uid
+          | ~else: 0
+        (h * 31 + n) bits.and hash_mask
+    def bucket :~ List = table.get(h, [])
+    def found:
+      for any (e :~ InternedRecord in bucket):
+        e.code == code && e.tid == tid && same_fields(e.fields, fields) && e.v
+    found
+      || (block:
+            def v = make()
+            table[h] := bucket.add(InternedRecord(code, tid, fields, v))
+            v)
+
+class InternedRecord(code :~ Int, tid :~ Int, fields :~ List, v)
+
+// Keeps a hash a fixnum.
+def hash_mask = (1 bits.(<<) 48) - 1
+
+fun same_fields(a :~ List, b :~ List) :~ Boolean:
+  a.length() == b.length()
+    && (for all (x in a, y in b):
+          x === y
+            || (match x
+                | n :: Int: n == y
+                | NodeID(md):
+                    match y
+                    | NodeID(other): md === other
+                    | ~else: #false
+                | ~else: #false))
+
+// A table of names (or other contents), numbered from `start`.
+class Numbered(start :~ Int, ids :~ MutableMap, items :~ Vec):
+  constructor (start :~ Int = 0): super(start, MutableMap{}, Vec())
+
+  method id(key, item) :~ Int:
+    match ids.get(key, #false)
+    | id :: Int: id
+    | ~else:
+        def id = items.add(item) + start
+        ids[key] := id
+        id
+
+class Tables():
+  opaque
+  field finished :~ Boolean: #false
+  // Properties of the module; `asm` is a list of lists of the text, the target
+  // CPU, and the target features.
+  field source_filename :~ Bytes: #""
+  field triple :~ String: ""
+  field datalayout :~ String: ""
+  field asm :~ List: []
+  // Types, by ID; and the IDs of type objects, of the contents of unnamed
+  // types, and of named structs.
+  field types :~ Vec: Vec()
+  field type_objects :~ MutableMap: MutableMap.by(===){}
+  field type_contents :~ MutableMap: MutableMap{}
+  field struct_names :~ MutableMap: MutableMap{}
+  // Attribute groups (each a pair of an index and its fields) and lists
+  // (each a list of group IDs), numbered from 1.
+  field attr_groups :~ Numbered: Numbered(1)
+  field attr_lists :~ Numbered: Numbered(1)
+  field attr_list_objects :~ MutableMap: MutableMap.by(===){}
+  field sections :~ Numbered: Numbered(1)
+  field gcs :~ Numbered: Numbered(1)
+  // Comdats, as pairs of a name and a selection kind.
+  field comdats :~ Numbered: Numbered(1)
+  // Global values, by name, and in order.
+  field global_names :~ Names: Names(#".")
+  field globals :~ Vec: Vec()
+  // Constants.
+  field consts :~ Interned: Interned()
+  field strings :~ MutableMap: MutableMap{}
+  // The constants that are addresses of blocks.
+  field block_addresses :~ List: []
+  // The unnamed global variables for strings, by contents and address space.
+  field global_strings :~ MutableMap: MutableMap{}
+  // Metadata strings, constants as metadata, and nodes, in order.
+  field md_strings :~ Vec: Vec()
+  field md_string_ids :~ MutableMap: MutableMap{}
+  field md_consts :~ Vec: Vec()
+  field md_const_ids :~ MutableMap: MutableMap.by(===){}
+  // The forward references to values that were used as metadata.
+  field md_value_forwards :~ Vec: Vec()
+  field md_nodes :~ Vec: Vec()
+  field uniqued_nodes :~ Interned: Interned()
+  field unresolved_md :~ MutableSet: MutableSet.by(===){}
+  // The names of named metadata, in order, and their nodes by name.
+  field md_names :~ List: []
+  field named_md :~ MutableMap: MutableMap{}
+  // Metadata kinds, as pairs of an ID and a name.
+  field kinds :~ Vec: Vec()
+  field kind_ids :~ MutableMap: MutableMap{}
+  field next_kind :~ Int: fixed_kinds.length()
+  // Operand bundle tags, and sync scopes, of which 0 is "singlethread" and 1
+  // the system scope, as in LLVM's reader without a block of names.
+  field tags :~ Numbered: Numbered()
+  field scopes :~ Numbered: Numbered()
+
+//==============================================================================
+// Types
+
+// The ID of a type, which is added (after the types that it contains) if it's
+// new.
+fun type_id(who :~ String, ts :~ Tables, t :~ Type) :~ Int:
+  match ts.type_objects.get(t, #false)
+  | id :: Int: id
+  | ~else:
+      fun add() :~ Int:
+        fun contained(t :~ Type) :~ Void:
+          type_id(who, ts, t)
+          #void
+        match t
+        | ft :: FunctionType:
+            contained(ft.ret)
+            for (p in ft.params): contained(p)
+        | StructType(elts :: List):
+            for (e in elts): contained(e)
+        | a :: ArrayType: contained(a.element)
+        | v :: VectorType: contained(v.element)
+        | tt :: TargetExtType:
+            for (p in tt.types): contained(p)
+        | ~else: #void
+        ts.types.add(t)
+      def id:
+        match t
+        | StructType(_, ~name: name :: Bytes):
+            def k = name_key(name)
+            match ts.struct_names.get(k, #false)
+            | id :: Int:
+                unless ts.types.get(id) == t
+                | fail(
+                    who, "struct name already has a different definition",
+                    val("name", name), val("type", t), val("other type", ts.types.get(id)))
+                id
+            | ~else:
+                def id = add()
+                ts.struct_names[k] := id
+                id
+        | ~else:
+            match ts.type_contents.get(t, #false)
+            | id :: Int: id
+            | ~else:
+                def id = add()
+                ts.type_contents[t] := id
+                id
+      ts.type_objects[t] := id
+      id
+
+//==============================================================================
+// Attributes
+
+def int_attr_kinds :~ Set:
+  Set{
+    #'align, #'allockind, #'allocsize, #'dereferenceable, #'dereferenceable_or_null, #'memory,
+    #'nofpclass, #'captures, #'dead_on_return, #'alignstack, #'uwtable, #'vscale_range,
+    #'denormal_fpenv}
+
+def type_attr_kinds :~ Set:
+  Set{#'byval, #'byref, #'elementtype, #'inalloca, #'preallocated, #'sret}
+
+// Kinds that LLVM's reader also accepts as enum attributes, which it upgrades.
+def upgraded_enum_kinds :~ Set:
+  Set{#'byval, #'sret, #'inalloca, #'uwtable, #'dead_on_return}
+
+fun range_fields(width :~ Int, lo :~ Int, hi :~ Int) :~ List:
+  if width <= 64
+  | [bs.encode_signed(bs.to_signed(lo, width)), bs.encode_signed(bs.to_signed(hi, width))]
+  | def lw = bs.wide_words(lo, width)
+    def hw = bs.wide_words(hi, width)
+    [lw.length() bits.or (hw.length() bits.(<<) 32), & lw, & hw]
+
+fun attribute_fields(who :~ String, ts :~ Tables, set :~ Set) :~ List:
+  def sorted = sorted_attributes(set)
+  for (a in sorted, b in sorted.drop(1)):
+    when attribute_key(a) == attribute_key(b)
+    | fail(who, "duplicate attribute", val("attribute", a), val("other", b))
+  fun kind(k :~ AttrKind, what :~ String, ok) :~ Int:
+    unless k is_a Int || ok
+    | fail(who, "attribute kind is not " +& what, val("kind", k))
+    encode_attr_kind(k)
+  fun string(s :~ Bytes) :~ List:
+    when (for any (b in s): b == 0)
+    | fail(who, "attribute string contains a NUL character", val("string", s))
+    rkt_bytes_to_list(s).add(0)
+  for List:
+    each a in sorted
+    each f in (match a
+               | StringAttr(key, #""): [attr_string, & string(key)]
+               | StringAttr(key, value): [attr_string_value, & string(key), & string(value)]
+               | IntAttr(k, v): [attr_int, kind(k, "an integer attribute", k in int_attr_kinds), v]
+               | TypeAttr(k, t):
+                   def code = kind(k, "a type attribute", k in type_attr_kinds)
+                   match t
+                   | #false: [attr_type_none, code]
+                   | ~else: [attr_type, code, type_id(who, ts, t)]
+               | RangeAttr(k, width, lo, hi):
+                   [
+                     attr_range, kind(k, "a range attribute", k == #'range), width,
+                     & range_fields(width, lo, hi),
+                   ]
+               | RangeListAttr(k, width, ranges):
+                   def code = kind(k, "a range list attribute", k == #'initializes)
+                   when ranges == []
+                   | fail(who, "range list attribute has no ranges", val("attribute", a))
+                   for values(l :~ List = [attr_range_list, code, ranges.length(), width]) (
+                     Pair(lo, hi) in ranges
+                   ):
+                     l ++ range_fields(width, lo, hi)
+               | k:
+                   def ok:
+                     k in upgraded_enum_kinds
+                       || !(k in int_attr_kinds || k in type_attr_kinds || k == #'range
+                              || k == #'initializes)
+                   [attr_enum, kind(k, "an enum attribute", ok)]) :~ List
+    f
+
+fun rkt_bytes_to_list(b :~ Bytes) :~ List:
+  for List (x in b): x
+
+// The ID of an attribute list (from 1), or 0 for an empty one.
+fun attr_list_id(who :~ String, ts :~ Tables, al :~ AttributeList) :~ Int:
+  fun group(index :~ Int, set :~ Set) :~ List:
+    if set.length() == 0
+    | []
+    | def key = [index, set]
+      [
+        ts.attr_groups.ids.get(key, #false)
+          || ts.attr_groups.id(key, Pair(index, attribute_fields(who, ts, set))),
+      ]
+  if al.is_empty
+  | 0
+  | match ts.attr_list_objects.get(al, #false)
+    | id :: Int: id
+    | ~else:
+        def groups:
+          for values(l :~ List = group(0xFFFFFFFF, al.function) ++ group(0, al.ret)) (
+            set in al.params, i in 1 ..
+          ):
+            l ++ group(i, set)
+        def id = ts.attr_lists.id(groups, groups)
+        ts.attr_list_objects[al] := id
+        id
+
+//==============================================================================
+// Names of other things
+
+fun section_id(ts :~ Tables, name :~ maybe(Bytes)) :~ Int:
+  match name
+  | b :: Bytes: ts.sections.id(name_key(b), b)
+  | ~else: 0
+
+fun gc_id(ts :~ Tables, name :~ maybe(String)) :~ Int:
+  match name
+  | s :: String: ts.gcs.id(name_key(s), s)
+  | ~else: 0
+
+fun comdat_id(who :~ String, ts :~ Tables, name :~ maybe(Bytes)) :~ Int:
+  match name
+  | b :: Bytes:
+      ts.comdats.ids.get(name_key(b), #false)
+        || fail(who, "reference to an undefined comdat", val("comdat", b))
+  | ~else: 0
+
+fun tag_id(ts :~ Tables, tag :~ Bytes) :~ Int:
+  ts.tags.id(name_key(tag), tag)
+
+fun scope_id(ts :~ Tables, scope :~ String) :~ Int:
+  when ts.scopes.items.count == 0
+  | for (s in ["singlethread", ""]):
+      ts.scopes.id(name_key(s), s)
+  ts.scopes.id(name_key(scope), scope)
+
+// LLVM's fixed metadata kinds, whose IDs are their positions; other kinds
+// are numbered after them.
+def fixed_kind_names:
+  [
+    "dbg", "tbaa", "prof", "fpmath", "range", "tbaa.struct", "invariant.load", "alias.scope",
+    "noalias", "nontemporal", "llvm.mem.parallel_loop_access", "nonnull", "dereferenceable",
+    "dereferenceable_or_null", "make.implicit", "unpredictable", "invariant.group", "align",
+    "llvm.loop", "type", "section_prefix", "absolute_symbol", "associated", "callees",
+    "irr_loop", "llvm.access.group", "callback", "llvm.preserve.access.index",
+    "vcall_visibility", "noundef", "annotation", "nosanitize", "func_sanitize", "exclude",
+    "memprof", "callsite", "kcfi_type", "pcsections", "DIAssignID", "coro.outside.frame",
+    "mmra", "noalias.addrspace", "callee_type", "nofree", "captures", "alloc_token",
+    "implicit.ref", "nofpclass", "call_target", "inline_history", "elf_section_properties",
+    "guid", "mem.cache_hint", "block.uniformity.profile", "callgraph"]
+
+def fixed_kinds :~ Map:
+  for Map (name in fixed_kind_names, i in 0 ..):
+    values(name_key(name), i)
+
+fun kind_id(ts :~ Tables, name :~ String) :~ Int:
+  def k = name_key(name)
+  ts.kind_ids.get(k, #false)
+    || (block:
+          def id:
+            fixed_kinds.get(k, #false)
+              || (block:
+                    ts.next_kind := ts.next_kind + 1
+                    ts.next_kind - 1)
+          ts.kind_ids[k] := id
+          ts.kinds.add(Pair(id, name))
+          id)
+
+// An instruction's attachments, a map from kinds to nodes, as a list of pairs
+// in order of kind.
+fun attachments(who :~ String, ts :~ Tables, md :~ Map) :~ List:
+  if md.length() == 0
+  | []
+  | def pairs:
+      for List (name :~ String in md.keys().sort()):
+        Pair(kind_id(ts, name), as_node(who, ts, md[name]))
+    pairs.sort(fun(a :~ Pair, b :~ Pair): (a.first :~ Int) < (b.first :~ Int))
+
+//==============================================================================
+// Constants
+
+fun new_const(
+  who :~ String,
+  ts :~ Tables,
+  t :~ Type,
+  code :~ Int,
+  fields :~ List,
+  ~int: int :~ maybe(Int) = #false,
+) :~ Const:
+  def tid = type_id(who, ts, t)
+  ts.consts.intern(code, tid, fields, fun(): Const(ts, t, tid, code, fields, int))
+
+// The zero of a type.
+fun const_null(who :~ String, ts :~ Tables, t :~ Type) :~ Const:
+  unless has_zero(t)
+  | fail(who, "type has no zero value", val("type", t))
+  new_const(who, ts, t, cst_code_null, [], ~int: int_width(t) && 0)
+
+// An integer or byte, modulo 2^width, or a splat of one.
+fun const_int(who :~ String, ts :~ Tables, t :~ Type, v :~ Int) :~ Const:
+  def (width, code, wide_code):
+    match int_width(t)
+    | w :: Int: values(w, cst_code_integer, cst_code_wide_integer)
+    | ~else: values(byte_width(t), cst_code_byte, cst_code_wide_byte)
+  def u = wrap_unsigned(v, width)
+  def int = code == cst_code_integer && u
+  cond
+  | u == 0: const_null(who, ts, t)
+  | width <= 64:
+      new_const(who, ts, t, code, [bs.encode_signed(bs.to_signed(u, width))], ~int: int)
+  | ~else: new_const(who, ts, t, wide_code, bs.wide_words(u, width), ~int: int)
+
+// An array or vector of numbers, which are known to fit.
+fun const_data(who :~ String, ts :~ Tables, t :~ Type, elements :~ List) :~ Const:
+  if elements == []
+  | const_null(who, ts, t)
+  | def is_splat = t is_a VectorType && int_width(t) && (for all (e in elements): e == elements[0])
+    new_const(who, ts, t, cst_code_data, elements, ~int: is_splat && elements[0])
+
+// The constant for a shufflevector's mask, a vector of i32.
+fun mask_constant(who :~ String, ts :~ Tables, mask :~ List, scalable :~ Boolean) :~ Const:
+  for (e in mask):
+    when e && (e :~ Int) >= (1 bits.(<<) 31)
+    | fail(who, "shufflevector mask element is too large", val("element", e))
+  def t = VectorType(mask.length(), i32, ~scalable: scalable)
+  fun poison(t :~ Type) :~ Const:
+    new_const(who, ts, t, cst_code_poison, [])
+  cond
+  | (for all (e in mask): !e): poison(t)
+  | (for all (e in mask): e == 0): const_null(who, ts, t)
+  | scalable:
+      fail(
+        who, "scalable shufflevector mask is not all zeros or all poison",
+        val("mask", mask))
+  | (for all (e in mask): e): const_data(who, ts, t, mask)
+  | ~else:
+      new_const(
+        who, ts, t, cst_code_aggregate,
+        for List (e in mask):
+          if e | const_int(who, ts, i32, e) | poison(i32))
+
+// Checks that a value is a constant of the module, and not inline asm, which
+// can only be called.
+fun as_constant(who :~ String, ts :~ Tables, v) :~ Const || Global:
+  match v
+  | c :: (Const || Global):
+      unless c.tables === ts
+      | fail(who, "constant belongs to another module", val("constant", c))
+      when c is_a Const && (c :~ Const).code == cst_code_inlineasm
+      | fail(who, "inline asm that is not a callee", val("inline asm", c))
+      c
+  | ~else: fail(who, "not a constant", val("value", v))
+
+// Checks that the indices of a GEP lead to an element of its source type.
+// LLVM's reader doesn't check, but goes wrong if they don't.
+fun check_gep_indices(who :~ String, source :~ Type, indices :~ List.of(EValue)) :~ Void:
+  for values(t :~ Type = source) (v in indices, i in 0 ..):
+    unless int_width(v.ty)
+    | fail(who, "GEP index is not an integer", val("index", v), val("type", v.ty))
+    match t
+    | _ when i == 0: t
+    | a :: ArrayType: a.element
+    | vt :: VectorType: vt.element
+    | ~else:
+        // The index of a struct's element is a constant `i32` or a splat of one.
+        def n:
+          match v
+          | c :: Const: int_width(c.ty) == 32 && !is_scalable(c.ty) && c.int
+          | ~else: #false
+        (n && aggregate_element_type(t, n))
+          || fail(who, "GEP index is not valid for the type", val("index", v), val("type", t))
+  #void
+
+//==============================================================================
+// Metadata
+
+fun md_string(ts :~ Tables, b :~ Bytes) :~ MDString:
+  def k = name_key(b)
+  ts.md_string_ids.get(k, #false)
+    || (block:
+          def s = MDString(ts, to_bytes_like(b))
+          ts.md_strings.add(s)
+          ts.md_string_ids[k] := s
+          s)
+
+// A constant as metadata.
+fun md_const(ts :~ Tables, c :~ Const || Global) :~ MDConst:
+  ts.md_const_ids.get(c, #false)
+    || (block:
+          def m = MDConst(ts, c)
+          ts.md_consts.add(m)
+          ts.md_const_ids[c] := m
+          m)
+
+// A node, merged with an equal one unless it's distinct.
+fun md_node(ts :~ Tables, code :~ Int, fields :~ List, distinct :~ Boolean) :~ MDNode:
+  fun make() :~ MDNode:
+    def n = MDNode(ts, code, fields)
+    ts.md_nodes.add(n)
+    n
+  if distinct | make() | ts.uniqued_nodes.intern(code, 0, fields, make)
+
+// Checks that a value is metadata that isn't function-local, and follows a
+// resolved forward reference to its target.
+fun md_element(who :~ String, ts :~ Tables, v) :~ maybe(EMetadata):
+  match v
+  | #false: #false
+  | b :: Bytes: md_string(ts, b)
+  | s :: ReadableString: md_string(ts, to_bytes_like(s))
+  | _ :: (Const || Global): md_const(ts, as_constant(who, ts, v))
+  | _ :: MDArgList: fail(who, "function-local metadata in a node", val("metadata", v))
+  | m :: EMetadata:
+      unless m.tables === ts
+      | fail(who, "metadata belongs to another module", val("metadata", m))
+      follow_md(m)
+  | ~else: fail(who, "not metadata", val("value", v))
+
+// Checks that a value is a node.
+fun as_node(who :~ String, ts :~ Tables, v) :~ EMetadata:
+  match v
+  | _ :: (MDNode || MDForward): md_element(who, ts, v)
+  | ~else: fail(who, "not a metadata node", val("value", v))
+
+// Checks that a value is metadata, possibly local to a function, or a value
+// to use as metadata. A local value stands for itself, and so does an unresolved
+// forward reference, which may turn out to be a constant.
+fun md_operand(who :~ String, body :~ Body, v) :~ EMetadata || EValue:
+  fun local(owner :~ Body):
+    unless owner === body
+    | fail(who, "operand belongs to another function", val("operand", v))
+    v
+  match v
+  | l :: Local: local(l.body)
+  | a :: MDArgList: local(a.body)
+  | f :: Forward:
+      local(f.body)
+      match follow(f)
+      | t :: (Const || Global): md_const(body.tables, t)
+      | t :: Forward:
+          (body.tables :~ Tables).md_value_forwards.add(t)
+          t
+      | t: t
+  | ~else:
+      md_element(who, body.tables, v)
+        || fail(who, "metadata operand is null")
