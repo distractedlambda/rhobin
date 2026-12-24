@@ -88,9 +88,9 @@ def flag_symbols = [
 
 // - `mode`: 64 or 32.
 // - `prefix_end`: the offset of the REX or VEX prefix that applies (if
-//   any), or else of the opcode; the bytes before it are legacy prefixes
-//   (and REX prefixes that don't apply, because legacy prefixes or a VEX
-//   prefix follow them).
+//   any), or else of the opcode (or the `0F` that begins one); the bytes
+//   before it are legacy prefixes (and REX prefixes that don't apply,
+//   because legacy prefixes or a VEX prefix follow them).
 // - `rex`: the REX prefix that applies, or 0; `rex_used`, the bits of REX
 //   (W = 8, R = 4, X = 2, B = 1) that affect the instruction. With a VEX
 //   prefix, `rex` has its W, R, X, and B bits (un-inverted) in the bits of
@@ -102,7 +102,8 @@ def flag_symbols = [
 // - `evex`: EVEX's payload bytes (P0, P1, P2, from the most significant),
 //   or 0; `disp_scale`, the factor (N) that scales an EVEX instruction's
 //   8-bit displacement.
-// - `opcode_offset`, `map` (`map_legacy`, ...), and `opcode`.
+// - `opcode_offset`, `map` (`map_legacy`, ...), and `opcode` (the byte after
+//   `0F`, `0F38`, or `0F3A`, if any).
 // - `modrm` and `sib`: the bytes, or -1 if absent.
 // - `disp_offset`/`disp_size`: the displacement (or memory offset), or a
 //   size of 0; likewise `imm` and `imm2` (the second immediate of `enter`

@@ -831,7 +831,8 @@ fun decode_operands(
              | vex: (vex :~ VexInfo).offset
              | rex != 0: opcode_offset - 1 - start
              | ~else: opcode_offset - start),
-            opcode_offset - start,
+            // (Not `opcode_offset`, which is that of any escape bytes.)
+            after_modrm - start - (if modrm < 0 | 1 | 2),
             map,
             modrm,
             st.sib,

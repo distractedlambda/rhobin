@@ -425,9 +425,10 @@ decoder deliberately differs from LLVM, are as follows:
 
     @item{The @rhombus(prefix_end) is the offset of the REX,
     VEX, or EVEX prefix that applies, if any, and otherwise
-    that of the opcode; the bytes before it are legacy
-    prefixes (and REX prefixes that do not apply, because
-    other prefixes follow them).},
+    that of the opcode (or of the @tt{0F} byte that selects
+    its map); the bytes before it are legacy prefixes (and
+    REX prefixes that do not apply, because other prefixes
+    follow them).},
 
     @item{The @rhombus(rex) is the REX prefix that applies,
     or @rhombus(0), and @rhombus(rex_used) has the bits of

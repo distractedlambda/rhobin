@@ -406,6 +406,7 @@ block:
   check i.size ~is 5
   check i.operands ~is [reg("rcx"), x86.Memory(~base: reg("rsp"), ~disp: 8, ~size: 64)]
   check (i.encoding :: x86.Encoding).rex ~is 0x48
+  check (i.encoding :: x86.Encoding).opcode_offset ~is 1
   check (i.encoding :: x86.Encoding).operand_size ~is 64
 
 check dec("f20f1003").mnemonic ~is #'movsd
