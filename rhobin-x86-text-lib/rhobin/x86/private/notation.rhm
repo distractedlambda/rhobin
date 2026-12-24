@@ -5,8 +5,8 @@
 
 import:
   lib("racket/base.rkt") as rkt
-  rhobin/x86/private/registers open
   rhobin/x86/private/operands open
+  rhobin/x86/private/registers open
 
 export:
   Notation
@@ -40,8 +40,8 @@ class Notation(
 
 // The text of a notation: the prefixes, each followed by a space, the
 // mnemonic, and the operands after `separator`, separated by commas. (A
-// function, which `Instruction.to_string` calls directly, since a method
-// call with a keyword argument is slower.)
+// function, which `TextPrinter` calls directly, since a method call with a
+// keyword argument is slower.)
 fun notation_text(notation :~ Notation, separator :~ String) :~ String:
   def out = Port.Output.open_string()
   for (p in notation.prefixes):

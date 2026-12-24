@@ -222,14 +222,14 @@ fun explained(mode :: Int, style :: Symbol, bytes :: Bytes, theirs, ours) :: Boo
 fun compare(what :: String, mode :: Int, cases :: List.of(Bytes)):
   def insns:
     for List (bytes in cases, i in 0 ..):
-      x86.decode(bytes, ~address: i * case_size, ~mode: mode)
+      decode(bytes, ~address: i * case_size, ~mode: mode)
   for (style in [#'att, #'intel]):
     def llvm = disassemble(cases, ~mode: mode, ~syntax: style)
     // (Otherwise, the comparison would mean nothing.)
     check (for any (r in llvm): r) ~is_a Pair
     def differences:
-      for List (bytes in cases, insn :: x86.Instruction in insns, theirs in llvm):
-        def ours = if insn is_a x86.Unknown | #false | Pair(insn.size, insn.to_string(~syntax: style))
+      for List (bytes in cases, insn :: Insn in insns, theirs in llvm):
+        def ours = if insn.is_unknown | #false | Pair(insn.size, insn.text(~syntax: style))
         skip_when ours == theirs || explained(mode, style, bytes, theirs, ours)
         [bytes, theirs, ours]
     when differences.length() > 0

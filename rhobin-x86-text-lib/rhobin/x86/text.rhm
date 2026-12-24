@@ -1,0 +1,77 @@
+#lang rhombus/static
+
+// Printing instructions in AT&T or Intel syntax as LLVM does, optionally
+// exactly enough that LLVM's assembler reproduces the original bytes.
+
+import:
+  "private/notation.rhm" open
+  "private/printer.rhm" open
+  rhobin/x86/encoding open
+  rhobin/x86/operand open
+  rhobin/x86/visitor open
+
+export:
+  Notation
+  Indirect
+  Literal
+  NotationPrinter
+  TextPrinter
+
+// A visitor whose methods return the notation of what they visit: in the given
+// syntax, with the predicate aliases of comparisons (if `aliases`), and exactly
+// (if `exact`).
+class NotationPrinter(
+  private style :~ Symbol,
+  private aliases :~ Boolean,
+  private exact :~ Boolean,
+):
+  extends InstructionVisitor
+  nonfinal
+  constructor (
+    ~syntax: style :: Any.of(#'att, #'intel) = #'att,
+    ~aliases: aliases :: Any.to_boolean = #true,
+    ~exact: exact :: Any.to_boolean = #false,
+  ):
+    super()(style, aliases, exact)
+
+  override method instruction(
+    address,
+    bytes :: Bytes,
+    mnemonic,
+    operands :: List.of(Operand),
+    encoding :: Encoding,
+  ) :: Notation:
+    print_notation(style, bytes, operands, encoding, aliases, exact)
+
+  override method unknown(address, bytes :: Bytes) :: Notation:
+    byte_notation(bytes, style)
+
+// The same, but returning the text of a notation, with `separator` between the
+// mnemonic and the operands.
+class TextPrinter(
+  private style :~ Symbol,
+  private aliases :~ Boolean,
+  private exact :~ Boolean,
+  private separator :~ String,
+):
+  extends InstructionVisitor
+  nonfinal
+  constructor (
+    ~syntax: style :: Any.of(#'att, #'intel) = #'att,
+    ~aliases: aliases :: Any.to_boolean = #true,
+    ~exact: exact :: Any.to_boolean = #false,
+    ~separator: separator :: String = " ",
+  ):
+    super()(style, aliases, exact, separator)
+
+  override method instruction(
+    address,
+    bytes :: Bytes,
+    mnemonic,
+    operands :: List.of(Operand),
+    encoding :: Encoding,
+  ) :: String:
+    notation_text(print_notation(style, bytes, operands, encoding, aliases, exact), separator)
+
+  override method unknown(address, bytes :: Bytes) :: String:
+    notation_text(byte_notation(bytes, style), separator)

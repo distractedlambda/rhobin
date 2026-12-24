@@ -181,9 +181,9 @@ fun make_trials(mode :: Int, n :: Nat) :: List:
       | 1: biased_vex(mode)
       | 5: biased_evex(mode)
       | ~else: biased(mode)
-    x86.decode(bstr, ~address: base_address, ~mode: mode)
+    decode(bstr, ~address: base_address, ~mode: mode)
 
-class Failure(what :: String, insn :: x86.Instruction, text :: String, detail)
+class Failure(what :: String, insn :: Insn, text :: String, detail)
 
 fun report(failures :: List, what :: String):
   when failures.length() > 0
@@ -195,16 +195,16 @@ fun report(failures :: List, what :: String):
                     | d: to_string(d)))
   check failures.length() ~is 0
 
-// The first length at which an instruction, cut short, doesn't decode as an
-// `Unknown` of all that's left (whatever follows the end), or `#false`.
-fun bad_cut(insn :: x86.Instruction, mode :: Int) :: maybe(Int):
+// The first length at which an instruction, cut short, doesn't decode as
+// unknown bytes, all that's left (whatever follows the end), or `#false`.
+fun bad_cut(insn :: Insn, mode :: Int) :: maybe(Int):
   for values(bad = #false) (n in 1 .. insn.size):
-    def cut = x86.decode(insn.bytes, ~end: n, ~address: insn.address, ~mode: mode)
-    bad || (!(cut is_a x86.Unknown && cut.size == n) && n)
+    def cut = decode(insn.bytes, ~end: n, ~address: insn.address, ~mode: mode)
+    bad || (!(cut.is_unknown && cut.size == n) && n)
 
 // Whether the encoding's offsets and bytes agree with the instruction's, and
 // its parts follow each other up to the end.
-fun encoding_fits(insn :: x86.Instruction) :: Any.to_boolean:
+fun encoding_fits(insn :: Insn) :: Any.to_boolean:
   def enc :: x86.Encoding = insn.encoding
   def bytes = insn.bytes
   def modrm_offset = enc.opcode_offset + 1
@@ -232,40 +232,40 @@ fun encoding_fits(insn :: x86.Instruction) :: Any.to_boolean:
 // What needs no assembler.
 fun check_decoding(mode :: Int, insns :: List):
   def decoded:
-    for List (insn in insns):
-      skip_when insn is_a x86.Unknown
+    for List (insn :: Insn in insns):
+      skip_when insn.is_unknown
       insn
   def cuts:
-    for List (insn :: x86.Instruction in decoded):
+    for List (insn :: Insn in decoded):
       def n = bad_cut(insn, mode)
       skip_when !n
-      Failure("mode " +& mode, insn, insn.to_string(), "cut to " +& n)
+      Failure("mode " +& mode, insn, insn.text(), "cut to " +& n)
   report(cuts, "truncated")
   def encodings:
-    for List (insn :: x86.Instruction in decoded):
+    for List (insn :: Insn in decoded):
       skip_when encoding_fits(insn)
-      Failure("mode " +& mode, insn, insn.to_string(), insn.encoding)
+      Failure("mode " +& mode, insn, insn.text(), insn.encoding)
   report(encodings, "encoding")
 
 fun run_trials(mode :: Int, style :: Symbol, insns :: List):
   def what = "mode " +& mode +& ", " +& style
   // Exact mode: the same bytes.
   def exact_texts:
-    for List (insn :: x86.Instruction in insns, i in 0 ..):
-      symbolize_targets(insn, i).to_string(~exact: #true, ~syntax: style)
+    for List (insn :: Insn in insns, i in 0 ..):
+      symbolize_targets(insn, i).text(~exact: #true, ~syntax: style)
   block:
     def result = assemble(exact_texts, ~mode: mode, ~syntax: style)
     def failures:
-      for List (insn :: x86.Instruction in insns, text in exact_texts, code in result.codes, i in 0 ..):
+      for List (insn :: Insn in insns, text in exact_texts, code in result.codes, i in 0 ..):
         skip_when code == insn.bytes
         Failure("exact (" ++ what ++ ")", insn, text, code || result.errors.get(i, #false))
     when verbose
     | def unknown:
-        for values(n = 0) (insn in insns):
-          if insn is_a x86.Unknown | n + 1 | n
+        for values(n = 0) (insn :: Insn in insns):
+          if insn.is_unknown | n + 1 | n
       def full:
-        for values(n = 0) (insn :: x86.Instruction in insns, text :~ String in exact_texts):
-          if !(insn is_a x86.Unknown) && text.starts_with(".byte") | n + 1 | n
+        for values(n = 0) (insn :: Insn in insns, text :~ String in exact_texts):
+          if !insn.is_unknown && text.starts_with(".byte") | n + 1 | n
       def partial:
         for values(n = 0) (text :~ String in exact_texts):
           if !text.starts_with(".byte") && text.contains(".byte") | n + 1 | n
@@ -278,28 +278,28 @@ fun run_trials(mode :: Int, style :: Symbol, insns :: List):
     def failures:
       for List (f :: List in symbolized_failures(insns, ~mode: mode, ~syntax: style)):
         def [text, bstr, detail] = f
-        Failure("symbolized (" ++ what ++ ")", x86.decode(bstr, ~mode: mode), text, detail)
+        Failure("symbolized (" ++ what ++ ")", decode(bstr, ~mode: mode), text, detail)
     report(failures, "symbolized")
   // Natural mode: equivalent instructions.
   block:
     def texts:
-      for List (insn :: x86.Instruction in insns, i in 0 ..):
-        symbolize_targets(insn, i).to_string(~syntax: style)
+      for List (insn :: Insn in insns, i in 0 ..):
+        symbolize_targets(insn, i).text(~syntax: style)
     def result = assemble(texts, ~mode: mode, ~syntax: style)
     def failures:
-      for List (insn :: x86.Instruction in insns, text in texts, exact :: String in exact_texts,
+      for List (insn :: Insn in insns, text in texts, exact :: String in exact_texts,
                 code in result.codes, i in 0 ..):
         // Encodings that LLVM can't produce may have no natural text that
         // it accepts, or one that it assembles as another form (such as
         // `fdivr %st, %st(0)`, which 0xDC and 0xD8 can both encode).
-        skip_when insn is_a x86.Unknown || exact.starts_with(".byte")
+        skip_when insn.is_unknown || exact.starts_with(".byte")
         def failure:
           match code
           | b :: Bytes:
-              def again = x86.decode(b, ~address: base_address, ~mode: mode)
+              def again = decode(b, ~address: base_address, ~mode: mode)
               !(again.size == b.length() && equivalent(insn, again))
                 && Failure("natural (" ++ what ++ ")", insn, text,
-                           again.to_string() +& " [" +& show_bytes(b) +& "]")
+                           again.text() +& " [" +& show_bytes(b) +& "]")
           | ~else:
               // Without the prefixes that the natural text leaves out, a
               // short branch can be out of range.

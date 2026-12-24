@@ -17,8 +17,8 @@
 // are beyond the generator's reach.
 
 import:
-  rhobin/x86/private/spec open
   "evex_generated.rhm" open
+  rhobin/x86/private/spec open
 
 export:
   evex_maps

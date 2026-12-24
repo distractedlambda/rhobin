@@ -1,43 +1,26 @@
 #lang rhombus/static
 
-// x86 instructions: decoding machine code (64-bit or 32-bit mode) into
-// `Instruction`s, and printing them in AT&T or Intel syntax as LLVM does,
-// optionally exactly enough that LLVM's assembler reproduces the original
-// bytes.
+// Decoding and printing x86 instructions, in 64-bit and 32-bit mode: everything
+// that the public modules under `rhobin/x86/` export.
 //
-// The decoder is in `x86/private/decode.rhm`, driven by the opcode maps of
-// `x86/private/tables.rhm` and `x86/private/vex_tables.rhm`; the printer is
-// in `x86/private/printer.rhm`.
+// The decoder (`x86/decode.rhm`) calls a visitor (`x86/visitor.rhm`) for each
+// instruction, and the printers (`x86/text.rhm`) are visitors. The parts of an
+// instruction are plain data.
 
 import:
-  rhobin/x86/private/registers open
-  rhobin/x86/private/operands open
-  rhobin/x86/private/encoding open
-  "x86/private/notation.rhm" open
-  "x86/private/instruction.rhm" open
-  "x86/private/decode.rhm" open
+  rhobin/x86/decode open
+  rhobin/x86/encoding open
+  rhobin/x86/field open
+  rhobin/x86/operand open
+  rhobin/x86/register open
+  rhobin/x86/text open
+  rhobin/x86/visitor open
 
 export:
-  decode
-  decode_all
-  Instruction
-  Unknown
-  Encoding
-  VexKind
-  EncodingFlag
-  Notation
-  Indirect
-  Literal
-  Register
-  RegisterKind
-  register_by_name
-  Symbolic
-  Immediate
-  Memory
-  Masked
-  Rounding
-  RoundingMode
-  Relative
-  Operand
-  Field
-  FieldKind
+  all_from(rhobin/x86/decode)
+  all_from(rhobin/x86/encoding)
+  all_from(rhobin/x86/field)
+  all_from(rhobin/x86/operand)
+  all_from(rhobin/x86/register)
+  all_from(rhobin/x86/text)
+  all_from(rhobin/x86/visitor)

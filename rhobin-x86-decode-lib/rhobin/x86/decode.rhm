@@ -7,44 +7,48 @@
 //
 // Bytes past the end read as zeros, and an instruction's length is checked
 // once it's decoded: an instruction that runs past the end is truncated, and
-// one longer than 15 bytes is invalid. Either way, the result is `Unknown`:
-// for a truncated instruction, it covers the rest of the bytes, and
-// otherwise just the first byte, so that decoding resumes at the next.
+// one longer than 15 bytes is invalid. Either way, it's visited as unknown: if
+// truncated, with the rest of the bytes, and otherwise with just the first
+// byte, so that decoding resumes at the next.
 
 import:
+  "private/evex_tables.rhm" open
+  "private/tables.rhm" open
+  "private/vex_tables.rhm" open
   lib("racket/base.rkt") as rkt
   rhobin/common/binary open
-  rhobin/x86/private/registers open
-  rhobin/x86/private/operands open
-  rhobin/x86/private/spec open
-  "tables.rhm" open
-  "vex_tables.rhm" open
-  "evex_tables.rhm" open
   rhobin/x86/private/encoding open
-  "instruction.rhm" open
+  rhobin/x86/private/operands open
+  rhobin/x86/private/registers open
+  rhobin/x86/private/spec open
+  rhobin/x86/visitor open
 
 export:
   decode
   decode_all
 
 //==============================================================================
-// Decodes the instruction at `start`, whose address is `address`, from the
-// bytes of `bstr` up to `end`. (In 32-bit mode, addresses are 32 bits.)
+// Visits the instruction at `start`, whose address is `address`, in the bytes
+// of `bstr` up to `end`, and returns what the visitor's method does. (In 32-bit
+// mode, addresses are 32 bits.)
 fun decode(
   bstr :: Bytes,
+  visitor :: InstructionVisitor,
   ~start: start :: Nat = 0,
-  ~end: end :: maybe(Nat) = #false,
+  ~end: end :: Nat = bstr.length(),
   ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
   ~mode: mode :: Any.of(64, 32) = 64,
-) :: Instruction:
-  def stop = end || bstr.length()
-  unless start < stop && stop <= bstr.length()
+):
+  def who = "x86.decode"
+  unless start < end && end <= bstr.length()
   | error(
-      ~who: "x86.decode",
+      ~who: who,
       "no bytes to decode",
-      error.val(~label: "start", start), error.val(~label: "end", stop))
-  check_address("x86.decode", address, mode)
-  decode_at(bstr, start, stop, address, mode)
+      error.val(~label: "start", start),
+      error.val(~label: "end", end))
+  check_address(who, address, mode)
+  def values(result, _) = decode_at(bstr, visitor, start, end, address, mode)
+  result
 
 fun check_address(who :~ String, address :~ Int, mode :~ Int) :~ Void:
   when mode == 32 && address > 0xFFFFFFFF
@@ -53,31 +57,35 @@ fun check_address(who :~ String, address :~ Int, mode :~ Int) :~ Void:
       "address out of range for 32-bit mode",
       error.val(~label: "address", address))
 
-// Decodes all instructions from `start` up to `end`, the first of which is
-// at `address`; the addresses of the others wrap around at the end of the
-// address space (of 64 or 32 bits).
+// Visits all the instructions from `start` up to `end`, the first of which is
+// at `address`, and returns a list of what the visitor's methods do; the
+// addresses of the others wrap around at the end of the address space (of 64 or
+// 32 bits).
 fun decode_all(
   bstr :: Bytes,
+  visitor :: InstructionVisitor,
   ~start: start :: Nat = 0,
-  ~end: end :: maybe(Nat) = #false,
+  ~end: end :: Nat = bstr.length(),
   ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
   ~mode: mode :: Any.of(64, 32) = 64,
-) :~ List.of(Instruction):
-  def stop = end || bstr.length()
-  unless start <= stop && stop <= bstr.length()
+) :~ List:
+  def who = "x86.decode_all"
+  unless start <= end && end <= bstr.length()
   | error(
-      ~who: "x86.decode_all",
+      ~who: who,
       "bad range",
-      error.val(~label: "start", start), error.val(~label: "end", stop))
-  check_address("x86.decode_all", address, mode)
+      error.val(~label: "start", start),
+      error.val(~label: "end", end))
+  check_address(who, address, mode)
   def mask = if mode == 64 | 0xFFFFFFFFFFFFFFFF | 0xFFFFFFFF
   // (Consing and reversing is much faster than adding to a `List`, and
   // Racket's `cons` doesn't check that `acc` is a list.)
   recur loop(pos :~ Int = start, acc = PairList[]):
-    if pos >= stop
+    if pos >= end
     | (rkt.reverse(acc) :~ PairList).to_list()
-    | def insn = decode_at(bstr, pos, stop, (address + (pos - start)) bits.and mask, mode)
-      loop(pos + insn.size, rkt.cons(insn, acc))
+    | def values(result, next):
+        decode_at(bstr, visitor, pos, end, (address + (pos - start)) bits.and mask, mode)
+      loop(next, rkt.cons(result, acc))
 
 //==============================================================================
 // Helpers
@@ -130,8 +138,18 @@ fun read_int(bstr :~ Bytes, pos :~ Int, end :~ Int, n :~ Int, signed :~ Boolean)
 fun byte_at(bstr :~ Bytes, end :~ Int, i :~ Int) :~ Int:
   if i < end | bstr[i] | 0
 
-fun unknown(bstr :~ Bytes, start :~ Int, size :~ Int, address :~ Int) :~ Instruction:
-  _Unknown(address, immutable_subbytes(bstr, start, start + size), #'unknown, [], #false)()
+// The functions below that decode an instruction visit it, and return what the
+// visitor's method did, and the position after the instruction.
+
+fun unknown(
+  bstr :~ Bytes,
+  visitor :~ InstructionVisitor,
+  start :~ Int,
+  size :~ Int,
+  address :~ Int,
+) :~ values(Any, Int):
+  def next = start + size
+  values(visitor.unknown(address, immutable_subbytes(bstr, start, next)), next)
 
 // The prefixes before the opcode: the last segment override (or 0); whether
 // there are 0x66 and 0x67 prefixes; the last of 0xF2 and 0xF3 (or 0); and
@@ -177,18 +195,24 @@ class VexInfo(
   ignored :~ Boolean,
   evex :~ maybe(EvexInfo))
 
-
 def pp_prefixes = [0, 0x66, 0xF3, 0xF2]
 
-fun decode_at(bstr :~ Bytes, start :~ Int, end :~ Int, address :~ Int, mode :~ Int) :~ Instruction:
+fun decode_at(
+  bstr :~ Bytes,
+  visitor :~ InstructionVisitor,
+  start :~ Int,
+  end :~ Int,
+  address :~ Int,
+  mode :~ Int,
+) :~ values(Any, Int):
   def long_mode = mode == 64
   def limit = start + 15
   recur prefixes(
     pos :~ Int = start, seg :~ Int = 0, has66 = #false, has67 = #false, rep :~ Int = 0, rex :~ Int = 0,
   ):
     cond
-    | pos >= end: unknown(bstr, start, end - start, address)
-    | pos >= limit: unknown(bstr, start, 1, address)
+    | pos >= end: unknown(bstr, visitor, start, end - start, address)
+    | pos >= limit: unknown(bstr, visitor, start, 1, address)
     | ~else:
         def b = bstr[pos]
         def next = pos + 1
@@ -202,19 +226,20 @@ fun decode_at(bstr :~ Bytes, start :~ Int, end :~ Int, address :~ Int, mode :~ I
         | 6 when long_mode: prefixes(next, seg, has66, has67, rep, b)
         | ~else:
             def p = Prefixes(pos, seg, has66, has67, rep, rex)
-            decode_after_prefixes(bstr, start, end, address, mode, p)
+            decode_after_prefixes(bstr, visitor, start, end, address, mode, p)
 
 //==============================================================================
 // Everything after the prefixes
 
 fun decode_after_prefixes(
   bstr :~ Bytes,
+  visitor :~ InstructionVisitor,
   start :~ Int,
   end :~ Int,
   address :~ Int,
   mode :~ Int,
   p :~ Prefixes,
-) :~ Instruction:
+) :~ values(Any, Int):
   def long_mode = mode == 64
   def opcode_offset = p.opcode_offset
   def b0 = bstr[opcode_offset]
@@ -224,18 +249,19 @@ fun decode_after_prefixes(
   // Likewise for 0x62, which is EVEX, or else `bound`.
   def vex_ok = long_mode || byte_at(bstr, end, opcode_offset + 1) >= 0xC0
   cond
-  | (b0 == 0xC4 || b0 == 0xC5) && vex_ok: decode_vex(bstr, start, end, address, mode, p)
-  | b0 == 0x62 && vex_ok: decode_evex(bstr, start, end, address, mode, p)
-  | ~else: decode_legacy(bstr, start, end, address, mode, p)
+  | (b0 == 0xC4 || b0 == 0xC5) && vex_ok: decode_vex(bstr, visitor, start, end, address, mode, p)
+  | b0 == 0x62 && vex_ok: decode_evex(bstr, visitor, start, end, address, mode, p)
+  | ~else: decode_legacy(bstr, visitor, start, end, address, mode, p)
 
 fun decode_legacy(
   bstr :~ Bytes,
+  visitor :~ InstructionVisitor,
   start :~ Int,
   end :~ Int,
   address :~ Int,
   mode :~ Int,
   p :~ Prefixes,
-) :~ Instruction:
+) :~ values(Any, Int):
   def long_mode = mode == 64
   def opcode_offset = p.opcode_offset
   def seg = p.seg
@@ -290,15 +316,13 @@ fun decode_legacy(
   match found
   | e :: Entry:
       decode_operands(
-        bstr, start, end, address, mode, p, #false, map, opcode, modrm, after_modrm, e, mandatory,
+        bstr, visitor, start, end, address, mode, p, #false, map, opcode, modrm, after_modrm, e, mandatory,
         via)
   | ~else:
       if after_modrm > end
-      | unknown(bstr, start, end - start, address)
-      | unknown(bstr, start, 1, address)
+      | unknown(bstr, visitor, start, end - start, address)
+      | unknown(bstr, visitor, start, 1, address)
 
-// Decodes an instruction with a VEX prefix (0xC4 or 0xC5) at
-// `p.opcode_offset`.
 // What selected an entry, besides the opcode and ModRM: the operand size,
 // the address size, REX.W (or VEX.W), or VEX.L.
 def via_osz = 1
@@ -411,14 +435,17 @@ fun select_vex(
   | s :: ModeSplit: select_vex(if long_mode | s.m64 | s.m32, via, modrm, w, l, long_mode)
   | ~else: values(#false, via)
 
+// Decodes an instruction with a VEX prefix (0xC4 or 0xC5) at
+// `p.opcode_offset`.
 fun decode_vex(
   bstr :~ Bytes,
+  visitor :~ InstructionVisitor,
   start :~ Int,
   end :~ Int,
   address :~ Int,
   mode :~ Int,
   p :~ Prefixes,
-) :~ Instruction:
+) :~ values(Any, Int):
   def long_mode = mode == 64
   def off = p.opcode_offset
   def three = bstr[off] == 0xC4
@@ -455,24 +482,25 @@ fun decode_vex(
   | e :: Entry:
       def p2 = Prefixes(opcode_offset, p.seg, p.has66, p.has67, p.rep, rex)
       decode_operands(
-        bstr, start, end, address, mode, p2, VexInfo(
+        bstr, visitor, start, end, address, mode, p2, VexInfo(
           if three | vex_3 | vex_2, off - start, vvvv, vvvv_raw, l, pp_prefixes[pp], b_ignored,
           #false),
         mmmmm, opcode, modrm, after_modrm, e, pp_prefixes[pp], via)
   | ~else:
       if after_modrm > end && !locked
-      | unknown(bstr, start, end - start, address)
-      | unknown(bstr, start, 1, address)
+      | unknown(bstr, visitor, start, end - start, address)
+      | unknown(bstr, visitor, start, 1, address)
 
 // Decodes an instruction with an EVEX prefix (0x62) at `p.opcode_offset`.
 fun decode_evex(
   bstr :~ Bytes,
+  visitor :~ InstructionVisitor,
   start :~ Int,
   end :~ Int,
   address :~ Int,
   mode :~ Int,
   p :~ Prefixes,
-) :~ Instruction:
+) :~ values(Any, Int):
   def long_mode = mode == 64
   def off = p.opcode_offset
   def p0 = byte_at(bstr, end, off + 1)
@@ -537,17 +565,18 @@ fun decode_evex(
           if r2 | 16 | 0, if v2 | 16 | 0, if x && long_mode | 16 | 0, aaa, z, bb, ll, rounding,
           (p0 bits.(<<) 16) bits.or (p1 bits.(<<) 8) bits.or p2)
       decode_operands(
-        bstr, start, end, address, mode, p2_,
+        bstr, visitor, start, end, address, mode, p2_,
         VexInfo(vex_evex, off - start, vvvv, vvvv_raw, l, pp_prefixes[pp], ignored, evex),
         mmm, opcode, modrm, opcode_offset + 2, e, pp_prefixes[pp],
         if rounding | via bits.or via_l | via)
   | ~else:
       if opcode_offset + 2 > end && !locked
-      | unknown(bstr, start, end - start, address)
-      | unknown(bstr, start, 1, address)
+      | unknown(bstr, visitor, start, end - start, address)
+      | unknown(bstr, visitor, start, 1, address)
 
 fun decode_operands(
   bstr :~ Bytes,
+  visitor :~ InstructionVisitor,
   start :~ Int,
   end :~ Int,
   address :~ Int,
@@ -561,7 +590,7 @@ fun decode_operands(
   e :~ Entry,
   mandatory :~ Int,
   via :~ Int,
-) :~ Instruction:
+) :~ values(Any, Int):
   def long_mode = mode == 64
   def seg = p.seg
   def has67 = p.has67
@@ -775,8 +804,8 @@ fun decode_operands(
   | st.flags := st.flags bits.or enc_ignored_bits
   def pos = st.pos
   cond
-  | pos > end: unknown(bstr, start, end - start, address)
-  | st.invalid || pos - start > 15: unknown(bstr, start, 1, address)
+  | pos > end: unknown(bstr, visitor, start, end - start, address)
+  | st.invalid || pos - start > 15: unknown(bstr, visitor, start, 1, address)
   | ~else:
       when opsize_prefix && st.uses_osize && osize == 16
       | st.flags := st.flags bits.or enc_osize_used
@@ -818,11 +847,7 @@ fun decode_operands(
             [Masked(operands[0], mask_reg(ev.aaa), ev.z), & operands.rest]
         | ~else: operands
       def opcode_offset = p.opcode_offset
-      _Instruction(
-        address,
-        immutable_subbytes(bstr, start, pos),
-        mnemonic,
-        operands2,
+      def encoding:
         _Encoding(
           e,
           encoding_layout(
@@ -846,7 +871,11 @@ fun decode_operands(
           encoding_prefix(
             opcode, rex, st.rex_used, mandatory, seg, st.flags,
             if vex | (vex :~ VexInfo).kind | vex_none, vvvv + v2, st.disp_scale),
-          encoding_vector(if ev | (ev :~ EvexInfo).payload | 0, osize, asize)))
+          encoding_vector(if ev | (ev :~ EvexInfo).payload | 0, osize, asize))
+      values(
+        visitor.instruction(
+          address, immutable_subbytes(bstr, start, pos), mnemonic, operands2, encoding),
+        pos)
 
 // What decoding an instruction's operands finds out, besides the operands:
 // the position after the fields read so far; the REX bits that the

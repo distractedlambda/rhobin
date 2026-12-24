@@ -14,11 +14,11 @@
 // LLVM can't be made to produce are printed as `.byte` directives.
 
 import:
-  rhobin/x86/private/registers open
-  rhobin/x86/private/operands open
-  rhobin/x86/private/spec open
-  rhobin/x86/private/encoding open
   "notation.rhm" open
+  rhobin/x86/private/encoding open
+  rhobin/x86/private/operands open
+  rhobin/x86/private/registers open
+  rhobin/x86/private/spec open
 
 export:
   print_notation
@@ -42,7 +42,7 @@ def cmp_mnemonics = { "cmpps", "cmppd", "cmpss", "cmpsd" }
 def vcmp_mnemonics = { "vcmpps", "vcmppd", "vcmpss", "vcmpsd" }
 
 // A `.byte` directive with all of an instruction's bytes.
-fun byte_notation(bytes :~ Bytes, style :~ Symbol = #'att) :~ Notation:
+fun byte_notation(bytes :~ Bytes, style :~ Symbol) :~ Notation:
   Notation(~style: style, ~mnemonic: ".byte", ~operands: for List (b in bytes): b)
 
 fun is_low_byte_base(r) :~ Boolean:
@@ -255,16 +255,13 @@ fun print_notation(
   style :~ Symbol,
   bytes :~ Bytes,
   operands :~ List,
-  enc :~ maybe(_Encoding),
-  ~aliases: aliases :~ Boolean = #true,
-  ~exact: exact :~ Boolean = #false,
+  enc :~ _Encoding,
+  aliases :~ Boolean,
+  exact :~ Boolean,
 ) :~ Notation:
-  match enc
-  | enc :: _Encoding:
-      if exact
-      | exact_notation(style, bytes, operands, enc, aliases) || byte_notation(bytes, style)
-      | natural_notation(style, bytes, operands, enc, aliases)
-  | ~else: byte_notation(bytes, style)
+  if exact
+  | exact_notation(style, bytes, operands, enc, aliases) || byte_notation(bytes, style)
+  | natural_notation(style, bytes, operands, enc, aliases)
 
 // Facts about the legacy prefixes.
 fun has_prefix(bytes :~ Bytes, enc :~ _Encoding, b :~ Int) :~ Boolean:

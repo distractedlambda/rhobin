@@ -6,8 +6,6 @@
 // instruction; all in both AT&T and Intel syntax.
 
 import:
-  rhobin/elf
-  rhobin/x86
   "common.rhm" open
 
 // Each fixture, with its mode.
@@ -18,18 +16,12 @@ def fixtures = [
   ["x87-i386-O0.o", 32], ["x87-i386-O2.o", 32], ["general-i386-O0.o", 32],
   ["general-i386-O2.o", 32], ["avx2-i386-O2.o", 32]]
 
-// The instructions of an object's code sections, each decoded at the
-// section's address.
-fun code_of(name :: String, mode :: Int) :: List.of(x86.Instruction):
-  def obj = elf.Object.from_bytes(fixture_bytes(name))
-  fun code(s) :: List:
-    match s
-    | r :: elf.RawSection when r.flags.contains(#'execinstr):
-        x86.decode_all(r.content, ~address: 0x10000, ~mode: mode)
-    | ~else: []
+// The instructions of a fixture's code sections, each of them at the same
+// address.
+fun code_of(name :: String, mode :: Int) :: List.of(Insn):
   for List:
-    each s in obj.sections
-    each insn in code(s)
+    each code in fixture_code(name)
+    each insn in decode_all(code, ~address: 0x10000, ~mode: mode)
     insn
 
 fun check_mode(mode :: Int):
@@ -43,15 +35,15 @@ fun check_mode(mode :: Int):
   check insns.length() > 1000 ~is #true
 
   check:
-    for List (insn :: x86.Instruction in insns):
-      skip_when !(insn is_a x86.Unknown)
+    for List (insn :: Insn in insns):
+      skip_when !insn.is_unknown
       insn.bytes
     ~is []
 
   for (style in [#'att, #'intel]):
     check:
-      for List (insn :: x86.Instruction in insns):
-        def text = insn.to_string(~exact: #true, ~syntax: style)
+      for List (insn :: Insn in insns):
+        def text = insn.text(~exact: #true, ~syntax: style)
         skip_when !String.contains(text, ".byte")
         text
       ~is []
@@ -59,14 +51,14 @@ fun check_mode(mode :: Int):
   when llvm_mc
   | for (style in [#'att, #'intel]):
       fun texts(exact :: Boolean) :: List:
-        for List (insn :: x86.Instruction in insns, i in 0 ..):
-          symbolize_targets(insn, i).to_string(~exact: exact, ~syntax: style)
+        for List (insn :: Insn in insns, i in 0 ..):
+          symbolize_targets(insn, i).text(~exact: exact, ~syntax: style)
 
       // Exact mode: the same bytes.
       def exact_texts = texts(#true)
       def exact = assemble(exact_texts, ~mode: mode, ~syntax: style)
       check:
-        for List (insn :: x86.Instruction in insns, text in exact_texts, code in exact.codes):
+        for List (insn :: Insn in insns, text in exact_texts, code in exact.codes):
           skip_when code == insn.bytes
           [text, insn.bytes, code]
         ~is []
@@ -78,11 +70,11 @@ fun check_mode(mode :: Int):
       def natural_texts = texts(#false)
       def natural = assemble(natural_texts, ~mode: mode, ~syntax: style)
       check:
-        for List (insn :: x86.Instruction in insns, text in natural_texts, code in natural.codes):
+        for List (insn :: Insn in insns, text in natural_texts, code in natural.codes):
           def ok:
             match code
             | b :: Bytes:
-                def again = x86.decode(b, ~address: insn.address, ~mode: mode)
+                def again = decode(b, ~address: insn.address, ~mode: mode)
                 again.size == b.length() && equivalent(insn, again)
             | ~else: #false
           skip_when ok

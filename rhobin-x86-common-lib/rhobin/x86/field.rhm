@@ -1,0 +1,126 @@
+#lang rhombus/static
+
+// The fields of an instruction's encoding that a relocation can apply to, and
+// expressions in place of their values.
+
+import:
+  "private/encoding.rhm" open
+  "private/operands.rhm" open
+  "private/registers.rhm" open
+  "private/spec.rhm" open
+
+export:
+  Field
+  FieldKind
+  fields
+  symbolize
+  rip_target
+
+enum FieldKind
+| displacement
+| immediate
+| immediate2
+| relative
+
+// A field's kind, and its offset and size in bytes within the instruction.
+class Field(kind :: FieldKind, offset :: Nat, size :: Nat)
+
+// The fields of an instruction, in order.
+fun fields(operands :: List.of(Operand), encoding :: Encoding) :: List.of(Field):
+  def enc = encoding
+  def rel = for any (op in operands): op is_a Relative
+  [& (if enc.disp_size > 0
+      | [Field(#'displacement, enc.disp_offset, enc.disp_size)]
+      | []),
+   & (if enc.imm_size > 0
+      | [Field(if rel | #'relative | #'immediate, enc.imm_offset, enc.imm_size)]
+      | []),
+   & (if enc.imm2_size > 0
+      | [Field(#'immediate2, enc.imm2_offset, enc.imm2_size)]
+      | [])]
+
+// Replaces the value of a field, given by kind or offset, with a symbolic
+// expression in an instruction's operands; or gives `#false` if LLVM's
+// assembler wouldn't keep the field's size with an expression in it (or if it
+// holds no value, as an `is4` register's doesn't). `relocated` says whether the
+// expression is one that the assembler leaves to a relocation (such as a
+// symbol), as opposed to one that it resolves (such as a label in range of a
+// short branch).
+fun symbolize(
+  operands :: List.of(Operand),
+  encoding :: Encoding,
+  which :: FieldKind || Nat,
+  sym :: Symbolic,
+  ~relocated: relocated :: Any.to_boolean = #false,
+) :: maybe(List.of(Operand)):
+  def field:
+    for any (f :~ Field in fields(operands, encoding)):
+      (match which
+       | n :: Nat: f.offset == n
+       | kind: f.kind == kind)
+        && f
+  match field
+  | f :: Field:
+      def kind = f.kind
+      def e :~ Entry = (encoding :~ _Encoding).entry
+      def specs :~ Array = e.ops
+      // LLVM's assembler always makes a symbolic displacement 32 bits
+      // (ignoring `{disp8}`, and not scaling EVEX's), uses the general form of
+      // an ALU operation with the accumulator for a symbolic immediate, and
+      // widens an 8-bit field that has a wider form for an expression that it
+      // doesn't resolve itself.
+      def refused:
+        any(
+          kind == #'displacement && f.size == 1,
+          kind == #'immediate && e.has(flag_sym_alt),
+          relocated && f.size == 1 && e.has(flag_sym_wide))
+      def mutable seen_imm = 0
+      def mutable replaced = #false
+      def new_operands:
+        for List (op in operands, i in 0 ..):
+          match op
+          | m :: Memory when kind == #'displacement && (specs[i] :~ OpSpec).kind != #'X
+                               && (specs[i] :~ OpSpec).kind != #'Y:
+              replaced := #true
+              m.with_disp(sym)
+          | Masked(m :: Memory, k, z) when kind == #'displacement:
+              replaced := #true
+              Masked(m.with_disp(sym), k, z)
+          | i :: Immediate when kind == #'immediate || kind == #'immediate2:
+              seen_imm := seen_imm + 1
+              if (kind == #'immediate && seen_imm == 1) || (kind == #'immediate2 && seen_imm == 2)
+              | replaced := #true
+                Immediate(sym, i.size)
+              | i
+          | _ :: Relative when kind == #'relative:
+              replaced := #true
+              Relative(sym)
+          | ~else: op
+      !refused && replaced && new_operands
+  | ~else:
+      error(
+        ~who: "x86.symbolize",
+        "instruction has no such field",
+        error.val(~label: "field", which),
+        error.val(~label: "operands", operands))
+
+// The absolute address that a RIP-relative (or EIP-relative) memory operand
+// refers to, if an instruction at `address`, of `size` bytes, has one.
+fun rip_target(
+  address :: Int.in(0, 0xFFFFFFFFFFFFFFFF),
+  size :: Nat,
+  operands :: List.of(Operand),
+) :: maybe(Nat):
+  fun target(m :~ Memory) :~ maybe(Nat):
+    match m.disp
+    | d :: Int:
+        cond
+        | m.base === rip: (address + size + d) bits.and 0xFFFFFFFFFFFFFFFF
+        | m.base === eip: (address + size + d) bits.and 0xFFFFFFFF
+        | ~else: #false
+    | ~else: #false
+  for any (op in operands):
+    match op
+    | m :: Memory: target(m)
+    | Masked(m :: Memory, _, _): target(m)
+    | ~else: #false

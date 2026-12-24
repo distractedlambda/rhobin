@@ -1,7 +1,6 @@
 #lang rhombus/static/and_meta
 
-// Operands of decoded instructions, besides registers (see
-// `registers.rhm`), and the relocatable fields of an instruction's encoding.
+// Operands of decoded instructions, besides registers (see `registers.rhm`).
 
 import:
   "registers.rhm" open
@@ -15,8 +14,6 @@ export:
   RoundingMode
   Relative
   Operand
-  Field
-  FieldKind
 
 // An expression that a printer emits verbatim where a number would otherwise
 // go, such as a symbol name in place of a relocated field.
@@ -79,13 +76,3 @@ class Rounding(mode :: RoundingMode)
 class Relative(target :: Int.in(0, 0xFFFFFFFFFFFFFFFF) || Symbolic)
 
 annot.macro 'Operand': 'Register || Immediate || Memory || Masked || Rounding || Relative'
-
-enum FieldKind
-| displacement
-| immediate
-| immediate2
-| relative
-
-// A field of an instruction's encoding that a relocation can apply to:
-// its kind, and its offset and size in bytes within the instruction.
-class Field(kind :: FieldKind, offset :: Nat, size :: Nat)

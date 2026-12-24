@@ -1,17 +1,16 @@
 #lang rhombus/static
 
-// Benchmarks for `rhobin/x86`: decoding x86 code and printing it (as
-// notations, and as text in AT&T syntax, in Intel syntax, and in AT&T syntax
-// exactly), over the code of the compiler-output fixtures in the tests,
-// grouped by the instructions they use, and over pseudo-random bytes in
-// 64-bit and 32-bit mode. Run directly with
+// Benchmarks for `rhobin/x86`: decoding x86 code (with a visitor that does
+// nothing) and printing it (as notations, and as text in AT&T syntax, in Intel
+// syntax, and in AT&T syntax exactly), over the code of the compiler-output
+// fixtures in the tests, grouped by the instructions they use, and over
+// pseudo-random bytes in 64-bit and 32-bit mode. Run directly with
 //   racket rhobin/rhobin/bench/x86.rhm --help
 
 import:
-  rhobin/elf
-  rhobin/x86
-  "harness.rhm" open
   "../tests/x86/common.rhm" as common
+  "harness.rhm" open
+  rhobin/x86
 
 export:
   benchmarks
@@ -45,11 +44,8 @@ fun fixture_code(names :: List.of(String)) :: Bytes:
   def out = Port.Output.open_bytes()
   for:
     each name: names
-    each s: elf.Object.from_bytes(common.fixture_bytes(name)).sections
-    skip_when !(s is_a elf.RawSection)
-    def raw :~ elf.RawSection = s
-    skip_when !(#'execinstr in raw.flags)
-    out.write_bytes(raw.content)
+    each code: common.fixture_code(name)
+    out.write_bytes(code)
   out.get_bytes()
 
 //------------------------------------------------------------------------------
@@ -98,27 +94,20 @@ def benchmarks :: List.of(Benchmark):
       fun ():
         def bstr :: Bytes = input.get()
         def mode = input.mode
-        def insns :: List.of(x86.Instruction) = x86.decode_all(bstr, ~mode: mode)
+        fun visit_all(visitor :: x86.InstructionVisitor):
+          def insns :: List.of(common.Insn) = common.decode_all(bstr, ~mode: mode)
+          fun ():
+            for (i :~ common.Insn in insns):
+              i.visit(visitor)
         Workload(
           match op
           | #'decode:
-              fun (): x86.decode_all(bstr, ~mode: mode)
-          | #'notation:
-              fun ():
-                for (i :~ x86.Instruction in insns):
-                  i.notation()
-          | #'#{print-att}:
-              fun ():
-                for (i :~ x86.Instruction in insns):
-                  i.to_string()
-          | #'#{print-intel}:
-              fun ():
-                for (i :~ x86.Instruction in insns):
-                  i.to_string(~syntax: #'intel)
-          | #'#{print-exact}:
-              fun ():
-                for (i :~ x86.Instruction in insns):
-                  i.to_string(~exact: #true),
+              def visitor = x86.InstructionVisitor()
+              fun (): x86.decode_all(bstr, visitor, ~mode: mode)
+          | #'notation: visit_all(x86.NotationPrinter())
+          | #'#{print-att}: visit_all(x86.TextPrinter())
+          | #'#{print-intel}: visit_all(x86.TextPrinter(~syntax: #'intel))
+          | #'#{print-exact}: visit_all(x86.TextPrinter(~exact: #true)),
           ~bytes: bstr.length()))
 
 module main:

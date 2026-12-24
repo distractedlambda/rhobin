@@ -1,21 +1,24 @@
 #lang rhombus/static
 
-// Helpers for the x86 tests: running LLVM's assembler and disassembler on
-// many instructions at once, comparing instructions, and random choices.
+// Helpers for the x86 tests: decoding instructions as values, running LLVM's
+// assembler and disassembler on many of them at once, comparing them, and random
+// choices.
 
 import:
   lib("racket/base.rkt") as rkt
   lib("racket/system.rkt") as system
+  rhobin/elf
+  rhobin/x86
   rhombus/envvar
   rhombus/meta open
   rhombus/random open
   rhombus/runtime_path
-  rhobin/elf
-  rhobin/x86
 
 export:
-  fixture_path
-  fixture_bytes
+  fixture_code
+  Insn
+  decode
+  decode_all
   llvm_mc
   assemble
   Assembled
@@ -34,15 +37,75 @@ export:
 
 runtime_path.def fixtures: "fixtures"
 
-fun fixture_path(name :: String) :: Path:
-  Path.add(fixtures, name)
+// The contents of the code sections of a fixture.
+fun fixture_code(name :: String) :: List.of(Bytes):
+  def obj :: elf.Object:
+    Port.Input.using ~file Path.add(fixtures, name):
+      elf.Object.read()
+  for List:
+    each s in obj.sections
+    skip_when !(s is_a elf.RawSection && #'execinstr in s.flags)
+    (s :~ elf.RawSection).content
 
-fun fixture_bytes(name :: String) :: Bytes:
-  def in = Port.Input.open_file(fixture_path(name))
-  def out = Port.Output.open_bytes()
-  in.copy_to(out)
-  in.close()
-  out.get_bytes()
+//==============================================================================
+// Decoding
+
+// What a visitor receives for an instruction, or for bytes that aren't one,
+// whose mnemonic is then `#'unknown`, with no operands and no encoding.
+class Insn(
+  address :: Int,
+  bytes :: ImmutableBytes,
+  mnemonic :: Symbol,
+  operands :: List.of(x86.Operand),
+  encoding :: maybe(x86.Encoding),
+):
+  property size :: Nat: bytes.length()
+
+  property is_unknown :: Boolean: !encoding
+
+  method visit(visitor :: x86.InstructionVisitor):
+    if is_unknown
+    | visitor.unknown(address, bytes)
+    | visitor.instruction(address, bytes, mnemonic, operands, encoding)
+
+  method text(
+    ~syntax: syntax = #'att,
+    ~aliases: aliases = #true,
+    ~exact: exact = #false,
+    ~separator: separator = " ",
+  ) :: String:
+    visit(
+      x86.TextPrinter(~syntax: syntax, ~aliases: aliases, ~exact: exact, ~separator: separator))
+
+  method notation(~syntax: syntax = #'att) :: x86.Notation:
+    visit(x86.NotationPrinter(~syntax: syntax))
+
+  method fields() :: List.of(x86.Field):
+    if is_unknown | [] | x86.fields(operands, encoding)
+
+  method symbolize(which, sym :: x86.Symbolic, ~relocated: relocated = #false) :: maybe(Insn):
+    match x86.symbolize(operands, encoding, which, sym, ~relocated: relocated)
+    | ops :: List: Insn(address, bytes, mnemonic, ops, encoding)
+    | ~else: #false
+
+  property rip_target :: maybe(Nat):
+    x86.rip_target(address, size, operands)
+
+class Recorder():
+  extends x86.InstructionVisitor
+  override method instruction(address, bytes, mnemonic, operands, encoding):
+    Insn(address, bytes, mnemonic, operands, encoding)
+  override method unknown(address, bytes):
+    Insn(address, bytes, #'unknown, [], #false)
+
+fun decode(bstr :: Bytes, ~& options) :: Insn:
+  x86.decode(bstr, Recorder(), ~& options)
+
+fun decode_all(bstr :: Bytes, ~& options) :: List.of(Insn):
+  x86.decode_all(bstr, Recorder(), ~& options)
+
+//==============================================================================
+// Assembling
 
 // LLVM's assembler, if it's on PATH; the tests that need it are skipped
 // otherwise.
@@ -164,8 +227,8 @@ fun split_object(obj :: Bytes, active :: List) :: List:
 
 // Replaces relative targets with expressions relative to the instruction's
 // label, so that its text assembles to the same target wherever it is.
-fun symbolize_targets(insn :: x86.Instruction, i :: Nat) :: x86.Instruction:
-  for values(insn :: x86.Instruction = insn) (f :: x86.Field in insn.fields()):
+fun symbolize_targets(insn :: Insn, i :: Nat) :: Insn:
+  for values(insn :: Insn = insn) (f :: x86.Field in insn.fields()):
     match f.kind
     | #'relative:
         def target:
@@ -188,7 +251,7 @@ fun symbolize_targets(insn :: x86.Instruction, i :: Nat) :: x86.Instruction:
 // same mnemonic and operands (ignoring the sizes of immediates' fields).
 // LLVM swaps the sources of commutative VEX instructions where that makes
 // the encoding shorter, so those can be swapped too.
-fun equivalent(a :: x86.Instruction, b :: x86.Instruction) :: Boolean:
+fun equivalent(a :: Insn, b :: Insn) :: Boolean:
   fun norm(op):
     match op
     | x86.Immediate(v, _): x86.Immediate(v, 0)
@@ -197,7 +260,7 @@ fun equivalent(a :: x86.Instruction, b :: x86.Instruction) :: Boolean:
         x86.Memory(~segment: s, ~disp: d bits.and 0xFFFFFFFF, ~size: sz)
     | ~else: op
   // `xchg`'s operands can be in either order.
-  fun ops(i :: x86.Instruction) :: List:
+  fun ops(i :: Insn) :: List:
     def l = for List (op in i.operands): norm(op)
     if i.mnemonic == #'xchg
     | l.sort(fun (x, y): to_string(x) < to_string(y))
@@ -220,29 +283,29 @@ fun equivalent(a :: x86.Instruction, b :: x86.Instruction) :: Boolean:
 // that otherwise doesn't, except for a `push` of an immediate in Intel
 // syntax outside 64-bit mode (which LLVM assembles with 16 bits).
 fun symbolized_failures(
-  insns :: List.of(x86.Instruction),
+  insns :: List.of(Insn),
   ~mode: mode :: Any.of(64, 32) = 64,
   ~syntax: style :: Any.of(#'att, #'intel) = #'att,
 ) :: List:
   def cases :: List:
     for List:
       each:
-        insn :: x86.Instruction: insns
+        insn :: Insn: insns
         i: 0 ..
-      skip_when insn is_a x86.Unknown
-      def plain = insn.to_string(~exact: #true, ~syntax: style)
+      skip_when insn.is_unknown
+      def plain = insn.text(~exact: #true, ~syntax: style)
       each f :: x86.Field in insn.fields()
       def base = if f.kind == #'relative | insn | symbolize_targets(insn, i)
       def s = base.symbolize(f.offset, x86.Symbolic("sym"), ~relocated: #true)
       skip_when !s
-      [insn, f, (s :: x86.Instruction).to_string(~exact: #true, ~syntax: style),
+      [insn, f, (s :: Insn).text(~exact: #true, ~syntax: style),
        plain.starts_with(".byte")]
   def texts = for List (c :: List in cases): c[2]
   def result = assemble(texts, ~mode: mode, ~syntax: style)
   fun outside(b :: Bytes, f :: x86.Field) :: Bytes:
     (b.subbytes(0, f.offset) ++ b.subbytes(f.offset + f.size, b.length())).snapshot()
   for List (c :: List in cases, code in result.codes, k in 0 ..):
-    def [insn :: x86.Instruction, f :: x86.Field, text :: String, plain_bytes] = c
+    def [insn :: Insn, f :: x86.Field, text :: String, plain_bytes] = c
     def ok:
       cond
       | text.starts_with(".byte"):

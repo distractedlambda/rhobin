@@ -38,7 +38,7 @@ cat <<'EOF'
 // SPDX-License-Identifier: MIT AND Apache-2.0 WITH LLVM-exception
 
 import:
-  "spec.rhm" open
+  rhobin/x86/private/spec open
 
 export:
   put_generated
