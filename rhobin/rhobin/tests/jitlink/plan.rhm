@@ -5,22 +5,13 @@
 // link, and some properties of the result that don't depend on running it.
 
 import:
-  rhobin/elf
-  rhobin/macho
   rhobin/common/binary open
-  rhobin/jitlink/private/elf open
-  rhobin/jitlink/private/macho open
   rhobin/jitlink/private/graph open
   rhobin/jitlink/private/link open
   "common.rhm" open
+  "objects.rhm".graph_of
 
 def who = "test"
-
-fun graph_of(name :: String) :: Graph:
-  def bytes = fixture_bytes(name)
-  if bytes.subbytes(0, 4).snapshot() == #"\x7FELF"
-  | elf_graph(elf.Object.from_bytes(bytes), ~who: who)
-  | macho_graph(macho.Object.from_bytes(bytes), ~who: who)
 
 // A made-up address for each name that isn't defined in a fixture.
 fun lookup(name :: Bytes) :: Int:
@@ -34,8 +25,8 @@ fun link(
 ) :: values(Plan, Bytes, Map):
   def graph:
     match name
-    | name :: String: graph_of(name)
-    | names :: List: merge_graphs(for List (n in names): graph_of(n))
+    | name :: String: graph_of(fixture_bytes(name))
+    | names :: List: merge_graphs(for List (n in names): graph_of(fixture_bytes(n)))
   def p = plan(
     graph, ~defined: fun (_): #false, ~lookup: lookup, ~page_size: 4096,
     ~who: who)
