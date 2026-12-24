@@ -574,9 +574,9 @@ when llvm_mc
     ~is []
 
 //==============================================================================
-// Agreement with `llvm-objdump` on addresses and mnemonics (for ELF; for
-// Mach-O, LLVM prints Apple's syntax for vectors, and it decodes jump tables
-// in code as instructions).
+// Agreement with `llvm-objdump` on addresses and mnemonics, and on the lines
+// of relocations (for ELF; for Mach-O, LLVM prints Apple's syntax for
+// vectors, and it decodes jump tables in code as instructions).
 
 def llvm_objdump = find_tool("llvm-objdump")
 
@@ -585,18 +585,30 @@ fun mnemonics(t :: String) :: List:
     def parts = line.split("\t")
     [parts[0].substring(0, 9).trim(), if parts.length() > 1 | parts[1].trim() | ""]
 
+fun relocation_lines(t :: String) :: List:
+  for List (line in t.split("\n")):
+    skip_when !line.starts_with("\t\t")
+    line.trim()
+
 when llvm_objdump
 | check:
     for List:
-      each name: elf_fixtures
-      def (ok, out, err) = run(llvm_objdump :~ Path, ["-d", to_string(fixture_path(name))], #"")
-      def theirs:
-        mnemonics(rkt.#{string->immutable-string}(rkt.#{bytes->string/utf-8}(out, Char"?")))
-      def ours = mnemonics(text(name))
-      skip_when theirs == ours
+      each name: elf_fixtures ++ reloc_fixture_names ++ locals_fixture_names ++ types_fixture_names
+      skip_when name.contains("apple")
+      def (ok, out, err) = run(llvm_objdump :~ Path, ["-dr", to_string(fixture_path(name))], #"")
+      def theirs = rkt.#{string->immutable-string}(rkt.#{bytes->string/utf-8}(out, Char"?"))
+      // (Without symbolic operands, for which some instructions print
+      // without an alias.)
+      def ours = listing(name).to_string(~relocations: #true, ~symbolize: #false)
+      each lines :~ Function:
+        // (It doesn't show the addends in place that i386's relocations have.)
+        if name.contains("i386") | [mnemonics] | [mnemonics, relocation_lines]
+      def a :: List = lines(theirs)
+      def b :: List = lines(ours)
+      skip_when a == b
       def diffs:
-        for List (a in theirs, b in ours):
-          skip_when a == b
-          [a, b]
-      [name, theirs.length(), ours.length(), diffs.take(math.min(3, diffs.length()))]
+        for List (x in a, y in b):
+          skip_when x == y
+          [x, y]
+      [name, a.length(), b.length(), diffs.take(math.min(3, diffs.length()))]
     ~is []
