@@ -20,7 +20,7 @@ def good_fixtures:
   ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
    "exceptions.bc", "local-metadata.bc", "extras.bc", "types.bc", "ifunc.bc",
    "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc", "debug-info.bc",
-   "debug.bc", "debug-O0.bc", "struct-order.bc", "vtables-cfi.bc"]
+   "debug.bc", "debug-O0.bc", "struct-order.bc", "vector-constants.bc", "vtables-cfi.bc"]
 
 def modules :: Map:
   for Map (name in good_fixtures):
@@ -1720,6 +1720,46 @@ block:
         | ~else: #false
       ~is #true
 
+// Vector constant expressions.
+block:
+  def m :: llvm.Module = modules["vector-constants.bc"]
+  fun returned(name) :: llvm.Constant:
+    match insts(function(m, name)).last
+    | llvm.Ret(value :: llvm.Constant): value
+  def i16 = llvm.i16
+  def address = llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("g"), i64)
+  def ones_and_twos = llvm.DataConstant(llvm.VectorType(2, i64), [1, 2])
+  fun sv(n, t) :: llvm.VectorType:
+    llvm.VectorType(n, t, ~scalable: #true)
+  fun first(t :: llvm.VectorType, value, ~index = int(i64, 0)) :: llvm.InsertElementConstant:
+    llvm.InsertElementConstant(llvm.PoisonConstant(t), value, index)
+  fun splat(t :: llvm.VectorType, value) :: llvm.ShuffleVectorConstant:
+    llvm.ShuffleVectorConstant(
+      first(t, value), llvm.PoisonConstant(t), for List (_ in 0 .. t.length): 0)
+  check:
+    global(m, "at_address").initializer
+    ~is llvm.ExtractElementConstant(ones_and_twos, address)
+  check:
+    (insts(function(m, "splat_int"))[0] :~ llvm.Binary).rhs
+    ~is splat(sv(4, i32), int(i32, 7))
+  check returned("splat_ptr") ~is splat(sv(2, ptr), llvm.GlobalRef("g"))
+  check:
+    returned("insert_second")
+    ~is llvm.InsertElementConstant(splat(sv(2, i64), int(i64, 1)), int(i64, 5), int(i64, 1))
+  check:
+    returned("insert_at_address")
+    ~is llvm.InsertElementConstant(ones_and_twos, int(i64, 9), address)
+  check:
+    returned("extract_of_cast")
+    ~is llvm.ExtractElementConstant(
+      llvm.CastConstant(#'bitcast, splat(sv(2, i64), int(i64, 5)), sv(4, i32)), int(i32, 1))
+  // Its mask is longer than its operands.
+  check:
+    returned("widen")
+    ~is llvm.ShuffleVectorConstant(
+      first(sv(2, i16), int(i16, -3), ~index: int(i32, 0)), llvm.PoisonConstant(sv(2, i16)),
+      [0, 0, 0, 0, 0, 0, 0, 0])
+
 //==============================================================================
 // Errors: malformed input
 
@@ -1928,9 +1968,7 @@ block:
                             if ids == [8, 17] && r.code == 25 | bs.Record(8, [0, 0]) | r))
     ~throws "llvm.Module.from_bytes: unsupported typed pointers"
   // Constant expressions that LLVM 23 no longer has, by record code.
-  for (code in [13, 17, 14, 15, 16, 19],
-       what in ["select", "comparison", "extractelement", "insertelement", "shufflevector",
-                "shufflevector"]):
+  for (code in [13, 17], what in ["select", "comparison"]):
     check:
       from_bytes(
         rewrite("constants.bc", fun (r :: bs.Record, ids):

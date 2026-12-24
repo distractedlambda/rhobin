@@ -60,6 +60,9 @@ export:
   CastConstant
   BinaryConstant
   GepConstant
+  ExtractElementConstant
+  InsertElementConstant
+  ShuffleVectorConstant
   InlineAsm
   MDElement
   MDNode
@@ -674,6 +677,19 @@ class GepConstant(
         "llvm.GepConstant", "source type is scalable",
         error.val(~label: "type", source_type))
     super(source_type, base, indices, ~flags: flags, ~inrange: inrange)
+
+// The vector operations that LLVM 23 still has as constant expressions, whose
+// operands are as in the instructions of the same names. LLVM writes a splat
+// of scalable type with the last two.
+class ExtractElementConstant(vec :: Constant, index :: Constant):
+  implements Constant
+
+class InsertElementConstant(vec :: Constant, value :: Constant, index :: Constant):
+  implements Constant
+
+// A `#false` element of the `mask` is `poison`.
+class ShuffleVectorConstant(v1 :: Constant, v2 :: Constant, mask :: List.of(maybe(Nat))):
+  implements Constant
 
 // Inline assembly, which can only be the callee of a call or invoke.
 class InlineAsm(

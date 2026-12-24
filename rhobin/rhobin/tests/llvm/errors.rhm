@@ -189,6 +189,34 @@ check:
   encode(globals([global(ptr, llvm.GepConstant(i8, this_global, [this_global]))]))
   ~throws "GEP index is not an integer"
 
+// Vector constant expressions, whose operands LLVM's reader doesn't check.
+block:
+  def v2 = llvm.VectorType(2, i32)
+  def sv2 = llvm.VectorType(2, i32, ~scalable: #true)
+  def v = llvm.PoisonConstant(v2)
+  def sv = llvm.PoisonConstant(sv2)
+  def one = int(i32, 1)
+  for ([type, c, what] in [
+         [i32, llvm.ExtractElementConstant(one, one), "extractelement operand is not a vector"],
+         [i32, llvm.ExtractElementConstant(v, this_global),
+          "extractelement index is not an integer"],
+         [i32, llvm.ExtractElementConstant(v, v), "extractelement index is not an integer"],
+         [i32, llvm.InsertElementConstant(one, one, one), "insertelement operand is not a vector"],
+         [v2, llvm.InsertElementConstant(v, int(i64, 1), one),
+          "insertelement's value and element have different types"],
+         [v2, llvm.InsertElementConstant(v, one, v), "insertelement index is not an integer"],
+         [v2, llvm.ShuffleVectorConstant(one, one, [0, 0]), "shufflevector operand is not a vector"],
+         [v2, llvm.ShuffleVectorConstant(v, sv, [0, 0]),
+          "operands of a shufflevector have different types"],
+         [v2, llvm.ShuffleVectorConstant(v, v, []), "shufflevector mask is empty"],
+         [v2, llvm.ShuffleVectorConstant(v, v, [3, 4]),
+          "shufflevector mask element is not less than the number of elements"],
+         [sv2, llvm.ShuffleVectorConstant(sv, sv, [0, 1]),
+          "scalable shufflevector mask is not all zeros or all poison"],
+         // The result has the length of the mask.
+         [v2, llvm.ShuffleVectorConstant(v, v, [0, 0, 0]), "initializer's type"]]):
+    check encode(globals([global(type, c)])) ~throws what
+
 //==============================================================================
 // Attributes
 

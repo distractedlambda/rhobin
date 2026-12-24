@@ -168,12 +168,28 @@ check:
                   BlockAddressConstant(GlobalRef("tls"), "bb"),
                   DsoLocalEquivalent(GlobalRef("g")), NoCfiConstant(GlobalRef("tls")),
                   PtrAuthConstant(GlobalRef("tls"), 0, ~addr_discriminator: GlobalRef("g")),
-                  GepConstant(i8, GlobalRef("tls"), [zero], ~inrange: InRange(0, 8))]):
+                  GepConstant(i8, GlobalRef("tls"), [zero], ~inrange: InRange(0, 8)),
+                  ExtractElementConstant(PoisonConstant(VectorType(2, i8)), zero),
+                  InsertElementConstant(PoisonConstant(VectorType(2, i8)), IntConstant(i8, 1), zero),
+                  ShuffleVectorConstant(
+                    PoisonConstant(VectorType(2, i8, ~scalable: #true)),
+                    PoisonConstant(VectorType(2, i8, ~scalable: #true)),
+                    [0, 0, 0, 0])]):
     constant_type(c, global_type)
   ~is [ptr, PtrType(5), VectorType(2, i8), ArrayType(4, i8), i64, i64, PtrType(5),
        VectorType(2, ptr), ptr, NamedType("pair"), ArrayType(2, #'half),
        VectorType(2, ByteType(8)), TargetExtType("spirv.Event"), PtrType(5), ptr, PtrType(5),
-       PtrType(5), PtrType(5)]
+       PtrType(5), PtrType(5), i8, VectorType(2, i8), VectorType(4, i8, ~scalable: #true)]
+check:
+  constant_type(ExtractElementConstant(zero, zero), global_type)
+  ~throws values("llvm.constant_type", "extractelement operand is not a vector")
+check:
+  constant_type(ShuffleVectorConstant(zero, zero, [0]), global_type)
+  ~throws values("llvm.constant_type", "shufflevector operand is not a vector")
+check:
+  def v = PoisonConstant(VectorType(2, i8))
+  constant_type(ShuffleVectorConstant(v, v, []), global_type)
+  ~throws "shufflevector mask is empty"
 check:
   [type_of(local("agg")), type_of(MetadataValue(3)), type_of(zero)]
   ~is [NamedType("pair"), #'metadata, i64]

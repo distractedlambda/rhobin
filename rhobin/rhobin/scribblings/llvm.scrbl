@@ -286,9 +286,21 @@ nothing uses), and moreover:
   @tt{A@italic{n}}, respectively); encoding always writes
   it.},
 
+  @item{LLVM has no single constant for a splat of a nonzero
+  integer whose type is a scalable vector, so @tt{splat
+  (i32 1)} of such a type decodes as the constant expression
+  that LLVM writes for it: a
+  @rhombus(llvm.ShuffleVectorConstant, ~class) of an
+  @rhombus(llvm.InsertElementConstant, ~class). An
+  @rhombus(llvm.IntConstant, ~class) of a scalable vector
+  type is also in normal form, but LLVM turns it into that
+  expression if it reads the module and writes it again.},
+
   @item{A mask element of an
-  @rhombus(llvm.ShuffleVector, ~class) that is @tt{undef}
-  decodes as @rhombus(#false) (i.e., @tt{poison}).},
+  @rhombus(llvm.ShuffleVector, ~class) or
+  @rhombus(llvm.ShuffleVectorConstant, ~class) that is
+  @tt{undef} decodes as @rhombus(#false) (i.e.,
+  @tt{poison}).},
 
   @item{A calling convention or attribute kind that has a
   name is a symbol, rather than its number; decoding
@@ -367,11 +379,6 @@ begins with ``unsupported'', unless noted otherwise:
   DIFlags of a node other than a subprogram (see
   @rhombus(llvm.DIFlag, ~annot)), and a
   @tt{DIGlobalVariableExpression} without an expression.},
-
-  @item{The constant expressions @tt{extractelement},
-  @tt{insertelement}, and @tt{shufflevector}. LLVM writes a
-  @tt{splat} of a nonzero constant whose type is scalable
-  with the last two of these.},
 
   @item{The constant expressions that LLVM 23 no longer has
   (although older versions wrote them): @tt{select},
@@ -1409,6 +1416,58 @@ begins with ``unsupported'', unless noted otherwise:
   @tt{ConstantRange}, which can also be empty or wrap around;
   textual IR cannot express such ranges, however, and neither
   can this library.}
+}
+
+@doc(
+  class llvm.ExtractElementConstant(
+    vec :: llvm.Constant,
+    index :: llvm.Constant,
+  ):
+    implements llvm.Constant
+  class llvm.InsertElementConstant(
+    vec :: llvm.Constant,
+    value :: llvm.Constant,
+    index :: llvm.Constant,
+  ):
+    implements llvm.Constant
+  class llvm.ShuffleVectorConstant(
+    v1 :: llvm.Constant,
+    v2 :: llvm.Constant,
+    mask :: List.of(maybe(Nat)),
+  ):
+    implements llvm.Constant
+){
+  Constant expressions of the vector operations, as for the
+  instructions @rhombus(llvm.ExtractElement, ~class),
+  @rhombus(llvm.InsertElement, ~class), and
+  @rhombus(llvm.ShuffleVector, ~class). Encoding fails with
+  an error unless @rhombus(vec), @rhombus(v1), and
+  @rhombus(v2) are vectors (the last two of the same type),
+  the inserted @rhombus(value) has their element type, the
+  @rhombus(index) is an integer (of any width), and the
+  @rhombus(mask) is valid: it cannot be empty, each of its
+  elements must be less than the total number of elements of
+  @rhombus(v1) and @rhombus(v2), and the mask of scalable
+  vectors must be all @rhombus(0) or all @rhombus(#false).
+  (Decoding limits the length of a mask as it does for an
+  @rhombus(llvm.ShuffleVector, ~class).)
+
+  LLVM folds these expressions where it can, and so they
+  mostly occur with scalable vectors, whose number of
+  elements is unknown. In particular, LLVM represents
+  @tt{splat (i32 1)} of the type @tt{<vscale x 4 x i32>} as
+  the following (see @secref("llvm-normalization")):
+
+  @rhombusblock(
+    def t = llvm.VectorType(4, llvm.i32, ~scalable: #true)
+    llvm.ShuffleVectorConstant(
+      llvm.InsertElementConstant(
+        llvm.PoisonConstant(t),
+        llvm.IntConstant(llvm.i32, 1),
+        llvm.IntConstant(llvm.i64, 0)),
+      llvm.PoisonConstant(t),
+      [0, 0, 0, 0])
+  )
 }
 
 @doc(
@@ -4637,8 +4696,9 @@ or the text cannot be determined:
   textual IR takes the latter from the former; a
   @rhombus(llvm.CallBr, ~class)'s callee is not in the
   program address space (see below), since textual IR
-  gives a @tt{callbr} no other; or a scalable
-  @rhombus(llvm.ShuffleVector, ~class)'s mask is neither
+  gives a @tt{callbr} no other; or the mask of a scalable
+  @rhombus(llvm.ShuffleVector, ~class) or
+  @rhombus(llvm.ShuffleVectorConstant, ~class) is neither
   all zeros nor all poison;},
 
   @item{a @tech{specialized node} lacks a field that

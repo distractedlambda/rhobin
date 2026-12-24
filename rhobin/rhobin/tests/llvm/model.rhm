@@ -167,6 +167,18 @@ check:
   b[0] := 1
   [k.bytes, k.bytes is_a ImmutableBytes]
   ~is [#"\0\0", #true]
+// Vector constant expressions, whose operands are constants.
+block:
+  def v = llvm.PoisonConstant(v4i32)
+  def one = llvm.IntConstant(i32, 1)
+  check llvm.ShuffleVectorConstant(v, v, [0, #false, 7, 1]).mask ~is [0, #false, 7, 1]
+  check llvm.ShuffleVectorConstant(v, v, [-1]) ~throws "does not satisfy annotation"
+  check llvm.ExtractElementConstant(v, local("i")) ~throws "does not satisfy annotation"
+  check:
+    llvm.InsertElementConstant(v, one, one)
+    ~is llvm.InsertElementConstant(v, llvm.IntConstant(i32, 1), one)
+  check llvm.InsertElementConstant(v, one, one) is_a llvm.Constant ~is #true
+
 check llvm.StringConstant("λ\0") ~is llvm.StringConstant(#"\xCE\xBB\0")
 check llvm.StringConstant(#'hi) ~throws "does not satisfy annotation"
 

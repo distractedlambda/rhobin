@@ -65,6 +65,9 @@ export:
   CastConstant
   BinaryConstant
   GepConstant
+  ExtractElementConstant
+  InsertElementConstant
+  ShuffleVectorConstant
   InlineAsm
   // Metadata
   MDElement

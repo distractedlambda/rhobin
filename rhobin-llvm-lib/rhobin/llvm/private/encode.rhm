@@ -181,6 +181,8 @@ class En(struct_tab :~ Map, nnodes :~ Int):
   // Constants of the module, and the types of constants.
   field consts :~ Consts: Consts()
   field ctypes :~ MutableMap: MutableMap.by(===){}
+  // Each constant shufflevector's mask, as a constant.
+  field const_masks :~ MutableMap: MutableMap.by(===){}
   // Metadata strings and constants (as their value IDs).
   field md_strings :~ Vec: Vec()
   field md_string_ids :~ MutableMap: MutableMap{}
@@ -651,6 +653,11 @@ fun const_type(en :~ En, c :~ Constant) :~ Type:
                   const_type(en, k.base),
                   for List (idx in k.indices): const_type(en, idx),
                   ~who: who)
+            | k :: ExtractElementConstant:
+                vector_of(const_type(en, k.vec), "extractelement", ~who: who).element
+            | k :: InsertElementConstant: const_type(en, k.vec)
+            | k :: ShuffleVectorConstant:
+                shuffle_result_type(const_type(en, k.v1), k.mask, ~who: who)
           en.ctypes[c] := t
           t
 
@@ -823,6 +830,11 @@ fun add_constant(en :~ En, tab :~ Consts, c :~ Constant, callee :~ Boolean) :~ V
         fun operand(o :~ Constant) :~ Type:
           add_constant(en, tab, o, #false)
           const_type(en, o)
+        fun vector_index(o :~ Constant, what :~ String) :~ Void:
+          def it = operand(o)
+          unless it is_a IntType
+          | fail(what +& " index is not an integer", val("index", o), val("type", it))
+          type_id(en, it)
         match c
         | k :: AggregateConstant:
             for (e in k.elements, et in aggregate_types(en, k)):
@@ -853,6 +865,26 @@ fun add_constant(en :~ En, tab :~ Consts, c :~ Constant, callee :~ Boolean) :~ V
             for (idx in k.indices):
               type_id(en, operand(idx))
             check_gep_indices(en, k.source_type, k.indices, fun (idx): const_type(en, idx))
+        | k :: ExtractElementConstant:
+            type_id(en, operand(k.vec))
+            vector_index(k.index, "extractelement")
+        | k :: InsertElementConstant:
+            def vt = vector_of(operand(k.vec), "insertelement", ~who: who)
+            check_same_type(operand(k.value), vt.element, "insertelement's value and element")
+            vector_index(k.index, "insertelement")
+        | k :: ShuffleVectorConstant:
+            def vt = vector_of(operand(k.v1), "shufflevector", ~who: who)
+            check_same_type(vt, operand(k.v2), "operands of a shufflevector")
+            type_id(en, vt)
+            for (e in k.mask):
+              when e && (e :~ Int) >= 2 * vt.length
+              | fail(
+                  "shufflevector mask element is not less than the number of elements",
+                  val("element", e), val("elements", 2 * vt.length))
+            // The same object can be in the tables of several functions.
+            def m = en.const_masks.get(k, #false) || mask_constant(k.mask, vt.scalable)
+            en.const_masks[k] := m
+            operand(m)
         | k :: InlineAsm:
             unless callee
             | fail("inline asm that is not a callee", val("inline asm", k))
@@ -907,6 +939,9 @@ fun constant_operands(c :~ Constant) :~ List:
   | k :: CastConstant: [k.value]
   | k :: BinaryConstant: [k.lhs, k.rhs]
   | k :: GepConstant: [k.base] ++ k.indices
+  | k :: ExtractElementConstant: [k.vec, k.index]
+  | k :: InsertElementConstant: [k.vec, k.value, k.index]
+  | k :: ShuffleVectorConstant: [k.v1, k.v2]
   | k :: PtrAuthConstant: [k.pointer, k.addr_discriminator, k.deactivation_symbol]
   | ~else: []
 
@@ -1006,6 +1041,22 @@ fun write_constants(
           f.add(type_id(en, const_type(en, o)))
           f.add(id(o))
         w.record(if k.inrange | cst_code_ce_gep_with_inrange | cst_code_ce_gep, f.take())
+    | k :: ExtractElementConstant:
+        w.record(
+          cst_code_ce_extractelt,
+          [type_id(en, const_type(en, k.vec)), id(k.vec),
+           type_id(en, const_type(en, k.index)), id(k.index)])
+    | k :: InsertElementConstant:
+        w.record(
+          cst_code_ce_insertelt,
+          [id(k.vec), id(k.value), type_id(en, const_type(en, k.index)), id(k.index)])
+    | k :: ShuffleVectorConstant:
+        // The operands' type is written iff it isn't the result's.
+        def vt = const_type(en, k.v1)
+        def operands = [id(k.v1), id(k.v2), id(en.const_masks[k])]
+        if vt == const_type(en, k)
+        | w.record(cst_code_ce_shufflevec, operands)
+        | w.record(cst_code_ce_shufvec_ex, [type_id(en, vt), & operands])
     | k :: BlockAddressConstant:
         w.record(
           cst_code_blockaddress,

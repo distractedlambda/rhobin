@@ -106,6 +106,30 @@ block:
          fun ([source, _, & operands]): bs.Record(code, [source, & operands])])
       ~is gep_module(flags)
 
+// Constant extractelements and insertelements without their indices' types.
+block:
+  def v = llvm.PoisonConstant(llvm.VectorType(2, i32, ~scalable: #true))
+  def address = llvm.CastConstant(#'ptrtoint, llvm.GlobalRef("g"), i64)
+  def m:
+    llvm.Module(
+      ~globals: [
+        llvm.GlobalVariable("g", i32, ~initializer: llvm.ExtractElementConstant(v, address))],
+      ~functions: [
+        llvm.Function(
+          "f", llvm.FunctionType(v.type),
+          ~blocks: [
+            llvm.Block(
+              "entry", [llvm.Ret(llvm.InsertElementConstant(v, int(i32, 1), address))])])])
+  check:
+    decode_old(
+      m,
+      [[constants_block_id], cst_code_ce_extractelt,
+       fun ([type, vec, _, index] :: List): bs.Record(cst_code_ce_extractelt, [type, vec, index])],
+      [[function_block_id, constants_block_id], cst_code_ce_insertelt,
+       fun ([vec, value, _, index] :: List):
+         bs.Record(cst_code_ce_insertelt, [vec, value, index])])
+    ~is m
+
 // Module asm in several records, some without a newline at the end.
 check:
   decode_old(
@@ -396,6 +420,16 @@ for ([type, row, what] in [
        [ptr_t, [cst_code_ce_gep_with_inrange, i8_t], "GEP constant record is too short"],
        [ptr_t, [cst_code_ce_gep_with_inrange, i8_t, 0, 128, 9, 0],
         "GEP constant record ends inside its inrange"],
+       [i32_t, [cst_code_ce_extractelt, ptr_t, 0],
+        "extractelement constant record has the wrong number of fields"],
+       [i32_t, [cst_code_ce_extractelt, ptr_t, 0, ptr_t, 0],
+        "extractelement operand is not a vector"],
+       [i32_t, [cst_code_ce_insertelt, 0, 0],
+        "insertelement constant record has the wrong number of fields"],
+       [i32_t, [cst_code_ce_insertelt, 0, 0, ptr_t, 0], "insertelement operand is not a vector"],
+       [i32_t, [cst_code_ce_shufflevec, 0, 0], "shufflevector constant record"],
+       [i32_t, [cst_code_ce_shufvec_ex, ptr_t, 0, 0], "shufflevector constant record"],
+       [i32_t, [cst_code_ce_shufflevec, 0, 0, 0], "shufflevector mask operand is not a vector"],
        [ptr_t, [cst_code_inlineasm, i32_t, 0, 0, 0], "inline asm type is not a function type"],
        [ptr_t, [cst_code_inlineasm, void_fn_t, 16, 0, 0], "unknown inline asm flags"],
        [ptr_t, [cst_code_inlineasm, void_fn_t, 0, 9, 0], "inline asm record is too short"],
@@ -407,6 +441,22 @@ for ([type, row, what] in [
        [i32_t, [99], "unknown constant record"]]):
   check_malformed(
     with_types(globalvar(), bc_block(constants_block_id, [cst_code_settype, type], row)), what)
+
+// Vector constant expressions of null vectors (whose value ID is 1).
+for ([type, row, what] in [
+       [ptr_t, [cst_code_ce_extractelt, vector_t, 1, vector_t, 1],
+        "extractelement constant of the wrong type"],
+       [i32_t, [cst_code_ce_insertelt, 1, 1, vector_t, 1],
+        "insertelement constant of the wrong type"],
+       [i32_t, [cst_code_ce_shufflevec, 1, 1, 1], "shufflevector constant of the wrong type"],
+       [i32_t, [cst_code_ce_shufflevec, 0, 0, 1], "shufflevector operand is not a vector"]]):
+  check_malformed(
+    with_types(
+      globalvar(),
+      bc_block(
+        constants_block_id,
+        [cst_code_settype, vector_t], [cst_code_null], [cst_code_settype, type], row)),
+    what)
 
 // Metadata, after a global variable and an alias, whose value IDs are 0 and 1.
 for ([row, what] in [

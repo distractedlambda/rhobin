@@ -172,6 +172,23 @@ fun int_text(t :~ IntType, v :~ Int) :~ String:
 //==============================================================================
 // Enumerations
 
+// The integer of which a shufflevector is a splat, if the shufflevector is
+// exactly what LLVM reads `splat (...)` of a nonzero integer as for a scalable
+// type; `#false` otherwise.
+fun splatted_int(k :~ ShuffleVectorConstant) :~ maybe(IntConstant):
+  match k.v1
+  | InsertElementConstant(PoisonConstant(t :: VectorType), e :: IntConstant, index):
+      all(
+        t.scalable,
+        e.type == t.element,
+        e.value != 0,
+        index == IntConstant(i64, 0),
+        k.v2 == PoisonConstant(t),
+        k.mask.length() == t.length,
+        for all (m in k.mask): m == 0)
+        && e
+  | ~else: #false
+
 fun linkage_text(l :~ Linkage) :~ String:
   if l == #'external | "" | to_string(l) ++ " "
 
@@ -688,6 +705,17 @@ class Printer(
             [type(k.source_type), tconst(k.base), & for List (i in k.indices): tconst(i)],
             ", ")
           ++ ")"
+    | k :: ExtractElementConstant:
+        "extractelement (" ++ tconst(k.vec) ++ ", " ++ tconst(k.index) ++ ")"
+    | k :: InsertElementConstant:
+        "insertelement (" ++ tconst(k.vec) ++ ", " ++ tconst(k.value) ++ ", " ++ tconst(k.index)
+          ++ ")"
+    | k :: ShuffleVectorConstant:
+        match splatted_int(k)
+        | e :: IntConstant: "splat (" ++ tconst(e) ++ ")"
+        | ~else:
+            "shufflevector (" ++ tconst(k.v1) ++ ", " ++ tconst(k.v2) ++ ", "
+              ++ shuffle_mask(k.mask, const_type(k.v1)) ++ ")"
     | k :: InlineAsm:
         "asm" ++ (if k.side_effects | " sideeffect" | "")
           ++ (if k.align_stack | " alignstack" | "")
@@ -704,6 +732,19 @@ class Printer(
           [tconst(k.pointer), "i32 " +& k.key, "i64 " +& signed(k.discriminator, 64),
            tconst(k.addr_discriminator), tconst(k.deactivation_symbol)],
           ", ") ++ ")"
+
+  // A shufflevector's mask, given the type of the first operand.
+  method shuffle_mask(mask :~ List, t :~ Type) :~ String:
+    def scalable = t is_a VectorType && (t :~ VectorType).scalable
+    def text:
+      cond
+      | (for all (m in mask): !m): "poison"
+      | (for all (m in mask): m == 0): "zeroinitializer"
+      | scalable:
+          fail("a scalable shufflevector's mask is not all zero or poison", ["mask", mask])
+      | ~else:
+          "<" ++ join(for List (m in mask): if m | "i32 " +& m | "i32 poison", ", ") ++ ">"
+    type(VectorType(mask.length(), i32, ~scalable: scalable)) ++ " " ++ text
 
   // A block of another function, for a block address.
   method block_ref(fname, block) :~ String:
@@ -1144,22 +1185,8 @@ class Printer(
         "insertelement " ++ tvalue(e.vec, fc) ++ ", " ++ tvalue(e.value, fc) ++ ", "
           ++ tvalue(e.index, fc)
     | s :: ShuffleVector:
-        def v1t = type_of(s.v1, fc)
-        def scalable = v1t is_a VectorType && (v1t :~ VectorType).scalable
-        def mask :~ List = s.mask
-        def mask_type = VectorType(mask.length(), i32, ~scalable: scalable)
-        def all_poison = for all (m in mask): m == #false
-        def all_zero = for all (m in mask): m == 0
-        def mask_text:
-          cond
-          | all_poison: "poison"
-          | all_zero: "zeroinitializer"
-          | scalable:
-              fail("a scalable shufflevector's mask is not all zero or poison", ["mask", mask])
-          | ~else:
-              "<" ++ join(for List (m in mask): if m | "i32 " +& m | "i32 poison", ", ") ++ ">"
-        "shufflevector " ++ tvalue(s.v1, fc) ++ ", " ++ tvalue(s.v2, fc) ++ ", " ++ type(mask_type)
-          ++ " " ++ mask_text
+        "shufflevector " ++ tvalue(s.v1, fc) ++ ", " ++ tvalue(s.v2, fc) ++ ", "
+          ++ shuffle_mask(s.mask, type_of(s.v1, fc))
     | v :: VaArg: "va_arg " ++ tvalue(v.list, fc) ++ ", " ++ type(v.type)
     | f :: Freeze: "freeze " ++ tvalue(f.value, fc)
     | c :: CatchSwitch:

@@ -1127,6 +1127,10 @@ fun decode_constants(st :~ St, b :~ bs.Block, ~module: is_module :~ Boolean = #f
 fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
   def f = r.fields
   def n = f.length()
+  // Checks a constant expression's type against the one that its operands imply.
+  fun check_type(implied :~ Type, what :~ String) :~ Void:
+    unless t == implied
+    | fail(what +& " of the wrong type", val("type", t), val("expected type", implied))
   match r.code
   | cst_code_null:
       match t
@@ -1283,6 +1287,40 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
       when is_scalable(source, fun (nt): struct_body(nt, st.struct_tab))
       | unsupported("GEP constant with a scalable source type", val("type", source))
       GepConstant(source, operands[0], operands.drop(1), ~flags: flags, ~inrange: inrange)
+  | cst_code_ce_extractelt:
+      // [vecty, vec, indexty, index], or without indexty in older files
+      unless n == 3 || n == 4
+      | fail("extractelement constant record has the wrong number of fields")
+      type_at(st, f[0], "an extractelement constant")
+      when n == 4
+      | type_at(st, f[2], "an extractelement constant")
+      def c = ExtractElementConstant(get(f[1]), get(f[n - 1]))
+      def vt = vector_of(st.vtys.get(f[1]), "extractelement", ~who: who)
+      check_type(vt.element, "extractelement constant")
+      c
+  | cst_code_ce_insertelt:
+      // [vec, value, indexty, index], or without indexty in older files
+      unless n == 3 || n == 4
+      | fail("insertelement constant record has the wrong number of fields")
+      when n == 4
+      | type_at(st, f[2], "an insertelement constant")
+      def c = InsertElementConstant(get(f[0]), get(f[1]), get(f[n - 1]))
+      check_type(vector_of(st.vtys.get(f[0]), "insertelement", ~who: who), "insertelement constant")
+      c
+  | cst_code_ce_shufflevec || cst_code_ce_shufvec_ex:
+      // [v1, v2, mask], after the type of v1 and v2 if it isn't the result's
+      def start = if r.code == cst_code_ce_shufvec_ex | 1 | 0
+      check_exact(r, start + 3, "shufflevector constant")
+      when start == 1
+      | type_at(st, f[0], "a shufflevector constant")
+      def v1 = get(f[start])
+      def v2 = get(f[start + 1])
+      def m = get(f[start + 2])
+      def mt = vector_of(st.vtys.get(f[start + 2]), "shufflevector mask", ~who: who)
+      def mask = shuffle_mask(m, mt)
+      check_type(
+        shuffle_result_type(st.vtys.get(f[start]), mask, ~who: who), "shufflevector constant")
+      ShuffleVectorConstant(v1, v2, mask)
   | cst_code_inlineasm:
       check_length(r, 4, "inline asm")
       def fnty:
@@ -1360,10 +1398,6 @@ fun build_constant(st :~ St, r :~ bs.Record, t :~ Type, get) :~ Constant:
         ~deactivation_symbol: if full | pointer(f[4]) | NullConstant(st.vtys.get(f[3])))
   | cst_code_ce_select: unsupported("select constant expression")
   | cst_code_ce_cmp: unsupported("comparison constant expression")
-  | cst_code_ce_extractelt: unsupported("extractelement constant expression")
-  | cst_code_ce_insertelt: unsupported("insertelement constant expression")
-  | cst_code_ce_shufflevec || cst_code_ce_shufvec_ex:
-      unsupported("shufflevector constant expression")
   | cst_code_inlineasm_old || cst_code_inlineasm_old2 || cst_code_inlineasm_old3:
       unsupported("old-style inline asm (typed pointers)")
   | code: fail("unknown constant record", val("code", code))
@@ -2786,11 +2820,6 @@ fun cmp_result(t :~ Type) :~ Type:
   | v :: VectorType: VectorType(v.length, i1, ~scalable: v.scalable)
   | ~else: i1
 
-fun vector_of(t :~ Type, what :~ String) :~ VectorType:
-  match t
-  | v :: VectorType: v
-  | ~else: fail(what +& " operand is not a vector", val("type", t))
-
 // The type of an aggregate's element at a path of indices.
 fun indexed_type(st :~ St, t :~ Type, f :~ Array, start :~ Int, what :~ String) :~ Type:
   unless start < f.length()
@@ -2905,14 +2934,14 @@ fun decode_instruction(
       Select(c, a, b, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_extractelt:
       def a = cx.vt()
-      def vt = vector_of(cx.last, "extractelement")
+      def vt = vector_of(cx.last, "extractelement", ~who: who)
       def i = cx.vt()
       cx.done()
       cx.result := vt.element
       ExtractElement(a, i, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_insertelt:
       def a = cx.vt()
-      def vt = vector_of(cx.last, "insertelement")
+      def vt = vector_of(cx.last, "insertelement", ~who: who)
       def e = cx.v(vt.element)
       def i = cx.vt()
       cx.done()
@@ -2920,10 +2949,10 @@ fun decode_instruction(
       InsertElement(a, e, i, ~name: name, ~metadata: md, ~debug_loc: dl, ~debug_records: drs)
   | func_code_inst_shufflevec:
       def a = cx.vt()
-      def vt = vector_of(cx.last, "shufflevector")
+      def vt = vector_of(cx.last, "shufflevector", ~who: who)
       def b = cx.v(vt)
       def m = cx.vt()
-      def mt = vector_of(cx.last, "shufflevector mask")
+      def mt = vector_of(cx.last, "shufflevector mask", ~who: who)
       cx.done()
       def mask = shuffle_mask(m, mt)
       cx.result := VectorType(mask.length(), vt.element, ~scalable: vt.scalable)
@@ -3492,6 +3521,16 @@ class Finder(st :~ St, metadata :~ Array):
               type(k.source_type)
               value(k.base)
               for (e in k.indices): value(e)
+          | k :: ExtractElementConstant:
+              value(k.vec)
+              value(k.index)
+          | k :: InsertElementConstant:
+              value(k.vec)
+              value(k.value)
+              value(k.index)
+          | k :: ShuffleVectorConstant:
+              value(k.v1)
+              value(k.v2)
           | k :: PtrAuthConstant:
               value(k.pointer)
               value(k.addr_discriminator)

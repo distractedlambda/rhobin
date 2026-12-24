@@ -20,6 +20,8 @@ export:
   struct_body
   aggregate_element_type
   gep_result_type
+  vector_of
+  shuffle_result_type
 
 //==============================================================================
 // A map from the names of identified structs to their definitions.
@@ -71,6 +73,27 @@ fun gep_result_type(
         ~who: who, "GEP base is not a pointer or vector of pointers",
         error.val(~label: "type", base_type))
 
+// The type of a vector operand of `what`.
+fun vector_of(
+  t :: Type,
+  what :: String,
+  ~who: who :: String = "llvm.vector_of",
+) :: VectorType:
+  match t
+  | v :: VectorType: v
+  | ~else: error(~who: who, what +& " operand is not a vector", error.val(~label: "type", t))
+
+// The type of a shufflevector's result, given the type of its first operand.
+fun shuffle_result_type(
+  t :: Type,
+  mask :: List,
+  ~who: who :: String = "llvm.shuffle_result_type",
+) :: VectorType:
+  def v = vector_of(t, "shufflevector", ~who: who)
+  when mask.length() == 0
+  | error(~who: who, "shufflevector mask is empty")
+  VectorType(mask.length(), v.element, ~scalable: v.scalable)
+
 //==============================================================================
 // The type of an instruction's result (`#'void` for none).
 fun result_type(
@@ -79,10 +102,6 @@ fun result_type(
   structs :: Map,
   ~who: who :: String = "llvm.result_type",
 ) :: Type:
-  fun vector_of(t :: Type, what :: String) :: VectorType:
-    match t
-    | v :: VectorType: v
-    | ~else: error(~who: who, what +& " operand is not a vector", error.val(~label: "type", t))
   fun cmp_type(t :: Type) :: Type:
     match t
     | v :: VectorType: VectorType(v.length, i1, ~scalable: v.scalable)
@@ -126,13 +145,9 @@ fun result_type(
                    ~who: who, "extractvalue index is not valid for the type",
                    error.val(~label: "index", index), error.val(~label: "type", t))
   | i :: InsertValue: type_of(i.agg)
-  | i :: ExtractElement: vector_of(type_of(i.vec), "extractelement").element
+  | i :: ExtractElement: vector_of(type_of(i.vec), "extractelement", ~who: who).element
   | i :: InsertElement: type_of(i.vec)
-  | i :: ShuffleVector:
-      def v = vector_of(type_of(i.v1), "shufflevector")
-      when i.mask.length() == 0
-      | error(~who: who, "shufflevector mask is empty")
-      VectorType(i.mask.length(), v.element, ~scalable: v.scalable)
+  | i :: ShuffleVector: shuffle_result_type(type_of(i.v1), i.mask, ~who: who)
   | i :: VaArg: i.type
   | i :: Freeze: type_of(i.value)
   | _ :: (CatchSwitch || CatchPad || CleanupPad): #'token
@@ -166,6 +181,11 @@ fun constant_type(
         constant_type(k.base, global_type, ~who: who),
         for List (idx in k.indices): constant_type(idx, global_type, ~who: who),
         ~who: who)
+  | k :: ExtractElementConstant:
+      vector_of(constant_type(k.vec, global_type, ~who: who), "extractelement", ~who: who).element
+  | k :: InsertElementConstant: constant_type(k.vec, global_type, ~who: who)
+  | k :: ShuffleVectorConstant:
+      shuffle_result_type(constant_type(k.v1, global_type, ~who: who), k.mask, ~who: who)
   | _ :: InlineAsm: ptr
   | k :: BlockAddressConstant: global_type(k.function.name)
   | k :: DsoLocalEquivalent: global_type(k.global.name)

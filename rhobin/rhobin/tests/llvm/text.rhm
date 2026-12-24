@@ -61,7 +61,7 @@ for (name in ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "meta
               "program.bc", "exceptions.bc", "extras.bc", "types.bc", "ifunc.bc",
               "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc",
               "debug-info.bc", "debug.bc", "debug-O0.bc", "debug-loc.bc",
-              "local-metadata.bc", "vtables-cfi.bc"]):
+              "local-metadata.bc", "vector-constants.bc", "vtables-cfi.bc"]):
   def bstr = fixture_bytes(name)
   def m = llvm.Module.from_bytes(bstr)
   check_text(m, bstr)
@@ -396,6 +396,44 @@ check:
   ~is "!DILocation(scope: !0, inlinedAt: !4, isImplicitCode: true, atomGroup: 5, atomRank: 1)"
 check llvm.to_text(llvm.DIAssignID()) ~is "distinct !DIAssignID()"
 check llvm.to_text(llvm.DIExpression([0x10, 5])) ~is "!DIExpression(16, 5)"
+// Vector constant expressions. A shufflevector is written as a splat iff LLVM
+// reads the splat as the same shufflevector.
+block:
+  def sv2 = llvm.VectorType(2, i32, ~scalable: #true)
+  def poison = llvm.PoisonConstant(sv2)
+  def one = llvm.InsertElementConstant(poison, int(i32, 1), int(i64, 0))
+  def poison_text = "<vscale x 2 x i32> poison"
+  def one_text = "<vscale x 2 x i32> insertelement (<vscale x 2 x i32> poison, i32 1, i64 0)"
+  check llvm.to_text(one) ~is one_text
+  check:
+    llvm.to_text(llvm.ExtractElementConstant(one, int(i32, 3)))
+    ~is "i32 extractelement (" ++ one_text ++ ", i32 3)"
+  check:
+    llvm.to_text(llvm.ShuffleVectorConstant(one, poison, [0, 0]))
+    ~is "<vscale x 2 x i32> splat (i32 1)"
+  for ([v1, v2, mask, operands] in [
+         [one, one, [0, 0], [one_text, one_text, "<vscale x 2 x i32> zeroinitializer"]],
+         [one, poison, [#false, #false], [one_text, poison_text, "<vscale x 2 x i32> poison"]],
+         [one, poison, [0, 0, 0], [one_text, poison_text, "<vscale x 3 x i32> zeroinitializer"]],
+         [llvm.InsertElementConstant(poison, int(i32, 1), int(i32, 0)), poison, [0, 0],
+          ["<vscale x 2 x i32> insertelement (<vscale x 2 x i32> poison, i32 1, i32 0)",
+           poison_text, "<vscale x 2 x i32> zeroinitializer"]],
+         [llvm.InsertElementConstant(poison, int(i32, 0), int(i64, 0)), poison, [0, 0],
+          ["<vscale x 2 x i32> insertelement (<vscale x 2 x i32> poison, i32 0, i64 0)",
+           poison_text, "<vscale x 2 x i32> zeroinitializer"]]]):
+    check:
+      llvm.to_text(llvm.ShuffleVectorConstant(v1, v2, mask))
+      ~is ("<vscale x " +& mask.length() +& " x i32> shufflevector ("
+             ++ String.join(operands, ", ") ++ ")")
+  def v = llvm.UndefConstant(llvm.VectorType(2, i32))
+  check:
+    llvm.to_text(llvm.ShuffleVectorConstant(v, v, [3, #false, 0]))
+    ~is ("<3 x i32> shufflevector (<2 x i32> undef, <2 x i32> undef,"
+           ++ " <3 x i32> <i32 3, i32 poison, i32 0>)")
+  check:
+    llvm.to_text(llvm.ShuffleVectorConstant(poison, poison, [0, 1]))
+    ~throws "a scalable shufflevector's mask is not all zero or poison"
+
 // The attachments of a global value, several of which can be of a kind.
 check:
   llvm.to_text(llvm.GlobalVariable("g", i32, ~metadata: {"type": [2, 0], "a": 1}))

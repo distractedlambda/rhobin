@@ -52,7 +52,8 @@ block:
   for (name in ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc",
                 "program.bc", "exceptions.bc", "extras.bc", "types.bc", "ifunc.bc",
                 "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc",
-                "debug-info.bc", "debug.bc", "debug-O0.bc", "vtables-cfi.bc"]):
+                "debug-info.bc", "debug.bc", "debug-O0.bc", "vector-constants.bc",
+                "vtables-cfi.bc"]):
     def bstr = fixture_bytes(name)
     def path = Path.add(tmp.path, name)
     // `read` from a file gives what `from_bytes` gives.
@@ -497,6 +498,58 @@ block:
                 local("sie"), llvm.PoisonConstant(sv4), [0, 0, 0, 0], ~name: "sh4"),
               llvm.Alloca(llvm.NamedType("svpair"), ~name: "svp"),
               llvm.Ret(local("sh1"))])])]))
+
+// Constant expressions of vectors: in a module's constants and a function's,
+// with each other as operands, and with every form of mask (and the masks
+// shared by shufflevectors, or equal but not shared).
+block:
+  def v2 = llvm.VectorType(2, i64)
+  def sv4 = llvm.VectorType(4, i32, ~scalable: #true)
+  def sv2 = llvm.VectorType(2, i32, ~scalable: #true)
+  def address = llvm.CastConstant(#'ptrtoint, global("g"), i64)
+  def addresses = llvm.AggregateConstant(v2, [address, int(i64, 2)])
+  fun splat(t, v) :: llvm.ShuffleVectorConstant:
+    llvm.ShuffleVectorConstant(
+      llvm.InsertElementConstant(llvm.PoisonConstant(t), v, int(i64, 0)), llvm.PoisonConstant(t),
+      for List (_ in 0 .. (t :~ llvm.VectorType).length): 0)
+  def ones = splat(sv4, int(i32, 1))
+  def reversed = llvm.ShuffleVectorConstant(addresses, llvm.PoisonConstant(v2), [1, 0])
+  def widened:
+    llvm.ShuffleVectorConstant(
+      llvm.InsertElementConstant(llvm.PoisonConstant(sv2), int(i32, 5), int(i32, 1)),
+      splat(sv2, int(i32, 3)), [0, 0, 0, 0])
+  check_round_trip(
+    llvm.Module(
+      ~triple: triple,
+      ~datalayout: datalayout,
+      ~globals: [
+        llvm.GlobalVariable("g", i32),
+        llvm.GlobalVariable(
+          "x", i64, ~initializer: llvm.ExtractElementConstant(addresses, address)),
+        llvm.GlobalVariable(
+          "i", v2, ~initializer: llvm.InsertElementConstant(addresses, int(i64, 3), address))],
+      ~functions: [
+        define(
+          "constants", fn(sv4, [sv4, ptr]), ["v", "p"],
+          [bb(
+             "entry",
+             [llvm.Binary(#'add, local("v"), ones, ~name: "a"),
+              llvm.Binary(#'mul, local("a"), splat(sv4, int(i32, 7)), ~name: "b"),
+              llvm.Binary(#'xor, local("b"), widened, ~name: "c"),
+              llvm.Binary(#'or, local("c"), ones, ~name: "d"),
+              llvm.Store(
+                llvm.ShuffleVectorConstant(addresses, addresses, [3, #false, 0]), local("p"),
+                ~align: 8),
+              llvm.Store(
+                llvm.ShuffleVectorConstant(ones, widened, [#false, #false]), local("p"),
+                ~align: 8),
+              llvm.Store(llvm.ExtractElementConstant(widened, int(i32, 2)), local("p"), ~align: 4),
+              llvm.Store(reversed, local("p"), ~align: 8),
+              llvm.Ret(local("d"))])]),
+        // The same objects in another function's constants.
+        define(
+          "again", fn(v2, [ptr]), ["p"],
+          [bb("entry", [llvm.Store(ones, local("p"), ~align: 16), llvm.Ret(reversed)])])]))
 
 // Several attachments of a kind (even of the same node) on each kind of
 // global value.
