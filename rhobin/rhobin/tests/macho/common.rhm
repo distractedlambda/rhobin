@@ -1,6 +1,7 @@
 #lang rhombus/static
 
 import:
+  lib("racket/base.rkt") as rkt
   rhobin/macho
   rhombus/meta open
   rhombus/runtime_path
@@ -14,6 +15,8 @@ export:
   symbol_index
   find_command
   round_trips
+  u32
+  patched
 
 runtime_path.def fixtures: "fixtures"
 
@@ -27,6 +30,15 @@ fun fixture_bytes(name :: String) :: Bytes:
 fun load(name :: String) :: macho.Object:
   Port.Input.using ~file Path.add(fixtures, name):
     macho.Object.read()
+
+fun u32(bstr :: Bytes, pos :: Nat, ~big: big = #false) :: Nat:
+  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 4)
+
+// A copy of `bstr` with the little-endian 32-bit integer at `pos` replaced.
+fun patched(bstr :: Bytes, pos :: Nat, n :: Nat) :: Bytes:
+  def copy = bstr.copy()
+  copy.copy_from(pos, rkt.#{integer->integer-bytes}(n, 4, #false, #false))
+  copy
 
 fun section_index(obj :: macho.Object, segment :: String, name :: String) :: Nat:
   (for any (s in obj.sections, i in 0 ..): s.segment is_now segment.utf8_bytes() && s.name is_now name.utf8_bytes() && i)

@@ -3,12 +3,8 @@
 // Encoding objects built from scratch.
 
 import:
-  lib("racket/base.rkt") as rkt
   rhobin/macho
   "common.rhm" open
-
-fun u32(bstr :: Bytes, pos :: Nat, ~big: big = #false) :: Nat:
-  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 4)
 
 // An object defining `_answer`, which returns 42 (in AArch64 code), and
 // `_answer_ptr`, which points to it.
@@ -254,6 +250,70 @@ block:
   check (obj with (cls = #'macho32)).to_bytes().length() ~is 28
   check obj.sections ~is []
   check obj.symbols ~is []
+
+// The layout of the file: the load commands, the sections' contents, their
+// relocations, link-edit data, indirect symbols, symbols, and then strings.
+// Contents are aligned as their sections are, up to the size of a pointer.
+block:
+  def relocation = macho.Relocation(~offset: 0, ~type: 0, ~length: 0)
+  def obj:
+    macho.Object(
+      ~cpu_type: #'arm64,
+      ~commands: [
+        macho.SymbolTableCommand(~symbols: [macho.Symbol(~name: "_s")]),
+        macho.LinkEditDataCommand(~type: #'data_in_code, ~content: #"12345"),
+        macho.SegmentCommand(
+          ~sections: [
+            macho.ContentSection(~content: #"a", ~relocations: [relocation]),
+            macho.ContentSection(~content: #"bc", ~address: 0x10),
+            macho.ZeroFillSection(~size: 0x30, ~address: 0x40, ~alignment: 64),
+            macho.ContentSection(~content: #"def", ~address: 0x14, ~alignment: 4),
+            macho.ContentSection(
+              ~content: #"ghijklmn", ~address: 0x18, ~alignment: 64,
+              ~type: #'non_lazy_symbol_pointers,
+              ~relocations: [relocation, relocation],
+              ~indirect_symbols: [0])]),
+        macho.SegmentCommand(~sections: [macho.ZeroFillSection(~address: 0x100, ~size: 1)]),
+        macho.SegmentCommand(),
+        macho.DynamicSymbolTableCommand()])
+  check round_trips(obj) ~is #true
+  def bstr = obj.to_bytes()
+  def symtab = 32
+  def data_in_code = symtab + 24
+  def segment = data_in_code + 16
+  def segment2 = segment + 72 + 5 * 80
+  def segment3 = segment2 + 72 + 80
+  def dysymtab = segment3 + 72
+  def contents = dysymtab + 80
+  fun sections_field(pos :: Nat) :: List:
+    for List (i in 0 .. 5): u32(bstr, segment + 72 + 80 * i + pos)
+  check contents mod 8 ~is 0
+  check sections_field(48) ~is [contents, contents + 1, 0, contents + 4, contents + 8]
+  check bstr.subbytes(contents, contents + 16) ~is_now #"abc\0def\0ghijklmn"
+  def relocations = contents + 16
+  check sections_field(56) ~is [relocations, 0, 0, 0, relocations + 8]
+  check u32(bstr, data_in_code + 8) ~is relocations + 24
+  def indirect_symbols = relocations + 24 + 8
+  check u32(bstr, dysymtab + 56) ~is indirect_symbols
+  check u32(bstr, symtab + 8) ~is indirect_symbols + 8
+  check u32(bstr, symtab + 16) ~is indirect_symbols + 8 + 16
+  check bstr.length() ~is indirect_symbols + 8 + 16 + 8
+
+  // Each segment covers the addresses and the contents of its sections.
+  fun extent(pos :: Nat) :: List:
+    for List (field in [24, 32, 40, 48]): u32(bstr, pos + field)
+  check extent(segment) ~is [0, 0x70, contents, 16]
+  check extent(segment2) ~is [0, 0x101, 0, 0]
+  check extent(segment3) ~is [0, 0, 0, 0]
+
+// Reading and writing use the current ports by default.
+block:
+  def out = Port.Output.open_bytes()
+  parameterize { Port.Output.current: out }:
+    answer_object.write()
+  check out.get_bytes() ~is_now answer_object.to_bytes()
+  parameterize { Port.Input.current: Port.Input.open_bytes(out.get_bytes()) }:
+    check macho.Object.read() ~is answer_object
 
 // Section references count across segment commands.
 block:
