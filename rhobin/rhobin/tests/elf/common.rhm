@@ -14,6 +14,7 @@ export:
   find_symbol
   same_object
   round_trips
+  is_raised_by
 
 runtime_path.def fixtures: "fixtures"
 
@@ -69,3 +70,10 @@ fun round_trips(obj :: elf.Object) :: Boolean:
   same_object(obj2, obj)
     && out.get_bytes() is_now bstr
     && same_object(elf.Object.read(Port.Input.open_bytes(bstr)), obj)
+
+// Whether an error is one that the function `who` raises on purpose, rather
+// than one from an operation it uses internally.
+fun is_raised_by(e :: Exn, who :: String) :: Boolean:
+  def prefix = who ++ ": "
+  def len = prefix.length()
+  e.message.length() >= len && e.message.substring(0, len) == prefix

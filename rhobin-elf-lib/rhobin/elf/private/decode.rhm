@@ -28,18 +28,22 @@ class Shdr(
   align :~ Nat,
   entsize :~ Nat)
 
-// The string at `offset` in a string table.
+// The string at `offset` in a string table. ELF permits a string table to be
+// empty, in which case 0 is still a valid offset.
 fun string_at(table :~ Bytes, offset :~ Nat, what :~ String) :~ ImmutableBytes:
   def len = table.length()
-  unless offset < len
-  | fail(
-      what +& " name offset is outside its string table",
-      error.val(~label: "offset", offset),
-      error.val(~label: "string table size", len))
-  nul_terminated_bytes(table, offset, len)
-    || fail(
-         what +& " name is not NUL-terminated",
-         error.val(~label: "offset", offset))
+  cond
+  | offset < len:
+      nul_terminated_bytes(table, offset, len)
+        || fail(
+             what +& " name is not NUL-terminated",
+             error.val(~label: "offset", offset))
+  | offset .= 0: #""
+  | ~else:
+      fail(
+        what +& " name offset is outside its string table",
+        error.val(~label: "offset", offset),
+        error.val(~label: "string table size", len))
 
 //==============================================================================
 fun decode(bstr :: Bytes, make_object :: Function):
@@ -165,9 +169,10 @@ fun decode(bstr :: Bytes, make_object :: Function):
 
   def symbol_entry_size = if wide | 24 | 16
 
-  // Number of entries in a symbol table, including the null symbol.
+  // Number of entries in a symbol table, including the null symbol, which is
+  // counted even if the table is empty.
   fun symbol_count(elf_index :~ Nat) :~ Nat:
-    entry_count(hdr(elf_index), symbol_entry_size, "symbol table")
+    math.max(entry_count(hdr(elf_index), symbol_entry_size, "symbol table"), 1)
 
   //----------------------------------------------------------------------------
   def section_names :: maybe(Nat):
@@ -230,9 +235,9 @@ fun decode(bstr :: Bytes, make_object :: Function):
     def index_table :: maybe(Shdr) = index_tables[elf_index]
     match index_table
     | x :: Shdr:
-        unless x.size >= count * 4
+        unless count .= 1 || x.size >= count * 4
         | fail("extended-index section is smaller than its symbol table")
-        check_span(x.offset, count * 4, "extended-index section")
+        check_span(x.offset, x.size, "extended-index section")
     | ~else: #void
     fun symbol(k :~ Nat) :~ Symbol:
       def p = h.offset + k * symbol_entry_size
