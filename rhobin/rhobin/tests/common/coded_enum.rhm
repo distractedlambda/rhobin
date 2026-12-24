@@ -37,3 +37,15 @@ check:
   [encode_closed_flags(Set{#'a, #'c}), decode_closed_flags(5), decode_closed_flags(0),
    decode_closed_flags(7), decode_closed_flags(8)]
   ~is [5, Set{#'a, #'c}, Set{}, #false, #false]
+
+// Unnamed flags are separate bits, however high, and a number that has a name
+// is accepted as well as the name.
+check:
+  def high = (1 bits.(<<) 63) + (1 bits.(<<) 40)
+  [decode_open_flags(high + 1), encode_open_flags(decode_open_flags(high + 1)) == high + 1,
+   decode_open_flags(0), encode_open_flags(Set{}), encode_open_flags(Set{1, #'a, 8})]
+  ~is [Set{1 bits.(<<) 63, 1 bits.(<<) 40, #'a}, #true, Set{}, 0, 9]
+
+check:
+  [0 is_a OpenFlag, 3 is_a OpenFlag, 4 is_a ClosedFlag, 256 is_a Open, -1 is_a Open]
+  ~is [#false, #true, #false, #false, #false]

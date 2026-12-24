@@ -3,7 +3,9 @@
 // The string-table builder shared by the libraries.
 
 import:
+  lib("racket/base.rkt") as rkt
   rhobin/common/string_table open
+  rhombus/random open
 
 // The string at `offset` in `table`, up to the next NUL.
 fun string_at(table :: Bytes, offset :: Nat) :: Bytes:
@@ -79,3 +81,51 @@ check:
 check:
   StringTableBuilder().offset(0)
   ~throws "table is not finished"
+
+// A long common suffix, which is skipped rather than compared a byte at a time,
+// including where some of the strings are nothing but the suffix.
+check:
+  def suffix = Bytes.make(5000, 0x7A).snapshot()
+  def strs:
+    for List (i in 0 .. 20):
+      Bytes.make(i div 2, 0x61 + i mod 2).snapshot() ++ suffix
+  def (content, offsets) = build(strs)
+  // The two strings with the longest prefixes hold all the others.
+  content.length()
+  ~is 1 + 2 * (9 + 5000 + 1)
+
+//==============================================================================
+// Random strings over a few bytes, which share many suffixes: the table is as
+// small as can be, holding exactly the strings that aren't suffixes of others.
+
+fun random_strings(rnd :: Random) :: List.of(Bytes):
+  // The least and greatest bytes among them, which must sort apart from the
+  // end of a string.
+  def alphabet = [1, 2, 0x61, 0xFF]
+  def letters = rnd.random(1, 5)
+  def max_length = rnd.random(1, 12)
+  for List (i in 0 .. rnd.random(60)):
+    def b = Bytes.make(rnd.random(max_length + 1))
+    for (j in 0 .. b.length()): b[j] := alphabet[rnd.random(letters)]
+    b.snapshot()
+
+fun least_size(strs :: List.of(Bytes)) :: Nat:
+  def distinct = Set.to_list(Set(& strs))
+  fun is_suffix(a :: Bytes, b :: Bytes) :: Boolean:
+    def start = b.length() - a.length()
+    start > 0 && b.subbytes(start, b.length()) is_now a
+  for values(size = 1) (s :~ Bytes in distinct):
+    if s.length() == 0 || (for any (t in distinct): is_suffix(s, t))
+    | size
+    | size + s.length() + 1
+
+check:
+  def rnd = Random()
+  parameterize { Random.current: rnd }:
+    rkt.#{random-seed}(1)
+  for any (i in 0 .. 500):
+    def strs = random_strings(rnd)
+    // (`build` checks that every string is at its offset.)
+    def (content, _) = build(strs)
+    content.length() != least_size(strs) && strs
+  ~is #false

@@ -21,7 +21,9 @@ fun build_list(n :~ Nat, make :~ Function.of_arity(1)) :~ List:
 
 // A list of an array's elements. Filling an array in a loop and converting
 // it is several times faster than `for List`, and avoids `build_list`'s call
-// of an unknown function per element.
+// of an unknown function per element. The list can share the array's storage
+// (as `vector->treelist` does with a short array), so the array must not
+// change afterward.
 fun array_to_list(arr :~ Array) :~ List:
   treelist.#{vector->treelist}(arr)
 

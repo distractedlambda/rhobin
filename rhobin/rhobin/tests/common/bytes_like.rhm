@@ -26,3 +26,15 @@ check:
 check:
   Named(#'x)
   ~throws "does not satisfy annotation"
+
+// `bytes_snapshot` copies mutable byte strings too, but doesn't accept strings.
+class Content(bstr :: bytes_snapshot)
+
+check:
+  def mutable_bytes = Bytes.make(2, 0xFF)
+  def c = Content(mutable_bytes)
+  mutable_bytes[0] := 0
+  [c.bstr, c.bstr is_a ImmutableBytes]
+  ~is [#"\xFF\xFF", #true]
+
+check Content("ab") ~throws "does not satisfy annotation"
