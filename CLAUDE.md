@@ -6,6 +6,18 @@ Racket package:
 - `rhobin/`: umbrella package. Holds the Scribble docs and tests for **all** the libraries, and
   depends on every `rhobin-*-lib` package.
 - `rhobin-<name>-lib/`: one library per package. Implementation only: no docs, no tests.
+- `rhobin-llvm-<part>-lib/`: the parts of the LLVM library, of which `rhobin-llvm-lib` holds only
+  `rhobin/llvm`, a module that reexports all of their public modules:
+  - `common`: the visitors, types, attributes, and enumerations (one public module for each topic),
+    and the private modules that the others share (`rhobin/llvm/private/*`: codes, the bitstream
+    layer, and so on).
+  - `decode` (`rhobin/llvm/decode`), `builder` (`rhobin/llvm/builder`), and `text`
+    (`rhobin/llvm/text`), which depend on `common` but not on each other. Keep it that way.
+  - All the public modules are `rhobin/llvm/<module>`, documented as imported with `open`, each on a
+    page of its own (`scribblings/llvm/<module>.scrbl`). When adding one, add it to
+    `rhobin/llvm.rhm` (`tests/llvm/modules.rhm` checks that) and to `llvm.scrbl`. In a page's
+    `meta_label` imports, list the modules that it refers to rather than `rhobin/llvm`, since
+    references such as `ModuleVisitor.int` have no link through a reexport.
 - `rhobin-common-lib/`: internal helpers shared by the libraries (`rhobin/common/*`), such as
   integer access in byte strings and the string-table builder. It isn't a public API, so it's
   undocumented, but it's tested in `rhobin/rhobin/tests/common/`. Put code here once a second
@@ -57,8 +69,9 @@ rhobin-<name>-lib/
     and `llvm-dis`), and the text printer's IR too (reassembling its text with `llvm-as` and
     comparing what `llvm-dis` prints), when those tools are on `PATH`, and silently skip
     those checks otherwise.
-    `rhobin-llvm-lib` follows the bitcode of one LLVM release (currently 23, whose
-    `LLVMBitCodes.h` its `codes.rhm` mirrors), so use tools of that release.
+    The LLVM libraries follow the bitcode of one LLVM release (currently 23, whose
+    `LLVMBitCodes.h` the `codes.rhm` of `rhobin-llvm-common-lib` mirrors), so use tools of that
+    release.
   - The aarch64, x86, and disasm tests are round trips through an assembler: they print
     instructions (or whole objects as assembly), reassemble them with `llvm-mc`, and require the
     original bytes (and relocations) back. They skip those checks without `llvm-mc` on `PATH`.
