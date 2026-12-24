@@ -80,10 +80,12 @@ class Unknown():
     PrintDesc.list("Unknown(", [recur(address, ~mode: mode), recur(word, ~mode: mode)], ")")
 
 fun symbolized_operands(opcode :: Symbol, operands :: List, sym :: Symbolic) :: maybe(List):
+  // (The kinds of registers tell these from SVE's `add` and `sub` of an
+  // immediate and SME's `ldr` and `str` of `zt0`, which have no relocations.)
   match opcode
   | #'add || #'adds || #'sub || #'subs:
       match operands
-      | [rd, rn, _ :: Imm, & rest]: [rd, rn, sym, & rest]
+      | [rd :: Reg, rn, _ :: Imm, & rest]: [rd, rn, sym, & rest]
       | ~else: #false
   | #'movz || #'movn || #'movk:
       match operands
@@ -92,7 +94,7 @@ fun symbolized_operands(opcode :: Symbol, operands :: List, sym :: Symbolic) :: 
   | #'ldr || #'str || #'ldrb || #'strb || #'ldrh || #'strh || #'ldrsb || #'ldrsh
       || #'ldrsw || #'prfm:
       match operands
-      | [r, MemOffset(base, _)]: [r, MemOffset(base, sym)]
+      | [r :: Reg || Prefetch, MemOffset(base, _)]: [r, MemOffset(base, sym)]
       | [r, _ :: Target]: [r, sym]
       | ~else: #false
   | ~else:

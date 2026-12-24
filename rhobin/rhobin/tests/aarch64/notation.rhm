@@ -386,6 +386,59 @@ check:
   aarch64.ZA(2, #'h)
   ~throws "no such tile"
 
+// Only part of a byte string, which starts at `address`, and which can end
+// with a partial word or be empty.
+check:
+  def bstr = #"\xff\x1f\x20\x03\xd5\xc0\x03\x5f\xd6"
+  fun texts(~start: start, ~end: end):
+    for List (i in aarch64.decode_bytes(bstr, ~start: start, ~end: end, ~address: 0x40)):
+      [i.address, i.to_string()]
+  [texts(~start: 1, ~end: 9), texts(~start: 1, ~end: 8), texts(~start: 5, ~end: 9),
+   texts(~start: 9, ~end: 9)]
+  ~is [[[0x40, "nop"], [0x44, "ret"]], [[0x40, "nop"]], [[0x40, "ret"]], []]
+
+check:
+  aarch64.decode_bytes(#"\0\0\0\0", ~start: 3, ~end: 2)
+  ~throws "range is out of bounds"
+
+check:
+  aarch64.decode_bytes(#"\0\0\0\0", ~end: 5)
+  ~throws "range is out of bounds"
+
+check:
+  aarch64.decode(0x100000000)
+  ~throws "does not satisfy annotation"
+
+// Register 31 is a zero register or a stack pointer, by kind.
+check:
+  for List (r in [aarch64.Reg(#'x, 31), aarch64.Reg(#'wsp, 31), aarch64.Reg(#'w, 30),
+                  aarch64.Reg(#'d, 31)]):
+    [r.to_string(), r.is_x, r.is_gpr, r.is_zr, r.is_sp]
+  ~is [
+    ["xzr", #true, #true, #true, #false],
+    ["wsp", #false, #true, #false, #true],
+    ["w30", #false, #true, #false, #false],
+    ["d31", #false, #false, #false, #false]]
+
+check:
+  aarch64.Reg(#'sp, 30)
+  ~throws "the stack pointer is register 31"
+
+check:
+  for List (c in 0 .. 16):
+    def cond = aarch64.Cond(c)
+    cond.name ++ " " ++ cond.inverse.name
+  ~is [
+    "eq ne", "ne eq", "hs lo", "lo hs", "mi pl", "pl mi", "vs vc", "vc vs",
+    "hi ls", "ls hi", "ge lt", "lt ge", "gt le", "le gt", "al nv", "nv al"]
+
+// A read-only register has no name to write it by.
+check:
+  def reads = aarch64.decode(0xd53be040).operands[1]
+  def writes = aarch64.decode(0xd51be040).operands[0]
+  [(reads :~ aarch64.SysReg).to_string(), (writes :~ aarch64.SysReg).to_string()]
+  ~is ["cntvct_el0", "s3_3_c14_c0_2"]
+
 //==============================================================================
 // Symbolization
 
@@ -404,6 +457,10 @@ check:
     symbolized(0x90000000, "foo"),
     symbolized(0x90000000, "_foo@PAGE"),
     symbolized(0x10000000, "foo"),
+    symbolized(0x74c10000, "foo"),
+    symbolized(0x75018000, "foo"),
+    symbolized(0x5500001f, "foo"),
+    symbolized(0xf380001f, "foo"),
     symbolized(0x58000001, "foo"),
     symbolized(0x18000001, "foo"),
     symbolized(0xd8000000, "foo"),
@@ -417,6 +474,10 @@ check:
     "adrp x0, foo",
     "adrp x0, _foo@PAGE",
     "adr x0, foo",
+    "cbeq w0, w1, foo",
+    "cbgt w0, #0x3, foo",
+    "retaasppc foo",
+    "autiasppc foo",
     "ldr x1, foo",
     "ldr w1, foo",
     "prfm pldl1keep, foo",
@@ -483,8 +544,12 @@ check:
     symbolized(0xa9ff07e0, "foo"),
     symbolized(0xd65f03c0, "foo"),
     symbolized(0x00010000, "foo"),
+    symbolized(0x2560e020, "foo"),  // add z0.h, z0.h, #1, lsl #8
+    symbolized(0x25a1c020, "foo"),  // sub z0.s, z0.s, #1
+    symbolized(0xe11f8000, "foo"),  // ldr zt0, [x0]
+    symbolized(0xe13f8000, "foo"),  // str zt0, [x0]
   ]
-  ~is [#false, #false, #false, #false, #false]
+  ~is [#false, #false, #false, #false, #false, #false, #false, #false, #false]
 
 // An instruction with a quirk has no relocatable value, since it could
 // print as `.inst` (and lose the expression).
