@@ -1694,18 +1694,6 @@ block:
 //==============================================================================
 // Errors: malformed input
 
-// Rewrites the records of a fixture's tree (or of other bitcode), by a
-// function from a record and the IDs of its enclosing blocks to a
-// replacement record.
-fun rewrite(name :: String || Bytes, f) :: Bytes:
-  fun walk(items :: List, ids :: List) :: List:
-    for List (item in items):
-      match item
-      | b :: bs.Block: bs.Block(b.id, walk(b.items, ids.add(b.id)))
-      | r :: bs.Record: f(r, ids)
-  def bstr = match name | s :: String: fixture_bytes(s) | b: b
-  bs.write_bitcode(walk(bs.read_bitcode(bstr), []))
-
 fun from_bytes(bstr :: Bytes):
   llvm.Module.from_bytes(bstr)
 

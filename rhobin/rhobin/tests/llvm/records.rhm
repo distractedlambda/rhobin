@@ -1,0 +1,516 @@
+#lang rhombus/static
+
+// Records that this library (and usually LLVM 23) doesn't write: forms from
+// older versions of LLVM that its reader still takes, which must decode to a
+// module that `llvm-dis` prints like the original (when it's on PATH); and
+// malformed records of every kind, which must fail with the decoder's errors.
+
+import:
+  rhobin/llvm
+  rhobin/llvm/private/bitstream as bs
+  rhobin/llvm/private/codes open
+  "common.rhm" open
+
+def i1 = llvm.i1
+def i8 = llvm.i8
+def i32 = llvm.i32
+def i64 = llvm.i64
+def ptr = llvm.ptr
+
+fun local(n) :: llvm.LocalRef:
+  llvm.LocalRef(n)
+
+fun int(t, v) :: llvm.IntConstant:
+  llvm.IntConstant(t, v)
+
+fun chars(s :: Bytes) :: List:
+  for List (c in s): c
+
+//==============================================================================
+// Older forms
+
+// Decodes the bitcode of `m`, rewritten to have records of an older form,
+// whose module encodes to bitcode that `llvm-dis` prints like the original.
+// Each of `edits` is a list of a block's ID and those of the ones around it
+// (but for the module's), the code of the records to replace in it, and a
+// function from the list of a record's fields to a record or a list of them.
+fun decode_old(m :: llvm.Module, & edits :: List) :: llvm.Module:
+  def old:
+    rewrite(
+      m.to_bytes(),
+      fun (r :: bs.Record, ids :: List):
+        def f:
+          for any ([block_ids, code, f] in edits):
+            [module_block_id, & block_ids] == ids && code == r.code && f
+        if f | (f :~ Function)(r.fields.to_list()) | r)
+  def decoded = llvm.Module.from_bytes(old)
+  check disassemble(decoded.to_bytes().snapshot()) ~is disassemble(old)
+  decoded
+
+fun one_function(type, param_names, insts :: List, ~datalayout: datalayout = "") :: llvm.Module:
+  llvm.Module(
+    ~datalayout: datalayout,
+    ~functions: [
+      llvm.Function(
+        "f", type,
+        ~param_names: param_names,
+        ~blocks: [llvm.Block("entry", insts)])])
+
+// SELECT, whose condition is always an `i1`, and which is otherwise like a
+// VSELECT without fast-math flags or forward references.
+block:
+  def m:
+    one_function(
+      llvm.FunctionType(i32, [i1, i32, i32]), ["c", "x", "y"],
+      [llvm.Select(local("c"), local("x"), local("y"), ~name: "s"), llvm.Ret(local("s"))])
+  check:
+    decode_old(
+      m,
+      [[function_block_id], func_code_inst_vselect, fun (fs): bs.Record(func_code_inst_select, fs)])
+    ~is m
+
+// A shufflevector's mask as an integer constant of a vector type, which LLVM
+// can represent splats with.
+block:
+  def v = llvm.VectorType(2, i32)
+  def m:
+    one_function(
+      llvm.FunctionType(v, [v]), ["v"],
+      [llvm.ShuffleVector(local("v"), local("v"), [3, 3], ~name: "s"), llvm.Ret(local("s"))])
+  check:
+    decode_old(
+      m,
+      [[function_block_id, constants_block_id], cst_code_data,
+       fun (_): bs.Record(cst_code_integer, [bs.encode_signed(3)])])
+    ~is m
+
+// Constant GEPs without flags: [source type, (type, value)*].
+block:
+  fun gep_module(flags) :: llvm.Module:
+    llvm.Module(
+      ~globals: [
+        llvm.GlobalVariable(
+          "g", ptr,
+          ~initializer: llvm.GepConstant(i8, llvm.GlobalRef("g"), [int(i64, 4)], ~flags: flags))])
+  for ([code, flags] in [[cst_code_ce_gep_old, Set{}],
+                         [cst_code_ce_inbounds_gep, Set{#'inbounds}]]):
+    check:
+      decode_old(
+        gep_module(Set{}),
+        [[constants_block_id], cst_code_ce_gep,
+         fun ([source, _, & operands]): bs.Record(code, [source, & operands])])
+      ~is gep_module(flags)
+
+// Module asm in several records, some without a newline at the end.
+check:
+  decode_old(
+    llvm.Module(~asm: [llvm.AsmFragment("nop\n")]),
+    [[], module_code_asm,
+     fun (_):
+       for List (s in [#"a", #"", #"b\n", #"c"]):
+         bs.Record(module_code_asm, chars(s))])
+    .asm
+  ~is [llvm.AsmFragment("a\nb\nc\n")]
+
+// A function without an address space, which is then the data layout's for
+// programs.
+check:
+  decode_old(
+    one_function(llvm.FunctionType(#'void), [], [llvm.Ret()], ~datalayout: "e-P2-A5"),
+    [[], module_code_function, fun (fs :: List): bs.Record(module_code_function, fs.take(18))])
+    .functions[0].addrspace
+  ~is 2
+
+// Metadata strings as records of their own, and a kind in the module's
+// metadata block.
+block:
+  def m:
+    llvm.Module(
+      ~globals: [llvm.GlobalVariable("g", i32, ~metadata: {"custom": 0})],
+      ~metadata: [llvm.MDNode([#"one", #"two"])])
+  def mutable kind = #false
+  check:
+    decode_old(
+      m,
+      [[metadata_kind_block_id], metadata_kind,
+       fun ([id, & name] :: List):
+         def r = bs.Record(metadata_kind, [id, & name])
+         if name == chars(#"custom")
+         | kind := r
+           []
+         | r],
+      [[metadata_block_id], metadata_strings,
+       fun (_):
+         [kind,
+          bs.Record(metadata_string_old, chars(#"one")),
+          bs.Record(metadata_string_old, chars(#"two"))]])
+    ~is m
+
+// MMX's type, which is now a vector.
+check:
+  decode_old(
+    llvm.Module(~globals: [llvm.GlobalVariable("g", i64)]),
+    [[type_block_id_new], type_code_integer, fun (_): bs.Record(type_code_x86_mmx)])
+    .globals[0].type
+  ~is llvm.VectorType(1, i64)
+
+//==============================================================================
+// Malformed records
+
+// The types of the modules below, whose IDs are their positions.
+def [void_t, i32_t, float_t, ptr_t, i8_t, array_t, vector_t, bytes_t, fp128_t, opaque_t, ptrs_t,
+     fn_t, void_fn_t]:
+  for List (i in 0 .. 13): i
+def type_rows:
+  [[type_code_void],
+   [type_code_integer, 32],
+   [type_code_float],
+   [type_code_opaque_pointer, 0],
+   [type_code_integer, 8],
+   [type_code_array, 2, i32_t],
+   [type_code_vector, 2, i32_t],
+   [type_code_array, 2, i8_t],
+   [type_code_fp128],
+   [type_code_struct_name, 0x73],
+   [type_code_opaque, 0],
+   [type_code_array, 2, ptr_t],
+   // i32 (i32, float, ptr, <2 x i32>)
+   [type_code_function, 0, i32_t, i32_t, float_t, ptr_t, vector_t],
+   [type_code_function, 0, void_t]]
+
+// The items of a block, each a list of a record's code and fields or a block.
+fun items(rows :: List) :: List:
+  for List (row in rows):
+    match row
+    | [code, & fields]: bs.Record(code, fields)
+    | b :: bs.Block: b
+
+fun bc_block(id, & rows) :: bs.Block:
+  bs.Block(id, items(rows))
+
+// A type block, which starts with the number of types.
+fun types(& rows) :: bs.Block:
+  def n:
+    for values(n = 0) (row in rows):
+      match row
+      | [code, & _] when code != type_code_struct_name && code != type_code_numentry: n + 1
+      | ~else: n
+  bc_block(type_block_id_new, [type_code_numentry, n], & rows)
+
+fun module_bytes(rows :: List) :: Bytes:
+  bs.write_bitcode([bs.Block(module_block_id, items(rows))])
+
+fun check_malformed(bstr :: Bytes, what):
+  check llvm.Module.from_bytes(bstr) ~throws ("llvm.Module.from_bytes: " +& what)
+
+def version = [module_code_version, 2]
+
+// A module of the types above and the given rows.
+fun with_types(& rows) :: Bytes:
+  module_bytes([version, types(& type_rows), & rows])
+
+check llvm.Module.from_bytes(with_types()) ~is llvm.Module(~structs: [llvm.NamedStruct("s")])
+
+// GLOBALVAR and FUNCTION records, up to the comdat, and the other fields'
+// defaults.
+fun globalvar(fields :: Map = {}) :: List:
+  record_row(
+    [module_code_globalvar, 0, 0, i32_t, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], fields)
+fun function(fields :: Map = {}) :: List:
+  record_row(
+    [module_code_function, 0, 0, fn_t, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], fields)
+fun record_row(default :: List, fields :: Map) :: List:
+  for values(row :: List = default) ((i :: Int, v) in fields):
+    row.set(i + 1, v)
+
+// The module's own records.
+check_malformed(module_bytes([]), "no version record in the module")
+check_malformed(module_bytes([[module_code_triple]]), "module records before the version record")
+for ([rows, what] in [
+       [[[99]], "unknown module record"],
+       [[globalvar({2: void_t})], "invalid type of a global variable"],
+       [[globalvar({8: 3})], "unknown visibility"],
+       [[globalvar({9: 5})], "unknown thread-local mode"],
+       [[globalvar({10: 3})], "unknown unnamed_addr kind"],
+       [[globalvar({13: 1})], "invalid comdat index"],
+       [[function({3: 1024})], "invalid calling convention"],
+       [[function({10: 1})], "invalid GC name index"],
+       [[function({18: 0x1000000})], "function address space is too large"],
+       [[globalvar(), bc_block(constants_block_id), globalvar()],
+        "global value record after the module's constants, metadata, or functions"],
+       [[function()], "missing function bodies"],
+       [[bc_block(function_block_id, [func_code_declareblocks, 1])],
+        "more function blocks than function definitions"],
+       [[bc_block(operand_bundle_tags_block_id, [9])], "unknown operand bundle tag record"]]):
+  check_malformed(with_types(& rows), what)
+block:
+  // The string table holds a single name, which both globals have.
+  def named = globalvar({1: 1})
+  check_malformed(
+    bs.write_bitcode(
+      [bs.Block(module_block_id, items([version, types(& type_rows), named, named])),
+       bs.Block(strtab_block_id, [bs.Record(strtab_blob, [], ~blob: #"g")])]),
+    "duplicate global name")
+
+// Types.
+for ([rows, what] in [
+       [[[type_code_numentry, 1]], "several NUMENTRY records in the type block"],
+       [[[99]], "unknown type record"],
+       [[[type_code_integer, 0]], "invalid integer type width"],
+       [[[type_code_void], [type_code_array, 2, 0]], "invalid array element type"],
+       [[[type_code_void], [type_code_function, 0, 0, 0]], "invalid function parameter type"],
+       [[[type_code_void], [type_code_struct_anon, 0, 0]], "invalid element type of"],
+       [[[type_code_integer, 8], [type_code_vector, 2, 0, 1, 0]],
+        "vector type record has the wrong number of fields"],
+       [[[type_code_array, 2, 1], [type_code_integer, 8]],
+        "forward reference to a type that is not an identified struct"],
+       [[[type_code_struct_name, 0x73], [type_code_integer, 8]],
+        "struct name record not followed by an identified struct"],
+       [[[type_code_struct_name, 0x73], [type_code_struct_name, 0x74], [type_code_opaque, 0]],
+        "struct name record not followed by an identified struct"],
+       [[[type_code_integer, 8], [type_code_struct_name, 0x73]],
+        "struct name record not followed by an identified struct"],
+       [[bs.Block(99, [])], "block inside the type block"]]):
+  check_malformed(module_bytes([version, types(& rows)]), what)
+check_malformed(
+  module_bytes([version, bc_block(type_block_id_new, [type_code_void])]),
+  "type block does not start with its number of entries")
+check_malformed(
+  module_bytes([version, bc_block(type_block_id_new, [type_code_numentry, 2], [type_code_void])]),
+  "number of types differs from the type block's count")
+check_malformed(
+  module_bytes([version, types([type_code_void]), types([type_code_void])]),
+  "several type blocks")
+
+// Attributes, where a group is [group, index, attributes...].
+block:
+  def group = [paramattr_grp_code_entry, 1, 0xFFFFFFFF]
+  for ([groups, lists, what] in [
+         [[[99]], [], "unknown attribute group record"],
+         [[group, group], [], "duplicate attribute group"],
+         [[[paramattr_grp_code_entry, 1, 1 bits.(<<) 32]], [], "invalid attribute group index"],
+         [[group ++ [attr_range, encode_attr_kind(#'range), 128, 1]], [],
+          "attribute group record ends inside a range"],
+         [[group ++ [attr_range, encode_attr_kind(#'range), 0, 0, 0]], [],
+          "invalid range attribute width"],
+         [[group], [[paramattr_code_entry_old, 0, 0]], "unsupported old-style attribute record"],
+         [[group], [[99]], "unknown attribute record"]]):
+    check_malformed(
+      with_types(
+        bc_block(paramattr_group_block_id, & groups),
+        bc_block(paramattr_block_id, & lists)),
+      what)
+  check_malformed(
+    with_types(
+      bc_block(paramattr_group_block_id, group),
+      bc_block(paramattr_block_id, [paramattr_code_entry, 1]),
+      bc_block(paramattr_block_id, [paramattr_code_entry, 1])),
+    "several attribute blocks")
+
+// Constants, after a global variable (whose value ID is 0), with the type that
+// a SETTYPE record gives them.
+for ([type, row, what] in [
+       [float_t, [cst_code_integer, 2], "integer constant of a non-integer type"],
+       [float_t, [cst_code_wide_integer, 2, 0], "integer constant of a non-integer type"],
+       [i8_t, [cst_code_wide_byte, 2], "byte constant of a non-byte type"],
+       [i32_t, [cst_code_float, 0], "floating-point constant of a non-floating-point type"],
+       [fp128_t, [cst_code_float, 0, 0, 0], "128-bit floating-point constant has too many fields"],
+       [opaque_t, [cst_code_aggregate, 0], "aggregate constant of an opaque struct"],
+       [i32_t, [cst_code_aggregate, 0], "aggregate constant of a non-aggregate type"],
+       [ptrs_t, [cst_code_aggregate, 0], "aggregate constant has the wrong number of elements"],
+       [ptrs_t, [cst_code_aggregate, 0, 1], "constant refers to itself"],
+       [bytes_t, [cst_code_string, 1, 256], "string constant element does not fit in a byte"],
+       [bytes_t, [cst_code_string, 1], "string constant of the wrong type"],
+       [array_t, [cst_code_cstring, 1], "string constant of the wrong type"],
+       [i32_t, [cst_code_data, 1], "data constant of a non-sequential type"],
+       [ptrs_t, [cst_code_data, 1, 2], "data constant of an unsupported element type"],
+       [i32_t, [cst_code_ce_cast, 99, ptr_t, 0], "unknown cast opcode"],
+       [i32_t, [cst_code_ce_binop, 0, 0], "binary constant record has the wrong number of fields"],
+       [i32_t, [cst_code_ce_binop, 99, 0, 0], "unknown binary opcode"],
+       [i32_t, [cst_code_ce_binop, 0, 0, 0, 4], "invalid flags on a binary constant"],
+       [float_t, [cst_code_ce_unop, 1, 0], "invalid unary constant"],
+       [ptr_t, [cst_code_ce_gep, i8_t, 1 bits.(<<) 10, ptr_t, 0], "invalid GEP flags"],
+       [ptr_t, [cst_code_ce_gep, i8_t, 0, ptr_t], "GEP constant record has the wrong number of"],
+       [ptr_t, [cst_code_ce_gep_with_inrange, i8_t], "GEP constant record is too short"],
+       [ptr_t, [cst_code_ce_gep_with_inrange, i8_t, 0, 128, 9, 0],
+        "GEP constant record ends inside its inrange"],
+       [ptr_t, [cst_code_inlineasm, i32_t, 0, 0, 0], "inline asm type is not a function type"],
+       [ptr_t, [cst_code_inlineasm, void_fn_t, 16, 0, 0], "unknown inline asm flags"],
+       [ptr_t, [cst_code_inlineasm, void_fn_t, 0, 9, 0], "inline asm record is too short"],
+       [ptr_t, [cst_code_inlineasm, void_fn_t, 0, 0, 9],
+        "inline asm record has the wrong number of fields"],
+       [ptr_t, [cst_code_inlineasm_old, 0, 0, 0], "unsupported old-style inline asm"],
+       [i32_t, [cst_code_no_cfi_value, ptr_t, 0], "no_cfi constant of the wrong type"],
+       [i32_t, [cst_code_ptrauth2, 0, 0, 0, 0, 0], "ptrauth constant of the wrong type"],
+       [i32_t, [99], "unknown constant record"]]):
+  check_malformed(
+    with_types(globalvar(), bc_block(constants_block_id, [cst_code_settype, type], row)), what)
+
+// Metadata, after a global variable and an alias, whose value IDs are 0 and 1.
+for ([row, what] in [
+       [[metadata_value, void_t, 0], "invalid type of a metadata value"],
+       [[metadata_value, ptr_t, 2], "invalid value ID in metadata"],
+       [[metadata_old_node, 0], "unsupported old-style metadata record"],
+       [[metadata_name, 0x6E], "metadata name not followed by named metadata"],
+       [[metadata_named_node], "named metadata without a name"],
+       [[metadata_strings, 1, 0], "metadata strings record has no blob"],
+       [[metadata_global_decl_attachment, 0, 0],
+        "global attachment record has the wrong number of fields"],
+       [[metadata_global_decl_attachment, 1, 0, 0], "metadata attachment on an alias"],
+       [[99], "unknown metadata record"],
+       // Of nodes, whose first field is 1 if they're distinct.
+       [[metadata_subrange], "DISubrange record is too short"],
+       [[metadata_subrange, 6, 0, 0], "DISubrange record has an unknown version"],
+       [[metadata_enumerator, 4, 0, 0, 0], "DIEnumerator record has an invalid integer width"],
+       [[metadata_compile_unit, 1, 0x10000, & for List (_ in 0 .. 12): 0],
+        "DICompileUnit record has an invalid language"],
+       [[metadata_subprogram, 4, & for List (_ in 0 .. 17): 0],
+        "DISubprogram record has DISPFlags but no unit"],
+       [[metadata_expression, 8], "DIExpression record has an unknown version"]]):
+  check_malformed(
+    with_types(
+      globalvar(),
+      [module_code_alias, 0, 0, i32_t, 0, 0, 0],
+      bc_block(metadata_block_id, row)),
+    what)
+check_malformed(
+  with_types(bc_block(metadata_block_id, [metadata_name, 0x6E], [metadata_node])),
+  "metadata name not followed by named metadata")
+
+// Function bodies: `i32 @f(i32, float, ptr, <2 x i32>)`, whose value ID is 0.
+def [x, f, p, v]:
+  [1, 2, 3, 4]
+fun function_bytes(nblocks, rows :: List) :: Bytes:
+  with_types(
+    function(), bc_block(function_block_id, [func_code_declareblocks, nblocks], & rows))
+
+// An instruction (whose value ID, if any, is 5) before a `ret`. Its operands
+// are relative to that ID.
+def [rx, rf, rp, rv]:
+  [5 - x, 5 - f, 5 - p, 5 - v]
+def ret = [func_code_inst_ret, rx]
+check llvm.Module.from_bytes(function_bytes(1, [ret])) ~is_a llvm.Module
+for ([row, what] in [
+       [[99], "unknown instruction record"],
+       [[func_code_inst_store_old, rp, rx, 0, 0], "unsupported old-style instruction record"],
+       [[func_code_inst_freeze], "instruction record is too short"],
+       [[func_code_inst_freeze, 0 - 90 + (1 bits.(<<) 32), i32_t],
+        "invalid value ID in an instruction"],
+       [[func_code_inst_binop, rx, 90, 0], "invalid value ID in an instruction"],
+       [[func_code_inst_binop, rx, rx, 99], "unknown binary opcode"],
+       [[func_code_inst_binop, rp, rp, 99], "unknown binary opcode"],
+       [[func_code_inst_unop, rf, 1], "unknown unary opcode"],
+       [[func_code_inst_unop, rf, 0, 1 bits.(<<) 20], "invalid fast-math flags"],
+       [[func_code_inst_cast, rx, i8_t, 99], "unknown cast opcode"],
+       [[func_code_inst_cast, rx, i8_t, 9, 1], "invalid flags on a cast"],
+       [[func_code_inst_extractval, rx], "extractvalue has no indices"],
+       [[func_code_inst_extractval, rx, 0], "extractvalue index is not valid for the type"],
+       [[func_code_inst_extractval, rv, 0], "extractvalue operand is a vector"],
+       [[func_code_inst_extractelt, rx, rx], "extractelement operand is not a vector"],
+       [[func_code_inst_shufflevec, rv, rv, rv], "shufflevector mask is not a constant vector"],
+       [[func_code_inst_cmp2, rf, rf, 16], "invalid fcmp predicate"],
+       [[func_code_inst_cmp2, rx, rx, 0], "invalid icmp predicate"],
+       [[func_code_inst_cmp2, rx, rx, 32, 2], "invalid icmp flags"],
+       [[func_code_inst_landingpad, i32_t, 0, 1], "landingpad record is too short"],
+       [[func_code_inst_landingpad, i32_t, 0, 1, 2, rp], "unknown landingpad clause kind"],
+       [[func_code_inst_phi], "phi record is too short"],
+       [[func_code_inst_alloca, i32_t, i32_t, x, 1 bits.(<<) 11], "invalid alloca flags"],
+       [[func_code_inst_alloca, i32_t, i32_t, x, 0], "unsupported alloca without an explicit type"],
+       [[func_code_inst_load, rp, i32_t], "load record has the wrong number of fields"],
+       [[func_code_inst_load, rp, 0, 0], "unsupported load without an explicit type"],
+       [[func_code_inst_load, rp, void_t, 0, 0], "invalid type for a load"],
+       [[func_code_inst_load, rp, i32_t, 34, 0], "load alignment is too large"],
+       [[func_code_inst_loadatomic, rp, i32_t, 3, 0, 6],
+        "atomic load record has the wrong number of fields"],
+       [[func_code_inst_loadatomic, rp, i32_t, 0, 0, 6, 1], "atomic load without an alignment"],
+       [[func_code_inst_loadatomic, rp, i32_t, 3, 0, 4, 1], "invalid ordering for an atomic load"],
+       [[func_code_inst_loadatomic, rp, i32_t, 3, 0, 7, 1], "unknown atomic ordering"],
+       [[func_code_inst_store, rp, rx, 0], "store record has the wrong number of fields"],
+       [[func_code_inst_storeatomic, rp, rx, 3, 0, 6],
+        "atomic store record has the wrong number of fields"],
+       [[func_code_inst_storeatomic, rp, rx, 0, 0, 6, 1], "atomic store without an alignment"],
+       [[func_code_inst_storeatomic, rp, rx, 3, 0, 3, 1], "invalid ordering for an atomic store"],
+       [[func_code_inst_cmpxchg, rp, rx, rx, 0, 6, 1, 6],
+        "cmpxchg record has the wrong number of fields"],
+       [[func_code_inst_cmpxchg, rp, rx, rx, 0, 1, 1, 2, 0],
+        "invalid ordering for cmpxchg success"],
+       [[func_code_inst_cmpxchg, rp, rx, rx, 0, 6, 1, 4, 0],
+        "invalid ordering for cmpxchg failure"],
+       [[func_code_inst_atomicrmw, rp, rx, 0, 0, 6],
+        "atomicrmw record has the wrong number of fields"],
+       [[func_code_inst_atomicrmw, rp, rx, 99, 0, 6, 1], "unknown atomicrmw operation"],
+       [[func_code_inst_atomicrmw, rp, rx, 0, 0, 1, 1], "invalid ordering for atomicrmw"],
+       [[func_code_inst_fence, 6], "fence record has the wrong number of fields"],
+       [[func_code_inst_fence, 2, 1], "invalid ordering for a fence"],
+       [[func_code_inst_call, 0, 0, rp], "unsupported call without an explicit function type"],
+       [[func_code_inst_call, 0, 0x28000, 1], "call record is too short"],
+       [[func_code_inst_call, 0, 0x28000, 0, void_fn_t, rp],
+        "call has a fast-math flags field without flags"],
+       [[func_code_inst_call, 0, 0x48000, void_fn_t, rp], "invalid call flags"],
+       [[func_code_inst_call, 0, 0x8000, i32_t, rp], "call type is not a function type"],
+       [[func_code_inst_call, 0, 0x8000, void_fn_t, rp, rx], "instruction record has extra fields"],
+       [[func_code_inst_vaarg, ptr_t, rp], "va_arg record has the wrong number of fields"],
+       [[func_code_inst_br, 0, 0], "branch record has the wrong number of fields"],
+       [[func_code_inst_br, 9], "invalid block index in an instruction"],
+       [[func_code_inst_switch, i32_t, rx], "switch record has the wrong number of fields"],
+       [[func_code_inst_switch, i32_t, rx, 0, x, 0],
+        "switch case value is not an integer constant"],
+       [[func_code_inst_switch, 0x4B5 bits.(<<) 16, 0, 0],
+        "unsupported old-style switch record with case ranges"],
+       [[func_code_inst_indirectbr, ptr_t], "indirectbr record is too short"],
+       [[func_code_inst_invoke, 0, 0x2400, 0, 0, void_fn_t, rp], "invalid invoke flags"],
+       [[func_code_inst_invoke, 0, 0, 0, 0, rp],
+        "unsupported invoke without an explicit function type"],
+       [[func_code_inst_callbr, 0, 0x8000, 0, 9], "callbr record is too short"],
+       [[func_code_inst_callbr, 0, 0x8000, 0, 0, i32_t, rp],
+        "callbr type is not a function type"]]):
+  check_malformed(function_bytes(2, [row, ret]), what)
+
+// The blocks of a function, and the blocks within its.
+for ([nblocks, rows, what] in [
+       [0, [ret], "invalid DECLAREBLOCKS record"],
+       [1, [ret, ret], "instruction after the function's last block"],
+       [1, [ret, [func_code_inst_freeze, rx]], "instruction after the function's last block"],
+       [1, [[func_code_inst_freeze, rx]], "function's last block has no terminator"],
+       [2, [ret], "more blocks than instructions in a function"],
+       [1, [ret, bc_block(constants_block_id)], "constants block after a function's instructions"],
+       [1, [ret, bc_block(metadata_block_id)], "metadata block after a function's instructions"],
+       [1, [bc_block(metadata_block_id, [metadata_global_decl_attachment, 0, 0, 0]), ret],
+        "module metadata record in a function's metadata block"],
+       [1, [bc_block(metadata_block_id, [metadata_value, i32_t, x], [metadata_node, 1]), ret],
+        "function-local metadata in a node"],
+       [1, [bc_block(constants_block_id, [cst_code_settype, ptrs_t], [cst_code_aggregate, 0, p]),
+            ret],
+        "constant refers to a value that is not a constant"],
+       [1, [ret, bc_block(value_symtab_block_id, [9])], "unknown function symbol table record"],
+       [1, [ret, bc_block(metadata_attachment_id, [9])], "unknown metadata attachment record"],
+       [1, [ret, bc_block(metadata_attachment_id, [metadata_attachment, 1, 0, 0])],
+        "invalid instruction index in a metadata attachment"],
+       [1, [ret,
+            bc_block(metadata_attachment_id, [metadata_attachment, 0], [metadata_attachment, 0])],
+        "several metadata attachment records for an instruction"]]):
+  check_malformed(function_bytes(nblocks, rows), what)
+check_malformed(
+  with_types(function(), bc_block(function_block_id, ret)),
+  "function block without a DECLAREBLOCKS record")
+
+check_malformed(
+  with_types(
+    function(),
+    bc_block(metadata_kind_block_id, [metadata_kind, 0, 0x6B]),
+    bc_block(
+      function_block_id,
+      [func_code_declareblocks, 1],
+      ret,
+      bc_block(metadata_attachment_id, [metadata_attachment, 0, 0, 0]))),
+  "invalid metadata ID in an attachment")
+
+// An operand bundle that isn't followed by a call.
+for (rows in [[[func_code_operand_bundle, 0], ret],
+              [ret, [func_code_operand_bundle, 0]]]):
+  check_malformed(
+    with_types(
+      function(),
+      bc_block(operand_bundle_tags_block_id, [operand_bundle_tag, 0x74]),
+      bc_block(function_block_id, [func_code_declareblocks, 1], & rows)),
+    "operand bundle not followed by a call, invoke, or callbr")

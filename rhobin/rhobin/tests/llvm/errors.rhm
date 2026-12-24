@@ -429,15 +429,14 @@ check:
   def big = llvm.UndefConstant(llvm.ArrayType(1 bits.(<<) 33, i32))
   encode(y_module([llvm.ExtractValue(big, [1 bits.(<<) 32], ~name: "y")]))
   ~throws "extractvalue index is too large"
-check:
-  encode(y_module([llvm.ExtractElement(llvm.UndefConstant(llvm.VectorType(2, i32)), g, ~name: "y")]))
-  ~throws "extractelement index is not an integer"
-check:
-  def v = llvm.UndefConstant(llvm.VectorType(2, i32))
-  encode(y_module([llvm.InsertElement(v, x, g, ~name: "v")], ~ret: [llvm.Ret(x)]))
-  ~throws "insertelement index is not an integer"
 block:
   def v = llvm.UndefConstant(llvm.VectorType(2, i32))
+  check:
+    encode(y_module([llvm.ExtractElement(v, g, ~name: "y")]))
+    ~throws "extractelement index is not an integer"
+  check:
+    encode(y_module([llvm.InsertElement(v, x, g, ~name: "v")], ~ret: [llvm.Ret(x)]))
+    ~throws "insertelement index is not an integer"
   def sv = llvm.UndefConstant(llvm.VectorType(2, i32, ~scalable: #true))
   fun shuffle(a, mask):
     encode(y_module([llvm.ShuffleVector(a, a, mask, ~name: "s")], ~ret: [llvm.Ret(x)]))
