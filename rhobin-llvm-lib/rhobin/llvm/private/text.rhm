@@ -420,6 +420,16 @@ fun allockind_text(raw :~ Int) :~ String:
       n
   "allockind(\"" ++ join(parts, ",") ++ "\")"
 
+def type_attr_kinds :~ Set:
+  Set{#'byval, #'byref, #'elementtype, #'inalloca, #'preallocated, #'sret}
+
+// The kinds of attributes that need a value of another kind in text.
+def value_attr_kinds :~ Set:
+  Set{
+    #'align, #'alignstack, #'allockind, #'allocsize, #'captures, #'denormal_fpenv,
+    #'dereferenceable, #'dereferenceable_or_null, #'initializes, #'memory, #'nofpclass, #'range,
+    #'vscale_range}
+
 // The order of attributes: other attributes by kind code, then string
 // attributes by key, as the encoder sorts them.
 fun attr_code(a) :~ Int:
@@ -462,15 +472,14 @@ class FnCtx(
 //==============================================================================
 // The printer, with the context of a module (or none).
 
-class Layout(program :~ Int, globals :~ Int, alloca :~ Int)
-
-fun parse_layout(dl :~ String) :~ Layout:
-  fun spec(letter :~ String) :~ Int:
-    for values(r = 0) (part :~ String in dl.split("-")):
-      if part.length() > 1 && part.substring(0, 1) == letter
-      | String.to_int(part.substring(1, part.length())) || r
-      | r
-  Layout(spec("P"), spec("G"), spec("A"))
+// The program address space of a data layout, which is the default for
+// functions and calls. (LLVM's parser doesn't take the defaults for global
+// variables and allocas from the data layout; they are always 0.)
+fun program_addrspace(dl :~ String) :~ Int:
+  for values(r = 0) (part :~ String in dl.split("-")):
+    if part.length() > 1 && part.substring(0, 1) == "P"
+    | String.to_int(part.substring(1, part.length())) || r
+    | r
 
 class Printer(
   who :~ String,
@@ -484,7 +493,7 @@ class Printer(
   global_nums :~ maybe(Map),
   functions :~ Map,
   demangle,
-  layout :~ Layout,
+  program_as :~ Int,
   aarch64 :~ Boolean,
   // Whether function attributes are written as attribute groups.
   use_groups :~ Boolean,
@@ -878,7 +887,10 @@ class Printer(
         | #'dereferenceable: "dereferenceable(" +& v +& ")"
         | #'dereferenceable_or_null: "dereferenceable_or_null(" +& v +& ")"
         | #'dead_on_return:
-            if v == 0xFFFFFFFFFFFFFFFF | "dead_on_return" | "dead_on_return(" +& v +& ")"
+            match v
+            | 0: fail_attr("dead_on_return attribute has no size", v)
+            | 0xFFFFFFFFFFFFFFFF: "dead_on_return"
+            | ~else: "dead_on_return(" +& v +& ")"
         | #'allocsize:
             def n = v bits.and 0xFFFFFFFF
             "allocsize(" +& (v bits.(>>) 32) +& (if n == 0xFFFFFFFF | "" | "," +& n) +& ")"
@@ -897,11 +909,12 @@ class Printer(
         | ~else: fail("attribute cannot be written as text", ["attribute", a])
     | k :: TypeAttr:
         match k.type
-        | t :: Type: to_string(k.kind) ++ "(" ++ type(t) ++ ")"
+        | t :: Type when k.kind in type_attr_kinds: to_string(k.kind) ++ "(" ++ type(t) ++ ")"
+        | _ :: Type: fail("attribute cannot be written as text", ["attribute", a])
         | ~else: fail("type attribute without a type cannot be written as text", ["attribute", a])
-    | k :: RangeAttr:
+    | k :: RangeAttr when k.kind == #'range:
         "range(i" +& k.bits +& " " +& k.signed_lower +& ", " +& k.signed_upper +& ")"
-    | k :: RangeListAttr:
+    | k :: RangeListAttr when k.kind == #'initializes && k.ranges.length() > 0:
         "initializes("
           ++ join(
             for List (r :~ Pair in k.ranges):
@@ -909,8 +922,12 @@ class Printer(
             ", ")
           ++ ")"
     | k :: Int: fail("attribute of an unknown kind cannot be written as text", ["kind", k])
-    | #'byval || #'sret || #'inalloca:
+    | _ :: (RangeAttr || RangeListAttr):
+        fail("attribute cannot be written as text", ["attribute", a])
+    | k when k in type_attr_kinds:
         fail("type attribute without a type cannot be written as text", ["attribute", a])
+    | k when k in value_attr_kinds:
+        fail("attribute without a value cannot be written as text", ["attribute", a])
     | k: to_string(k)
 
   // An inline set of attributes.
@@ -962,6 +979,7 @@ class Printer(
     bundles :~ List,
     fc :~ maybe(FnCtx),
     ~addrspace: addrspace :~ Boolean = #true,
+    ~forwards_varargs: forwards_varargs :~ Boolean = #false,
   ) :~ String:
     def callee_text:
       match callee
@@ -969,14 +987,14 @@ class Printer(
       | ~else: value(callee, fc)
     def callee_as:
       match callee
-      | _ :: InlineAsm: layout.program
+      | _ :: InlineAsm: program_as
       | ~else:
           match type_of(callee, fc)
           | p :: PtrType: p.addrspace
           | t: fail("callee is not a pointer", ["type", t])
     def as_text:
       cond
-      | callee_as == layout.program: ""
+      | callee_as == program_as: ""
       | addrspace: " addrspace(" +& callee_as +& ")"
       | ~else:
           fail(
@@ -992,7 +1010,8 @@ class Printer(
       ++ (if attributes.ret.length() == 0 | "" | " " ++ attrs(attributes.ret))
       ++ as_text
       ++ " " ++ (if ftype.vararg | type(ftype) | type(ftype.ret))
-      ++ " " ++ callee_text ++ "(" ++ join(arg_texts, ", ") ++ ")"
+      ++ " " ++ callee_text ++ "("
+      ++ join(arg_texts ++ (if forwards_varargs | ["..."] | []), ", ") ++ ")"
       ++ fn_attrs(attributes.function)
       ++ bundles_text(bundles, fc)
 
@@ -1064,7 +1083,7 @@ class Printer(
           ++ " " ++ type(a.type)
           ++ (if a.count == IntConstant(i32, 1) | "" | ", " ++ tvalue(a.count, fc))
           ++ align_text(a.align)
-          ++ (if a.addrspace == layout.alloca | "" | ", addrspace(" +& a.addrspace +& ")")
+          ++ (if a.addrspace == 0 | "" | ", addrspace(" +& a.addrspace +& ")")
     | l :: Load:
         "load" ++ (if l.ordering != #'not_atomic | " atomic" | "")
           ++ (if l.volatile | " volatile" | "")
@@ -1091,8 +1110,15 @@ class Printer(
           ++ join([tvalue(g.base, fc)] ++ (for List (x in g.indices): tvalue(x, fc)), ", ")
     | c :: Call:
         def tail = if c.tail == #'none | "" | to_string(c.tail) ++ " "
+        // The parser requires a `...` that says what the call does anyway.
+        def forwards_varargs:
+          match fc
+          | fc :: FnCtx: c.tail == #'musttail && (fc.fn :~ model.Function).type.vararg
+          | ~else: #false
         tail ++ "call" ++ fast_math_text(c.fast_math)
-          ++ call_text(c.cc, c.type, c.callee, c.args, c.attributes, c.bundles, fc)
+          ++ call_text(
+            c.cc, c.type, c.callee, c.args, c.attributes, c.bundles, fc,
+            ~forwards_varargs: forwards_varargs)
     | l :: LandingPad:
         "landingpad " ++ type(l.type)
           ++ (if l.cleanup | "\n          cleanup" | "")
@@ -1193,7 +1219,7 @@ class Printer(
       ++ linkage_text(g.linkage) ++ dso_text(g.dso_local) ++ visibility_text(g.visibility)
       ++ dll_text(g.dll_storage) ++ tls_text(g.thread_local)
       ++ (match unnamed_addr_text(g.unnamed_addr) | "": "" | s: s ++ " ")
-      ++ (if g.addrspace == layout.globals | "" | "addrspace(" +& g.addrspace +& ") ")
+      ++ (if g.addrspace == 0 | "" | "addrspace(" +& g.addrspace +& ") ")
       ++ (if g.externally_initialized | "externally_initialized " | "")
       ++ (if g.constant | "constant " | "global ") ++ type(g.type)
       ++ (match g.initializer | c :: Constant: " " ++ const(c) | ~else: "")
@@ -1253,7 +1279,7 @@ class Printer(
       ++ (if al.ret.length() == 0 | "" | attrs(al.ret) ++ " ")
       ++ type(f.type.ret) ++ " " ++ gname(f.name) ++ "(" ++ join(params, ", ") ++ ")"
       ++ (match unnamed_addr_text(f.unnamed_addr) | "": "" | s: " " ++ s)
-      ++ (if f.addrspace == layout.program | "" | " addrspace(" +& f.addrspace +& ")")
+      ++ (if f.addrspace == program_as | "" | " addrspace(" +& f.addrspace +& ")")
       ++ fn_attrs(al.function)
       ++ (match f.section | s :: Bytes: " section " ++ quoted(s) | ~else: "")
       ++ (if (f.partition :~ Bytes).length() == 0 | "" | " partition " ++ quoted(f.partition))
@@ -1319,13 +1345,20 @@ class Printer(
       | #false: #void
       | k :: IntConstant when k.type == i64: f.add(name, to_string(k.value))
       | ~else: f.add(name, md_element(v))
-    // A bound or count: a number as a signed integer.
-    fun smd(name :~ String, v) :~ Void:
+    // A bound or count: a number as a signed integer, unless the parser would
+    // reject it as less than `min`.
+    fun smd(name :~ String, v, ~min: min = #false) :~ Void:
       match v
       | #false: #void
-      | k :: IntConstant when k.type == i64: f.add(name, to_string(k.signed_value))
+      | k :: IntConstant when k.type == i64 && (!min || k.signed_value >= min):
+          f.add(name, to_string(k.signed_value))
       | ~else: f.add(name, md_element(v))
-    fun dwarf(name :~ String, prefix :~ String, v) :~ Void:
+    // A number, where the parser rejects one that's greater than `max`.
+    fun limit(name :~ String, v, max :~ Int) :~ Void:
+      when v is_a Int && v > max
+      | fail("a node's " ++ name ++ " is too large for text", ["value", v], ["node", n])
+    fun dwarf(name :~ String, prefix :~ String, v, max :~ Int) :~ Void:
+      limit(name, v, max)
       when v != 0 | f.add(name, dwarf_text(prefix, v))
     fun apint(name :~ String, v :~ IntConstant, is_unsigned :~ Boolean) :~ Void:
       f.add(name, to_string(if is_unsigned | v.value | v.signed_value))
@@ -1351,16 +1384,17 @@ class Printer(
         | f.add("operands", "{" ++ join(for List (e in d.operands): md_element(e), ", ") ++ "}")
         node("GenericDINode", d.distinct)
     | d :: DISubrange:
-        smd("count", d.count)
+        smd("count", d.count, ~min: -1)
         smd("lowerBound", d.lower_bound)
         smd("upperBound", d.upper_bound)
         smd("stride", d.stride)
         node("DISubrange", d.distinct)
     | d :: DIGenericSubrange:
-        smd("count", d.count)
-        smd("lowerBound", d.lower_bound)
-        smd("upperBound", d.upper_bound)
-        smd("stride", d.stride)
+        // The parser would make an expression of a plain number.
+        md("count", d.count)
+        md("lowerBound", d.lower_bound)
+        md("upperBound", d.upper_bound)
+        md("stride", d.stride)
         node("DIGenericSubrange", d.distinct)
     | d :: DIEnumerator:
         str_req("name", d.name)
@@ -1376,7 +1410,7 @@ class Printer(
         umd("size", d.size)
         uint("align", d.align)
         uint("dataSize", d.data_size)
-        dwarf("encoding", "DW_ATE_", d.encoding)
+        dwarf("encoding", "DW_ATE_", d.encoding, 0xFF)
         uint("num_extra_inhabitants", d.num_extra_inhabitants)
         flags("flags", d.flags)
         node("DIBasicType", d.distinct)
@@ -1388,7 +1422,7 @@ class Printer(
         md("scope", d.scope)
         umd("size", d.size)
         uint("align", d.align)
-        dwarf("encoding", "DW_ATE_", d.encoding)
+        dwarf("encoding", "DW_ATE_", d.encoding, 0xFF)
         flags("flags", d.flags)
         f.add("kind", fixed_point_kind_text(d.kind))
         int("factor", d.factor)
@@ -1404,7 +1438,7 @@ class Printer(
         md("stringLocationExpression", d.string_location_expression)
         umd("size", d.size)
         uint("align", d.align)
-        dwarf("encoding", "DW_ATE_", d.encoding)
+        dwarf("encoding", "DW_ATE_", d.encoding, 0xFF)
         node("DIStringType", d.distinct)
     | d :: DIDerivedType:
         f.add("tag", dwarf_text("DW_TAG_", d.tag))
@@ -1424,6 +1458,7 @@ class Printer(
         md("annotations", d.annotations)
         match d.ptr_auth
         | p :: DIPtrAuthData:
+            limit("ptrAuthKey", p.key, 7)
             f.add("ptrAuthKey", to_string(p.key))
             f.add("ptrAuthIsAddressDiscriminated", if p.is_address_discriminated | "true" | "false")
             f.add("ptrAuthExtraDiscriminator", to_string(p.extra_discriminator))
@@ -1459,10 +1494,12 @@ class Printer(
         umd("offset", d.offset)
         flags("flags", d.flags)
         md("elements", d.elements)
-        dwarf("runtimeLang", "DW_LANG_", d.runtime_lang)
+        dwarf("runtimeLang", "DW_LANG_", d.runtime_lang, 0xFFFF)
         match d.enum_kind
         | #false: #void
-        | k: f.add("enumKind", dwarf_text("DW_APPLE_ENUM_KIND_", k))
+        | k:
+            limit("enumKind", k, 1)
+            f.add("enumKind", dwarf_text("DW_APPLE_ENUM_KIND_", k))
         md("vtableHolder", d.vtable_holder)
         md("templateParams", d.template_params)
         str("identifier", d.identifier)
@@ -1478,7 +1515,7 @@ class Printer(
         node("DICompositeType", d.distinct)
     | d :: DISubroutineType:
         flags("flags", d.flags)
-        dwarf("cc", "DW_CC_", d.cc)
+        dwarf("cc", "DW_CC_", d.cc, 0xFF)
         md_req("types", d.types)
         node("DISubroutineType", d.distinct)
     | d :: DIFile:
@@ -1572,12 +1609,14 @@ class Printer(
         bool("exportSymbols", d.export_symbols)
         node("DINamespace", d.distinct)
     | d :: DIMacro:
+        limit("type", d.type, 0xFF)
         f.add("type", dwarf_text("DW_MACINFO_", d.type))
         uint("line", d.line)
         str_req("name", d.name)
         str("value", d.value)
         node("DIMacro", d.distinct)
     | d :: DIMacroFile:
+        limit("type", d.type, 0xFF)
         when d.type != #'start_file | f.add("type", dwarf_text("DW_MACINFO_", d.type))
         uint("line", d.line)
         md_req("file", d.file)
@@ -1636,6 +1675,7 @@ class Printer(
         str_req("name", d.name)
         md_req("file", d.file)
         f.add("line", to_string(d.line))
+        limit("column", d.column, 0xFFFF)
         uint("column", d.column)
         bool("isArtificial", d.is_artificial)
         match d.coro_suspend_idx
@@ -1712,7 +1752,7 @@ class Printer(
 // Contexts
 
 fun global_tables(
-  globals :~ List, functions :~ List, aliases :~ List, ifuncs :~ List,
+  who :~ String, globals :~ List, functions :~ List, aliases :~ List, ifuncs :~ List,
 ) :~ values(Map, Map, Map):
   def types = MutableMap()
   def nums = MutableMap()
@@ -1721,6 +1761,8 @@ fun global_tables(
     types[name_key(name)] := t
     match name
     | n :: Int:
+        when nums.has_key(n)
+        | error(~who: who, "global value is defined twice", error.val(~label: "name", n))
         nums[n] := next
         next := next + 1
     | ~else: #void
@@ -1733,10 +1775,13 @@ fun global_tables(
       values(name_key(f.name), f)
   values(types.snapshot(), nums.snapshot(), fns)
 
-fun struct_numbers(structs :~ List) :~ Map:
+fun struct_numbers(who :~ String, structs :~ List) :~ Map:
   for values(m :~ Map = {}) (s :~ NamedStruct in structs):
     match s.name
-    | n :: Int: m ++ {n: m.length()}
+    | n :: Int:
+        when m.has_key(n)
+        | error(~who: who, "identified struct is defined twice", error.val(~label: "name", n))
+        m ++ {n: m.length()}
     | ~else: m
 
 fun is_aarch64(triple :~ String) :~ Boolean:
@@ -1754,13 +1799,13 @@ fun module_printer(
   ~demangle: demangle,
   ~use_groups: use_groups :~ Boolean,
 ) :~ Printer:
-  def (types, nums, fns) = global_tables(globals, functions, aliases, ifuncs)
+  def (types, nums, fns) = global_tables(who, globals, functions, aliases, ifuncs)
   Printer(
-    who, struct_table(structs), struct_numbers(structs), types, nums, fns, demangle,
-    parse_layout(datalayout), is_aarch64(triple), use_groups)
+    who, struct_table(structs), struct_numbers(who, structs), types, nums, fns, demangle,
+    program_addrspace(datalayout), is_aarch64(triple), use_groups)
 
 fun standalone_printer(who :~ String, demangle) :~ Printer:
-  Printer(who, {}, #false, #false, #false, {}, demangle, Layout(0, 0, 0), #false, #false)
+  Printer(who, {}, #false, #false, #false, {}, demangle, 0, #false, #false)
 
 //==============================================================================
 // Modules
@@ -1879,7 +1924,7 @@ fun object_text(p :~ Printer, v, fn :~ maybe(model.Function)) :~ String:
   | n :: (MDNode || SpecializedMDNode): p.md_node(n)
   | a :: DIArgList: p.md_operand(a, fc)
   | v :: Value: p.tvalue(v, fc)
-  | a :: (IntAttr || StringAttr || TypeAttr || RangeAttr || RangeListAttr || Symbol):
-      p.attr(a, #false)
+  | a :: (IntAttr || StringAttr || TypeAttr || RangeAttr || RangeListAttr): p.attr(a, #false)
+  | a :: Symbol when a is_a AttrKind: p.attr(a, #false)
   | ~else:
       p.fail("not a type, value, instruction, or other object of the IR model", ["value", v])

@@ -6,7 +6,8 @@
 // name's meaning is given; and the text of small modules and objects is as
 // expected, including renumbered values, demangled names, and errors.
 //
-// The hand-built modules of `roundtrip.rhm` are checked the same way there.
+// The hand-built modules of `roundtrip.rhm` are checked the same way there, and
+// `text_values.rhm` checks the parts of modules that have many values.
 
 import:
   rhombus/meta open
@@ -15,6 +16,7 @@ import:
   "common.rhm" open
 
 def i32 = llvm.i32
+def i64 = llvm.i64
 def ptr = llvm.ptr
 
 fun int(t, v) :: llvm.IntConstant:
@@ -26,11 +28,19 @@ fun local(n) :: llvm.LocalRef:
 fun global(n) :: llvm.GlobalRef:
   llvm.GlobalRef(n)
 
-fun fn(ret, params) :: llvm.FunctionType:
-  llvm.FunctionType(ret, params)
+fun fn(ret, params, ~vararg: vararg = #false) :: llvm.FunctionType:
+  llvm.FunctionType(ret, params, ~vararg: vararg)
 
 fun bb(name, insts) :: llvm.Block:
   llvm.Block(name, insts)
+
+// A module of one function, `f`, with the given parameters and instructions.
+fun in_function(params :: List, insts :: List, ~blocks: blocks :: List = []) :: llvm.Module:
+  llvm.Module(
+    ~functions: [
+      llvm.Function(
+        "f", fn(#'void, for List (_ in params): i32),
+        ~param_names: params, ~blocks: [bb("entry", insts)] ++ blocks)])
 
 fun lines(& ls) :: String:
   String.join(ls, "\n") ++ "\n"
@@ -176,6 +186,140 @@ block:
     "@\"q\\22\\5C\" = external global i32")
   check_text(m, m.to_bytes())
 
+// The default address space of functions and calls is the data layout's
+// program address space (`P`), whereas those of global variables (`G`) and
+// allocas (`A`) don't matter to LLVM's parser, for which the default is 0.
+block:
+  def ty = fn(#'void, [])
+  def m = llvm.Module(
+    ~datalayout: "e-P1-G2-A5",
+    ~globals: [
+      llvm.GlobalVariable("g0", i32),
+      llvm.GlobalVariable("g2", i32, ~addrspace: 2)],
+    ~functions: [
+      llvm.Function("f0", ty),
+      llvm.Function("f1", ty, ~addrspace: 1),
+      llvm.Function(
+        "f", ty,
+        ~addrspace: 1,
+        ~param_names: [],
+        ~blocks: [
+          bb(
+            "entry",
+            [
+              llvm.Alloca(i32, ~name: "a0"),
+              llvm.Alloca(i32, ~addrspace: 5, ~name: "a5"),
+              llvm.Call(ty, global("f0")),
+              llvm.Call(ty, global("f1")),
+              llvm.Call(ty, llvm.InlineAsm(ty, "nop")),
+              llvm.Ret()])])])
+  check m.to_text() ~is lines(
+    "source_filename = \"\"",
+    "target datalayout = \"e-P1-G2-A5\"",
+    "",
+    "@g0 = external global i32",
+    "@g2 = external addrspace(2) global i32",
+    "",
+    "declare void @f0() addrspace(0)",
+    "",
+    "declare void @f1()",
+    "",
+    "define void @f() {",
+    "entry:",
+    "  %a0 = alloca i32",
+    "  %a5 = alloca i32, addrspace(5)",
+    "  call addrspace(0) void @f0()",
+    "  call void @f1()",
+    "  call void asm \"nop\", \"\"()",
+    "  ret void",
+    "}")
+  check_text(m, m.to_bytes())
+  // Without the module, the program address space is 0, too.
+  check llvm.to_text(m.functions[1], ~module: m) ~is "declare void @f1()"
+  check llvm.to_text(m.functions[1]) ~is "declare void @f1() addrspace(1)"
+
+// A `musttail` call in a variadic function forwards its variable arguments,
+// which the text says with `...`; other calls don't.
+block:
+  def ty = fn(#'void, [i32], ~vararg: #true)
+  fun caller(name, tail):
+    llvm.Function(
+      name, ty,
+      ~param_names: ["x"],
+      ~blocks: [
+        bb("entry", [llvm.Call(ty, global("g"), [local("x")], ~tail: tail), llvm.Ret()])])
+  def m = llvm.Module(
+    ~functions: [llvm.Function("g", ty), caller("f", #'musttail), caller("h", #'tail)])
+  def text = m.to_text()
+  check text.contains("  musttail call void (i32, ...) @g(i32 %x, ...)\n") ~is #true
+  check text.contains("  tail call void (i32, ...) @g(i32 %x)\n") ~is #true
+  check_text(m, m.to_bytes())
+
+// In unreachable code, an instruction can be its own operand, and the other
+// operand has the type.
+block:
+  def m = in_function(
+    ["x"], [llvm.Ret()],
+    ~blocks: [
+      bb(
+        "dead",
+        [
+          llvm.Binary(#'add, local("a"), local("x"), ~name: "a"),
+          llvm.Binary(#'sub, local("b"), local("b0"), ~name: "b"),
+          llvm.Freeze(local("x"), ~name: "b0"),
+          llvm.Select(int(llvm.i1, 1), local("s"), int(i32, 1), ~name: "s"),
+          llvm.ICmp(#'eq, local("c"), int(llvm.i1, 0), ~name: "c"),
+          llvm.Br("dead")])])
+  def text = m.to_text()
+  check text.contains("  %a = add i32 %a, %x\n") ~is #true
+  check text.contains("  %b = sub i32 %b, %b0\n") ~is #true
+  check text.contains("  %s = select i1 true, i32 %s, i32 1\n") ~is #true
+  check text.contains("  %c = icmp eq i1 %c, false\n") ~is #true
+  def bstr = m.to_bytes()
+  check llvm.Module.from_bytes(bstr) ~is m
+  check_text(m, bstr)
+  // With no such operand, there is no type.
+  check:
+    in_function([], [llvm.Freeze(local("a"), ~name: "a"), llvm.Ret()]).to_text()
+    ~throws "the type of a local depends on itself"
+
+// Integers that LLVM's parser would reject or change as plain numbers are
+// written as constants: a count below -1, and anything of a generic subrange.
+// (LLVM's verifier rejects these nodes; `text_values.rhm` checks that they
+// assemble.)
+block:
+  def m = llvm.Module(
+    ~metadata: [
+      llvm.DISubrange(~count: int(i64, -1), ~lower_bound: int(i64, -7)),
+      llvm.DISubrange(~count: int(i64, -2)),
+      llvm.DIGenericSubrange(~lower_bound: int(i64, 1), ~stride: int(i64, -4))],
+    ~named_metadata: [llvm.NamedMetadata("n", [0, 1, 2])])
+  check m.to_text() ~is lines(
+    "source_filename = \"\"",
+    "",
+    "!n = !{!0, !1, !2}",
+    "",
+    "!0 = !DISubrange(count: -1, lowerBound: -7)",
+    "!1 = !DISubrange(count: i64 -2)",
+    "!2 = !DIGenericSubrange(lowerBound: i64 1, stride: i64 -4)")
+
+// A demangler gets each name, as a byte string, once.
+block:
+  def mutable calls :: List = []
+  def m = llvm.Module(
+    ~comdats: [llvm.Comdat("c")],
+    ~globals: [
+      llvm.GlobalVariable("v", ptr, ~initializer: global("f"), ~comdat: "c"),
+      llvm.GlobalVariable(0, ptr, ~initializer: global("v"))],
+    ~aliases: [llvm.Alias("a", ptr, global("v"))],
+    ~functions: [llvm.Function("f", fn(#'void, []))])
+  m.to_text(
+    ~demangle:
+      fun (name):
+        calls := calls.add(name)
+        #false)
+  check calls.sort() ~is [#"a", #"c", #"f", #"v"]
+
 //==============================================================================
 // Other objects
 
@@ -204,21 +348,217 @@ check llvm.to_text(llvm.MDNode(["a", 1])) ~is "!{!\"a\", !1}"
 check llvm.to_text(llvm.DebugLoc(3, 4, 0)) ~is "!DILocation(line: 3, column: 4, scope: !0)"
 check llvm.to_text(llvm.AsmFragment("nop")) ~is "module asm \"nop\""
 
+check llvm.to_text(llvm.AsmFragment("a\nb\n")) ~is "module asm\n    \"a\"\n    \"b\""
+check llvm.to_text(fn(#'void, [i32], ~vararg: #true)) ~is "void (i32, ...)"
+check llvm.to_text(fn(#'void, [], ~vararg: #true)) ~is "void (...)"
+check llvm.to_text(#'x86_fp80) ~is "x86_fp80"
+check:
+  llvm.to_text(llvm.TargetExtType("spirv.Image", [#'float], [1, 2]))
+  ~is "target(\"spirv.Image\", float, 1, 2)"
+// Without a module, unnamed structs and global values keep their numbers.
+check llvm.to_text(llvm.ArrayType(0, llvm.NamedType(3))) ~is "[0 x %3]"
+check llvm.to_text(llvm.NamedStruct(3, ~body: [], ~packed: #true)) ~is "%3 = type <{}>"
+check:
+  llvm.to_text(llvm.BlockAddressConstant(global(3), 4))
+  ~is "ptr blockaddress(@3, %4)"
+check llvm.to_text(llvm.Alias("a", i32, global(3))) ~is "@a = alias i32, ptr @3"
+check llvm.to_text(llvm.IFunc(2, fn(i32, []), global("r"))) ~is "@2 = ifunc i32 (), ptr @r"
+check:
+  llvm.to_text(
+    llvm.InlineAsm(fn(#'void, []), "nop", "~{cc}", ~side_effects: #true))
+  ~is "ptr asm sideeffect \"nop\", \"~{cc}\""
+check:
+  llvm.to_text(llvm.GlobalVariable("g", i32, ~attributes: {llvm.StringAttr("k", "v")}))
+  ~is "@g = external global i32 \"k\"=\"v\""
+check:
+  llvm.to_text(
+    llvm.Function(
+      "f", fn(i32, [i32, ptr]), ~attributes: llvm.AttributeList(~ret: {#'noundef})))
+  ~is "declare noundef i32 @f(i32, ptr)"
+// Metadata as operands, and debug records.
+check llvm.to_text(llvm.MetadataValue("a\"b")) ~is "metadata !\"a\\22b\""
+check llvm.to_text(llvm.MetadataValue(3)) ~is "metadata !3"
+check llvm.to_text(llvm.MetadataValue(int(i32, 1))) ~is "metadata i32 1"
+check llvm.to_text(llvm.DIArgList([int(i32, 1), int(i64, 2)])) ~is "!DIArgList(i32 1, i64 2)"
+check llvm.to_text(llvm.DbgValue(int(i32, 1), 1, 2, 3)) ~is "#dbg_value(i32 1, !1, !2, !3)"
+check llvm.to_text(llvm.DbgDeclare(global("g"), 1, 2, 3)) ~is "#dbg_declare(ptr @g, !1, !2, !3)"
+check:
+  llvm.to_text(llvm.DbgDeclareValue(int(i32, 1), 1, 2, 3))
+  ~is "#dbg_declare_value(i32 1, !1, !2, !3)"
+check:
+  llvm.to_text(llvm.DbgAssign(int(i32, 1), 1, 2, 3, llvm.NullConstant(ptr), 4, 5))
+  ~is "#dbg_assign(i32 1, !1, !2, !3, ptr null, !4, !5)"
+check llvm.to_text(llvm.DbgLabel(1, 2)) ~is "#dbg_label(!1, !2)"
+check:
+  llvm.to_text(
+    llvm.DebugLoc(
+      0, 0, 0, ~inlined_at: 4, ~implicit_code: #true, ~atom_group: 5, ~atom_rank: 1))
+  ~is "!DILocation(scope: !0, inlinedAt: !4, isImplicitCode: true, atomGroup: 5, atomRank: 1)"
+check llvm.to_text(llvm.DIAssignID()) ~is "distinct !DIAssignID()"
+check llvm.to_text(llvm.DIExpression([0x10, 5])) ~is "!DIExpression(16, 5)"
+// Instructions and blocks that refer to no locals need no function. An
+// instruction's debug records come first, and its attachments are sorted.
+check llvm.to_text(llvm.Binary(#'add, int(i32, 1), int(i32, 2), ~name: 5)) ~is "%5 = add i32 1, 2"
+check llvm.to_text(llvm.Br("a b")) ~is "br label %\"a b\""
+check:
+  llvm.to_text(
+    llvm.Unreachable(
+      ~metadata: {"b": 1, "a": 2},
+      ~debug_loc: llvm.DebugLoc(1, 2, 3),
+      ~debug_records: [llvm.DbgLabel(1, 2)]))
+  ~is "#dbg_label(!1, !2)\nunreachable, !a !2, !b !1, !dbg !DILocation(line: 1, column: 2, scope: !3)"
+check:
+  llvm.to_text(
+    bb(
+      9,
+      [llvm.Freeze(int(i32, 1), ~name: 10, ~debug_records: [llvm.DbgLabel(1, 2)]),
+       llvm.Ret()]))
+  ~is "9:\n    #dbg_label(!1, !2)\n  %10 = freeze i32 1\n  ret void"
+
+// Every object of a module, given its context, has the text that it has within
+// that of the module, or of the function or block that it's in.
+fun unindented(s :: String) :: String:
+  String.join(
+    for List (l :: String in s.split("\n", ~trim: #false)): l.trim(~end: #'start),
+    "\n")
+
+for (name in ["constants.bc", "metadata.bc", "exceptions.bc", "types.bc", "ifunc.bc",
+              "funclets.bc", "labels.bc", "debug-O0.bc", "local-metadata.bc"]):
+  def m = llvm.Module.from_bytes(fixture_bytes(name))
+  def text = m.to_text()
+  def text_lines = for Set (l in text.split("\n")): l
+  // A global variable's attributes are in a group in the module's text.
+  def globals:
+    for List (g in m.globals):
+      skip_when g.attributes.length() > 0
+      g
+  def top_level:
+    for List:
+      each objects in [m.structs, m.comdats, globals, m.aliases, m.ifuncs, m.named_metadata]
+      each v in objects
+      llvm.to_text(v, ~module: m)
+  def nodes:
+    for List (n in m.metadata, i in 0 ..): "!" +& i +& " = " ++ llvm.to_text(n, ~module: m)
+  check (for List (l in top_level ++ nodes): skip_when l in text_lines; l) ~is []
+  for (f in m.functions):
+    for (b in f.blocks):
+      def b_text = llvm.to_text(b, ~module: m, ~function: f)
+      check (llvm.to_text(f, ~module: m) :: String).contains(b_text) ~is #true
+      for (i in b.instructions):
+        def i_text = llvm.to_text(i, ~module: m, ~function: f)
+        check unindented(b_text).contains(unindented(i_text)) ~is #true
+
 //==============================================================================
 // Errors
 
 check llvm.to_text(5) ~throws "not a type, value, instruction, or other object"
+check llvm.to_text(#'nonsense) ~throws "not a type, value, instruction, or other object"
 check llvm.to_text(local(0)) ~throws "the type of a local is unknown without its function"
+
+// Names.
 check llvm.to_text(llvm.GlobalVariable(#"a\0b", i32)) ~throws "contains a NUL byte"
 check llvm.to_text(llvm.GlobalVariable(#"", i32)) ~throws "is empty"
+check llvm.to_text(llvm.NamedType(#"")) ~throws "is empty"
 check:
   llvm.Module(~globals: [llvm.GlobalVariable(#"", i32)]).to_text()
   ~throws "llvm.Module.to_text: the name of a global value is empty"
+check llvm.to_text(llvm.NamedMetadata("", [])) ~throws "empty name"
+for (n in [#"", #"a\0b"]):
+  check in_function([n], [llvm.Ret()]).to_text() ~throws "the name of a local"
+  check:
+    in_function([], [llvm.Freeze(int(i32, 1), ~name: n)]).to_text()
+    ~throws "the name of a local"
+  check:
+    in_function([], [llvm.Ret()], ~blocks: [bb(n, [llvm.Ret()])]).to_text()
+    ~throws "the name of a block"
+
+// References to unnamed values, and those whose types the text needs.
+check in_function([], [llvm.Br(5)]).to_text() ~throws "undefined local"
+check in_function([], [llvm.Ret(local(0))]).to_text() ~throws "undefined local"
+check in_function([], [llvm.Ret(local("x"))]).to_text() ~throws "undefined local"
+check in_function([], [llvm.Ret(global(0))]).to_text() ~throws "undefined global value"
+check in_function([], [llvm.Ret(global("g"))]).to_text() ~throws "undefined global value"
+check:
+  llvm.Module(~globals: [llvm.GlobalVariable("g", llvm.NamedType(0))]).to_text()
+  ~throws "undefined identified struct"
 check:
   llvm.Module(
-    ~functions: [
-      llvm.Function(
-        "f", fn(i32, []), ~param_names: [], ~blocks: [bb("entry", [llvm.Ret(local(0))])])])
+    ~globals: [
+      llvm.GlobalVariable("g", ptr, ~initializer: llvm.BlockAddressConstant(global("f"), 0))],
+    ~functions: [llvm.Function("f", fn(#'void, []))])
     .to_text()
-  ~throws "undefined local"
-check llvm.to_text(llvm.NamedMetadata("", [])) ~throws "empty name"
+  ~throws "undefined block"
+// Numbers that aren't distinct.
+check in_function([7, 7], [llvm.Ret()]).to_text() ~throws "local is defined twice"
+check:
+  in_function([7], [llvm.Ret()], ~blocks: [bb(7, [llvm.Ret()])]).to_text()
+  ~throws "local is defined twice"
+check:
+  llvm.Module(~globals: [llvm.GlobalVariable(7, i32)], ~functions: [llvm.Function(7, fn(i32, []))])
+    .to_text()
+  ~throws values("llvm.Module.to_text", "global value is defined twice")
+check:
+  llvm.Module(~structs: [llvm.NamedStruct(7), llvm.NamedStruct(7)]).to_text()
+  ~throws values("llvm.Module.to_text", "identified struct is defined twice")
+
+// Attributes.
+check llvm.to_text(llvm.IntAttr(200, 1)) ~throws "attribute cannot be written as text"
+check llvm.to_text(llvm.IntAttr(#'nounwind, 1)) ~throws "attribute cannot be written as text"
+check llvm.to_text(llvm.TypeAttr(#'nounwind, i32)) ~throws "attribute cannot be written as text"
+check llvm.to_text(llvm.RangeAttr(#'align, 8, 0, 1)) ~throws "attribute cannot be written as text"
+check:
+  llvm.to_text(llvm.RangeListAttr(#'initializes, 64, []))
+  ~throws "attribute cannot be written as text"
+check llvm.to_text(llvm.TypeAttr(#'byval)) ~throws "type attribute without a type"
+check llvm.to_text(#'elementtype) ~throws "type attribute without a type"
+check llvm.to_text(#'align) ~throws "attribute without a value"
+check:
+  llvm.to_text(
+    llvm.Function("f", fn(#'void, []), ~attributes: llvm.AttributeList(~function: {200})))
+  ~throws "attribute of an unknown kind"
+check llvm.to_text(llvm.IntAttr(#'uwtable, 3)) ~throws "invalid kind"
+check llvm.to_text(llvm.IntAttr(#'dead_on_return, 0)) ~throws "has no size"
+check llvm.to_text(llvm.IntAttr(#'memory, 1 bits.(<<) 63)) ~throws "unknown encoding"
+check llvm.to_text(llvm.IntAttr(#'nofpclass, 1 bits.(<<) 10)) ~throws "invalid mask"
+check llvm.to_text(llvm.IntAttr(#'captures, 2)) ~throws "invalid encoding"
+check llvm.to_text(llvm.IntAttr(#'denormal_fpenv, 1 bits.(<<) 20)) ~throws "invalid encoding"
+
+// Address spaces that the text would take from elsewhere.
+check:
+  llvm.to_text(llvm.Alias("a", i32, global("g"), ~addrspace: 2))
+  ~throws "aliasee is not a pointer in the address space of its global value"
+check:
+  llvm.to_text(llvm.IFunc("i", fn(i32, []), global("g"), ~addrspace: 2))
+  ~throws "resolver is not a pointer in the address space of its global value"
+check:
+  llvm.to_text(llvm.CallBr(fn(#'void, []), llvm.NullConstant(llvm.PtrType(1)), [], "b"))
+  ~throws "callbr's callee is not in the program address space"
+
+// The rest.
+check llvm.to_text(llvm.Unreachable(~name: "x")) ~throws "without a result has a name"
+check llvm.to_text(llvm.Call(fn(#'void, []), int(i32, 1))) ~throws "callee is not a pointer"
+check:
+  def v = llvm.PoisonConstant(llvm.VectorType(2, i32, ~scalable: #true))
+  llvm.to_text(llvm.ShuffleVector(v, v, [0, 1]))
+  ~throws "a scalable shufflevector's mask is not all zero or poison"
+
+// Nodes without fields that the text requires, or with numbers beyond the
+// parser's limits for them.
+check llvm.to_text(llvm.DISubprogram(#false)) ~throws "a node's type cannot be null"
+check llvm.to_text(llvm.DICompileUnit(#false, ~language: 1)) ~throws "a node's file cannot be null"
+check llvm.to_text(llvm.DILocalVariable(#false)) ~throws "a node's scope cannot be null"
+check llvm.to_text(llvm.DIBasicType(~encoding: 0x100)) ~throws "a node's encoding is too large"
+check:
+  llvm.to_text(llvm.DICompositeType(#'array_type, ~runtime_lang: 0x10000))
+  ~throws "a node's runtimeLang is too large"
+check:
+  llvm.to_text(llvm.DICompositeType(#'enumeration_type, ~enum_kind: 2))
+  ~throws "a node's enumKind is too large"
+check llvm.to_text(llvm.DIMacro(0x100, "m")) ~throws "a node's type is too large"
+check llvm.to_text(llvm.DIMacroFile(0, ~type: 0x100)) ~throws "a node's type is too large"
+check:
+  llvm.to_text(llvm.DILabel(0, "l", #false, 1, ~column: 0x10000))
+  ~throws "a node's column is too large"
+check:
+  llvm.to_text(llvm.DIDerivedType(#'LLVM_ptrauth_type, 0, ~ptr_auth: llvm.DIPtrAuthData(8)))
+  ~throws "a node's ptrAuthKey is too large"

@@ -344,7 +344,9 @@ The following are not currently supported; decoding a file
 that uses any of them fails with an error whose message
 begins with ``unsupported'', unless noted otherwise:
 @itemlist(
-  @item{The textual format (@filepath{.ll} files).},
+  @item{Reading the textual format (@filepath{.ll} files),
+  which modules can only be printed in (see
+  @secref("llvm-text")).},
 
   @item{The layouts of debug-information records that
   versions of LLVM before 8 wrote and that LLVM's reader
@@ -4549,7 +4551,13 @@ value of a @rhombus(llvm.DIEnumerator, ~class)), which
 LLVM's parser chooses for itself, and the boundaries
 between adjacent fragments of module assembly (see
 @rhombus(llvm.AsmFragment, ~class)) with the same target
-CPU and features, which it merges. (LLVM's parser also
+CPU and features, which it merges. In two more cases, the
+parser misreads even the text that @tt{llvm-dis} prints: it
+drops the pointer-authentication data (see
+@rhombus(llvm.DIPtrAuthData, ~class)) of a derived type if
+its key is 0, and it takes a positive numerator or
+denominator of a @rhombus(llvm.DIFixedPointType, ~class)
+with a signed encoding to be negative. (LLVM's parser also
 changes a module in the same ways that its bitcode reader
 does, such as by upgrading the data layout or the
 attributes of intrinsics.)
@@ -4561,17 +4569,28 @@ inferred where the text needs it (as for an
 compared with what its context requires. The text of a
 module that is not valid IR may therefore be rejected by
 LLVM's parser (or verifier), just as its bitcode would be;
-in particular, the parser rejects a debug record whose
-location is not a @tt{DILocation}, which bitcode can
-represent.
+for instance, a reference to an undefined block that has a
+name is printed as it is. In particular, the parser rejects
+a debug record whose location is not a @tt{DILocation}, and
+a use of the address of an unnamed block in a later function
+than the block's own, both of which bitcode can represent.
 
 Printing fails with an error in the following cases, which
 are those in which textual IR cannot represent the model,
 or the text cannot be determined:
 @itemlist(
-  @item{a name refers to an undefined global value,
-  identified struct, local, or block, a local is defined
-  twice, or the type of a local depends on itself;},
+  @item{an unnamed global value, identified struct, local,
+  or block is referred to but undefined, or two of them (in
+  the same function, for locals and blocks) have the same
+  number;},
+
+  @item{the text needs the type of a local or global value
+  that is undefined, or of a local whose type depends on
+  itself (other than as an operand, in unreachable code, of
+  the @rhombus(llvm.Binary, ~class),
+  @rhombus(llvm.ICmp, ~class), @rhombus(llvm.FCmp, ~class),
+  or @rhombus(llvm.Select, ~class) that defines the local,
+  if another operand has the same type);},
 
   @item{the name of a global value, identified struct,
   local, or block is empty or contains a NUL byte (which
@@ -4580,8 +4599,8 @@ or the text cannot be determined:
   is empty;},
 
   @item{an attribute has an unknown kind or an invalid
-  encoding, or a type attribute (such as @tt{byval}) has no
-  type, which textual IR requires;},
+  encoding, or lacks the type or value that textual IR
+  requires (such as a @tt{byval} without a type);},
 
   @item{an alias's aliasee or an ifunc's resolver is not a
   pointer in the alias's (or ifunc's) address space, since
@@ -4594,19 +4613,18 @@ or the text cannot be determined:
 
   @item{a @tech{specialized node} lacks a field that
   textual IR requires, such as the scope of a
-  @tt{DILocation} or the file of a @tt{DICompileUnit};
-  or},
+  @tt{DILocation} or the file of a @tt{DICompileUnit}, or
+  has a number that is too large for it, such as a
+  @tt{DW_ATE} encoding above 255; or},
 
   @item{an object given to @rhombus(llvm.to_text) is not
   part of the model, or needs a context that is not given.})
 
-Address spaces follow the module's data layout: the
-program address space (@tt{P}) is the default for
-functions and calls, the global address space (@tt{G})
-for global variables, and the alloca address space
-(@tt{A}) for @rhombus(llvm.Alloca, ~class), and
-@tt{addrspace(}...@tt{)} is written wherever an address
-space differs from its default.
+The program address space of the module's data layout
+(@tt{P}) is the default for functions and calls, and address
+space 0 is the default for everything else, whatever the
+data layout says; @tt{addrspace(}...@tt{)} is written
+wherever an address space differs from its default.
 
 A @tech{demangler} (see @secref("disasm-demangling")) can be
 given to make the text easier to read. It receives the name
@@ -4720,7 +4738,7 @@ are never demangled.
   which @rhombus(v) is printed. The module determines the
   types (and address spaces) of references to global
   values, the numbers of unnamed global values and structs,
-  and the default address spaces; without one, a global
+  and the program address space; without one, a global
   value is taken to be in address space 0, unnamed global
   values and structs are printed with the numbers that are
   their names in the model, and address spaces are written
