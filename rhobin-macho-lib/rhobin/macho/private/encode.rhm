@@ -50,11 +50,18 @@ fun check_name(bstr :~ Bytes, what :~ String) :~ Bytes:
 fun encode(
   ~cls: cls :~ Class,
   ~byte_order: byte_order :~ ByteOrder,
-  ~cpu_type: cpu_type :~ CpuType,
+  ~cpu_type: given_cpu_type :~ CpuType,
   ~cpu_subtype: cpu_subtype :~ Nat,
   ~flags: flags :~ Set.of(HeaderFlag),
   ~commands: commands :~ List.of(Command),
 ) :~ Bytes:
+  // A number that has a symbol means the same as the symbol, so an enumerated
+  // value is compared with symbols only after converting it to the form that
+  // decoding gives it.
+  def cpu_type = decode_cpu_type(encode_cpu_type(given_cpu_type))
+  fun command_type(type :~ CommandType) :~ CommandType:
+    decode_command_type(encode_command_type(type))
+
   def wide = cls == #'macho64
   def big = byte_order == #'big
   def pointer_size = if wide | 8 | 4
@@ -69,7 +76,7 @@ fun encode(
   for (c in commands):
     match c
     | raw :: RawCommand:
-        when is_interpreted_command_type(raw.type)
+        when is_interpreted_command_type(command_type(raw.type))
         | fail(
             "RawCommand has a type that is decoded as a different kind of command",
             error.val(~label: "type", raw.type))
@@ -78,7 +85,7 @@ fun encode(
             "RawCommand's content length is not a multiple of 4",
             error.val(~label: "length", raw.content.length()))
     | le :: LinkEditDataCommand:
-        unless le.type is_a LinkEditDataType
+        unless command_type(le.type) is_a LinkEditDataType
         | fail(
             "LinkEditDataCommand's type is not a link-edit data command type",
             error.val(~label: "type", le.type))
@@ -101,6 +108,9 @@ fun encode(
   def n = sections.length()
   // For constant-time access by index.
   def section_array = list_to_array(sections)
+  def section_types:
+    for Array.of_length(n) (s in sections):
+      decode_section_type(encode_section_type(s.section_type))
 
   def symtab = the_command(fun (c): c is_a SymbolTableCommand, "SymbolTableCommand")
   def dysymtab = the_command(fun (c): c is_a DynamicSymbolTableCommand, "DynamicSymbolTableCommand")
@@ -122,7 +132,8 @@ fun encode(
     for values(table :~ List = []) (s in sections, k in 0 ..):
       match s
       | cs :: ContentSection:
-          match indirect_entry_size(cs.type, cs.reserved2, pointer_size)
+          def type :~ SectionType = section_types[k]
+          match indirect_entry_size(type, cs.reserved2, pointer_size)
           | stride :: Nat:
               unless cs.indirect_symbols.length() * stride == cs.content.length()
               | fail(
@@ -143,7 +154,7 @@ fun encode(
               reserved1s[k] := table.length()
               table ++ cs.indirect_symbols
           | ~else:
-              when cs.type == #'symbol_stubs && cs.content.length() > 0
+              when type == #'symbol_stubs && cs.content.length() > 0
               | fail(
                   "symbol stub section has a reserved2 (stub size) of 0",
                   error.val(~label: "name", cs.name))
@@ -422,7 +433,7 @@ fun encode(
     for (i in first .. last, k in 0 ..):
       def s :~ Section = section_array[i]
       def p = pos + segment_header_size + k * section_header_size
-      def type = s.section_type
+      def type :~ SectionType = section_types[i]
       when is_zero_fill_type(type) == (s is_a ContentSection)
       | fail(
           if s is_a ContentSection

@@ -82,7 +82,8 @@ constants. Each such field has an enumeration annotation
 (e.g. @rhombus(macho.CpuType, ~annot)) that names common
 values as symbols, but that is also satisfied by any number
 which fits the field. Decoding produces a symbol whenever
-one is defined, and a number otherwise.
+one is defined, and a number otherwise; encoding treats a
+number that has a symbol just like that symbol.
 
 Decoding and then re-encoding an object preserves
 everything this library represents, which includes all
@@ -92,8 +93,9 @@ order of strings within the string table. (For objects
 produced by LLVM, however, re-encoding typically reproduces
 the original file exactly.) Conversely, decoding an encoded
 object always produces an equal
-@rhombus(macho.Object, ~class), and encoding is
-deterministic.
+@rhombus(macho.Object, ~class) (as long as the original has
+no numbers in place of the symbols defined for them), and
+encoding is deterministic.
 
 The following are not currently supported:
 @itemlist(

@@ -184,6 +184,38 @@ block:
     obj2.symbols[3]
     ~is macho.Symbol(~name: #"\xCE\x80\xFF", ~section: macho.Alias(#"\xFE"))
 
+// A number that has a symbol means the same as the symbol.
+block:
+  def base = macho.Object(~cpu_type: #'arm64)
+  fun with_section(section :: macho.Section) :: macho.Object:
+    base with (commands = [macho.SegmentCommand(~sections: [section]), macho.DynamicSymbolTableCommand()])
+  check:
+    macho.Object.from_bytes((base with (cpu_type = 0x0100000C)).to_bytes())
+    ~is base
+  check:
+    def section = macho.ContentSection(~relocations: [macho.ScatteredRelocation(~offset: 0, ~type: 0, ~length: 2)])
+    (with_section(section) with (cpu_type = 0x01000007)).to_bytes()
+    ~throws "x86-64 objects cannot have scattered relocations"
+
+  fun pointers(type :: macho.SectionType) :: macho.Object:
+    with_section(macho.ContentSection(~type: type, ~content: Bytes.make(8), ~indirect_symbols: [#'local]))
+  check macho.Object.from_bytes(pointers(6).to_bytes()) ~is pointers(#'non_lazy_symbol_pointers)
+  check:
+    with_section(macho.ContentSection(~type: 8, ~content: #"stub")).to_bytes()
+    ~throws "symbol stub section has a reserved2 (stub size) of 0"
+  check:
+    macho.Object.from_bytes(with_section(macho.ZeroFillSection(~type: 0x12, ~size: 5)).to_bytes())
+    ~is with_section(macho.ZeroFillSection(~type: #'thread_local_zerofill, ~size: 5))
+  check with_section(macho.ContentSection(~type: 1)).to_bytes() ~throws "ContentSection has a zero-fill type"
+
+  fun data_in_code(type :: macho.CommandType) :: macho.Object:
+    base with (commands = [macho.LinkEditDataCommand(~type: type, ~content: #"abcd")])
+  check macho.Object.from_bytes(data_in_code(0x29).to_bytes()) ~is data_in_code(#'data_in_code)
+  for (type in [0x1, 0x2, 0xB, 0x19, 0x24, 0x29, 0x2D, 0x32]):
+    check:
+      (base with (commands = [macho.RawCommand(~type: type, ~content: Bytes.make(16))])).to_bytes()
+      ~throws "RawCommand has a type that is decoded as a different kind of command"
+
 // x86-64 objects have no scattered relocations, so the high bit of `r_address`
 // is part of the offset.
 block:
