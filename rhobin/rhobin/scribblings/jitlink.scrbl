@@ -168,7 +168,9 @@ together.
   including those within the batch, resolve to the existing
   definition instead; a common symbol is otherwise allocated
   as zero-filled data. A weak reference that does not
-  resolve refers to the null address.
+  resolve refers to the null address. An undefined symbol
+  that nothing loaded refers to (because only unwind or
+  debug information does, for example) need not resolve.
 
   A call or jump to a function that is not in the same batch
   goes directly to it when the function is within range of
@@ -276,7 +278,9 @@ the @rhombus(#'debug) attribute); in either case, though,
 unwind information (in @tt{.eh_frame} or @tt{__eh_frame})
 is not loaded. Section groups are not treated specially:
 every section of a group is loaded, and duplicate
-definitions are resolved as weak symbols.
+definitions are resolved as weak symbols, which is also how
+ELF's unique symbols (those with the @rhombus(#'gnu_unique)
+binding) are treated.
 
 The supported ELF relocations are:
 @itemlist(

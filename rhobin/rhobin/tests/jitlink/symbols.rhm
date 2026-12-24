@@ -1,0 +1,261 @@
+#lang rhombus/static
+
+// How symbols resolve: which definition of a name wins, what gives way to
+// the namespace, and which symbols an object can leave unresolved.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhobin/common/binary open
+  rhobin/elf
+  rhobin/jitlink
+  rhobin/jitlink/private/graph open
+  rhobin/jitlink/private/link open
+  "objects.rhm" open
+
+def base = 0x7F34_5678_0000
+
+fun common(name, size :: Nat, alignment :: Nat):
+  elf.Symbol(
+    ~name: name, ~section: #'common, ~size: size, ~value: alignment, ~binding: #'global)
+
+fun unique(name, section, value :: Nat = 0):
+  elf.Symbol(
+    ~name: name, ~section: section, ~value: value, ~binding: #'gnu_unique, ~type: #'object)
+
+// An object with a pointer to each of `names` in its data (R_X86_64_64),
+// preceded by an 8-byte marker, and where the first pointer is defined as
+// `pointers`.
+fun pointers_to(
+  names :: List.of(String),
+  symbols :: List.of(elf.Symbol),
+  ~pointers: pointers :: String = "pointers",
+  ~marker: marker :: ImmutableBytes = #"--------",
+):
+  elf_object(
+    #'x86_64,
+    [data(marker ++ Bytes.make(8 * names.length()))],
+    symbols ++ [global(pointers, 0, 8)],
+    {0: for List (name in names, i in 0 ..): [8 + 8 * i, 1, name, 0]})
+
+fun pointer(image :: Bytes, address :: Int, i :: Nat = 0) :: Int:
+  u64_ref(image, address - base + 8 * i, #false)
+
+// The first line of the error from linking `objs`, and the names that the
+// error lists. (How it prints the list as a whole depends on how the tests are
+// run.)
+fun name_error(objs :: List) :: List:
+  def message = link_error(fun (): link(objs))!!
+  [message.split("\n")[0], & PairList.to_list(rkt.#{regexp-match*}(rkt.regexp("#\"[^\"]*\""), message))]
+
+fun marker(image :: Bytes, address :: Int) :: Bytes:
+  image.subbytes(address - base, address - base + 8).snapshot()
+
+//==============================================================================
+// Precedence within a batch
+
+// Of a non-weak, a common, and two weak definitions of a name, the non-weak
+// one wins in any order, then the common one, and then the first weak one.
+// All references, including those in the objects whose definitions lost, go
+// to the winner.
+block:
+  fun definer(kind :: String):
+    pointers_to(
+      ["x"],
+      [match kind
+       | "strong": global("x", 0)
+       | "common": common("x", 8, 8)
+       | "weak1" || "weak2": weak("x", 0)
+       | "unique": unique("x", 0)
+       | "reference": undefined("x")
+       | "weak reference": weak("x", #'undefined)],
+      ~pointers: "pointers " ++ kind,
+      ~marker: (kind ++ "        ").utf8_bytes().subbytes(0, 8).snapshot())
+  fun winner(kinds :: List.of(String)) :: Bytes:
+    def (p, image, exports) = link(for List (k in kinds): definer(k), ~base: base)
+    def x = exports[#"x"]
+    for (k in kinds):
+      check pointer(image, exports[("pointers " ++ k).utf8_bytes().snapshot()]) ~is x
+    if x - base < image.length() | marker(image, x) | #"common"
+  fun orders(kinds :: List) :: List:
+    match kinds
+    | []: [[]]
+    | ~else:
+        for List:
+          each i in 0 .. kinds.length()
+          each rest in orders(kinds.take(i) ++ kinds.drop(i + 1))
+          [kinds[i], & rest]
+  for (kinds in orders(["reference", "weak1", "common", "strong"])):
+    check winner(kinds) ~is #"strong  "
+  for (kinds in orders(["weak reference", "weak1", "common"])):
+    check winner(kinds) ~is #"common"
+  check winner(["reference", "weak1", "weak2"]) ~is #"weak1   "
+  check winner(["weak2", "reference", "weak1"]) ~is #"weak2   "
+  // The unique symbols of G++ (for static members of templates, for example)
+  // are defined by every object that uses them, like weak ones.
+  check winner(["unique", "reference", "weak1"]) ~is #"unique  "
+  check winner(["weak1", "unique"]) ~is #"weak1   "
+  check winner(["unique", "strong"]) ~is #"strong  "
+
+check:
+  name_error(
+    [pointers_to(["x", "y"], [global("x", 0), global("y", 0)]),
+     pointers_to(["x", "y"], [global("x", 0), global("y", 0)], ~pointers: "p2"),
+     pointers_to(["x"], [global("x", 0)], ~pointers: "p3")])
+  ~is_now ["test: symbols are defined more than once", "#\"x\"", "#\"y\""]
+
+// Common symbols merge into one of the largest size and the largest
+// alignment, even when they come from different objects.
+block:
+  def (p, _, exports) = link(
+    [pointers_to(["x"], [common("x", 100, 4)]),
+     pointers_to(["x"], [common("x", 8, 64)], ~pointers: "p2"),
+     pointers_to(["x"], [common("x", 24, 8)], ~pointers: "p3")],
+    ~base: base)
+  check:
+    for List (b :~ Block in p.blocks):
+      keep_when b.name == #"x"
+      [b.kind, b.size, b.alignment]
+    ~is [[#'zero, 100, 64]]
+  check exports[#"x"] mod 64 ~is 0
+
+// Local symbols are private to their object, even when another object of the
+// batch has a symbol of the same name.
+block:
+  def (_, image, exports) = link(
+    [pointers_to(["x"], [local("x", 0)], ~marker: #"local 1 "),
+     pointers_to(["x"], [local("x", 0)], ~pointers: "p2", ~marker: #"local 2 "),
+     pointers_to(["x"], [undefined("x")], ~pointers: "p3")],
+    ~base: base,
+    ~libraries: {#"x": 0x1234})
+  check marker(image, pointer(image, exports[#"pointers"])) ~is #"local 1 "
+  check marker(image, pointer(image, exports[#"p2"])) ~is #"local 2 "
+  check pointer(image, exports[#"p3"]) ~is 0x1234
+  check exports.has_key(#"x") ~is #false
+
+// Visibility doesn't matter within a linker.
+block:
+  def (_, image, exports) = link(
+    [pointers_to(["x"], [undefined("x")]),
+     pointers_to(
+       [],
+       [elf.Symbol(~name: "x", ~section: 0, ~binding: #'global, ~visibility: #'hidden)],
+       ~pointers: "p2",
+       ~marker: #"hidden  ")],
+    ~base: base)
+  check marker(image, pointer(image, exports[#"pointers"])) ~is #"hidden  "
+  check exports[#"x"] ~is pointer(image, exports[#"pointers"])
+
+//==============================================================================
+// The namespace and libraries
+
+// A definition in the batch comes before one in the namespace, which comes
+// before one in a library, except that a weak, unique, or common definition
+// gives way to the namespace (but not to a library), and then isn't exported.
+block:
+  def names = ["strong", "weak", "unique", "common", "namespace", "library", "weak reference"]
+  def symbols:
+    [global("strong", 0),
+     weak("weak", 0),
+     unique("unique", 0),
+     common("common", 8, 8),
+     undefined("namespace"),
+     undefined("library"),
+     weak("weak reference", #'undefined)]
+  def libraries:
+    for Map (name in names, i in 0 ..):
+      values(name.utf8_bytes().snapshot(), 0x2000 + i)
+  block:
+    def (_, image, exports) = link(
+      [pointers_to(names, symbols)],
+      ~base: base,
+      ~libraries: libraries)
+    fun target(i): pointer(image, exports[#"pointers"], i)
+    for (name in [#"strong", #"weak", #"unique", #"common"], i in 0 ..):
+      check target(i) ~is exports[name]
+    check [target(4), target(5), target(6)] ~is [0x2004, 0x2005, 0x2006]
+    check exports.length() ~is 5
+  block:
+    def (_, image, exports) = link(
+      [pointers_to(names, symbols)],
+      ~base: base,
+      ~defined: {#"weak": 1, #"unique": 2, #"common": 3, #"namespace": 4, #"weak reference": 5},
+      ~libraries: libraries)
+    fun target(i): pointer(image, exports[#"pointers"], i)
+    check target(0) ~is exports[#"strong"]
+    check (for List (i in 1 .. 7): target(i)) ~is [1, 2, 3, 4, 0x2005, 5]
+    check Set(& exports.keys()) ~is {#"strong", #"pointers"}
+
+// The same object, using a unique symbol, can be added again.
+block:
+  def machine :: elf.Machine:
+    match system.arch()
+    | #'aarch64: #'aarch64
+    | #'x86_64: #'x86_64
+  def obj = elf_object(machine, [data(#"12345678")], [unique("u", 0)])
+  def linker = jitlink.Linker()
+  linker.add_objects([obj, obj])
+  def u = linker.resolve("u")
+  linker.add_object(obj)
+  check linker.resolve("u") == u ~is #true
+  // It is still an error to redefine it otherwise.
+  check linker.define("u", u) ~throws "symbol is already defined"
+
+//==============================================================================
+// Unresolved and unusable symbols
+
+// A weak reference that doesn't resolve is to address 0, to which the addend
+// still applies, but any other reference must resolve. Each missing name is
+// reported once.
+block:
+  def obj = elf_object(
+    #'x86_64,
+    [data(Bytes.make(16))],
+    [global("pointers", 0), weak("missing", #'undefined)],
+    {0: [[0, 1, "missing", 0], [8, 1, "missing", 24]]})
+  def (_, image, exports) = link([obj], ~base: base)
+  check pointer(image, exports[#"pointers"], 0) ~is 0
+  check pointer(image, exports[#"pointers"], 1) ~is 24
+  check exports.has_key(#"missing") ~is #false
+check:
+  name_error(
+    [pointers_to(["missing", "missing"], [undefined("missing")]),
+     pointers_to(["missing"], [undefined("missing")], ~pointers: "p2"),
+     pointers_to(["missing"], [weak("missing", #'undefined)], ~pointers: "p3")])
+  ~is_now ["test: undefined symbol", "#\"missing\""]
+check:
+  name_error([pointers_to(["missing", "gone"], [undefined("missing"), undefined("gone")])])
+  ~is_now ["test: undefined symbols", "#\"missing\"", "#\"gone\""]
+
+// A symbol that nothing loaded refers to needn't resolve, such as the
+// personality routine of a function whose unwind information isn't loaded.
+block:
+  def obj = elf_object(
+    #'x86_64,
+    [code(#"\xC3"), rodata(Bytes.make(8), ~name: ".eh_frame"),
+     elf.RawSection(~name: ".debug_info", ~content: #"12345678")],
+    [global("f", 0), undefined("__gxx_personality_v0"), undefined("debug"), undefined("unused")],
+    {1: [[0, 1, "__gxx_personality_v0", 0]], 2: [[0, 1, "debug", 0]]})
+  def (_, image, exports) = link([obj], ~base: base)
+  check exports ~is {#"f": base}
+
+// A definition in a section that isn't loaded can't be used, or global.
+block:
+  fun with_symbol(sym :: elf.Symbol):
+    elf_object(
+      #'x86_64,
+      [data(Bytes.make(16)), elf.RawSection(~name: ".comment", ~content: #"12345678")],
+      [local("ok", 0), sym],
+      {0: [[8, 1, sym.name.utf8_string(), 0]]})
+  def other = elf_object(#'x86_64, [code(#"\xC3")], [])
+  check:
+    link([other, with_symbol(local("note", 1))])
+    ~throws values(
+      "relocation refers to an unusable symbol (symbol is defined in a section that is not loaded)",
+      "symbol: #\"note\"",
+      "symbol section: #\".comment\"",
+      "section: #\".data\"",
+      "object: 1",
+      "offset: 8")
+  check:
+    link([with_symbol(global("note", 1))])
+    ~throws values("global symbol is defined in a section that is not loaded", "#\"note\"")

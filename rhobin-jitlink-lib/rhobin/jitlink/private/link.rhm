@@ -27,9 +27,11 @@ class Export(name :: ImmutableBytes, address :: Int, weak :: Boolean)
 
 // Where a symbol ends up: within a block of the region, at an address outside
 // the region, or nowhere (with the reason, and a thunk for any error details,
-// for when something refers to it).
+// for when something refers to it). A symbol that doesn't resolve is
+// `Unresolved`, which is also an error only if something refers to it.
 class InBlock(block :~ Nat, offset :~ Int)
 class External(address :~ Int)
+class Unresolved()
 class Unavailable(reason :~ String, details :~ Function.of_arity(0) = fun (): [])
 
 // The arrays are not mutated once the plan is made.
@@ -39,7 +41,8 @@ class Plan(
   // The graph's blocks, followed by blocks allocated for common symbols.
   blocks :~ Array.now_of(Block),
   block_offsets :~ Array.now_of(Nat),
-  // For each symbol, an `InBlock`, `External`, or `Unavailable`.
+  // For each symbol, an `InBlock`, `External`, `Unresolved`, or
+  // `Unavailable`.
   locations :~ Array,
   // Maps a symbol index, or a symbol index and a nonzero offset from the
   // symbol, to the offset of the stub that jumps there. Every branch to a
@@ -151,7 +154,6 @@ fun plan(
   def common_blocks = MutableList()
   def common_locations = MutableMap()
   def yielded = MutableSet()
-  def undefined = MutableList()
   fun allocate_common(name :: ImmutableBytes, size :: Nat, alignment :: PosInt):
     def block = graph.blocks.length() + common_blocks.length()
     common_blocks.add(Block(name, #'zero, #false, size, alignment))
@@ -192,20 +194,15 @@ fun plan(
         own_location(sym)
     | sym.scope == #'local:
         Unavailable("local symbol is undefined")
-    | lookup(sym.name):
-        External(lookup(sym.name))
-    | sym.scope == #'weak:
-        External(0)
     | ~else:
-        undefined.add(sym.name)
-        Unavailable("symbol is undefined")
+        def address = lookup(sym.name)
+        cond
+        | address: External(address)
+        | sym.scope == #'weak: External(0)
+        | ~else: Unresolved()
   def locations = Array.make(symbols.length(), #false)
   for (sym :~ LinkSymbol in symbols, i in 0 ..):
     locations[i] := locate(sym)
-  unless undefined.length() == 0
-  | fail(
-      "undefined " +& (if undefined.length() == 1 | "symbol" | "symbols"),
-      error.val(~label: "names", undefined.snapshot()))
   def blocks = Array.append(graph.blocks, list_to_array(common_blocks.snapshot()))
 
   // Exports: the winner of each name, unless it gives way.
@@ -219,7 +216,11 @@ fun plan(
       skip_when winners.get(sym.name, #false) != i || sym.name in yielded
       [sym.name, i, sym.scope == #'weak || sym.definition is_a Common]
 
-  // The stubs and GOT entries that fixups need, in order of first use.
+  // The stubs and GOT entries that fixups need, in order of first use, and the
+  // names of the unresolved symbols that they refer to. (An object can declare
+  // a symbol that only a section that isn't loaded refers to, or nothing at
+  // all; such a symbol needn't resolve.)
+  def unresolved = MutableList()
   def stub_keys = MutableList()
   def stub_set = MutableSet()
   def got_keys = MutableList()
@@ -242,6 +243,10 @@ fun plan(
           fixup_fail(
             "relocation refers to an unusable symbol (" +& reason +& ")",
             symbol_detail(graph.symbols[i]), & details())
+      | Unresolved():
+          def name = (graph.symbols[i] :~ LinkSymbol).name
+          unless name in unresolved
+          | unresolved.add(name)
       | ~else: #void
     match f.kind
     | #'branch32 || #'branch26:
@@ -256,6 +261,10 @@ fun plan(
         | got_set.add(key)
           got_keys.add(key)
     | ~else: #void
+  unless unresolved.length() == 0
+  | fail(
+      "undefined " +& (if unresolved.length() == 1 | "symbol" | "symbols"),
+      error.val(~label: "names", unresolved.snapshot()))
 
   // Layout: code and stubs, then read-only data and the GOT, then data and
   // zero-filled data, each kind of protection starting on a fresh page.

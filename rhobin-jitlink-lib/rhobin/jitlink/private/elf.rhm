@@ -107,7 +107,10 @@ fun elf_graph(obj :: elf.Object, ~who: who :: String) :: Graph:
     def scope:
       match sym.binding
       | #'local: #'local
-      | #'global || #'gnu_unique: #'global
+      | #'global: #'global
+      // A unique symbol is defined by each object that uses it (in a COMDAT
+      // group), like a weak one, but referred to like any other.
+      | #'gnu_unique: (if sym.section == #'undefined | #'global | #'weak)
       | #'weak: #'weak
       | b: fail("unsupported symbol binding", error.val(~label: "symbol", sym.name),
                 error.val(~label: "binding", b))
