@@ -1706,6 +1706,13 @@ fun ptr_auth_data(raw :~ Int) :~ DIPtrAuthData:
     ~isa_pointer: (raw bits.and (1 bits.(<<) 21)) != 0,
     ~authenticates_null_values: (raw bits.and (1 bits.(<<) 22)) != 0)
 
+// The inverse of the rotation that DISubrange and DIEnumerator records had for
+// signed numbers, which differs from `bs.decode_signed`: an odd number stands
+// for the complement of its half, not for its negation.
+fun unrotate_sign(n :~ Int) :~ Int:
+  def half = n bits.(>>) 1
+  if n bits.and 1 == 0 | half | -1 - half
+
 // Decodes the record of a specialized node, where `elem` gives the element
 // of a metadata ID. Old layouts that LLVM upgrades by more than filling in
 // defaults are unsupported; they predate opaque pointers (and therefore
@@ -1745,12 +1752,12 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
           d.sizes([3])
           DISubrange(
             ~count: IntConstant(i64, d.u64(1)),
-            ~lower_bound: IntConstant(i64, bs.decode_signed(d.u64(2))),
+            ~lower_bound: IntConstant(i64, unrotate_sign(d.u64(2))),
             ~distinct: distinct)
       | 1:
           d.sizes([3])
           DISubrange(
-            ~count: d.ref(1), ~lower_bound: IntConstant(i64, bs.decode_signed(d.u64(2))),
+            ~count: d.ref(1), ~lower_bound: IntConstant(i64, unrotate_sign(d.u64(2))),
             ~distinct: distinct)
       | ~else:
           d.sizes([5])
@@ -1769,7 +1776,7 @@ fun decode_di_node(r :~ bs.Record, elem :~ Function) :~ SpecializedMDNode:
         if b0 bits.and 4 != 0
         | d.wide(3, n, f[1])
         | d.sizes([3])
-          IntConstant(i64, bs.decode_signed(d.u64(1)))
+          IntConstant(i64, unrotate_sign(d.u64(1)))
       DIEnumerator(
         d.str(2), value,
         ~is_unsigned: b0 bits.and 2 != 0, ~distinct: b0 bits.and 1 != 0)

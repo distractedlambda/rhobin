@@ -2173,17 +2173,34 @@ block:
         m, fun (n): n is_a llvm.DIBasicType && (n :~ llvm.DIBasicType).name == #"unsigned int")
       ~is [llvm.DIBasicType(~name: "unsigned int", ~size: int(i64, 32), ~encoding: #'unsigned)]
   block:
-    // DISubranges of versions 0 and 1, with numbers for the bounds.
-    def m0 = di_rewrite(13, fun (fs :: List): [1, 7, bs.encode_signed(-3)])
-    check:
-      nodes_of(m0, fun (n): n is_a llvm.DISubrange && (n :~ llvm.DISubrange).count == int(i64, 7))
-      ~is [llvm.DISubrange(~count: int(i64, 7), ~lower_bound: int(i64, -3), ~distinct: #true)]
-    def m1 = di_rewrite(13, fun (fs :: List): [2, fs[1], bs.encode_signed(5)])
+    // DISubranges of versions 0 and 1, with numbers for the bounds. A
+    // negative number `v` was written as the complement of `v`, shifted left
+    // by a bit, plus 1.
+    fun subranges(bound :: Int):
+      nodes_of(
+        di_rewrite(13, fun (fs :: List): [1, 7, bound]),
+        fun (n): n is_a llvm.DISubrange && (n :~ llvm.DISubrange).count == int(i64, 7))
+    for ((field, bound) in {0: 0, 6: 3, 1: -1, 5: -3, (1 bits.(<<) 64) - 1: -(1 bits.(<<) 63)}):
+      check:
+        subranges(field)
+        ~is [llvm.DISubrange(~count: int(i64, 7), ~lower_bound: int(i64, bound), ~distinct: #true)]
+    def m1 = di_rewrite(13, fun (fs :: List): [2, fs[1], 10])
     check:
       nodes_of(
         m1, fun (n): n is_a llvm.DISubrange && (n :~ llvm.DISubrange).lower_bound == int(i64, 5))
         .length()
       ~is 1
+  block:
+    // Enumerators of 64 bits, with numbers rotated in the same way.
+    fun enumerators(flags :: Int, value :: Int):
+      nodes_of(
+        di_rewrite(14, fun (fs :: List): [flags, value, 0]),
+        fun (n): n is_a llvm.DIEnumerator && (n :~ llvm.DIEnumerator).name == #"")
+    check enumerators(0, 1) ~is [llvm.DIEnumerator("", int(i64, -1))]
+    check enumerators(0, 9) ~is [llvm.DIEnumerator("", int(i64, -5))]
+    check:
+      enumerators(3, 14)
+      ~is [llvm.DIEnumerator("", int(i64, 7), ~is_unsigned: #true, ~distinct: #true)]
   block:
     // LLVM moves the old `main_subprogram` bit of DIFlags into DISPFlags.
     def m = di_rewrite(
