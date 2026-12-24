@@ -3,6 +3,7 @@
 // Listings, with their printers.
 
 import:
+  rhobin/elf
   "model.rhm" open
   "text.rhm" open
   "asm.rhm" open
@@ -63,9 +64,16 @@ class Listing():
 
   // An LLVM target triple for assembling the listing's assembly.
   property triple :: String:
+    // Whether it's an ELF object for an ABI with 32-bit pointers on a 64-bit
+    // machine (x32 or ILP32), or one with big-endian data.
+    def (is_elf32, is_big):
+      match object
+      | obj :: elf.Object: values(obj.cls == #'elf32, obj.byte_order == #'big)
+      | ~else: values(#false, #false)
     match [format, arch]
-    | [#'elf, #'aarch64]: "aarch64-linux-gnu"
-    | [#'elf, #'x86_64]: "x86_64-linux-gnu"
+    | [#'elf, #'aarch64]:
+        (if is_big | "aarch64_be" | "aarch64") ++ "-linux-gnu" ++ (if is_elf32 | "_ilp32" | "")
+    | [#'elf, #'x86_64]: "x86_64-linux-gnu" ++ (if is_elf32 | "x32" | "")
     | [#'elf, #'x86]: "i386-linux-gnu"
     | [#'macho, #'aarch64]: "arm64-apple-macos"
     | [#'macho, #'x86_64]: "x86_64-apple-macos"

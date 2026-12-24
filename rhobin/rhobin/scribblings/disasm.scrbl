@@ -411,14 +411,15 @@ instance), by copying its bytes with @rhombusmodname(ffi):
     :: List.of(ImmutableBytes)
 ){
   The names that the text of @rhombus(listing) can show, as
-  the object has them: those of its labels, and those of the
+  the object has them: those of its labels, those of the
   symbols of its relocations (which, for a section-relative
   relocation, is the name of a section, and which include
-  the subtracted symbols of Mach-O relocation pairs). Each
-  name appears once, where it first appears in the
-  @tech{lines} of the listing's sections (in order), with a
-  label's name before the names of the relocations of the
-  line that follows it.
+  the subtracted symbols of Mach-O relocation pairs), and,
+  for raw code, those of the symbols that name targets
+  outside the code. Each name appears once, where it first
+  appears in the @tech{lines} of the listing's sections (in
+  order), with a label's name before the names of the
+  relocations of the line that follows it.
 }
 
 @doc(
@@ -428,7 +429,11 @@ instance), by copying its bytes with @rhombusmodname(ffi):
   @rhombus(listing) (as by @tt{llvm-mc -filetype=obj
   -triple=@italic{triple}}): @rhombus("aarch64-linux-gnu"),
   @rhombus("x86_64-linux-gnu"), or
-  @rhombus("i386-linux-gnu") for an ELF object;
+  @rhombus("i386-linux-gnu") for an ELF object (or
+  @rhombus("aarch64_be-linux-gnu") for big-endian data, and
+  @rhombus("aarch64-linux-gnu_ilp32"),
+  @rhombus("aarch64_be-linux-gnu_ilp32"), or
+  @rhombus("x86_64-linux-gnux32") for the 32-bit class);
   @rhombus("arm64-apple-macos"),
   @rhombus("x86_64-apple-macos"), or
   @rhombus("i386-apple-macos") for a Mach-O object; and
@@ -556,9 +561,9 @@ More specifically, the assembly reproduces:
   a @tt{unique} ID where several sections share a name, or
   where a section shares the name of one that LLVM's
   assembler defines itself, such as @tt{.data}, but not its
-  type or flags), or
-  for its segment, type, and attributes (for Mach-O),
-  followed by a @tt{.p2align} for its alignment;},
+  type or flags), or for its segment, type, and attributes
+  (for Mach-O), followed by a @tt{.p2align} for its
+  alignment;},
 
   @item{every symbol, defined with a label in its place (or,
   for an undefined, absolute, or common symbol, after the
@@ -580,7 +585,11 @@ More specifically, the assembly reproduces:
   @tt{.Ldis1_118} at offset @tt{0x118} of section
   @rhombus(1), or @tt{Ldis1_118} for Mach-O; or, for a
   target outside raw code, an offset from the nearest symbol
-  before it, as described in @secref("disasm-raw"));},
+  before it, as described in @secref("disasm-raw"); or, in
+  an x86-64 Mach-O object, for a target with a symbol
+  between it and the instruction, for which LLVM's assembler
+  would make a relocation, an offset from the instruction's
+  own label);},
 
   @item{data as @tt{.byte} directives, except where a
   relocation applies, which becomes a directive such as
@@ -643,14 +652,15 @@ assume that option, and is meant for the assembler's
 defaults.}
 
 Names are never demangled in assembly, since assembly must
-name the symbols that the object actually defines and
-refers to; a name that is not a valid identifier in
-assembly is quoted instead, as is one that the assembler
-would take for something else: for AArch64, that of a
-register, or of a shift or extension (such as @tt{lsl}); and
-for x86 in Intel syntax, that of a register, or a keyword
-(such as @tt{offset}, @tt{byte}, or @tt{and}). For x86 in Intel syntax, the assembly begins
-with @tt{.intel_syntax noprefix}.
+name the symbols that the object actually defines and refers
+to; a name that is not a valid identifier in assembly is
+quoted instead, as is one that the assembler would take for
+something else: for AArch64, that of a register, or of a
+shift or extension (such as @tt{lsl}); and for x86 in Intel
+syntax, that of a register, or a keyword (such as
+@tt{offset}, @tt{byte}, or @tt{and}). For x86 in Intel
+syntax, the assembly begins with
+@tt{.intel_syntax noprefix}.
 
 The following are known not to round-trip:
 @itemlist(
@@ -681,7 +691,9 @@ The following are known not to round-trip:
   assembler has no @tt{.reloc} directive for Mach-O; and an
   indirect symbol of a symbol-pointer or stub section that
   is absolute, or that is local without a local symbol at
-  the address in its entry.})
+  the address in its entry; and a local symbol whose name
+  starts with @tt{L}, which the assembler leaves out of the
+  symbol table.})
 
 For 32-bit x86, a Mach-O object's relocations refer to
 addresses as well as to symbols and sections: a scattered

@@ -14,6 +14,7 @@ export:
   Names
   is_generated_symbol
   is_temporary_name
+  outside_symbol
 
 // Whether a Mach-O symbol is one that the assembler makes for a section's
 // start (`ltmp0`, ...), which assembling the listing makes again.
@@ -30,6 +31,14 @@ fun is_temporary_name(name :: Bytes) :: Boolean:
   (name.length() >= 2 && name[0] == 0x2E && name[1] == 0x4C) // .L
     || (name.length() >= 1 && name[0] == 0x4C) // L
     || (name.length() >= 2 && name[0] == 0x6C && name[1] == 0x5F) // l_
+
+// The last symbol at or before a location outside raw code, which names it
+// (as `[address, name]`), or `#false` if there's none or if the location is
+// in the code (or at its end).
+fun outside_symbol(l :: ListingData, sec :: Section, loc :: Location) :: maybe(List):
+  l.format == #'raw && (loc.offset < 0 || loc.offset > sec.size)
+    && (for values(best = #false) (s :: List in l.symbols):
+          if (s[0] :~ Int) <= sec.address + loc.offset | s | best)
 
 fun label_score(l :: Label) :: Int:
   def kind:
@@ -117,12 +126,8 @@ class Names(l :: ListingData):
     def sec :: maybe(Section) = sections.get(loc.section, #false)
     cond
     | l.format == #'raw && sec && (loc.offset < 0 || loc.offset > (sec :~ Section).size):
-        // A target outside raw code, named by the nearest symbol before it.
         def a = (sec :~ Section).address + loc.offset
-        def best:
-          for values(best = #false) (s :: List in l.symbols):
-            if (s[0] :~ Int) <= a | s | best
-        match best
+        match outside_symbol(l, sec, loc)
         | [b :: Int, n :: Bytes]: display(n) ++ hex_signed(a - b)
         | ~else: hex(a)
     | ~else:

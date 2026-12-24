@@ -8,15 +8,17 @@ import:
   lib("racket/system.rkt") as system
   rhobin/common/binary open
   "model.rhm" open
+  "names.rhm".outside_symbol
 
 export:
   filter_demangler
   listing_names
   command_words
 
-// The names that a listing's text shows, labels and relocations' symbols,
-// each once, in the order in which they first appear in the sections'
-// lines (and then in relocations that no line has).
+// The names that a listing's text shows, labels and relocations' symbols
+// (and for raw code, the symbols outside it that targets refer to), each
+// once, in the order in which they first appear in the sections' lines (and
+// then in relocations that no line has).
 fun listing_names(l :: ListingData) :: List.of(ImmutableBytes):
   def seen :: MutableSet = MutableSet()
   def names :: MutableList = MutableList()
@@ -34,7 +36,14 @@ fun listing_names(l :: ListingData) :: List.of(ImmutableBytes):
     for (line in s.lines):
       match line
       | lab :: Label: add(lab.name)
-      | c :: Code: add_relocations(c.relocations)
+      | c :: Code:
+          add_relocations(c.relocations)
+          match c.target
+          | loc :: Location:
+              match outside_symbol(l, s, loc)
+              | [_, n]: add(n)
+              | ~else: #void
+          | ~else: #void
       | d :: Data: add_relocations(d.relocations)
     add_relocations(s.relocations)
   names.snapshot()
