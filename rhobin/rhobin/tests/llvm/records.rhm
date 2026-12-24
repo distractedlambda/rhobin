@@ -310,6 +310,10 @@ block:
        bs.Block(strtab_block_id, [bs.Record(strtab_blob, [], ~blob: #"g")])]),
     "duplicate global name")
 
+check_malformed(
+  bs.write_bitcode([bc_block(identification_block_id, [3, 0]), bc_block(module_block_id, version)]),
+  "unknown identification record")
+
 // Types.
 for ([rows, what] in [
        [[[type_code_numentry, 1]], "several NUMENTRY records in the type block"],

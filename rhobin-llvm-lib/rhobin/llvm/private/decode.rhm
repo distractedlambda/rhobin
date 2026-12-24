@@ -371,10 +371,14 @@ fun decode_tree(tops :~ List, struct_numbers :~ maybe(Map)) :~ Decoded:
 fun check_identification(b :~ bs.Block) :~ Void:
   for (r in b.items):
     match r
-    | r :: bs.Record when r.code == identification_code_epoch:
-        check_length(r, 1, "epoch")
-        unless r.fields[0] == bitcode_current_epoch
-        | unsupported("bitcode epoch (only epoch 0 is supported)", val("epoch", r.fields[0]))
+    | r :: bs.Record:
+        match r.code
+        | identification_code_string: #void
+        | identification_code_epoch:
+            check_length(r, 1, "epoch")
+            unless r.fields[0] == bitcode_current_epoch
+            | unsupported("bitcode epoch (only epoch 0 is supported)", val("epoch", r.fields[0]))
+        | code: fail("unknown identification record", val("code", code))
     | ~else: #void
 
 fun strtab_blob_of(b :~ bs.Block) :~ Bytes:
