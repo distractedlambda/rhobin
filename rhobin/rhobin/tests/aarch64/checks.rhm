@@ -1,0 +1,114 @@
+#lang rhombus/static
+
+// Checks of words against LLVM's assembler and disassembler, which are
+// skipped without `llvm-mc`. A failure reports the base seed.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhobin/aarch64
+  "common.rhm" open
+
+export:
+  check_round_trip
+  check_decoded
+  check_symbolic
+
+fun hex(n :: Int) :: String:
+  "0x" ++ (rkt.#{number->string}(n, 16) :~ String)
+
+fun result_string(o) :: String:
+  if o is_a Int | hex(o) | to_string(o)
+
+// Fails if there are any `details`, reporting the first few.
+fun check_none(what :: String, details :: List) :: Void:
+  unless details == []
+  | error(
+      ~who: "aarch64 round trip",
+      what ++ " (seed " ++ to_string(base_seed) ++ ")",
+      & for List (d in details.take(math.min(details.length(), 20))):
+        error.text(~label: "instruction", d))
+
+// Every word that decodes is printed with aliases on and off and with `~exact`
+// on and off, and assembled, which must give back the original word (or,
+// without `~exact`, for an encoding with a non-canonical field, a word with the
+// same text).
+fun check_round_trip(words :: List.of(Int)) :: Void:
+  when llvm_mc
+  | def known:
+      for List (w in words):
+        def i = aarch64.decode(w)
+        skip_when i is_a aarch64.Unknown
+        i
+    for:
+      each aliases: [#true, #false]
+      each exact: [#true, #false]
+      def lines:
+        for List (i :~ aarch64.Instruction in known):
+          i.to_string(~aliases: aliases, ~exact: exact)
+      def bad:
+        for List (i :~ aarch64.Instruction in known, l :: String in lines, o in assemble(lines)):
+          def ok:
+            cond
+            | o == i.word: #true
+            | exact || !(o is_a Int): #false
+            | ~else:
+                // A non-canonical encoding assembles to an equivalent one.
+                i.quirk == #'noncanonical
+                  && aarch64.decode(o).to_string(~aliases: aliases) == l
+          skip_when ok
+          hex(i.word) ++ ": " ++ l ++ " => " ++ result_string(o)
+      check_none(
+        "assembled text differs (aliases: " ++ to_string(aliases) ++ ", exact: "
+          ++ to_string(exact) ++ ")",
+        bad)
+
+// The decoder knows the words that LLVM's disassembler does, and no others.
+fun check_decoded(words :: List.of(Int)) :: Void:
+  when llvm_mc
+  | def insns :: List.of(aarch64.Instruction) = for List (w in words): aarch64.decode(w)
+    def accepted = llvm_decodes(words)
+    check_none(
+      "LLVM decodes words that the decoder doesn't",
+      for List (i in insns, ok in accepted):
+        skip_when !ok || i !is_a aarch64.Unknown
+        hex(i.word))
+    check_none(
+      "the decoder decodes words that LLVM doesn't",
+      for List (i in insns, ok in accepted):
+        skip_when ok || i is_a aarch64.Unknown
+        hex(i.word) ++ ": " ++ i.to_string())
+
+// PC-relative targets round-trip through symbolic expressions: each
+// instruction is decoded at its offset in the assembled section, and its
+// target is replaced by an offset from a label at the section's start.
+fun check_symbolic(words :: List.of(Int)) :: Void:
+  when llvm_mc
+  | def items:
+      for List (w in words, k in 0 ..):
+        def i = aarch64.decode(w, ~address: 4 * k)
+        skip_when i.opcode == #'adrp || i.quirk
+        def target:
+          for values(t = #false) (op in i.operands):
+            t || (op is_a aarch64.Target && (op :~ aarch64.Target).address)
+        skip_when !target
+        // (A target before address 0 wraps around.)
+        def off = if target bits.(?) 63 | target - (1 bits.(<<) 64) | target
+        def expr = if off < 0 | "base-" ++ hex(-off) | "base+" ++ hex(off)
+        i.symbolize(aarch64.Symbolic(expr))
+    // Lines in order of address, with other words as `.inst`, and the label
+    // on the first.
+    def by_address :: Map:
+      for Map (i :: aarch64.Instruction in items): values(i.address, i)
+    def lines:
+      for List (w in words, k in 0 ..):
+        (if k == 0 | "base: " | "")
+          ++ (match by_address.get(4 * k, #false)
+              | i :: aarch64.Instruction: i.to_string()
+              | ~else: ".inst " ++ hex(w))
+    def out = assemble(lines)
+    check_none(
+      "symbolic targets differ",
+      for List (i :: aarch64.Instruction in items):
+        def o = out[i.address div 4]
+        skip_when o == i.word
+        hex(i.word) ++ ": " ++ i.to_string() ++ " => " ++ result_string(o))

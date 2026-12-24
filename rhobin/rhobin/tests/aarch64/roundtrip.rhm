@@ -1,20 +1,15 @@
 #lang rhombus/static
 
-// Randomized round trips through LLVM: random words (some uniform, most
-// constrained to encoding groups) are decoded, printed with aliases on and
-// off and with `~exact` on and off, and assembled by `llvm-mc`, which must
-// give back the original words (or, without `~exact`, for an encoding with a
-// non-canonical field, a word with the same text). The words that LLVM's
-// disassembler accepts must also be the ones that the decoder knows.
+// Randomized round trips through LLVM (see `checks.rhm`) of random words, some
+// uniform, and most constrained to encoding groups.
 //
 // A failure reports the base seed; replay it with
 //   RHOBIN_TEST_SEED=<seed> raco test <this file>
 // RHOBIN_TEST_TRIALS sets the number of words (20000 by default).
 
 import:
-  lib("racket/base.rkt") as rkt
-  rhombus/random open
   rhobin/aarch64
+  "checks.rhm" open
   "common.rhm" open
 
 // Templates of words: bits in `mask` are fixed to those of `value`.
@@ -58,104 +53,16 @@ def words :: List:
       (rnd.random(1 bits.(<<) 32) bits.and (bits.not mask)) bits.or value
   random ++ exhaustive
 
-def insns :: List.of(aarch64.Instruction):
-  for List (w in words): aarch64.decode(w)
+check_round_trip(words)
+check_decoded(words)
+check_symbolic(words)
 
-fun hex(n :: Int) :: String:
-  "0x" ++ (rkt.#{number->string}(n, 16) :~ String)
-
-// The first few of a list of failures.
-fun first(l :: List) :: List:
-  l.take(math.min(l.length(), 20))
-
-fun failure(what :: String, details :: List) :: Void:
-  error(
-    ~who: "aarch64 round trip",
-    what ++ " (seed " ++ to_string(base_seed) ++ ")",
-    & for List (d in details): error.text(~label: "instruction", d))
-
-// Every decoded word round-trips in every mode.
+// Coverage of uniformly random words, for the record.
 when llvm_mc
-| def known = for List (i in insns): skip_when i is_a aarch64.Unknown; i
-  for:
-    each aliases: [#true, #false]
-    each exact: [#true, #false]
-    def lines:
-      for List (i :~ aarch64.Instruction in known):
-        i.to_string(~aliases: aliases, ~exact: exact)
-    def out = assemble(lines)
-    def bad:
-      for List (i :~ aarch64.Instruction in known, l :: String in lines, o in out):
-        def ok:
-          cond
-          | o == i.word: #true
-          | exact || !(o is_a Int): #false
-          | ~else:
-              // A non-canonical encoding assembles to an equivalent one.
-              i.quirk == #'noncanonical
-                && aarch64.decode(o).to_string(~aliases: aliases) == l
-        skip_when ok
-        hex(i.word) ++ ": " ++ l ++ " => " ++ (if o is_a Int | hex(o) | to_string(o))
-    unless bad == []
-    | failure(
-        "assembled text differs (aliases: " ++ to_string(aliases) ++ ", exact: "
-          ++ to_string(exact) ++ ")",
-        first(bad))
-
-// The decoder knows the words that LLVM does, and no others.
-when llvm_mc
-| def accepted = llvm_decodes(words)
-  def only_llvm:
-    for List (w in words, i in insns, ok in accepted):
-      skip_when !ok || !(i is_a aarch64.Unknown)
-      hex(w)
-  def only_ours:
-    for List (w in words, i :: aarch64.Instruction in insns, ok in accepted):
-      skip_when ok || i is_a aarch64.Unknown || i.quirk == #'unpredictable
-      hex(w) ++ ": " ++ i.to_string()
-  unless only_llvm == []
-  | failure("LLVM decodes words that the decoder doesn't", first(only_llvm))
-  unless only_ours == []
-  | failure("the decoder decodes words that LLVM doesn't", first(only_ours))
-  // Coverage of uniformly random words, for the record.
-  def uniform = words.take(math.max(1, trials div templates.length()))
-  def ours = for values(n = 0) (w in uniform): if aarch64.decode(w) is_a aarch64.Unknown | n | n + 1
-  def theirs = for values(n = 0) (ok in accepted.take(uniform.length())): if ok | n + 1 | n
+| def uniform = words.take(math.max(1, trials div templates.length()))
+  fun count(l :: List.of(Boolean)):
+    for values(n = 0) (ok in l): if ok | n + 1 | n
   println(
     "aarch64 coverage of " ++ to_string(uniform.length()) ++ " random words: decoded "
-      ++ to_string(ours) ++ ", LLVM " ++ to_string(theirs))
-
-// PC-relative targets round-trip through symbolic expressions: each
-// instruction is decoded at its offset in the assembled section, and its
-// target is replaced by an offset from a label at the section's start.
-when llvm_mc
-| def items:
-    for List (w in words, k in 0 ..):
-      def i = aarch64.decode(w, ~address: 4 * k)
-      skip_when i.opcode == #'adrp || i.quirk
-      def target:
-        for values(t = #false) (op in i.operands):
-          t || (op is_a aarch64.Target && (op :~ aarch64.Target).address)
-      skip_when !target
-      // (A target before address 0 wraps around.)
-      def off = if target bits.(?) 63 | target - (1 bits.(<<) 64) | target
-      def expr = if off < 0 | "base-" ++ hex(-off) | "base+" ++ hex(off)
-      i.symbolize(aarch64.Symbolic(expr))
-  // Lines in order of address, with other words as `.inst`, and the label
-  // on the first.
-  def by_address :: Map:
-    for Map (i :: aarch64.Instruction in items): values(i.address, i)
-  def lines:
-    for List (w in words, k in 0 ..):
-      (if k == 0 | "base: " | "")
-        ++ (match by_address.get(4 * k, #false)
-            | i :: aarch64.Instruction: i.to_string()
-            | ~else: ".inst " ++ hex(w))
-  def out = assemble(lines)
-  def bad:
-    for List (i :: aarch64.Instruction in items):
-      def o = out[i.address div 4]
-      skip_when o == i.word
-      hex(i.word) ++ ": " ++ i.to_string() ++ " => " ++ (if o is_a Int | hex(o) | to_string(o))
-  unless bad == []
-  | failure("symbolic targets differ", first(bad))
+      ++ to_string(count(for List (w in uniform): !(aarch64.decode(w) is_a aarch64.Unknown)))
+      ++ ", LLVM " ++ to_string(count(llvm_decodes(uniform))))
