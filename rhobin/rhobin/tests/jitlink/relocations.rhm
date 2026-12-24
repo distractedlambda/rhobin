@@ -1,0 +1,408 @@
+#lang rhombus/static
+
+// What each ELF relocation type stores, and which values it can store. The
+// limits, and the fields of instructions, are those of the ABIs (as opposed
+// to the library's), and `ld.lld` (when it is on PATH) confirms them, as well
+// as random values.
+//
+// The random values depend on a seed, which RHOBIN_TEST_SEED overrides, and
+// which is printed when they lead to a failure.
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/file.rkt") as file
+  lib("racket/system.rkt") as system
+  rhobin/common/binary open
+  rhobin/elf
+  rhobin/jitlink/private/graph open
+  rhombus/envvar
+  rhombus/random open
+  "objects.rhm" open
+
+// Where a relocation stores its value.
+interface Stored:
+  method ref(content :: Bytes) :: Int
+
+// A signed or unsigned integer of `width` bits at bit `at` of a little-endian
+// integer, scaled by `scale`.
+class Field(at :: Nat, width :: PosInt, scale :: PosInt = 1, ~signed: signed :: Boolean = #false):
+  implements Stored
+  override method ref(content :: Bytes) :: Int:
+    def whole:
+      for values(whole = 0) (b in content, i in 0 ..):
+        whole + (b bits.(<<) (8 * i))
+    def n = (whole bits.(>>) at) mod (2 ** width)
+    scale * (if signed && n >= 2 ** (width - 1) | n - 2 ** width | n)
+
+// The immediate of an ADR or ADRP, whose low 2 bits are apart from the rest.
+class AdrField(scale :: PosInt):
+  implements Stored
+  override method ref(content :: Bytes) :: Int:
+    def lo = Field(29, 2).ref(content)
+    def hi = Field(5, 19, ~signed: #true).ref(content)
+    scale * (4 * hi + lo)
+
+// A relocation type: its content before relocation; what it stores (S + A
+// itself, relative to the place, or the page of S + A relative to the page of
+// the place), and where; and the lowest and highest values that fit, with
+// the distance between adjacent ones. A type without limits stores the low
+// bits of any value, given by `low`. A branch isn't subject to its limits,
+// since it goes through a stub outside of them (see `branches.rhm`).
+class Type(
+  name :: String,
+  number :: Nat,
+  content :: ImmutableBytes,
+  base :: Any.of(#'abs, #'pc, #'page),
+  field :: Stored,
+  ~limits: limits :: maybe(List.of(Int)) = #false,
+  ~step: step :: PosInt = 1,
+  ~low: low :: Function.of_arity(1) = fun (v): v,
+  ~is_branch: is_branch :: Boolean = #false)
+
+def data64 = Bytes.make(8, 0xAA).snapshot()
+def data32 = Bytes.make(4, 0xAA).snapshot()
+def data16 = Bytes.make(2, 0xAA).snapshot()
+
+fun low12(v): v mod 4096
+
+fun movw(group :: Nat):
+  fun (v): (v bits.(>>) (16 * group)) mod 65536
+
+def aarch64_types :: List.of(Type):
+  [Type("ABS64", 0x101, data64, #'abs, Field(0, 64, ~signed: #true)),
+   Type("ABS32", 0x102, data32, #'abs, Field(0, 32), ~limits: [-(2 ** 31), 2 ** 32 - 1],
+        ~low: fun (v): v mod 2 ** 32),
+   Type("ABS16", 0x103, data16, #'abs, Field(0, 16), ~limits: [-(2 ** 15), 2 ** 16 - 1],
+        ~low: fun (v): v mod 2 ** 16),
+   Type("PREL64", 0x104, data64, #'pc, Field(0, 64, ~signed: #true)),
+   Type("PREL32", 0x105, data32, #'pc, Field(0, 32, ~signed: #true),
+        ~limits: [-(2 ** 31), 2 ** 31 - 1]),
+   Type("PREL16", 0x106, data16, #'pc, Field(0, 16, ~signed: #true),
+        ~limits: [-(2 ** 15), 2 ** 15 - 1]),
+   // movz x1, #0; movk x1, #0; and so on, with increasing shifts
+   Type("MOVW_UABS_G0", 0x107, words(0xD2800001), #'abs, Field(5, 16),
+        ~limits: [0, 2 ** 16 - 1]),
+   Type("MOVW_UABS_G0_NC", 0x108, words(0xF2800001), #'abs, Field(5, 16), ~low: movw(0)),
+   Type("MOVW_UABS_G1", 0x109, words(0xD2A00001), #'abs, Field(5, 16),
+        ~limits: [0, 2 ** 32 - 1], ~low: movw(1)),
+   Type("MOVW_UABS_G1_NC", 0x10A, words(0xF2A00001), #'abs, Field(5, 16), ~low: movw(1)),
+   Type("MOVW_UABS_G2", 0x10B, words(0xD2C00001), #'abs, Field(5, 16),
+        ~limits: [0, 2 ** 48 - 1], ~low: movw(2)),
+   Type("MOVW_UABS_G2_NC", 0x10C, words(0xF2C00001), #'abs, Field(5, 16), ~low: movw(2)),
+   Type("MOVW_UABS_G3", 0x10D, words(0xD2E00001), #'abs, Field(5, 16), ~low: movw(3)),
+   // ldr x1, .
+   Type("LD_PREL_LO19", 0x111, words(0x58000001), #'pc, Field(5, 19, 4, ~signed: #true),
+        ~limits: [-(2 ** 20), 2 ** 20 - 4], ~step: 4),
+   // adr x1, .
+   Type("ADR_PREL_LO21", 0x112, words(0x10000001), #'pc, AdrField(1),
+        ~limits: [-(2 ** 20), 2 ** 20 - 1]),
+   // adrp x1, .
+   Type("ADR_PREL_PG_HI21", 0x113, words(0x90000001), #'page, AdrField(4096),
+        ~limits: [-(2 ** 32), 2 ** 32 - 4096], ~step: 4096),
+   // add x1, x2, #0
+   Type("ADD_ABS_LO12_NC", 0x115, words(0x91000041), #'abs, Field(10, 12), ~low: low12),
+   // ldrb w1, [x2]; str b1, [x2]
+   Type("LDST8_ABS_LO12_NC", 0x116, words(0x39400041), #'abs, Field(10, 12), ~low: low12),
+   Type("LDST8_ABS_LO12_NC", 0x116, words(0x3D000041), #'abs, Field(10, 12), ~low: low12),
+   // tbz x1, #33, .
+   Type("TSTBR14", 0x117, words(0xB6080001), #'pc, Field(5, 14, 4, ~signed: #true),
+        ~limits: [-(2 ** 15), 2 ** 15 - 4], ~step: 4),
+   // b.ne .; cbnz x1, .
+   Type("CONDBR19", 0x118, words(0x54000001), #'pc, Field(5, 19, 4, ~signed: #true),
+        ~limits: [-(2 ** 20), 2 ** 20 - 4], ~step: 4),
+   Type("CONDBR19", 0x118, words(0xB5000001), #'pc, Field(5, 19, 4, ~signed: #true),
+        ~limits: [-(2 ** 20), 2 ** 20 - 4], ~step: 4),
+   // b .; bl .
+   Type("JUMP26", 0x11A, words(0x14000000), #'pc, Field(0, 26, 4, ~signed: #true),
+        ~limits: [-(2 ** 27), 2 ** 27 - 4], ~step: 4, ~is_branch: #true),
+   Type("CALL26", 0x11B, words(0x94000000), #'pc, Field(0, 26, 4, ~signed: #true),
+        ~limits: [-(2 ** 27), 2 ** 27 - 4], ~step: 4, ~is_branch: #true),
+   // ldrsh x1, [x2]; ldr h1, [x2]
+   Type("LDST16_ABS_LO12_NC", 0x11C, words(0x79800041), #'abs, Field(10, 12, 2),
+        ~low: low12, ~step: 2),
+   Type("LDST16_ABS_LO12_NC", 0x11C, words(0x7D400041), #'abs, Field(10, 12, 2),
+        ~low: low12, ~step: 2),
+   // ldrsw x1, [x2]; str s1, [x2]
+   Type("LDST32_ABS_LO12_NC", 0x11D, words(0xB9800041), #'abs, Field(10, 12, 4),
+        ~low: low12, ~step: 4),
+   Type("LDST32_ABS_LO12_NC", 0x11D, words(0xBD000041), #'abs, Field(10, 12, 4),
+        ~low: low12, ~step: 4),
+   // str x1, [x2]; ldr d1, [x2]; prfm pldl1keep, [x2]
+   Type("LDST64_ABS_LO12_NC", 0x11E, words(0xF9000041), #'abs, Field(10, 12, 8),
+        ~low: low12, ~step: 8),
+   Type("LDST64_ABS_LO12_NC", 0x11E, words(0xFD400041), #'abs, Field(10, 12, 8),
+        ~low: low12, ~step: 8),
+   Type("LDST64_ABS_LO12_NC", 0x11E, words(0xF9800040), #'abs, Field(10, 12, 8),
+        ~low: low12, ~step: 8),
+   // ldr q1, [x2]; str q1, [x2]
+   Type("LDST128_ABS_LO12_NC", 0x12B, words(0x3DC00041), #'abs, Field(10, 12, 16),
+        ~low: low12, ~step: 16),
+   Type("LDST128_ABS_LO12_NC", 0x12B, words(0x3D800041), #'abs, Field(10, 12, 16),
+        ~low: low12, ~step: 16)]
+
+def x86_64_types :: List.of(Type):
+  [Type("64", 1, data64, #'abs, Field(0, 64, ~signed: #true)),
+   Type("PC32", 2, data32, #'pc, Field(0, 32, ~signed: #true), ~limits: [-(2 ** 31), 2 ** 31 - 1]),
+   Type("PLT32", 4, data32, #'pc, Field(0, 32, ~signed: #true), ~limits: [-(2 ** 31), 2 ** 31 - 1],
+        ~is_branch: #true),
+   Type("32", 10, data32, #'abs, Field(0, 32), ~limits: [0, 2 ** 32 - 1]),
+   Type("32S", 11, data32, #'abs, Field(0, 32, ~signed: #true), ~limits: [-(2 ** 31), 2 ** 31 - 1]),
+   Type("PC64", 24, data64, #'pc, Field(0, 64, ~signed: #true))]
+
+def text = 2 ** 46
+
+// The symbol value and addend that make a relocation at `place` store
+// `value`, with an addend of `addend` if possible (since a symbol's value
+// can't be negative).
+fun split_value(t :: Type, value :: Int, place :: Int, addend :: Int) :: values(Nat, Int):
+  def x:
+    match t.base
+    | #'abs: value
+    | #'pc: value + place
+    | #'page: value + (place - place mod 4096)
+  if x - addend >= 0
+  | values(x - addend, addend)
+  | values(0, x)
+
+// Relocates the content of `t` at `place`, returning the result or an error
+// message.
+fun relocate(machine :: elf.Machine, t :: Type, s :: Nat, a :: Int, place :: Int) :: Bytes || String:
+  def obj:
+    elf_object(
+      machine,
+      [code(t.content)],
+      [elf.Symbol(~name: "s", ~section: #'absolute, ~value: s)],
+      {0: [[0, t.number, "s", a]]})
+  def mutable result :: Bytes || String = ""
+  def message:
+    link_error(
+      fun ():
+        def (_, image, _) = link([obj], ~base: place)
+        result := image.subbytes(0, t.content.length()).snapshot())
+  message || result
+
+// Whether relocating has changed nothing outside of the field, given that
+// the field of `content` is otherwise zero (or doesn't matter, for data).
+fun only_field_changed(t :: Type, result :: Bytes) :: Boolean:
+  def cleared:
+    match t.field
+    | Field(at, width, _):
+        fun (n): n bits.and (bits.not ((2 ** width - 1) bits.(<<) at))
+    | AdrField(_):
+        fun (n): n bits.and 0x9F00001F
+  t.content.length() != 4
+    || t.content is_now data32
+    || cleared(u32_ref(result, 0, #false)) == u32_ref(t.content, 0, #false)
+
+//==============================================================================
+// Limits
+
+for ([machine, types] in [[#'aarch64, aarch64_types], [#'x86_64, x86_64_types]]):
+  for (t :: Type in types):
+    fun attempt(value :: Int) :: Bytes || String:
+      def (s, a) = split_value(t, value, text, 24)
+      relocate(machine, t, s, a, text)
+    fun check_stores(value :: Int):
+      match attempt(value)
+      | result :: Bytes:
+          check [t.name, value, t.field.ref(result)] ~is [t.name, value, t.low(value)]
+          check only_field_changed(t, result) ~is #true
+      | message :: String:
+          check [t.name, value, message] ~is #'success
+    fun check_fails(value :: Int):
+      check [t.name, value, attempt(value) is_a String] ~is [t.name, value, #true]
+    check_stores(0)
+    match t.limits
+    | [lowest, highest]:
+        check_stores(lowest)
+        check_stores(highest)
+        unless t.is_branch
+        | check_fails(lowest - t.step)
+          check_fails(highest + t.step)
+    | ~else:
+        check_stores(-64)
+        check_stores(0x0123_4567_89AB_CDE0)
+    // A value that isn't a multiple of the step, except that ADRP drops the
+    // low bits.
+    unless t.step == 1 || t.base == #'page || t.is_branch
+    | check_fails(t.step div 2)
+
+// The page of an ADRP's target is relative to the page of the ADRP itself,
+// wherever either is within its page.
+block:
+  def [adrp :: Type, & _]:
+    for List (t :: Type in aarch64_types):
+      keep_when t.name == "ADR_PREL_PG_HI21"
+      t
+  for ([place, target, pages] in [[0x5FFC, 0x6000, 1],
+                                  [0x5FFC, 0x5000, 0],
+                                  [0x5000, 0x5FFF, 0],
+                                  [0x5000, 0x4FFF, -1]]):
+    match relocate(#'aarch64, adrp, target, 0, place)
+    | result :: Bytes:
+        check adrp.field.ref(result) ~is 4096 * pages
+
+// Relocations for an instruction that they don't apply to are rejected,
+// rather than corrupting it.
+block:
+  def bad = Type("ADD_ABS_LO12_NC", 0x115, words(0xD65F03C0), #'abs, Field(10, 12)) // ret
+  check relocate(#'aarch64, bad, 16, 0, text) ~matches _ :: String
+
+//==============================================================================
+// The global offset table
+
+// Where a relocated reference to a GOT entry leads, as an offset in the image.
+fun got_offset(image :: Bytes, base :: Int, machine :: elf.Machine, i :: Nat) :: Int:
+  match machine
+  | #'aarch64:
+      def adrp = AdrField(4096).ref(image.subbytes(8 * i, 8 * i + 4))
+      def ldr = Field(10, 12, 8).ref(image.subbytes(8 * i + 4, 8 * i + 8))
+      def place = base + 8 * i
+      place - place mod 4096 + adrp + ldr - base
+  | #'x86_64:
+      8 * i + 3 + 4 + s32_ref(image, 8 * i + 3, #false)
+
+block:
+  // adrp x0, :got:s; ldr x0, [x0, :got_lo12:s], with an addend that is part
+  // of the entry, so that each address has its own entry.
+  def pair = words(0x90000000, 0xF9400000)
+  def refs = [["a", 0], ["b", 0], ["a", 0], ["a", 8], ["far", 0], ["missing", 0], ["b", -4]]
+  def obj:
+    elf_object(
+      #'aarch64,
+      [code(Bytes.append(& (for List (_ in refs): pair))), data(Bytes.make(4096), ~alignment: 4096)],
+      [local("a", 1, 16), global("b", 1, 24), undefined("far"), weak("missing", #'undefined)],
+      {0:
+         for List:
+           each:
+             [name, addend] in refs
+             i in 0 ..
+           each [offset, type] in [[0, 0x137], [4, 0x138]]
+           [8 * i + offset, type, name, addend]})
+  for (base in [0x7F34_5678_0000, 0x1000]):
+    def (p, image, exports) = link([obj], ~base: base, ~libraries: {#"far": 0xFEDC_BA98_7654_3210})
+    def offsets:
+      for List (_ in refs, i in 0 ..): got_offset(image, base, #'aarch64, i)
+    def a = exports[#"b"] - 8
+    check:
+      for List (o in offsets): u64_ref(image, o, #false)
+      ~is [a, a + 8, a, a + 8, 0xFEDC_BA98_7654_3210, 0, a + 4]
+    check offsets[2] ~is offsets[0]
+    check Set(& offsets).length() ~is 6
+    check p.got.length() ~is 6
+    // The entries are read-only.
+    def [_, table, _] = p.segments
+    check table.protection ~is #'read
+    for (o in offsets):
+      check table.offset <= o && o + 8 <= table.offset + table.size ~is #true
+      check o mod 8 ~is 0
+
+block:
+  // movq s@GOTPCREL(%rip), %rax (as 8 bytes, with a nop), where the addend
+  // applies to the entry's address, so that a symbol needs only one.
+  def movq = #"\x48\x8B\x05\0\0\0\0\x90"
+  def refs = [["a", 9, 0], ["b", 41, 0], ["a", 42, 0], ["b", 43, 8], ["far", 42, 0]]
+  def base = 0x7F34_5678_0000
+  def obj:
+    elf_object(
+      #'x86_64,
+      [code(Bytes.append(& (for List (_ in refs): movq))), data(Bytes.make(64))],
+      [local("a", 1, 16), global("b", 1, 24), undefined("far")],
+      {0: for List ([name, type, addend] in refs, i in 0 ..): [8 * i + 3, type, name, addend - 4]})
+  def (p, image, exports) = link([obj], ~base: base, ~libraries: {#"far": 0x1234})
+  def offsets:
+    for List (_ in refs, i in 0 ..): got_offset(image, base, #'x86_64, i)
+  def b = exports[#"b"]
+  check p.got.length() ~is 3
+  check:
+    for List (o in offsets, [_, _, addend] :~ List in refs):
+      u64_ref(image, o - addend, #false)
+    ~is [b - 8, b, b - 8, b, 0x1234]
+
+//==============================================================================
+// Comparison with a linker
+
+def ld_lld :: maybe(Path) = rkt.#{find-executable-path}("ld.lld")
+
+fun env_nat(name :: String, default :: Nat) :: Nat:
+  match envvar.getenv(name)
+  | s :: String: String.to_int(s) :: Nat
+  | ~else: default
+
+def seed = env_nat("RHOBIN_TEST_SEED", Random().random(2 ** 31))
+def trials = env_nat("RHOBIN_TEST_TRIALS", 20)
+def rnd = Random()
+parameterize { Random.current: rnd }:
+  rkt.#{random-seed}(seed)
+
+fun random_below(limit :: PosInt) :: Nat:
+  if limit <= 2 ** 31
+  | rnd.random(limit)
+  | (random_below(limit div 2 ** 31 + 1) * 2 ** 31 + rnd.random(2 ** 31)) mod limit
+
+// A value to store with `t`: one at or near a limit, or any at all.
+fun random_value(t :: Type) :: Int:
+  def [lowest, highest] = t.limits || [-(2 ** 45), 2 ** 45]
+  def beyond = if t.is_branch | 0 | 2
+  def n:
+    match t.limits && rnd.random(4)
+    | 0: lowest + t.step * rnd.random(-beyond, 2)
+    | 1: highest + t.step * rnd.random(-1, beyond + 1)
+    | ~else: lowest + random_below(highest - lowest + 1)
+  n - n mod t.step
+
+// Links one object with every value, each stored in 8 bytes of their own.
+fun compare_with_lld(lld :: Path, machine :: elf.Machine, types :: List.of(Type)):
+  def sites:
+    for List:
+      each t in types
+      each _ in 0 .. trials
+      [t, random_value(t), rnd.random(-4096, 4096)]
+  def content = Bytes.make(8 * sites.length())
+  def (symbols, relocs):
+    for values(symbols :~ List = [], relocs :~ List = []) ([t :: Type, value, addend] in sites, i in 0 ..):
+      content.copy_from(8 * i, t.content)
+      def (s, a) = split_value(t, value, text + 8 * i, addend)
+      values(
+        symbols.add(elf.Symbol(~name: "s" +& i, ~section: #'absolute, ~value: s)),
+        relocs.add([8 * i, t.number, "s" +& i, a]))
+  def obj = elf_object(machine, [code(content, ~alignment: 8)], symbols, {0: relocs})
+  def dir = file.#{make-temporary-directory}()
+  try:
+    def input = Path.add(dir, "in.o")
+    def output = Path.add(dir, "out.bin")
+    Port.Output.using ~file input:
+      obj.write()
+    def err = Port.Output.open_bytes()
+    // Values that don't fit are only warnings with --noinhibit-exec.
+    parameterize { Port.Output.current_error: err }:
+      system.#{system*}(
+        lld, "--noinhibit-exec", "--no-relax", "--oformat=binary", "--entry=0",
+        "-Ttext=0x" ++ rkt.#{number->string}(text, 16), "-o", output, input)
+    def rejected:
+      for Set (line in err.get_string().split("\n")):
+        def m = rkt.#{regexp-match}(rkt.regexp("[.]text[+]0x([0-9a-f]+)[)]: "), line)
+        skip_when !m
+        String.to_int(rkt.cadr(m), ~radix: 16)
+    def linked :: Bytes = file.#{file->bytes}(output)
+    def mutable failures = 0
+    for ([t :: Type, value, _] in sites, i in 0 ..):
+      def [offset, _, _, a] = relocs[i]
+      def s = (symbols[i] :~ elf.Symbol).value
+      def ours = relocate(machine, t, s, a, text + offset)
+      def theirs:
+        if offset in rejected
+        | #'rejected
+        | linked.subbytes(offset, offset + t.content.length()).snapshot()
+      def ours_or_rejected = if ours is_a String | #'rejected | ours
+      check [t.name, value, ours_or_rejected] ~is [t.name, value, theirs]
+      unless ours_or_rejected == theirs
+      | failures := failures + 1
+    unless failures == 0
+    | println("replay the failures with RHOBIN_TEST_SEED=" +& seed)
+    ~finally:
+      file.#{delete-directory/files}(dir)
+
+when ld_lld
+| compare_with_lld(ld_lld!!, #'aarch64, aarch64_types)
+  compare_with_lld(ld_lld!!, #'x86_64, x86_64_types)
