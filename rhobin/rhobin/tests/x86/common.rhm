@@ -37,15 +37,27 @@ export:
 
 runtime_path.def fixtures: "fixtures"
 
+// Collects the contents of the code sections of an object, and the offsets of
+// its symbols by name.
+class CodeCollector():
+  extends elf.ObjectVisitor
+  field codes :: MutableList: MutableList()
+  field offsets :: MutableMap: MutableMap{}
+  override method section(name, ~flags: flags :: Set = Set{}, ~content: content, ~& _):
+    when #'execinstr in flags
+    | codes.add(content)
+  override method symbol(table, name, ~value: value = 0, ~& _):
+    offsets[name] := value
+
+fun collect_code(object :: Bytes || Port.Input) :~ CodeCollector:
+  def collector = CodeCollector()
+  elf.decode(object, collector)
+  collector
+
 // The contents of the code sections of a fixture.
 fun fixture_code(name :: String) :: List.of(Bytes):
-  def obj :: elf.Object:
-    Port.Input.using ~file Path.add(fixtures, name):
-      elf.Object.read()
-  for List:
-    each s in obj.sections
-    skip_when !(s is_a elf.RawSection && #'execinstr in s.flags)
-    (s :~ elf.RawSection).content
+  Port.Input.using ~file Path.add(fixtures, name):
+    collect_code(Port.Input.current()).codes.snapshot()
 
 //==============================================================================
 // Decoding
@@ -197,33 +209,14 @@ fun assemble(
       skip_when r is_a Bytes
       values(i, r))
 
-// Slices the `.text` section of an object at its `i<n>` labels.
+// Slices the code of an object at its `i<n>` labels.
 fun split_object(obj :: Bytes, active :: List) :: List:
-  def o = elf.Object.from_bytes(obj)
-  def text :: Bytes:
-    for values(t = #false) (s in o.sections):
-      match s
-      | r :: elf.RawSection when r.name == #"text" || r.name == #".text": r.content
-      | ~else: t
-  def offsets :: Map:
-    for values(m :: Map = {}) (s in o.sections):
-      match s
-      | st :: elf.SymbolTableSection:
-          for values(m :: Map = m) (sym :: elf.Symbol in st.symbols):
-            def name = (sym.name :~ Bytes).utf8_string()
-            if name.starts_with("i")
-            | match String.to_int(name.substring(1, name.length()))
-              | k :: Int: m ++ { k: sym.value }
-              | ~else: m
-            | m
-      | ~else: m
-  def starts :: List = for List (i in active): offsets[i]
-  def codes :: Map:
-    for Map (i in active, k in 0 ..):
-      def from = starts[k]
-      def to = if k + 1 < starts.length() | starts[k + 1] | text.length()
-      values(i, text.subbytes(from, to).snapshot())
-  for List (i in active): codes[i]
+  def collector = collect_code(obj)
+  def text :: Bytes = collector.codes[0]
+  def starts :: List:
+    for List (i in active): collector.offsets[label_for(i).utf8_bytes().snapshot()]
+  for List (from in starts, to in starts.drop(1).add(text.length())):
+    text.subbytes(from, to).snapshot()
 
 // Replaces relative targets with expressions relative to the instruction's
 // label, so that its text assembles to the same target wherever it is.

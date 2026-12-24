@@ -6,6 +6,7 @@
 
 (define deps
   '("base"
-    "rhobin-common-lib"
+    "rhobin-macho-builder-lib"
     "rhobin-macho-common-lib"
+    "rhobin-macho-decode-lib"
     "rhombus-lib"))

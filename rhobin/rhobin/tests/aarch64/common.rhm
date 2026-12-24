@@ -42,15 +42,26 @@ fun fixture_bytes(name :: String) :: Bytes:
   in.close()
   out.get_bytes()
 
+// Collects the sections of an object that hold code.
+class CodeCollector():
+  extends elf.ObjectVisitor
+  field found :: MutableList: MutableList()
+  override method section(
+    name,
+    ~flags: flags :: Set = Set{},
+    ~address: address = 0,
+    ~content: content,
+    ~& _,
+  ):
+    when #'execinstr in flags
+    | found.add([address, content])
+  override method finish():
+    found.snapshot()
+
 // The sections of an object that hold code, in order: the address and contents
 // of each.
 fun code_sections(object :: Bytes) :: List:
-  for List:
-    each s: elf.Object.from_bytes(object).sections
-    skip_when !(s is_a elf.RawSection)
-    def raw :~ elf.RawSection = s
-    skip_when !(#'execinstr in raw.flags)
-    [raw.address, raw.content]
+  elf.decode(object, CodeCollector())
 
 //==============================================================================
 // Decoded instructions

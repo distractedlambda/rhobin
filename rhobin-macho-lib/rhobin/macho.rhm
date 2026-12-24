@@ -1,96 +1,29 @@
-#lang rhombus/static/and_meta
+#lang rhombus/static
+
+// Reading and writing Mach-O relocatable object files: everything that the
+// public modules under `rhobin/macho/` export.
+//
+// There is no data model of an object. Instead, an object is a sequence of
+// calls to a visitor (`macho/visitor.rhm`): the decoder makes them for an object
+// file (`macho/decode.rhm`), a compiler makes them itself, and the builder
+// writes an object file from them (`macho/builder.rhm`).
 
 import:
-  rhobin/macho/private/codes open
-  "macho/private/decode.rhm" open
-  "macho/private/encode.rhm" open
-  "macho/private/model.rhm" open
+  rhobin/macho/builder open
+  rhobin/macho/command open
+  rhobin/macho/decode open
+  rhobin/macho/handle open
+  rhobin/macho/header open
+  rhobin/macho/section open
+  rhobin/macho/symbol open
+  rhobin/macho/visitor open
 
 export:
-  Object
-  Class
-  ByteOrder
-  CpuType
-  HeaderFlag
-  Command
-  CommandType
-  SegmentCommand
-  SymbolTableCommand
-  DynamicSymbolTableCommand
-  BuildVersionCommand
-  BuildTool
-  Platform
-  Tool
-  Version
-  VersionMinCommand
-  VersionMinPlatform
-  LinkerOptionCommand
-  LinkEditDataCommand
-  RawCommand
-  Section
-  SectionType
-  SectionAttribute
-  ContentSection
-  ZeroFillSection
-  IndirectSymbol
-  RelocationEntry
-  Relocation
-  ScatteredRelocation
-  SymbolEntry
-  Symbol
-  SymbolSection
-  Alias
-  Stab
-  StabType
-
-annot.delayed_declare AnObject
-
-class Object(
-  ~cls: cls :: Class = #'macho64,
-  ~byte_order: byte_order :: ByteOrder = #'little,
-  ~cpu_type: cpu_type :: CpuType,
-  ~cpu_subtype: cpu_subtype :: Int.in(0, 0xFFFFFFFF) = 0,
-  ~flags: flags :: Set.of(HeaderFlag) = Set{},
-  ~commands: commands :: List.of(Command) = [],
-):
-  export:
-    read
-    from_bytes
-
-  fun read(in :: Port.Input = Port.Input.current()) :: AnObject:
-    def out = Port.Output.open_bytes()
-    in.copy_to(out)
-    from_bytes(out.get_bytes())
-
-  fun from_bytes(bstr :: Bytes) :: AnObject:
-    decode(bstr, Object)
-
-  // The sections of all segment commands, in order.
-  property sections :: List.of(Section):
-    for values(acc :: List = []) (c in commands):
-      match c
-      | s :: SegmentCommand: acc ++ s.sections
-      | ~else: acc
-
-  // The symbols of the symbol table command, if any.
-  property symbols :: List.of(SymbolEntry):
-    (for any (c in commands):
-       match c
-       | s :: SymbolTableCommand: s.symbols
-       | ~else: #false)
-      || []
-
-  method write(out :: Port.Output = Port.Output.current()) :: Void:
-    out.write_bytes(to_bytes())
-    #void
-
-  method to_bytes() :: Bytes:
-    encode(
-      ~cls: cls,
-      ~byte_order: byte_order,
-      ~cpu_type: cpu_type,
-      ~cpu_subtype: cpu_subtype,
-      ~flags: flags,
-      ~commands: commands)
-
-annot.delayed_complete AnObject: Object
+  all_from(rhobin/macho/builder)
+  all_from(rhobin/macho/command)
+  all_from(rhobin/macho/decode)
+  all_from(rhobin/macho/handle)
+  all_from(rhobin/macho/header)
+  all_from(rhobin/macho/section)
+  all_from(rhobin/macho/symbol)
+  all_from(rhobin/macho/visitor)

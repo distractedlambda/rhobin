@@ -1,72 +1,27 @@
-#lang rhombus/static/and_meta
+#lang rhombus/static
+
+// Reading and writing ELF relocatable object files: everything that the public
+// modules under `rhobin/elf/` export.
+//
+// There is no data model of an object. Instead, an object is a sequence of
+// calls to a visitor (`elf/visitor.rhm`): the decoder makes them for an object
+// file (`elf/decode.rhm`), a compiler makes them itself, and the builder writes
+// an object file from them (`elf/builder.rhm`).
 
 import:
-  rhobin/elf/private/codes open
-  "elf/private/decode.rhm" open
-  "elf/private/encode.rhm" open
-  "elf/private/model.rhm" open
+  rhobin/elf/builder open
+  rhobin/elf/decode open
+  rhobin/elf/handle open
+  rhobin/elf/header open
+  rhobin/elf/section open
+  rhobin/elf/symbol open
+  rhobin/elf/visitor open
 
 export:
-  Object
-  Class
-  ByteOrder
-  OsAbi
-  Machine
-  Section
-  SectionType
-  SectionFlag
-  RawSection
-  NoBitsSection
-  StringTableSection
-  SymbolTableSection
-  SymbolIndexSection
-  RelocationSection
-  GroupSection
-  Symbol
-  SymbolType
-  SymbolBinding
-  SymbolVisibility
-  SymbolSection
-  ReservedSection
-  Relocation
-
-annot.delayed_declare AnObject
-
-class Object(
-  ~cls: cls :: Class = #'elf64,
-  ~byte_order: byte_order :: ByteOrder = #'little,
-  ~os_abi: os_abi :: OsAbi = #'none,
-  ~abi_version: abi_version :: Byte = 0,
-  ~machine: machine :: Machine,
-  ~flags: flags :: Int.in(0, 0xFFFFFFFF) = 0,
-  ~sections: sections :: List.of(Section) = [],
-  ~section_names: section_names :: maybe(Nat) = #false,
-):
-  export:
-    read
-    from_bytes
-
-  fun read(in :: Port.Input = Port.Input.current()) :: AnObject:
-    def out = Port.Output.open_bytes()
-    in.copy_to(out)
-    from_bytes(out.get_bytes())
-
-  fun from_bytes(bstr :: Bytes) :: AnObject:
-    decode(bstr, Object)
-
-  method write(out :: Port.Output = Port.Output.current()) :: Void:
-    out.write_bytes(to_bytes())
-    #void
-
-  method to_bytes() :: Bytes:
-    encode(
-      ~cls: cls,
-      ~byte_order: byte_order,
-      ~os_abi: os_abi,
-      ~abi_version: abi_version,
-      ~machine: machine,
-      ~flags: flags,
-      ~sections: sections,
-      ~section_names: section_names)
-
-annot.delayed_complete AnObject: Object
+  all_from(rhobin/elf/builder)
+  all_from(rhobin/elf/decode)
+  all_from(rhobin/elf/handle)
+  all_from(rhobin/elf/header)
+  all_from(rhobin/elf/section)
+  all_from(rhobin/elf/symbol)
+  all_from(rhobin/elf/visitor)
