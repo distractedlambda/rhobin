@@ -5,9 +5,9 @@
 // for an unallocated encoding.
 
 import:
-  rhobin/aarch64/private/operand open
-  "instruction.rhm" open
   "common.rhm" open
+  rhobin/aarch64/private/operand open
+  rhobin/aarch64/visitor open
 
 export:
   decode_dp_imm
@@ -16,29 +16,29 @@ export:
 //==============================================================================
 // Data processing (immediate)
 
-fun decode_dp_imm(w :~ Int, a :~ Int) :~ maybe(Instruction):
+fun decode_dp_imm(vis :~ InstructionVisitor, w :~ Int, a :~ Int):
   def sf = bit(w, 31)
   match fld(w, 23, 3)
   | 0 || 1:
       // PC-relative addressing
       def off = sext((fld(w, 5, 19) bits.(<<) 2) bits.or fld(w, 29, 2), 21)
       if sf == 0
-      | mk(w, a, #'adr, [X(rd(w)), target(a, off)])
-      | mk(w, a, #'adrp, [X(rd(w)), target(a bits.and (bits.not 0xFFF), off bits.(<<) 12)])
+      | mk(vis, w, a, #'adr, [X(rd(w)), target(a, off)])
+      | mk(vis, w, a, #'adrp, [X(rd(w)), target(a bits.and (bits.not 0xFFF), off bits.(<<) 12)])
   | 2:
       // Add/subtract (immediate)
       def opc = fld(w, 29, 2)
       def opcode = match opc | 0: #'add | 1: #'adds | 2: #'sub | ~else: #'subs
       def dst = if (opc bits.and 1) == 0 | gpr_sp(sf, rd(w)) | gpr(sf, rd(w))
       def ops = [dst, gpr_sp(sf, rn(w)), imm(fld(w, 10, 12))]
-      mk(w, a, opcode, if bit(w, 22) == 1 | ops.add(lsl(12)) | ops)
+      mk(vis, w, a, opcode, if bit(w, 22) == 1 | ops.add(lsl(12)) | ops)
   | 3:
       if bit(w, 22) == 0
       | // Add/subtract (immediate, with tags)
         cond
         | sf == 1 && bit(w, 29) == 0:
             mk_nc(
-              w, a, if bit(w, 30) == 0 | #'addg | #'subg,
+              vis, w, a, if bit(w, 30) == 0 | #'addg | #'subg,
               [XS(rd(w)), XS(rn(w)), imm(fld(w, 16, 6) * 16), imm(fld(w, 10, 4))],
               fld(w, 14, 2) == 0)
         | ~else: #false
@@ -50,7 +50,7 @@ fun decode_dp_imm(w :~ Int, a :~ Int) :~ maybe(Instruction):
             def v = fld(w, 10, 8)
             def opcode = match opc | 0: #'smax | 1: #'umax | 2: #'smin | ~else: #'umin
             def value = if (opc bits.and 1) == 0 | sext(v, 8) | v
-            mk(w, a, opcode, [gpr(sf, rd(w)), gpr(sf, rn(w)), imm(value)])
+            mk(vis, w, a, opcode, [gpr(sf, rd(w)), gpr(sf, rn(w)), imm(value)])
   | 4:
       // Logical (immediate)
       def n = bit(w, 22)
@@ -61,7 +61,7 @@ fun decode_dp_imm(w :~ Int, a :~ Int) :~ maybe(Instruction):
           def opcode = match opc | 0: #'and | 1: #'orr | 2: #'eor | ~else: #'ands
           def dst = if opc == 3 | gpr(sf, rd(w)) | gpr_sp(sf, rd(w))
           mk_nc(
-            w, a, opcode, [dst, gpr(sf, rn(w)), imm(value)],
+            vis, w, a, opcode, [dst, gpr(sf, rn(w)), imm(value)],
             bitmask_canonical(n, fld(w, 10, 6), fld(w, 16, 6)))
       | ~else: #false
   | 5:
@@ -73,7 +73,7 @@ fun decode_dp_imm(w :~ Int, a :~ Int) :~ maybe(Instruction):
       | ~else:
           def opcode = match opc | 0: #'movn | 2: #'movz | ~else: #'movk
           def ops = [gpr(sf, rd(w)), imm(fld(w, 5, 16))]
-          mk(w, a, opcode, if hw == 0 | ops | ops.add(lsl(hw * 16)))
+          mk(vis, w, a, opcode, if hw == 0 | ops | ops.add(lsl(hw * 16)))
   | 6:
       // Bitfield
       def opc = fld(w, 29, 2)
@@ -83,17 +83,17 @@ fun decode_dp_imm(w :~ Int, a :~ Int) :~ maybe(Instruction):
       | opc == 3 || bit(w, 22) != sf || (sf == 0 && (immr >= 32 || imms >= 32)): #false
       | ~else:
           def opcode = match opc | 0: #'sbfm | 1: #'bfm | ~else: #'ubfm
-          mk(w, a, opcode, [gpr(sf, rd(w)), gpr(sf, rn(w)), dimm(immr), dimm(imms)])
+          mk(vis, w, a, opcode, [gpr(sf, rd(w)), gpr(sf, rn(w)), dimm(immr), dimm(imms)])
   | ~else:
       // Extract, and (in the space of its unallocated encodings) the
       // PAuth_LR `autiasppc` and `autibsppc`
       def imms = fld(w, 10, 6)
       cond
       | fld(w, 29, 2) == 0 && bit(w, 21) == 0 && bit(w, 22) == sf && (sf == 1 || imms < 32):
-          mk(w, a, #'extr, [gpr(sf, rd(w)), gpr(sf, rn(w)), gpr(sf, rm(w)), dimm(imms)])
+          mk(vis, w, a, #'extr, [gpr(sf, rd(w)), gpr(sf, rn(w)), gpr(sf, rm(w)), dimm(imms)])
       | fld(w, 22, 10) == 0b1111001110 && rd(w) == 31:
           mk(
-            w, a, if bit(w, 21) == 0 | #'autiasppc | #'autibsppc,
+            vis, w, a, if bit(w, 21) == 0 | #'autiasppc | #'autibsppc,
             [target(a, -(fld(w, 5, 16) bits.(<<) 2))])
       | ~else: #false
 
@@ -114,7 +114,7 @@ fun shift_ops(w :~ Int) :~ List:
   | []
   | [Shift(shift_kinds[kind], amount)]
 
-fun decode_dp_reg(w :~ Int, a :~ Int) :~ maybe(Instruction):
+fun decode_dp_reg(vis :~ InstructionVisitor, w :~ Int, a :~ Int):
   def sf = bit(w, 31)
   if bit(w, 28) == 0
   | if bit(w, 24) == 0
@@ -126,30 +126,30 @@ fun decode_dp_reg(w :~ Int, a :~ Int) :~ maybe(Instruction):
             match (fld(w, 29, 2) bits.(<<) 1) bits.or bit(w, 21)
             | 0: #'and | 1: #'bic | 2: #'orr | 3: #'orn
             | 4: #'eor | 5: #'eon | 6: #'ands | ~else: #'bics
-          mk(w, a, opcode, [gpr(sf, rd(w)), gpr(sf, rn(w)), gpr(sf, rm(w)), & shift_ops(w)])
-    | decode_addsub_reg(w, a, sf)
+          mk(vis, w, a, opcode, [gpr(sf, rd(w)), gpr(sf, rn(w)), gpr(sf, rm(w)), & shift_ops(w)])
+    | decode_addsub_reg(vis, w, a, sf)
   | match fld(w, 21, 4)
-    | 0: decode_carry(w, a, sf)
-    | 2: decode_cond_compare(w, a, sf)
-    | 4: decode_cond_select(w, a, sf)
+    | 0: decode_carry(vis, w, a, sf)
+    | 2: decode_cond_compare(vis, w, a, sf)
+    | 4: decode_cond_select(vis, w, a, sf)
     | 6:
         if bit(w, 30) == 0
-        | decode_2source(w, a, sf)
-        | decode_1source(w, a, sf)
-    | n :: Int when n >= 8: decode_3source(w, a, sf)
+        | decode_2source(vis, w, a, sf)
+        | decode_1source(vis, w, a, sf)
+    | n :: Int when n >= 8: decode_3source(vis, w, a, sf)
     | ~else: #false
 
 fun addsub_opcode(w :~ Int) :~ Symbol:
   match fld(w, 29, 2) | 0: #'add | 1: #'adds | 2: #'sub | ~else: #'subs
 
-fun decode_addsub_reg(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
+fun decode_addsub_reg(vis :~ InstructionVisitor, w :~ Int, a :~ Int, sf :~ Int):
   if bit(w, 21) == 0
   | // Add/subtract (shifted register)
     cond
     | fld(w, 22, 2) == 3 || (sf == 0 && bit(w, 15) == 1): #false
     | ~else:
         mk(
-          w, a, addsub_opcode(w),
+          vis, w, a, addsub_opcode(w),
           [gpr(sf, rd(w)), gpr(sf, rn(w)), gpr(sf, rm(w)), & shift_ops(w)])
   | // Add/subtract (extended register)
     def amount = fld(w, 10, 3)
@@ -169,14 +169,14 @@ fun decode_addsub_reg(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
           | lsl_ok && amount == 0: []
           | lsl_ok: [Extend(#'lsl, amount)]
           | ~else: [Extend(extend_kinds[option], if amount == 0 | #false | amount)]
-        mk(w, a, addsub_opcode(w), [dst, gpr_sp(sf, n), src, & ext])
+        mk(vis, w, a, addsub_opcode(w), [dst, gpr_sp(sf, n), src, & ext])
     | ~else: #false
 
-fun decode_carry(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
+fun decode_carry(vis :~ InstructionVisitor, w :~ Int, a :~ Int, sf :~ Int):
   match fld(w, 10, 6)
   | 0:
       def opcode = match fld(w, 29, 2) | 0: #'adc | 1: #'adcs | 2: #'sbc | ~else: #'sbcs
-      mk(w, a, opcode, [gpr(sf, rd(w)), gpr(sf, rn(w)), gpr(sf, rm(w))])
+      mk(vis, w, a, opcode, [gpr(sf, rd(w)), gpr(sf, rn(w)), gpr(sf, rm(w))])
   | n :: Int when (n bits.(>>) 3) == 1:
       // The CPA `addpt` and `subpt`
       cond
@@ -184,73 +184,73 @@ fun decode_carry(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
           def amount = n bits.and 7
           def ops = [XS(rd(w)), XS(rn(w)), X(rm(w))]
           mk(
-            w, a, if bit(w, 30) == 0 | #'addpt | #'subpt,
+            vis, w, a, if bit(w, 30) == 0 | #'addpt | #'subpt,
             if amount == 0 | ops | ops.add(lsl(amount)))
       | ~else: #false
   | n :: Int when (n bits.and 0x1F) == 1:
       // Rotate right into flags
       cond
       | fld(w, 29, 3) == 0b101 && bit(w, 4) == 0:
-          mk(w, a, #'rmif, [X(rn(w)), dimm(fld(w, 15, 6)), dimm(fld(w, 0, 4))])
+          mk(vis, w, a, #'rmif, [X(rn(w)), dimm(fld(w, 15, 6)), dimm(fld(w, 0, 4))])
       | ~else: #false
   | n :: Int when (n bits.and 0xF) == 2:
       // Evaluate into flags
       cond
       | fld(w, 29, 3) == 0b001 && fld(w, 15, 6) == 0 && fld(w, 0, 5) == 0b01101:
-          mk(w, a, if bit(w, 14) == 0 | #'setf8 | #'setf16, [W(rn(w))])
+          mk(vis, w, a, if bit(w, 14) == 0 | #'setf8 | #'setf16, [W(rn(w))])
       | ~else: #false
   | ~else: #false
 
-fun decode_cond_compare(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
+fun decode_cond_compare(vis :~ InstructionVisitor, w :~ Int, a :~ Int, sf :~ Int):
   cond
   | bit(w, 29) == 0 || bit(w, 10) == 1 || bit(w, 4) == 1: #false
   | ~else:
       def second = if bit(w, 11) == 0 | gpr(sf, rm(w)) | imm(rm(w))
       mk(
-        w, a, if bit(w, 30) == 0 | #'ccmn | #'ccmp,
+        vis, w, a, if bit(w, 30) == 0 | #'ccmn | #'ccmp,
         [gpr(sf, rn(w)), second, imm(fld(w, 0, 4)), Cond(fld(w, 12, 4))])
 
-fun decode_cond_select(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
+fun decode_cond_select(vis :~ InstructionVisitor, w :~ Int, a :~ Int, sf :~ Int):
   cond
   | bit(w, 29) == 1 || bit(w, 11) == 1: #false
   | ~else:
       def opcode:
         match (bit(w, 30) bits.(<<) 1) bits.or bit(w, 10)
         | 0: #'csel | 1: #'csinc | 2: #'csinv | ~else: #'csneg
-      mk(w, a, opcode, [gpr(sf, rd(w)), gpr(sf, rn(w)), gpr(sf, rm(w)), Cond(fld(w, 12, 4))])
+      mk(vis, w, a, opcode, [gpr(sf, rd(w)), gpr(sf, rn(w)), gpr(sf, rm(w)), Cond(fld(w, 12, 4))])
 
-fun decode_2source(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
+fun decode_2source(vis :~ InstructionVisitor, w :~ Int, a :~ Int, sf :~ Int):
   def opcode = fld(w, 10, 6)
   def s = bit(w, 29)
   def d = rd(w)
   def n = rn(w)
   def m = rm(w)
-  fun rrr(op :~ Symbol): mk(w, a, op, [gpr(sf, d), gpr(sf, n), gpr(sf, m)])
+  fun rrr(op :~ Symbol): mk(vis, w, a, op, [gpr(sf, d), gpr(sf, n), gpr(sf, m)])
   cond
   | s == 1:
       if opcode == 0 && sf == 1
-      | mk(w, a, #'subps, [X(d), XS(n), XS(m)])
+      | mk(vis, w, a, #'subps, [X(d), XS(n), XS(m)])
       | #false
   | ~else:
       match opcode
-      | 0: (if sf == 1 | mk(w, a, #'subp, [X(d), XS(n), XS(m)]) | #false)
+      | 0: (if sf == 1 | mk(vis, w, a, #'subp, [X(d), XS(n), XS(m)]) | #false)
       | 2: rrr(#'udiv)
       | 3: rrr(#'sdiv)
-      | 4: (if sf == 1 | mk(w, a, #'irg, [XS(d), XS(n), X(m)]) | #false)
-      | 5: (if sf == 1 | mk(w, a, #'gmi, [X(d), XS(n), X(m)]) | #false)
+      | 4: (if sf == 1 | mk(vis, w, a, #'irg, [XS(d), XS(n), X(m)]) | #false)
+      | 5: (if sf == 1 | mk(vis, w, a, #'gmi, [X(d), XS(n), X(m)]) | #false)
       | 8: rrr(#'lslv)
       | 9: rrr(#'lsrv)
       | 10: rrr(#'asrv)
       | 11: rrr(#'rorv)
-      | 12: (if sf == 1 | mk(w, a, #'pacga, [X(d), X(n), XS(m)]) | #false)
+      | 12: (if sf == 1 | mk(vis, w, a, #'pacga, [X(d), X(n), XS(m)]) | #false)
       | 16: (if sf == 0 | rrr(#'crc32b) | #false)
       | 17: (if sf == 0 | rrr(#'crc32h) | #false)
       | 18: (if sf == 0 | rrr(#'crc32w) | #false)
-      | 19: (if sf == 1 | mk(w, a, #'crc32x, [W(d), W(n), X(m)]) | #false)
+      | 19: (if sf == 1 | mk(vis, w, a, #'crc32x, [W(d), W(n), X(m)]) | #false)
       | 20: (if sf == 0 | rrr(#'crc32cb) | #false)
       | 21: (if sf == 0 | rrr(#'crc32ch) | #false)
       | 22: (if sf == 0 | rrr(#'crc32cw) | #false)
-      | 23: (if sf == 1 | mk(w, a, #'crc32cx, [W(d), W(n), X(m)]) | #false)
+      | 23: (if sf == 1 | mk(vis, w, a, #'crc32cx, [W(d), W(n), X(m)]) | #false)
       | 24: rrr(#'smax)
       | 25: rrr(#'umax)
       | 26: rrr(#'smin)
@@ -263,11 +263,11 @@ def pac_ops :: Array:
 def pacz_ops :: Array:
   Array(#'paciza, #'pacizb, #'pacdza, #'pacdzb, #'autiza, #'autizb, #'autdza, #'autdzb)
 
-fun decode_1source(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
+fun decode_1source(vis :~ InstructionVisitor, w :~ Int, a :~ Int, sf :~ Int):
   def opcode = fld(w, 10, 6)
   def d = rd(w)
   def n = rn(w)
-  fun rr(op :~ Symbol): mk(w, a, op, [gpr(sf, d), gpr(sf, n)])
+  fun rr(op :~ Symbol): mk(vis, w, a, op, [gpr(sf, d), gpr(sf, n)])
   cond
   | bit(w, 29) == 1: #false
   | fld(w, 16, 5) == 0:
@@ -284,34 +284,41 @@ fun decode_1source(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
       | ~else: #false
   | fld(w, 16, 5) == 1 && sf == 1:
       cond
-      | opcode < 8: mk(w, a, pac_ops[opcode], [X(d), XS(n)])
+      | opcode < 8: mk(vis, w, a, pac_ops[opcode], [X(d), XS(n)])
       | opcode < 16:
-          if n == 31 | mk(w, a, pacz_ops[opcode - 8], [X(d)]) | #false
-      | opcode == 16 && n == 31: mk(w, a, #'xpaci, [X(d)])
-      | opcode == 17 && n == 31: mk(w, a, #'xpacd, [X(d)])
-      | ~else: decode_pauth_lr(w, a, opcode, d, n)
+          if n == 31 | mk(vis, w, a, pacz_ops[opcode - 8], [X(d)]) | #false
+      | opcode == 16 && n == 31: mk(vis, w, a, #'xpaci, [X(d)])
+      | opcode == 17 && n == 31: mk(vis, w, a, #'xpacd, [X(d)])
+      | ~else: decode_pauth_lr(vis, w, a, opcode, d, n)
   | ~else: #false
 
 // The PAuth_LR operations on the link register, which have fixed registers.
-fun decode_pauth_lr(w :~ Int, a :~ Int, opcode :~ Int, d :~ Int, n :~ Int) :~ maybe(Instruction):
+fun decode_pauth_lr(
+  vis :~ InstructionVisitor,
+  w :~ Int,
+  a :~ Int,
+  opcode :~ Int,
+  d :~ Int,
+  n :~ Int,
+):
   cond
   | d != 30: #false
-  | opcode == 0b100100: mk(w, a, #'autiasppcr, [X(n)])
-  | opcode == 0b100101: mk(w, a, #'autibsppcr, [X(n)])
+  | opcode == 0b100100: mk(vis, w, a, #'autiasppcr, [X(n)])
+  | opcode == 0b100101: mk(vis, w, a, #'autibsppcr, [X(n)])
   | n != 31: #false
   | ~else:
       match opcode
-      | 0b100000: mk(w, a, #'pacnbiasppc, [])
-      | 0b100001: mk(w, a, #'pacnbibsppc, [])
-      | 0b100010: mk(w, a, #'pacia171615, [])
-      | 0b100011: mk(w, a, #'pacib171615, [])
-      | 0b101000: mk(w, a, #'paciasppc, [])
-      | 0b101001: mk(w, a, #'pacibsppc, [])
-      | 0b101110: mk(w, a, #'autia171615, [])
-      | 0b101111: mk(w, a, #'autib171615, [])
+      | 0b100000: mk(vis, w, a, #'pacnbiasppc, [])
+      | 0b100001: mk(vis, w, a, #'pacnbibsppc, [])
+      | 0b100010: mk(vis, w, a, #'pacia171615, [])
+      | 0b100011: mk(vis, w, a, #'pacib171615, [])
+      | 0b101000: mk(vis, w, a, #'paciasppc, [])
+      | 0b101001: mk(vis, w, a, #'pacibsppc, [])
+      | 0b101110: mk(vis, w, a, #'autia171615, [])
+      | 0b101111: mk(vis, w, a, #'autib171615, [])
       | ~else: #false
 
-fun decode_3source(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
+fun decode_3source(vis :~ InstructionVisitor, w :~ Int, a :~ Int, sf :~ Int):
   def op31 = fld(w, 21, 3)
   def o0 = bit(w, 15)
   def d = rd(w)
@@ -321,15 +328,15 @@ fun decode_3source(w :~ Int, a :~ Int, sf :~ Int) :~ maybe(Instruction):
   cond
   | fld(w, 29, 2) != 0: #false
   | op31 == 0:
-      mk(w, a, if o0 == 0 | #'madd | #'msub, [gpr(sf, d), gpr(sf, n), gpr(sf, m), gpr(sf, r)])
+      mk(vis, w, a, if o0 == 0 | #'madd | #'msub, [gpr(sf, d), gpr(sf, n), gpr(sf, m), gpr(sf, r)])
   | sf == 0: #false
   | op31 == 1 || op31 == 5:
       def opcode:
         match (op31 bits.(<<) 1) bits.or o0
         | 2: #'smaddl | 3: #'smsubl | 10: #'umaddl | ~else: #'umsubl
-      mk(w, a, opcode, [X(d), W(n), W(m), X(r)])
+      mk(vis, w, a, opcode, [X(d), W(n), W(m), X(r)])
   | (op31 == 2 || op31 == 6) && o0 == 0:
-      mk_nc(w, a, if op31 == 2 | #'smulh | #'umulh, [X(d), X(n), X(m)], r == 31)
+      mk_nc(vis, w, a, if op31 == 2 | #'smulh | #'umulh, [X(d), X(n), X(m)], r == 31)
   | op31 == 3:
-      mk(w, a, if o0 == 0 | #'maddpt | #'msubpt, [X(d), X(n), X(m), X(r)])
+      mk(vis, w, a, if o0 == 0 | #'maddpt | #'msubpt, [X(d), X(n), X(m), X(r)])
   | ~else: #false

@@ -1,0 +1,407 @@
+#lang rhombus/static
+
+// Choosing the notation of an instruction: its architectural mnemonic and
+// operands, or its preferred alias (following the Arm ARM's conditions, as
+// LLVM does), or `.inst`.
+//
+// An alias must assemble to the same word as the instruction it stands for,
+// so the conditions here never treat a `Symbolic` value as known: e.g.,
+// `add x0, sp, #0` is `mov x0, sp` only when the `#0` is a number. A
+// `Symbolic` value gets a `#` where LLVM's assembler wants one.
+
+import:
+  "alias_sve.rhm" open
+  "notation.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/aarch64/private/names open
+  rhobin/aarch64/private/operand open
+
+export:
+  instruction_notation
+  inst_notation
+
+fun inst_notation(word :: Int) :: Notation:
+  def digits :~ String = rkt.#{number->string}(word, 16)
+  Notation(".inst", [Name("0x" ++ String.make(8 - digits.length(), Char"0") ++ digits)])
+
+fun instruction_notation(
+  opcode :: Symbol,
+  operands :: List,
+  word :: Int,
+  quirk :: maybe(Symbol),
+  aliases :: Boolean,
+  exact :: Boolean,
+) :: Notation:
+  cond
+  | quirk == #'unpredictable || (exact && quirk == #'noncanonical):
+      inst_notation(word)
+  | aliases:
+      def ops = with_hashes(opcode, operands)
+      alias_notation(opcode, ops, word) || plain_notation(opcode, ops)
+  | ~else:
+      plain_notation(opcode, with_hashes(opcode, operands))
+
+// The operands with a `#` before a `Symbolic` immediate where LLVM's
+// assembler wants one: in a move (`movz`, `movn`, and `movk`, as LLVM prints
+// them), and in an `add` or `sub` (immediate) with a shift, where it's
+// required (`add x0, x0, #:tprel_hi12:foo, lsl #12`).
+fun with_hashes(opcode :: Symbol, operands :: List) :: List:
+  match opcode
+  | #'movz || #'movn || #'movk:
+      match operands
+      | [rd, s :: Symbolic, & rest]: [rd, hashed(s), & rest]
+      | ~else: operands
+  | #'add || #'adds || #'sub || #'subs:
+      match operands
+      | [rd, rn, s :: Symbolic, sh :: Shift]: [rd, rn, hashed(s), sh]
+      | ~else: operands
+  | ~else: operands
+
+fun hashed(s :: Symbolic) :: Symbolic:
+  if s.text.starts_with("#")
+  | s
+  | Symbolic("#" ++ s.text)
+
+fun plain_notation(opcode :: Symbol, operands :: List) :: Notation:
+  match opcode
+  | #'#{b.cond} || #'#{bc.cond}:
+      match operands
+      | [c :: Cond, & rest]:
+          Notation((if opcode == #'#{b.cond} | "b." | "bc.") ++ c.name, rest)
+  | ~else:
+      Notation(to_string(opcode), operands)
+
+fun nt(mnemonic :: String, operands :: List) :: Notation:
+  Notation(mnemonic, operands)
+
+//==============================================================================
+// Conditions on operands
+
+fun is_zr(op) :: Boolean:
+  match op
+  | r :: Reg: r.is_zr
+  | ~else: #false
+
+fun is_sp(op) :: Boolean:
+  match op
+  | r :: Reg: r.is_sp
+  | ~else: #false
+
+fun is_x(op) :: Boolean:
+  match op
+  | r :: Reg: r.is_x
+  | ~else: #false
+
+fun imm_value(op) :: maybe(Int):
+  match op
+  | Imm(v, _): v
+  | ~else: #false
+
+fun same_reg(a, b) :: Boolean:
+  a == b
+
+// Whether a condition is one of `al` and `nv`.
+fun is_always(c :: Cond) :: Boolean:
+  c.code >= 14
+
+// The Arm ARM's MoveWidePreferred: whether `movz` or `movn` can encode
+// `value` (a `width`-bit pattern), so that `orr` isn't `mov`.
+fun move_wide_preferred(value :: Int, width :: Int) :: Boolean:
+  def mask = (1 bits.(<<) width) - 1
+  def inv = (bits.not value) bits.and mask
+  fun one_half(v :: Int) :: Boolean:
+    for values(found = #false) (i in 0 .. width div 16):
+      found || ((v bits.and (bits.not (0xFFFF bits.(<<) (i * 16))) bits.and mask) == 0)
+  one_half(value) || one_half(inv)
+
+// The Arm ARM's BFXPreferred.
+fun bfx_preferred(sf :: Int, uns :: Boolean, imms :: Int, immr :: Int) :: Boolean:
+  cond
+  | imms < immr: #false
+  | imms == (if sf == 1 | 63 | 31): #false
+  | immr == 0 && sf == 0 && (imms == 7 || imms == 15): #false
+  | immr == 0 && sf == 1 && !uns && (imms == 7 || imms == 15 || imms == 31): #false
+  | ~else: #true
+
+fun no_shift(op) :: Boolean:
+  match op
+  | Shift(#'lsl, 0): #true
+  | ~else: #false
+
+//==============================================================================
+// Aliases
+
+fun alias_notation(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Notation):
+  // SVE encodings have op0 (bits 28:25) of 0b0010; checking that first keeps
+  // other instructions from paying for the opcode test.
+  (word bits.and 0x1E000000 == 0x04000000
+     && is_sve_alias_opcode(opcode)
+     && sve_alias_notation(opcode, operands))
+    || base_alias_notation(opcode, operands, word)
+
+fun base_alias_notation(opcode :: Symbol, operands :: List, word :: Int) :: maybe(Notation):
+  match opcode
+  // Data processing (immediate)
+  | #'add:
+      match operands
+      | [rd, rn, Imm(0, _)] when is_sp(rd) || is_sp(rn): nt("mov", [rd, rn])
+      | ~else: #false
+  | #'adds:
+      match operands
+      | [rd, rn, & rest] when is_zr(rd): nt("cmn", [rn, & rest])
+      | ~else: #false
+  | #'subs:
+      match operands
+      | [rd, rn, & rest] when is_zr(rd): nt("cmp", [rn, & rest])
+      | [rd, rn, rm :: Reg, & rest] when is_zr(rn): nt("negs", [rd, rm, & rest])
+      | ~else: #false
+  | #'sub:
+      match operands
+      | [rd, rn, rm :: Reg, & rest] when is_zr(rn): nt("neg", [rd, rm, & rest])
+      | ~else: #false
+  | #'orr:
+      match operands
+      | [rd :: VReg, rn :: VReg, rm] when rn == rm: nt("mov", [rd, rn])
+      | [rd, rn, Imm(v, _)] when is_zr(rn) && !move_wide_preferred(v, if is_x(rd) | 64 | 32):
+          nt("mov", [rd, Imm(v)])
+      | [rd, rn, rm :: Reg] when is_zr(rn): nt("mov", [rd, rm])
+      | ~else: #false
+  | #'orn:
+      match operands
+      | [rd, rn, rm, & rest] when is_zr(rn): nt("mvn", [rd, rm, & rest])
+      | ~else: #false
+  | #'ands:
+      match operands
+      | [rd, rn, & rest] when is_zr(rd): nt("tst", [rn, & rest])
+      | ~else: #false
+  | #'movz:
+      match operands
+      | [rd, Imm(v, _)]: nt("mov", [rd, Imm(v)])
+      | [rd, Imm(v, _), Shift(_, sh)] when v != 0: nt("mov", [rd, Imm(v bits.(<<) sh)])
+      | ~else: #false
+  | #'movn:
+      match operands
+      | [rd, Imm(v, _)] when is_x(rd) || v != 0xFFFF: nt("mov", [rd, Imm(movn_value(rd, v, 0))])
+      | [rd, Imm(v, _), Shift(_, sh)] when v != 0 && (is_x(rd) || v != 0xFFFF):
+          nt("mov", [rd, Imm(movn_value(rd, v, sh))])
+      | ~else: #false
+  | #'sbfm || #'ubfm || #'bfm:
+      match operands
+      | [rd, rn, Imm(immr, _), Imm(imms, _)]:
+          bitfield_alias(opcode, rd, rn, immr, imms)
+      | ~else: #false
+  | #'extr:
+      match operands
+      | [rd, rn, rm, lsb] when rn == rm: nt("ror", [rd, rn, lsb])
+      | ~else: #false
+  // Advanced SIMD
+  | #'not:
+      match operands
+      | [_ :: VReg, _ :: VReg]: nt("mvn", operands)
+      | ~else: #false
+  | #'ins: nt("mov", operands)
+  | #'umov:
+      match operands
+      | [rd, e :: VElem] when e.size == #'s || e.size == #'d: nt("mov", operands)
+      | ~else: #false
+  | #'dup:
+      match operands
+      | [_ :: Reg, _ :: VElem]: nt("mov", operands)
+      | ~else: #false
+  | #'sshll || #'ushll || #'sshll2 || #'ushll2:
+      match operands
+      | [rd, rn, Imm(0, _)]:
+          def s = to_string(opcode)
+          nt((if s[0] == Char"s" | "sxtl" | "uxtl") ++ s.substring(5 ..), [rd, rn])
+      | ~else: #false
+  // SME
+  | #'mova: nt("mov", operands)
+  // Data processing (register)
+  | #'sbc:
+      match operands
+      | [rd, rn, rm] when is_zr(rn): nt("ngc", [rd, rm])
+      | ~else: #false
+  | #'sbcs:
+      match operands
+      | [rd, rn, rm] when is_zr(rn): nt("ngcs", [rd, rm])
+      | ~else: #false
+  | #'lslv: nt("lsl", operands)
+  | #'lsrv: nt("lsr", operands)
+  | #'asrv: nt("asr", operands)
+  | #'rorv: nt("ror", operands)
+  | #'subps:
+      match operands
+      | [rd, rn, rm] when is_zr(rd): nt("cmpp", [rn, rm])
+      | ~else: #false
+  | #'madd: mul_alias(operands, "mul")
+  | #'msub: mul_alias(operands, "mneg")
+  | #'smaddl: mul_alias(operands, "smull")
+  | #'smsubl: mul_alias(operands, "smnegl")
+  | #'umaddl: mul_alias(operands, "umull")
+  | #'umsubl: mul_alias(operands, "umnegl")
+  | #'csinc:
+      match operands
+      | [rd, rn, rm, c :: Cond] when !is_always(c) && rn == rm:
+          if is_zr(rn)
+          | nt("cset", [rd, c.inverse])
+          | nt("cinc", [rd, rn, c.inverse])
+      | ~else: #false
+  | #'csinv:
+      match operands
+      | [rd, rn, rm, c :: Cond] when !is_always(c) && rn == rm:
+          if is_zr(rn)
+          | nt("csetm", [rd, c.inverse])
+          | nt("cinv", [rd, rn, c.inverse])
+      | ~else: #false
+  | #'csneg:
+      match operands
+      | [rd, rn, rm, c :: Cond] when !is_always(c) && rn == rm:
+          nt("cneg", [rd, rn, c.inverse])
+      | ~else: #false
+  // Branches and system instructions
+  | #'ret:
+      match operands
+      | [Reg(#'x, 30)]: nt("ret", [])
+      | ~else: #false
+  | #'hint:
+      match operands
+      | [Imm(n, _)]:
+          match hint_name(n)
+          | [mnemonic]: nt(mnemonic, [])
+          | [mnemonic, op]: nt(mnemonic, [Name(op)])
+          | ~else: #false
+      | ~else: #false
+  | #'clrex:
+      match operands
+      | [Imm(15, _)]: nt("clrex", [])
+      | ~else: #false
+  | #'isb:
+      match operands
+      | [Barrier(15, ~nxs: #false)]: nt("isb", [])
+      | ~else: #false
+  | #'dsb:
+      match operands
+      | [Barrier(0, ~nxs: #false)]: nt("ssbb", [])
+      | [Barrier(4, ~nxs: #false)]: nt("pssbb", [])
+      | ~else: #false
+  | #'sys:
+      match operands
+      | [Imm(op1, _), CReg(crn), CReg(crm), Imm(op2, _), rt]:
+          sys_alias_notation(op1, crn, crm, op2, rt)
+      | ~else: #false
+  | #'sysl:
+      match operands
+      | [rt, Imm(3, _), CReg(7), CReg(7), Imm(1, _)]: nt("gcspopm", [rt])
+      | [rt, Imm(3, _), CReg(7), CReg(7), Imm(3, _)]: nt("gcsss2", [rt])
+      | ~else: #false
+  | #'msr:
+      match operands
+      | [PState(#'svcrsm), Imm(v, _)]: nt(if v == 1 | "smstart" | "smstop", [Name("sm")])
+      | [PState(#'svcrza), Imm(v, _)]: nt(if v == 1 | "smstart" | "smstop", [Name("za")])
+      | [PState(#'svcrsmza), Imm(v, _)]: nt(if v == 1 | "smstart" | "smstop", [])
+      | ~else: #false
+  // Loads and stores
+  | #'prfm:
+      match operands
+      | [Prefetch(op), MemIndex(base, Reg(_, m), _)] when op >= 24:
+          // A range prefetch
+          def option = (bits.field(word, 15, 16) bits.(<<) 1) bits.or bits.field(word, 13, 14)
+          def s = bits.field(word, 12, 13)
+          def rop = (option bits.(<<) 4) bits.or (s bits.(<<) 3) bits.or (op bits.and 7)
+          def name:
+            match rop
+            | 0: Name("pldkeep")
+            | 1: Name("pstkeep")
+            | 4: Name("pldstrm")
+            | 5: Name("pststrm")
+            | ~else: Imm(rop, #true)
+          nt("rprfm", [name, Reg(#'x, m), MemOffset(base)])
+      | ~else: #false
+  | ~else:
+      // (Checking the operands first, since they rarely match.)
+      match operands
+      | [rs, rt, mem] when is_zr(rt) && opcode in lse_stores:
+          nt("st" ++ (to_string(opcode).substring(2 ..)), [rs, mem])
+      | ~else: #false
+
+// The atomic operations without acquire semantics, which have aliases that
+// discard the loaded value (`stadd` for `ldadd` with `xzr` or `wzr`, ...,
+// and `sttadd` for the unprivileged `ldtadd`).
+def lse_stores :: Set.by(===):
+  def lse:
+    for Set.by(===):
+      each op: ["add", "clr", "eor", "set", "smax", "smin", "umax", "umin"]
+      each suffix: ["", "l", "b", "lb", "h", "lh"]
+      Symbol.from_string("ld" ++ op ++ suffix)
+  def lsui:
+    for Set.by(===):
+      each op: ["add", "clr", "set"]
+      each suffix: ["", "l"]
+      Symbol.from_string("ldt" ++ op ++ suffix)
+  lse ++ lsui
+
+// The value that `movn` moves, as a signed number.
+fun movn_value(rd, v :: Int, sh :: Int) :: Int:
+  def width = if is_x(rd) | 64 | 32
+  def bitpat = (bits.not (v bits.(<<) sh)) bits.and ((1 bits.(<<) width) - 1)
+  if bitpat bits.(?) (width - 1)
+  | bitpat - (1 bits.(<<) width)
+  | bitpat
+
+fun mul_alias(operands :: List, mnemonic :: String) :: maybe(Notation):
+  match operands
+  | [rd, rn, rm, ra] when is_zr(ra): nt(mnemonic, [rd, rn, rm])
+  | ~else: #false
+
+fun bitfield_alias(opcode :: Symbol, rd, rn, immr :: Int, imms :: Int) :: maybe(Notation):
+  def sf = if is_x(rd) | 1 | 0
+  def size = if sf == 1 | 64 | 32
+  def top = size - 1
+  // The 32-bit view of a 64-bit source, for the extensions.
+  fun wn(): match rn | Reg(_, n): Reg(#'w, n)
+  match opcode
+  | #'sbfm:
+      cond
+      | imms == top: nt("asr", [rd, rn, Imm(immr, #true)])
+      | imms < immr: nt("sbfiz", [rd, rn, Imm(size - immr, #true), Imm(imms + 1, #true)])
+      | bfx_preferred(sf, #false, imms, immr):
+          nt("sbfx", [rd, rn, Imm(immr, #true), Imm(imms - immr + 1, #true)])
+      | immr == 0 && imms == 7: nt("sxtb", [rd, wn()])
+      | immr == 0 && imms == 15: nt("sxth", [rd, wn()])
+      | immr == 0 && imms == 31: nt("sxtw", [rd, wn()])
+      | ~else: #false
+  | #'ubfm:
+      cond
+      | imms != top && imms + 1 == immr: nt("lsl", [rd, rn, Imm(top - imms, #true)])
+      | imms == top: nt("lsr", [rd, rn, Imm(immr, #true)])
+      | imms < immr: nt("ubfiz", [rd, rn, Imm(size - immr, #true), Imm(imms + 1, #true)])
+      | bfx_preferred(sf, #true, imms, immr):
+          nt("ubfx", [rd, rn, Imm(immr, #true), Imm(imms - immr + 1, #true)])
+      | sf == 0 && immr == 0 && imms == 7: nt("uxtb", [rd, rn])
+      | sf == 0 && immr == 0 && imms == 15: nt("uxth", [rd, rn])
+      | ~else: #false
+  | ~else:
+      // (LLVM doesn't print `bfc`, although it's the Arm ARM's preferred
+      // alias with the zero register.)
+      cond
+      | imms < immr: nt("bfi", [rd, rn, Imm(size - immr, #true), Imm(imms + 1, #true)])
+      | ~else: nt("bfxil", [rd, rn, Imm(immr, #true), Imm(imms - immr + 1, #true)])
+
+fun sys_alias_notation(op1 :: Int, crn :: Int, crm :: Int, op2 :: Int, rt) :: maybe(Notation):
+  match sys_alias(op1, crn, crm, op2)
+  | SysAlias(mnemonic, operation, register):
+      cond
+      | register == #'required: nt(mnemonic, [Name(operation), rt])
+      | is_zr(rt): nt(mnemonic, [Name(operation)])
+      | ~else: #false
+  | ~else:
+      match [op1, crn, crm, op2]
+      | [3, 7, 7, 0]: nt("gcspushm", [rt])
+      | [3, 7, 7, 2]: nt("gcsss1", [rt])
+      | [3, 7, 3, 4]: nt("cfp", [Name("rctx"), rt])
+      | [3, 7, 3, 5]: nt("dvp", [Name("rctx"), rt])
+      | [3, 7, 3, 6]: nt("cosp", [Name("rctx"), rt])
+      | [3, 7, 3, 7]: nt("cpp", [Name("rctx"), rt])
+      | [1, 7, 2, 4] when is_zr(rt): nt("brb", [Name("iall")])
+      | [1, 7, 2, 5] when is_zr(rt): nt("brb", [Name("inj")])
+      | ~else: #false

@@ -8,6 +8,7 @@
 // size.
 
 import:
+  "notation.rhm" open
   rhobin/aarch64/private/operand open
 
 export:

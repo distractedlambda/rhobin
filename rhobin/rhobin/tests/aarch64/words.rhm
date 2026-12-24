@@ -6,6 +6,7 @@
 // register 31, or an immediate's extremes).
 
 import:
+  "common.rhm" open
   rhobin/aarch64
   rhobin/aarch64/private/sme_table open
   rhobin/aarch64/private/sve_table open
@@ -214,15 +215,15 @@ fun system_words() :: List.of(Int):
     each op: 0 .. (1 bits.(<<) 17)
     each t: [3, 31]
     def w = 0xD5000000 bits.or (op bits.(<<) 5) bits.or t
-    skip_when !named(aarch64.decode(w))
+    skip_when !named(decode(w))
     w
 
-fun named(i :: aarch64.Instruction) :: Boolean:
+fun named(i :: Decoded) :: Boolean:
   match i.opcode
   | #'mrs || #'msr:
       for any (op in i.operands):
         match op
         | r :: aarch64.SysReg: r.name && #true
         | ~else: #false
-  | #'sys || #'sysl: i.notation().mnemonic != to_string(i.opcode)
+  | #'sys || #'sysl: !i.to_string().starts_with(to_string(i.opcode) ++ " ")
   | ~else: #false

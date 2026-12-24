@@ -1,95 +1,31 @@
 #lang rhombus/static
 
-// A64 instructions: a model of their operands, a decoder, and a printer
-// whose notation follows LLVM's.
+// Decoding and printing A64 instructions: everything that the public modules
+// under `rhobin/aarch64/` export.
+//
+// Instructions have no data structure of their own, although their operands do.
+// The decoder (`aarch64/decode.rhm`) calls a visitor (`aarch64/visitor.rhm`)
+// with the parts of an instruction, such as a printer (`aarch64/text.rhm`), and
+// returns what it does.
 
 import:
-  rhobin/common/binary open
-  rhobin/aarch64/private/operand open
-  "aarch64/private/instruction.rhm" open
-  "aarch64/private/decode.rhm" open
+  rhobin/aarch64/decode open
+  rhobin/aarch64/memory open
+  rhobin/aarch64/operand open
+  rhobin/aarch64/register open
+  rhobin/aarch64/scalable open
+  rhobin/aarch64/symbolize open
+  rhobin/aarch64/system open
+  rhobin/aarch64/text open
+  rhobin/aarch64/visitor open
 
 export:
-  decode
-  decode_bytes
-  Instruction
-  Unknown
-  Quirk
-  Notation
-  Operand
-  RegKind
-  Reg
-  ElemSize
-  VReg
-  VElem
-  VSegment
-  VList
-  VListElem
-  Imm
-  FImm
-  ShiftKind
-  Shift
-  ExtendKind
-  Extend
-  Cond
-  Target
-  Symbolic
-  MemOffset
-  MemPreIndex
-  MemPostIndex
-  MemIndex
-  Writeback
-  MemVL
-  ZReg
-  ZElem
-  PredQualifier
-  PReg
-  PNReg
-  ZList
-  PList
-  PElem
-  Indexed
-  ZTReg
-  TileDirection
-  ZA
-  ZASlice
-  TileList
-  Braced
-  Pattern
-  Mul
-  SVEPrefetch
-  SysReg
-  PState
-  CReg
-  Barrier
-  Prefetch
-  Name
-
-// Decodes the instruction that `word` encodes, at `address` (which
-// PC-relative operands are relative to, modulo 2^64). Every word decodes, to
-// an `Unknown` if it doesn't encode an instruction that this library knows.
-fun decode(
-  word :: Int.in(0, 0xFFFFFFFF),
-  ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
-) :: Instruction:
-  decode_word(word, address)
-
-// Decodes the little-endian words of `bstr` from `start` to `end`, the first
-// at `address` (and the rest after it, modulo 2^64). A partial word at the
-// end is left out.
-fun decode_bytes(
-  bstr :: Bytes,
-  ~start: start :: Nat = 0,
-  ~end: end :: Nat = bstr.length(),
-  ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
-) :: List.of(Instruction):
-  unless start <= end && end <= bstr.length()
-  | error(
-      ~who: "aarch64.decode_bytes",
-      "range is out of bounds",
-      error.val(~label: "start", start),
-      error.val(~label: "end", end),
-      error.val(~label: "length", bstr.length()))
-  for List (i in 0 .. (end - start) div 4):
-    def a = (address + 4 * i) bits.and 0xFFFFFFFFFFFFFFFF
-    decode_word(u32_ref(bstr, start + 4 * i, #false), a)
+  all_from(rhobin/aarch64/decode)
+  all_from(rhobin/aarch64/memory)
+  all_from(rhobin/aarch64/operand)
+  all_from(rhobin/aarch64/register)
+  all_from(rhobin/aarch64/scalable)
+  all_from(rhobin/aarch64/symbolize)
+  all_from(rhobin/aarch64/system)
+  all_from(rhobin/aarch64/text)
+  all_from(rhobin/aarch64/visitor)

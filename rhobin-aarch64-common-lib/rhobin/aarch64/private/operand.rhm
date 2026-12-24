@@ -59,7 +59,7 @@ export:
   Pattern
   Mul
   SVEPrefetch
-  Notation
+  cat
   hex
   elem_string
 
@@ -735,22 +735,3 @@ class Writeback(operand :: Reg || MemOffset):
   implements Operand
   override method to_string() :: String:
     (operand :~ Operand).to_string() ++ "!"
-
-//==============================================================================
-// The notation of an instruction: a mnemonic and operands, after choosing an
-// alias.
-class Notation(mnemonic :: String, operands :: List.of(Operand) = []):
-  method to_string(~separator: separator :: String = " ") :: String:
-    // (Appending all the pieces at once, for the common numbers of
-    // operands, since each append copies.)
-    fun str(op) :~ String:
-      (op :~ Operand).to_string()
-    match operands
-    | []: mnemonic
-    | [a]: cat(mnemonic, separator, str(a))
-    | [a, b]: cat(mnemonic, separator, str(a), ", ", str(b))
-    | [a, b, c]: cat(mnemonic, separator, str(a), ", ", str(b), ", ", str(c))
-    | [a, b, c, d]: cat(mnemonic, separator, str(a), ", ", str(b), ", ", str(c), ", ", str(d))
-    | [a, & rest]:
-        for values(s :~ String = cat(mnemonic, separator, str(a))) (op in rest):
-          cat(s, ", ", str(op))

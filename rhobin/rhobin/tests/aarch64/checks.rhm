@@ -4,9 +4,9 @@
 // skipped without `llvm-mc`. A failure reports the base seed.
 
 import:
+  "common.rhm" open
   lib("racket/base.rkt") as rkt
   rhobin/aarch64
-  "common.rhm" open
 
 export:
   check_round_trip
@@ -36,17 +36,17 @@ fun check_round_trip(words :: List.of(Int)) :: Void:
   when llvm_mc
   | def known:
       for List (w in words):
-        def i = aarch64.decode(w)
-        skip_when i is_a aarch64.Unknown
+        def i = decode(w)
+        skip_when !i.opcode
         i
     for:
       each aliases: [#true, #false]
       each exact: [#true, #false]
       def lines:
-        for List (i :~ aarch64.Instruction in known):
+        for List (i :~ Decoded in known):
           i.to_string(~aliases: aliases, ~exact: exact)
       def bad:
-        for List (i :~ aarch64.Instruction in known, l :: String in lines, o in assemble(lines)):
+        for List (i :~ Decoded in known, l :: String in lines, o in assemble(lines)):
           def ok:
             cond
             | o == i.word: #true
@@ -54,7 +54,7 @@ fun check_round_trip(words :: List.of(Int)) :: Void:
             | ~else:
                 // A non-canonical encoding assembles to an equivalent one.
                 i.quirk == #'noncanonical
-                  && aarch64.decode(o).to_string(~aliases: aliases) == l
+                  && decode(o).to_string(~aliases: aliases) == l
           skip_when ok
           hex(i.word) ++ ": " ++ l ++ " => " ++ result_string(o)
       check_none(
@@ -65,17 +65,17 @@ fun check_round_trip(words :: List.of(Int)) :: Void:
 // The decoder knows the words that LLVM's disassembler does, and no others.
 fun check_decoded(words :: List.of(Int)) :: Void:
   when llvm_mc
-  | def insns :: List.of(aarch64.Instruction) = for List (w in words): aarch64.decode(w)
+  | def insns :: List.of(Decoded) = for List (w in words): decode(w)
     def accepted = llvm_decodes(words)
     check_none(
       "LLVM decodes words that the decoder doesn't",
       for List (i in insns, ok in accepted):
-        skip_when !ok || i !is_a aarch64.Unknown
+        skip_when !ok || i.opcode
         hex(i.word))
     check_none(
       "the decoder decodes words that LLVM doesn't",
       for List (i in insns, ok in accepted):
-        skip_when ok || i is_a aarch64.Unknown
+        skip_when ok || !i.opcode
         hex(i.word) ++ ": " ++ i.to_string())
 
 // PC-relative targets round-trip through symbolic expressions: each
@@ -85,7 +85,7 @@ fun check_symbolic(words :: List.of(Int)) :: Void:
   when llvm_mc
   | def items:
       for List (w in words, k in 0 ..):
-        def i = aarch64.decode(w, ~address: 4 * k)
+        def i = decode(w, ~address: 4 * k)
         skip_when i.opcode == #'adrp || i.quirk
         def target:
           for values(t = #false) (op in i.operands):
@@ -94,21 +94,21 @@ fun check_symbolic(words :: List.of(Int)) :: Void:
         // (A target before address 0 wraps around.)
         def off = if target bits.(?) 63 | target - (1 bits.(<<) 64) | target
         def expr = if off < 0 | "base-" ++ hex(-off) | "base+" ++ hex(off)
-        i.symbolize(aarch64.Symbolic(expr))
+        i.symbolize(expr)
     // Lines in order of address, with other words as `.inst`, and the label
     // on the first.
     def by_address :: Map:
-      for Map (i :: aarch64.Instruction in items): values(i.address, i)
+      for Map (i :: Decoded in items): values(i.address, i)
     def lines:
       for List (w in words, k in 0 ..):
         (if k == 0 | "base: " | "")
           ++ (match by_address.get(4 * k, #false)
-              | i :: aarch64.Instruction: i.to_string()
+              | i :: Decoded: i.to_string()
               | ~else: ".inst " ++ hex(w))
     def out = assemble(lines)
     check_none(
       "symbolic targets differ",
-      for List (i :: aarch64.Instruction in items):
+      for List (i :: Decoded in items):
         def o = out[i.address div 4]
         skip_when o == i.word
         hex(i.word) ++ ": " ++ i.to_string() ++ " => " ++ result_string(o))

@@ -1,0 +1,78 @@
+#lang rhombus/static
+
+// Decoding A64 instructions.
+//
+// The decoder's top level follows the A64 encoding index: bits 28-25 (op0)
+// select a group, and each group's decoder (in `private/decode_*.rhm`) selects
+// an instruction by its own fields. A group's decoder visits the instruction
+// (with `mk` or one of its variants), or returns `#false` for a word that
+// doesn't encode one.
+
+import:
+  "private/common.rhm" open
+  "private/decode_branch.rhm" open
+  "private/decode_dp.rhm" open
+  "private/decode_fp.rhm" open
+  "private/decode_ldst.rhm" open
+  "private/decode_simd.rhm" open
+  "private/decode_sve.rhm" open
+  rhobin/aarch64/visitor open
+  rhobin/common/binary open
+
+export:
+  decode
+  decode_all
+
+// Visits the instruction that `word` encodes, at `address` (which PC-relative
+// operands are relative to, modulo 2^64), and returns what the visitor's method
+// does.
+fun decode(
+  word :: Int.in(0, 0xFFFFFFFF),
+  visitor :: InstructionVisitor,
+  ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
+):
+  decode_word(visitor, word, address)
+
+// Visits the little-endian words of `bstr` from `start` to `end`, the first at
+// `address` (and the rest after it, modulo 2^64), and returns a list of what the
+// visitor's methods do. A partial word at the end is left out.
+fun decode_all(
+  bstr :: Bytes,
+  visitor :: InstructionVisitor,
+  ~start: start :: Nat = 0,
+  ~end: end :: Nat = bstr.length(),
+  ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
+) :: List:
+  unless start <= end && end <= bstr.length()
+  | error(
+      ~who: "aarch64.decode_all",
+      "range is out of bounds",
+      error.val(~label: "start", start),
+      error.val(~label: "end", end),
+      error.val(~label: "length", bstr.length()))
+  for List (i in 0 .. (end - start) div 4):
+    def a = (address + 4 * i) bits.and 0xFFFFFFFFFFFFFFFF
+    decode_word(visitor, u32_ref(bstr, start + 4 * i, #false), a)
+
+fun decode_word(vis :~ InstructionVisitor, w :~ Int, a :~ Int):
+  def result:
+    match fld(w, 25, 4)
+    | 0b1000 || 0b1001: decode_dp_imm(vis, w, a)
+    | 0b1010 || 0b1011: decode_branch(vis, w, a)
+    | 0b0101 || 0b1101: decode_dp_reg(vis, w, a)
+    | 0b0111 || 0b1111:
+        if bit(w, 28) == 1 && bit(w, 30) == 0
+        | decode_fp(vis, w, a)
+        | decode_simd(vis, w, a)
+    | 0b0100 || 0b0110 || 0b1100 || 0b1110: decode_ldst(vis, w, a)
+    | 0b0010: decode_sve(vis, w, a)
+    | 0b0000:
+        cond
+        | bit(w, 31) == 1: decode_sme(vis, w, a)
+        | fld(w, 16, 16) == 0: mk(vis, w, a, #'udf, [imm(fld(w, 0, 16))])
+        | ~else: #false
+    | ~else: #false
+  cond
+  | !result: vis.unknown(a, w)
+  | result === visited_false: #false
+  | ~else: result

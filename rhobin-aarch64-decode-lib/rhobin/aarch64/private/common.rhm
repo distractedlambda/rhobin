@@ -1,11 +1,11 @@
 #lang rhombus/static
 
 // Helpers for the decoders: fields of instruction words, shared register
-// operands, and instruction construction.
+// operands, and visiting instructions.
 
 import:
   rhobin/aarch64/private/operand open
-  "instruction.rhm" open
+  rhobin/aarch64/visitor open
 
 export:
   fld
@@ -32,6 +32,7 @@ export:
   mk_nc
   mk_up
   mk_q
+  visited_false
   imm
   dimm
   lsl
@@ -161,28 +162,49 @@ fun lsl(n :~ Int) :~ Shift:
 fun target(a :~ Int, offset :~ Int) :~ Target:
   Target((a + offset) bits.and 0xFFFFFFFFFFFFFFFF)
 
-fun mk(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List) :~ Instruction:
-  Instruction(a, w, opcode, operands)
+// What a visitor's method returned for a word, except that `#false` is
+// replaced by `visited_false`, since the decoders return `#false` for a word
+// that they don't decode.
+def visited_false = Box(#false)
+
+// Visits an instruction without a quirk.
+fun mk(vis :~ InstructionVisitor, w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List):
+  vis.instruction(a, w, opcode, operands, #false) || visited_false
 
 // An instruction whose encoding isn't the canonical one for its operands
 // (when `ok` is false), because of bits that should be zero or one.
-fun mk_nc(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List, ok :~ Any) :~ Instruction:
-  Instruction(a, w, opcode, operands, if ok | #false | #'noncanonical)
-
-// An instruction whose behavior is CONSTRAINED UNPREDICTABLE (when `ok` is
-// false), which LLVM may refuse to assemble.
-fun mk_up(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List, ok :~ Any) :~ Instruction:
-  Instruction(a, w, opcode, operands, if ok | #false | #'unpredictable)
-
-// An instruction with a quirk (or none, for `#false`).
-fun mk_q(
+fun mk_nc(
+  vis :~ InstructionVisitor,
   w :~ Int,
   a :~ Int,
   opcode :~ Symbol,
   operands :~ List,
-  quirk :~ maybe(Symbol),
-) :~ Instruction:
-  Instruction(a, w, opcode, operands, quirk)
+  ok :~ Any,
+):
+  mk_q(vis, w, a, opcode, operands, if ok | #false | #'noncanonical)
+
+// An instruction whose behavior is CONSTRAINED UNPREDICTABLE (when `ok` is
+// false), which LLVM may refuse to assemble.
+fun mk_up(
+  vis :~ InstructionVisitor,
+  w :~ Int,
+  a :~ Int,
+  opcode :~ Symbol,
+  operands :~ List,
+  ok :~ Any,
+):
+  mk_q(vis, w, a, opcode, operands, if ok | #false | #'unpredictable)
+
+// An instruction with a quirk (or none, for `#false`).
+fun mk_q(
+  vis :~ InstructionVisitor,
+  w :~ Int,
+  a :~ Int,
+  opcode :~ Symbol,
+  operands :~ List,
+  quirk :~ maybe(Quirk),
+):
+  vis.instruction(a, w, opcode, operands, quirk) || visited_false
 
 //==============================================================================
 // Logical immediates (the architecture's DecodeBitMasks), as `width`-bit

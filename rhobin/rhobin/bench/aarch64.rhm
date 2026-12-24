@@ -8,10 +8,9 @@
 //   racket rhobin/rhobin/bench/aarch64.rhm --help
 
 import:
-  rhobin/elf
-  rhobin/aarch64
-  "harness.rhm" open
   "../tests/aarch64/common.rhm" as common
+  "harness.rhm" open
+  rhobin/aarch64
 
 export:
   benchmarks
@@ -44,11 +43,8 @@ fun fixture_code(names :: List.of(String)) :: Bytes:
   def out = Port.Output.open_bytes()
   for:
     each name: names
-    each s: elf.Object.from_bytes(common.fixture_bytes(name)).sections
-    skip_when !(s is_a elf.RawSection)
-    def raw :~ elf.RawSection = s
-    skip_when !(#'execinstr in raw.flags)
-    out.write_bytes(raw.content)
+    each [_, content]: common.code_sections(common.fixture_bytes(name))
+    out.write_bytes(content)
   out.get_bytes()
 
 //------------------------------------------------------------------------------
@@ -87,6 +83,15 @@ def inputs :: List:
 
 def ops = [#'decode, #'notation, #'print, #'#{print-no-aliases}]
 
+// (The visitor for decoding only allocates an object for each instruction, as
+// one that builds a data structure might.)
+class Collector():
+  extends aarch64.InstructionVisitor
+  override method instruction(address, word, opcode, operands, quirk):
+    common.Decoded(address, word, opcode, operands, quirk)
+  override method unknown(address, word):
+    common.Decoded(address, word, #false)
+
 def benchmarks :: List.of(Benchmark):
   for List:
     each entry :~ List: inputs
@@ -96,23 +101,17 @@ def benchmarks :: List.of(Benchmark):
       "aarch64/" +& op +& "/" +& name,
       fun ():
         def bstr :: Bytes = get()
-        def insns :: List.of(aarch64.Instruction) = aarch64.decode_bytes(bstr)
+        def insns :: List = aarch64.decode_all(bstr, Collector())
+        fun print(printer :: aarch64.InstructionVisitor):
+          fun ():
+            for (i :~ common.Decoded in insns):
+              i.visit(printer)
         Workload(
           match op
-          | #'decode:
-              fun (): aarch64.decode_bytes(bstr)
-          | #'notation:
-              fun ():
-                for (i :~ aarch64.Instruction in insns):
-                  i.notation()
-          | #'print:
-              fun ():
-                for (i :~ aarch64.Instruction in insns):
-                  i.to_string()
-          | #'#{print-no-aliases}:
-              fun ():
-                for (i :~ aarch64.Instruction in insns):
-                  i.to_string(~aliases: #false),
+          | #'decode: fun (): aarch64.decode_all(bstr, Collector())
+          | #'notation: print(aarch64.NotationPrinter())
+          | #'print: print(aarch64.TextPrinter())
+          | #'#{print-no-aliases}: print(aarch64.TextPrinter(~aliases: #false)),
           ~bytes: bstr.length()))
 
 module main:

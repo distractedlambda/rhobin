@@ -1,0 +1,58 @@
+#lang rhombus/static
+
+// Printing instructions, as LLVM does.
+
+import:
+  "private/alias.rhm" open
+  "private/notation.rhm" open
+  rhobin/aarch64/visitor open
+
+export:
+  Notation
+  NotationPrinter
+  TextPrinter
+
+// A visitor that returns the notation to print for an instruction: with the
+// preferred alias (if `aliases`) or the architectural mnemonic otherwise, and
+// `.inst` if the instruction can't be printed so as to assemble to its word (if
+// `exact`) or at all.
+class NotationPrinter(
+  ~aliases: aliases :: Any.to_boolean = #true,
+  ~exact: exact :: Any.to_boolean = #false,
+):
+  extends InstructionVisitor
+  nonfinal
+
+  override method instruction(
+    address,
+    word :: Int.in(0, 0xFFFFFFFF),
+    opcode :: Symbol,
+    operands :: List,
+    quirk :: maybe(Quirk),
+  ) :: Notation:
+    instruction_notation(opcode, operands, word, quirk, aliases, exact)
+
+  override method unknown(address, word :: Int.in(0, 0xFFFFFFFF)) :: Notation:
+    inst_notation(word)
+
+// The same, but returning the text of the notation.
+class TextPrinter(
+  ~aliases: aliases :: Any.to_boolean = #true,
+  ~exact: exact :: Any.to_boolean = #false,
+  ~separator: separator :: String = " ",
+):
+  extends InstructionVisitor
+  nonfinal
+
+  override method instruction(
+    address,
+    word :: Int.in(0, 0xFFFFFFFF),
+    opcode :: Symbol,
+    operands :: List,
+    quirk :: maybe(Quirk),
+  ) :: String:
+    instruction_notation(opcode, operands, word, quirk, aliases, exact)
+      .to_string(~separator: separator)
+
+  override method unknown(address, word :: Int.in(0, 0xFFFFFFFF)) :: String:
+    inst_notation(word).to_string(~separator: separator)

@@ -64,10 +64,10 @@
 // An operand in braces, `{<operand>}`, is printed in braces.
 
 import:
-  rhobin/aarch64/private/operand open
-  "instruction.rhm" open
   "common.rhm" open
   "decode_fp.rhm" open
+  rhobin/aarch64/private/operand open
+  rhobin/aarch64/visitor open
 
 export:
   Table
@@ -150,7 +150,7 @@ class Spec(
 
 def no_sizes :: Array = Array(#false, #false, #false, #false)
 
-fun size_of(c :~ Char) :~ Any:
+fun size_of(c :~ Char):
   match c
   | Char"b": #'b
   | Char"h": #'h
@@ -354,7 +354,7 @@ def extend_kinds :: Map = {"lsl": #'lsl, "sxtw": #'sxtw, "uxtw": #'uxtw}
 
 // The operand (or list of operands) that a specification gives for `w`, or
 // `#false` if the field's value isn't allowed.
-fun eval_spec(sp :~ Spec, w :~ Int, ss :~ Int) :~ Any:
+fun eval_spec(sp :~ Spec, w :~ Int, ss :~ Int):
   def size = sp.sizes[ss]
   def kind = sp.kind
   cond
@@ -470,7 +470,7 @@ fun za_slice(base :~ ZA, sub :~ Array, w :~ Int) :~ ZASlice:
   | ZASlice(base, index, v, ~vg: vg)
 
 // A memory operand from its items: a base, then an offset or an index.
-fun eval_mem(items :~ Array, w :~ Int, ss :~ Int) :~ Any:
+fun eval_mem(items :~ Array, w :~ Int, ss :~ Int):
   def base_spec :~ Spec = items[0]
   def base = eval_spec(base_spec, w, ss)
   cond
@@ -502,7 +502,7 @@ fun eval_mem(items :~ Array, w :~ Int, ss :~ Int) :~ Any:
               | MemOffset(base, n)
           | ~else: #false
 
-fun table_decode(table :~ Table, w :~ Int, a :~ Int) :~ maybe(Instruction):
+fun table_decode(table :~ Table, vis :~ InstructionVisitor, w :~ Int, a :~ Int):
   def rows :~ Array = table.buckets[key(w)]
   def ss = fld(w, 22, 2)
   recur next (j = 0):
@@ -521,8 +521,8 @@ fun table_decode(table :~ Table, w :~ Int, a :~ Int) :~ maybe(Instruction):
                   | sp :: Spec:
                       def v = field(w, sp.segs)
                       def ok = bitmask_canonical(fld(v, 12, 1), fld(v, 0, 6), fld(v, 6, 6))
-                      mk_nc(w, a, r.opcode, ops, ok)
-                  | ~else: mk(w, a, r.opcode, ops)
+                      mk_nc(vis, w, a, r.opcode, ops, ok)
+                  | ~else: mk(vis, w, a, r.opcode, ops)
               | ~else:
                   match eval_spec(specs[i], w, ss)
                   | #false: next(j + 1)

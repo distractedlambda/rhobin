@@ -5,8 +5,9 @@
 // and the decoding API.
 
 import:
-  rhobin/aarch64
   "checks.rhm" open
+  "common.rhm" open
+  rhobin/aarch64
 
 // Words (from `llvm-mc -show-encoding`), and their text with aliases on and
 // off.
@@ -229,7 +230,7 @@ def cases :: List:
 check:
   for List (c in cases):
     def [w :: Int, with_aliases, without] = c
-    def i = aarch64.decode(w)
+    def i = decode(w)
     skip_when i.to_string() == with_aliases && i.to_string(~aliases: #false) == without
     [w, i.to_string(), i.to_string(~aliases: #false)]
   ~is []
@@ -243,19 +244,19 @@ check_round_trip(for List ([w, _, _] in cases): w)
 // `ldxr` with nonzero bits where `Rs` should be all ones: the text assembles
 // to the canonical word, so exact printing needs `.inst`.
 check:
-  def i = aarch64.decode(0xc8407c20)
+  def i = decode(0xc8407c20)
   [i.opcode, i.quirk, i.to_string(), i.to_string(~exact: #true)]
   ~is [#'ldxr, #'noncanonical, "ldxr x0, [x1]", ".inst 0xc8407c20"]
 
 // A logical immediate with an `immr` beyond its element size.
 check:
-  def i = aarch64.decode(0x522d326f)
+  def i = decode(0x522d326f)
   [i.quirk, i.to_string(), i.to_string(~exact: #true)]
   ~is [#'noncanonical, "eor w15, w19, #0xfff80000", ".inst 0x522d326f"]
 
 // An `ldp` that loads a register twice, which LLVM won't assemble.
 check:
-  def i = aarch64.decode(0xa9400020)
+  def i = decode(0xa9400020)
   [i.opcode, i.quirk, i.to_string()]
   ~is [#'ldp, #'unpredictable, ".inst 0xa9400020"]
 
@@ -303,70 +304,66 @@ def clashes :: List:
 
 check:
   for List ([w :: Int, _, _] in clashes):
-    def i = aarch64.decode(w)
-    [w, i.quirk, aarch64.Instruction(0, w, i.opcode, i.operands).to_string()]
+    def i = decode(w)
+    [w, i.quirk, Decoded(0, w, i.opcode, i.operands).to_string()]
   ~is clashes
 
 check:
   for all ([w :: Int, quirk, text] in clashes):
-    aarch64.decode(w).to_string()
-      == (if quirk | aarch64.Unknown(0, w).to_string() | text)
+    decode(w).to_string()
+      == (if quirk | Decoded(0, w, #false).to_string() | text)
   ~is #true
 
 // `ins` (element) ignores the bits of the source index below the element
 // size, and `dup` (general) the index bits.
 check:
-  def i = aarch64.decode(0x6e0c4c20)
-  def j = aarch64.decode(0x4e0b0c20)
+  def i = decode(0x6e0c4c20)
+  def j = decode(0x4e0b0c20)
   [i.quirk, i.to_string(), i.to_string(~exact: #true), j.quirk, j.to_string()]
   ~is [#'noncanonical, "mov v0.s[1], v1.s[2]", ".inst 0x6e0c4c20", #'noncanonical, "dup v0.16b, w1"]
 
 check:
-  aarch64.decode(0x4fa2e020).operands
+  decode(0x4fa2e020).operands
   ~is [
     aarch64.VReg(0, #'s, 4), aarch64.VReg(1, #'b, 16), aarch64.VElem(2, #'b, 1, 4)]
 
 // An unallocated word.
 check:
-  def i = aarch64.decode(0x00010000)
-  [i is_a aarch64.Unknown, i.opcode, i.to_string(), i.notation().mnemonic]
-  ~is [#true, #'unknown, ".inst 0x00010000", ".inst"]
-
-// An `Unknown` prints as its constructor call, and is equal to one.
-check:
-  def i = aarch64.decode(0x00010000, ~address: 0x40)
-  [repr(i), i == aarch64.Unknown(0x40, 0x00010000)]
-  ~is ["Unknown(64, 65536)", #true]
+  def i = decode(0x00010000, ~address: 0x40)
+  [i, i.to_string(), i.visit(aarch64.NotationPrinter())]
+  ~is [
+    Decoded(0x40, 0x00010000, #false), ".inst 0x00010000",
+    aarch64.Notation(".inst", [aarch64.Name("0x00010000")])]
 
 //==============================================================================
 // Operands and the decoding API
 
 check:
-  def i = aarch64.decode(0x8b22c020)
+  def i = decode(0x8b22c020)
   i.operands
   ~is [
     aarch64.Reg(#'x, 0), aarch64.Reg(#'x, 1), aarch64.Reg(#'w, 2),
     aarch64.Extend(#'sxtw)]
 
 check:
-  aarch64.decode(0xf9400420).operands
+  decode(0xf9400420).operands
   ~is [aarch64.Reg(#'x, 0), aarch64.MemOffset(aarch64.Reg(#'x, 1), 8)]
 
 // PC-relative targets are absolute addresses.
 check:
-  def b = aarch64.decode(0x17ffffff, ~address: 0x1000)
-  def adrp = aarch64.decode(0xb0000000, ~address: 0x1234)
+  def b = decode(0x17ffffff, ~address: 0x1000)
+  def adrp = decode(0xb0000000, ~address: 0x1234)
   [b.operands, b.to_string(), adrp.operands, adrp.to_string()]
   ~is [
     [aarch64.Target(0xffc)], "b 0xffc",
     [aarch64.Reg(#'x, 0), aarch64.Target(0x2000)], "adrp x0, 0x2000"]
 
-// Targets are modulo 2^64, like the addresses of `decode_bytes`, and print
+// Targets are modulo 2^64, like the addresses of `decode_all`, and print
 // as `llvm-objdump` prints them (which `llvm-mc` reads back).
 check:
-  def b = aarch64.decode(0x17ffffff)
-  def adrp = aarch64.decode(0xd0ffffe0, ~address: 0x10)
-  def fwd = aarch64.decode(0x14000004, ~address: 0xfffffffffffffffc)
+  def b = decode(0x17ffffff)
+  def adrp = decode(0xd0ffffe0, ~address: 0x10)
+  def fwd = decode(0x14000004, ~address: 0xfffffffffffffffc)
   [b.operands, b.to_string(), adrp.operands, fwd.operands]
   ~is [
     [aarch64.Target(0xfffffffffffffffc)], "b 0xfffffffffffffffc",
@@ -375,12 +372,12 @@ check:
 
 check:
   def bstr = #"\x1f\x20\x03\xd5\xc0\x03\x5f\xd6"
-  for List (i in aarch64.decode_bytes(bstr, ~address: 0xfffffffffffffffc)):
+  for List (i in decode_all(bstr, ~address: 0xfffffffffffffffc)):
     i.address
   ~is [0xfffffffffffffffc, 0]
 
 check:
-  aarch64.decode(0xd503201f, ~address: 1 bits.(<<) 64)
+  decode(0xd503201f, ~address: 1 bits.(<<) 64)
   ~throws "does not satisfy annotation"
 
 check:
@@ -389,23 +386,27 @@ check:
 
 check:
   def bstr = #"\x1f\x20\x03\xd5\xc0\x03\x5f\xd6\x00\x00"
-  for List (i in aarch64.decode_bytes(bstr, ~address: 0x40)):
-    [i.address, i.to_string(), i.bytes]
-  ~is [[0x40, "nop", #"\x1f\x20\x03\xd5"], [0x44, "ret", #"\xc0\x03\x5f\xd6"]]
+  for List (i in decode_all(bstr, ~address: 0x40)):
+    [i.address, i.word, i.to_string()]
+  ~is [[0x40, 0xd503201f, "nop"], [0x44, 0xd65f03c0, "ret"]]
 
 check:
-  aarch64.decode(0x9a82e420).notation(~aliases: #false)
+  aarch64.decode(0x9a82e420, aarch64.NotationPrinter(~aliases: #false))
   ~is aarch64.Notation(
     "csinc", [aarch64.Reg(#'x, 0), aarch64.Reg(#'x, 1), aarch64.Reg(#'x, 2), aarch64.Cond(14)])
 
 check:
-  aarch64.decode(0x910003e0).to_string(~separator: "\t")
-  ~is "mov\tx0, sp"
+  [aarch64.decode(0x910003e0, aarch64.TextPrinter()),
+   aarch64.decode(0x910003e0, aarch64.TextPrinter(~aliases: #false, ~separator: "\t")),
+   aarch64.decode(0x00010000, aarch64.TextPrinter(~separator: "\t")),
+   (aarch64.decode(0x910003e0, aarch64.NotationPrinter()) :~ aarch64.Notation)
+     .to_string(~separator: "\t")]
+  ~is ["mov x0, sp", "add\tx0, sp, #0x0", ".inst\t0x00010000", "mov\tx0, sp"]
 
 // A system register's encoding is the 16-bit `op0:op1:CRn:CRm:op2` (bits
 // 20 through 5 of `mrs` and `msr`), even for an `op0` of 0 or 1.
 check:
-  def tpidr = aarch64.decode(0xd53bd040).operands[1]
+  def tpidr = decode(0xd53bd040).operands[1]
   def generic = aarch64.SysReg(1, 2, 3, 4, 5)
   [tpidr, (tpidr :~ aarch64.SysReg).encoding, (tpidr :~ aarch64.SysReg).name,
    generic.encoding, generic.name, generic.to_string()]
@@ -445,22 +446,23 @@ check:
 check:
   def bstr = #"\xff\x1f\x20\x03\xd5\xc0\x03\x5f\xd6"
   fun texts(~start: start, ~end: end):
-    for List (i in aarch64.decode_bytes(bstr, ~start: start, ~end: end, ~address: 0x40)):
+    for List (i :: Decoded in (
+                aarch64.decode_all(bstr, Recorder(), ~start: start, ~end: end, ~address: 0x40))):
       [i.address, i.to_string()]
   [texts(~start: 1, ~end: 9), texts(~start: 1, ~end: 8), texts(~start: 5, ~end: 9),
    texts(~start: 9, ~end: 9)]
   ~is [[[0x40, "nop"], [0x44, "ret"]], [[0x40, "nop"]], [[0x40, "ret"]], []]
 
 check:
-  aarch64.decode_bytes(#"\0\0\0\0", ~start: 3, ~end: 2)
+  aarch64.decode_all(#"\0\0\0\0", Recorder(), ~start: 3, ~end: 2)
   ~throws "range is out of bounds"
 
 check:
-  aarch64.decode_bytes(#"\0\0\0\0", ~end: 5)
+  aarch64.decode_all(#"\0\0\0\0", Recorder(), ~end: 5)
   ~throws "range is out of bounds"
 
 check:
-  aarch64.decode(0x100000000)
+  decode(0x100000000)
   ~throws "does not satisfy annotation"
 
 // Register 31 is a zero register or a stack pointer, by kind.
@@ -488,8 +490,8 @@ check:
 
 // A read-only register has no name to write it by.
 check:
-  def reads = aarch64.decode(0xd53be040).operands[1]
-  def writes = aarch64.decode(0xd51be040).operands[0]
+  def reads = decode(0xd53be040).operands[1]
+  def writes = decode(0xd51be040).operands[0]
   [(reads :~ aarch64.SysReg).to_string(), (writes :~ aarch64.SysReg).to_string()]
   ~is ["cntvct_el0", "s3_3_c14_c0_2"]
 
@@ -497,8 +499,8 @@ check:
 // Symbolization
 
 fun symbolized(w :: Int, text :: String, ~aliases: aliases = #true) :: maybe(String):
-  match aarch64.decode(w).symbolize(aarch64.Symbolic(text))
-  | i :: aarch64.Instruction: i.to_string(~aliases: aliases)
+  match decode(w).symbolize(text)
+  | i :: Decoded: i.to_string(~aliases: aliases)
   | ~else: #false
 
 check:
@@ -583,9 +585,8 @@ check:
 // The operands keep the expression as given; only the printed notation has
 // the `#`.
 check:
-  def i :: aarch64.Instruction:
-    aarch64.decode(0xd2a00000).symbolize(aarch64.Symbolic(":abs_g1:foo"))
-  [i.operands, i.notation(~aliases: #false).operands]
+  def i :: Decoded = decode(0xd2a00000).symbolize(":abs_g1:foo")
+  [i.operands, (i.visit(aarch64.NotationPrinter(~aliases: #false)) :~ aarch64.Notation).operands]
   ~is [
     [aarch64.Reg(#'x, 0), aarch64.Symbolic(":abs_g1:foo")],
     [aarch64.Reg(#'x, 0), aarch64.Symbolic("#:abs_g1:foo")]]
@@ -608,8 +609,30 @@ check:
 // An instruction with a quirk has no relocatable value, since it could
 // print as `.inst` (and lose the expression).
 check:
-  def i = aarch64.decode(0x91000000)
-  def nc = aarch64.Instruction(i.address, i.word, i.opcode, i.operands, #'noncanonical)
-  def up = aarch64.Instruction(i.address, i.word, i.opcode, i.operands, #'unpredictable)
-  [nc.symbolize(aarch64.Symbolic("foo")), up.symbolize(aarch64.Symbolic("foo"))]
+  def i = decode(0x91000000)
+  for List (quirk in [#false, #'noncanonical, #'unpredictable]):
+    aarch64.symbolize(i.opcode, i.operands, aarch64.Symbolic("foo"), ~quirk: quirk)
+  ~is [
+    [aarch64.Reg(#'x, 0), aarch64.Reg(#'x, 0), aarch64.Symbolic("foo")], #false, #false]
+
+//==============================================================================
+// Visitors
+
+// Whatever a visitor's methods return is returned as it is, even `#false`
+// (which isn't taken for a word that doesn't encode an instruction).
+check:
+  class Visitor():
+    extends aarch64.InstructionVisitor
+    override method instruction(address, word, opcode, operands, quirk):
+      opcode != #'hint && [address, opcode]
+    override method unknown(address, word):
+      word != 0x00010000 && [address, word]
+  def words = [0xd503201f, 0xd65f03c0, 0x00010000, 0x00020000, 0xc8407c20, 0x04800000]
+  for List (w in words):
+    aarch64.decode(w, Visitor(), ~address: 8)
+  ~is [#false, [8, #'ret], #false, [8, 0x00020000], [8, #'ldxr], [8, #'add]]
+
+// By default, a visitor's methods do nothing.
+check:
+  aarch64.decode_all(#"\x1f\x20\x03\xd5\x00\x00\x01\x00", aarch64.InstructionVisitor())
   ~is [#false, #false]

@@ -6,10 +6,8 @@
 // word must decode.
 
 import:
-  lib("racket/base.rkt") as rkt
-  rhobin/elf
-  rhobin/aarch64
   "common.rhm" open
+  lib("racket/base.rkt") as rkt
 
 def fixtures = [
   "general.o",
@@ -30,21 +28,17 @@ fun hex(n :: Int) :: String:
   "0x" ++ (rkt.#{number->string}(n, 16) :~ String)
 
 // The instructions of an object's code sections.
-fun code(name :: String) :: List.of(aarch64.Instruction):
-  def obj = elf.Object.from_bytes(fixture_bytes(name))
+fun code(name :: String) :: List.of(Decoded):
   for List:
-    each s: obj.sections
-    skip_when !(s is_a elf.RawSection)
-    def raw :~ elf.RawSection = s
-    skip_when !(#'execinstr in raw.flags)
-    each i: aarch64.decode_bytes(raw.content, ~address: raw.address)
+    each [address, content]: code_sections(fixture_bytes(name))
+    each i: decode_all(content, ~address: address)
     i
 
 check:
   for List:
     each name: fixtures
     each i: code(name)
-    skip_when !(i is_a aarch64.Unknown)
+    skip_when i.opcode
     name ++ ": " ++ hex(i.word)
   ~is []
 
@@ -64,11 +58,11 @@ when llvm_mc
       // At address 0, so that PC-relative targets print as the offsets that
       // `llvm-mc` reads them as.
       def lines:
-        for List (i :~ aarch64.Instruction in insns):
-          aarch64.decode(i.word).to_string(~aliases: aliases, ~exact: exact)
+        for List (i :~ Decoded in insns):
+          decode(i.word).to_string(~aliases: aliases, ~exact: exact)
       def out = assemble(lines)
       each k: 0 .. insns.length()
-      def i :~ aarch64.Instruction = insns[k]
+      def i :~ Decoded = insns[k]
       skip_when out[k] == i.word
       name ++ ": " ++ hex(i.word) ++ ": " ++ lines[k] ++ " => " ++ to_string(out[k])
     ~is []

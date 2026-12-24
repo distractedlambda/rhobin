@@ -8,7 +8,6 @@
 // RHOBIN_TEST_TRIALS sets the number of words (20000 by default).
 
 import:
-  rhobin/aarch64
   "checks.rhm" open
   "common.rhm" open
 
@@ -64,5 +63,5 @@ when llvm_mc
     for values(n = 0) (ok in l): if ok | n + 1 | n
   println(
     "aarch64 coverage of " ++ to_string(uniform.length()) ++ " random words: decoded "
-      ++ to_string(count(for List (w in uniform): !(aarch64.decode(w) is_a aarch64.Unknown)))
+      ++ to_string(count(for List (w in uniform): decode(w).opcode && #true))
       ++ ", LLVM " ++ to_string(count(llvm_decodes(uniform))))

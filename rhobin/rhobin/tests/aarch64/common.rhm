@@ -1,18 +1,18 @@
 #lang rhombus/static
 
-// Helpers for the aarch64 tests: running `llvm-mc` to assemble text (and to
-// disassemble words, as an oracle for which encodings are allocated), seeded
-// randomness, and fixtures.
+// Helpers for the aarch64 tests: a visitor that records instructions, running
+// `llvm-mc` to assemble text (and to disassemble words, as an oracle for which
+// encodings are allocated), seeded randomness, and fixtures.
 
 import:
   lib("racket/base.rkt") as rkt
   lib("racket/system.rkt") as system
-  rhombus/envvar
-  rhombus/random open
-  rhombus/meta open
-  rhombus/runtime_path
-  rhobin/elf
   rhobin/aarch64
+  rhobin/elf
+  rhombus/envvar
+  rhombus/meta open
+  rhombus/random open
+  rhombus/runtime_path
 
 export:
   llvm_mc
@@ -20,7 +20,11 @@ export:
   llvm_decodes
   fixture_path
   fixture_bytes
-  text_section
+  code_sections
+  Decoded
+  Recorder
+  decode
+  decode_all
   env_nat
   base_seed
   trials
@@ -37,6 +41,57 @@ fun fixture_bytes(name :: String) :: Bytes:
   in.copy_to(out)
   in.close()
   out.get_bytes()
+
+// The sections of an object that hold code, in order: the address and contents
+// of each.
+fun code_sections(object :: Bytes) :: List:
+  for List:
+    each s: elf.Object.from_bytes(object).sections
+    skip_when !(s is_a elf.RawSection)
+    def raw :~ elf.RawSection = s
+    skip_when !(#'execinstr in raw.flags)
+    [raw.address, raw.content]
+
+//==============================================================================
+// Decoded instructions
+
+// What the decoder visited for a word, where the `opcode` is `#false` if the
+// word doesn't encode an instruction.
+class Decoded(
+  address :: Int,
+  word :: Int,
+  opcode :: maybe(Symbol),
+  operands :: List = [],
+  quirk :: maybe(aarch64.Quirk) = #false,
+):
+  // What a visitor's method returns for it.
+  method visit(visitor :: aarch64.InstructionVisitor):
+    if opcode
+    | visitor.instruction(address, word, opcode, operands, quirk)
+    | visitor.unknown(address, word)
+
+  method to_string(~aliases: aliases = #true, ~exact: exact = #false) :: String:
+    visit(aarch64.TextPrinter(~aliases: aliases, ~exact: exact))
+
+  // The same instruction with `text` in place of its relocatable value, if it
+  // has one.
+  method symbolize(text :: String) :: maybe(Decoded):
+    match opcode && aarch64.symbolize(opcode, operands, aarch64.Symbolic(text), ~quirk: quirk)
+    | ops :: List: Decoded(address, word, opcode, ops, quirk)
+    | ~else: #false
+
+class Recorder():
+  extends aarch64.InstructionVisitor
+  override method instruction(address, word, opcode, operands, quirk) :: Decoded:
+    Decoded(address, word, opcode, operands, quirk)
+  override method unknown(address, word) :: Decoded:
+    Decoded(address, word, #false)
+
+fun decode(word :: Int, ~address: address = 0) :: Decoded:
+  aarch64.decode(word, Recorder(), ~address: address)
+
+fun decode_all(bstr :: Bytes, ~address: address = 0) :: List.of(Decoded):
+  aarch64.decode_all(bstr, Recorder(), ~address: address)
 
 //==============================================================================
 // Tools
@@ -58,13 +113,6 @@ fun run(exe :: Path, args :: List, input :: Bytes) :: values(Boolean, Bytes, Str
     }:
       system.#{system*}(exe, & args)
   values(ok, out.get_bytes(), err.get_string())
-
-fun text_section(obj :: elf.Object) :: Bytes:
-  def [text :: elf.RawSection, _, ...]:
-    for List (s in obj.sections):
-      skip_when !(s.name is_now #".text")
-      s
-  text.content
 
 // The line numbers (counting from 1) of `<stdin>` diagnostics that start
 // with `kind`, mapped to their messages.
@@ -94,7 +142,7 @@ fun assemble(lines :: List.of(String)) :: List:
     def values(ok, out, err) = attempt(lines2)
     cond
     | ok:
-        def ws = words(elf.Object.from_bytes(out), lines.length())
+        def ws = words(out, lines.length())
         for List (w in ws, l in lines, i in 1 ..):
           cond
           | prefixes.contains(i): assemble([l])[0]
@@ -118,8 +166,12 @@ fun assemble(lines :: List.of(String)) :: List:
             values(i, msg)
         loop(bad ++ more_bad, prefixes ++ more_prefixes, rounds + 1)
 
-fun words(obj :: elf.Object, n :: Nat) :: List:
-  def text = text_section(obj)
+// The `n` words of an object's code.
+fun words(object :: Bytes, n :: Nat) :: List:
+  def text :: Bytes:
+    match code_sections(object)
+    | [[_, content], _, ...]: content
+    | []: #""
   unless text.length() == 4 * n
   | error(~who: "assemble", "unexpected code size", error.val(~label: "size", text.length()))
   for List (i in 0 .. n):

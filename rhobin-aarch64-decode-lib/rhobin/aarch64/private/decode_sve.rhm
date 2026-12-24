@@ -5,10 +5,10 @@
 // first use.
 
 import:
-  "instruction.rhm" open
   "decode_table.rhm" open
-  "sve_table.rhm" open
   "sme_table.rhm" open
+  "sve_table.rhm" open
+  rhobin/aarch64/visitor open
 
 export:
   decode_sve
@@ -17,18 +17,18 @@ export:
 def mutable sve_table :: maybe(Table) = #false
 def mutable sme_table :: maybe(Table) = #false
 
-fun decode_sve(w :~ Int, a :~ Int) :~ maybe(Instruction):
+fun decode_sve(vis :~ InstructionVisitor, w :~ Int, a :~ Int):
   def table :~ Table:
     sve_table || (block:
                     def t = make_table(sve_rows)
                     sve_table := t
                     t)
-  table_decode(table, w, a)
+  table_decode(table, vis, w, a)
 
-fun decode_sme(w :~ Int, a :~ Int) :~ maybe(Instruction):
+fun decode_sme(vis :~ InstructionVisitor, w :~ Int, a :~ Int):
   def table :~ Table:
     sme_table || (block:
                     def t = make_table(sme_rows)
                     sme_table := t
                     t)
-  table_decode(table, w, a)
+  table_decode(table, vis, w, a)
