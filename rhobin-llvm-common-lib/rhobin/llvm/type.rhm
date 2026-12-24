@@ -1,0 +1,25 @@
+#lang rhombus/static
+
+// Types, which are plain data.
+
+import:
+  "private/data.rhm" open
+
+export:
+  Type
+  PrimitiveType
+  FloatType
+  IntType
+  ByteType
+  PtrType
+  FunctionType
+  StructType
+  ArrayType
+  VectorType
+  TargetExtType
+  i1
+  i8
+  i16
+  i32
+  i64
+  ptr

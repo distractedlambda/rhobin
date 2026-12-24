@@ -4,10 +4,10 @@
 // enumerations, attributes, and types), in the syntax of LLVM 23's parser.
 
 import:
-  "codes.rhm" open
-  "data.rhm" open
   lib("racket/base.rkt") as rkt
   rhobin/common/bytes_like open
+  rhobin/llvm/private/codes open
+  rhobin/llvm/private/data open
 
 export:
   who

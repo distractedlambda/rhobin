@@ -1,0 +1,17 @@
+#lang rhombus/static
+
+// Attributes, which are plain data.
+
+import:
+  "private/codes.rhm" open
+  "private/data.rhm" open
+
+export:
+  AttrKind
+  Attribute
+  IntAttr
+  StringAttr
+  TypeAttr
+  RangeAttr
+  RangeListAttr
+  AttributeList

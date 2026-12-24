@@ -1,0 +1,11 @@
+#lang rhombus/static
+
+// Printing LLVM IR as text.
+
+import:
+  "private/text.rhm" open
+  "private/text_printer.rhm" open
+
+export:
+  TextPrinter
+  to_text

@@ -15,13 +15,13 @@
 // builder method that was called.
 
 import:
-  "bitstream.rhm" as bs
-  "codes.rhm" open
-  "data.rhm" open
-  "names.rhm" open
-  "vec.rhm" open
-  "visitor.rhm" open
   rhobin/common/bytes_like open
+  rhobin/llvm/handle open
+  rhobin/llvm/private/bitstream as bs
+  rhobin/llvm/private/codes open
+  rhobin/llvm/private/data open
+  rhobin/llvm/private/names open
+  rhobin/llvm/private/vec open
 
 export:
   fail

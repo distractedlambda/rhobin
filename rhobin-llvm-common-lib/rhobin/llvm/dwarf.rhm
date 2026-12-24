@@ -1,0 +1,16 @@
+#lang rhombus/static
+
+// The enumerations of DWARF that debug-info metadata uses.
+
+import:
+  "private/dwarf.rhm" open
+
+export:
+  DwarfTag
+  DwarfLang
+  DwarfLName
+  DwarfEncoding
+  DwarfCC
+  DwarfMacinfo
+  DwarfEnumKind
+  DwarfDialect

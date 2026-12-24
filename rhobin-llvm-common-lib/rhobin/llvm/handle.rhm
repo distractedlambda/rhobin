@@ -1,0 +1,22 @@
+#lang rhombus/static
+
+// Handles: what the methods of the builders and text printers return, to stand
+// for the values, metadata, and blocks that they visited.
+
+import:
+  "type.rhm" open
+
+export:
+  Value
+  Metadata
+  Block
+
+interface Value:
+  property type :: Type
+  // Of a global or local value that has one.
+  property name :: maybe(ImmutableBytes)
+
+interface Metadata
+
+interface Block:
+  property name :: maybe(ImmutableBytes)

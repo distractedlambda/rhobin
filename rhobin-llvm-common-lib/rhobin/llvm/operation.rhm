@@ -1,0 +1,21 @@
+#lang rhombus/static
+
+// The operations of instructions and constant expressions, and their flags.
+
+import:
+  "private/codes.rhm" open
+  "private/data.rhm" open
+
+export:
+  BinaryOp
+  BinaryFlag
+  CastOp
+  CastFlag
+  FastMathFlag
+  GepFlag
+  ICmpPredicate
+  FCmpPredicate
+  Ordering
+  RmwOp
+  InRange
+  TailKind

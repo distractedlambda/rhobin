@@ -1,0 +1,18 @@
+#lang rhombus/static
+
+// The part of a module visitor for debug-info metadata, and the enumerations
+// that LLVM (rather than DWARF) defines for it.
+
+import:
+  "private/debug_info.rhm" open
+  "private/dwarf.rhm" open
+
+export:
+  DebugInfoVisitor
+  DIPtrAuthData
+  DIFlag
+  DISPFlag
+  DIEmissionKind
+  DINameTableKind
+  DIChecksumKind
+  DIFixedPointKind

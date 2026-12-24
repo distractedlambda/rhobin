@@ -1,0 +1,19 @@
+#lang rhombus/static
+
+// The properties of global values, other than their types and attributes.
+
+import:
+  "private/codes.rhm" open
+  "private/data.rhm" open
+
+export:
+  Linkage
+  Visibility
+  DllStorage
+  ThreadLocal
+  UnnamedAddr
+  ComdatSelection
+  CallingConv
+  SanitizerFlag
+  CodeModel
+  Alignment

@@ -14,7 +14,11 @@
     "rhobin-disasm-lib"
     "rhobin-elf-lib"
     "rhobin-jitlink-lib"
+    "rhobin-llvm-builder-lib"
+    "rhobin-llvm-common-lib"
+    "rhobin-llvm-decode-lib"
     "rhobin-llvm-lib"
+    "rhobin-llvm-text-lib"
     "rhobin-macho-lib"
     "rhobin-x86-lib"
     "rhombus-lib"))

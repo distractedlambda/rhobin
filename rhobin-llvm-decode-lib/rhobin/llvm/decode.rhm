@@ -21,16 +21,17 @@
 // is created, and its blocks declared, when such a constant first needs it.
 
 import:
-  "bitstream.rhm" as bs
-  "codes.rhm" open
-  "data.rhm" open
-  "debug_info.rhm" open
-  "dwarf.rhm" open
-  "vec.rhm" open
-  "visitor.rhm" open
   lib("racket/base.rkt") as rkt
   rhobin/common/binary open
   rhobin/common/list open
+  rhobin/llvm/function_visitor open
+  rhobin/llvm/module_visitor open
+  rhobin/llvm/private/bitstream as bs
+  rhobin/llvm/private/codes open
+  rhobin/llvm/private/data open
+  rhobin/llvm/private/debug_info open
+  rhobin/llvm/private/dwarf open
+  rhobin/llvm/private/vec open
 
 export:
   decode

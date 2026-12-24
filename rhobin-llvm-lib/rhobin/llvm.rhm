@@ -1,103 +1,39 @@
 #lang rhombus/static
 
-// Reading, writing, and printing LLVM IR.
+// Reading, writing, and printing LLVM IR: everything that the public modules
+// under `rhobin/llvm/` export.
 //
 // There is no data model of the IR, other than its types and attributes
-// (`llvm/private/data.rhm`). Instead, a module is a sequence of calls to a
-// visitor (`llvm/private/visitor.rhm`): the decoder makes them for a bitcode file
-// (`llvm/private/decode.rhm`), a code generator makes them itself, and either
-// the builders write bitcode from them (`llvm/private/module_builder.rhm` and
-// `llvm/private/function_builder.rhm`) or the text printer writes textual IR
-// (`llvm/private/text_printer.rhm`).
+// (`llvm/type.rhm` and `llvm/attribute.rhm`). Instead, a module is a sequence of
+// calls to a visitor (`llvm/module_visitor.rhm`): the decoder makes them for a
+// bitcode file (`llvm/decode.rhm`), a code generator makes them itself, and
+// either the builders write bitcode from them (`llvm/builder.rhm`) or the text
+// printer writes textual IR (`llvm/text.rhm`).
 
 import:
-  "llvm/private/codes.rhm" open
-  "llvm/private/data.rhm" open
-  "llvm/private/debug_info.rhm" open
-  "llvm/private/decode.rhm" open
-  "llvm/private/dwarf.rhm" open
-  "llvm/private/function_builder.rhm" open
-  "llvm/private/module_builder.rhm" open
-  "llvm/private/text.rhm" open
-  "llvm/private/text_printer.rhm" open
-  "llvm/private/visitor.rhm" open
+  rhobin/llvm/attribute open
+  rhobin/llvm/builder open
+  rhobin/llvm/debug_info open
+  rhobin/llvm/decode open
+  rhobin/llvm/dwarf open
+  rhobin/llvm/function_visitor open
+  rhobin/llvm/global open
+  rhobin/llvm/handle open
+  rhobin/llvm/module_visitor open
+  rhobin/llvm/operation open
+  rhobin/llvm/text open
+  rhobin/llvm/type open
 
 export:
-  decode
-  to_text
-  // Visitors
-  ModuleVisitor
-  FunctionVisitor
-  ModuleBuilder
-  FunctionBuilder
-  TextPrinter
-  // Handles
-  Value
-  Metadata
-  Block
-  // Types
-  Type
-  PrimitiveType
-  FloatType
-  IntType
-  ByteType
-  PtrType
-  FunctionType
-  StructType
-  ArrayType
-  VectorType
-  TargetExtType
-  i1
-  i8
-  i16
-  i32
-  i64
-  ptr
-  // Attributes
-  Attribute
-  AttrKind
-  IntAttr
-  StringAttr
-  TypeAttr
-  RangeAttr
-  RangeListAttr
-  AttributeList
-  // Other data
-  Alignment
-  InRange
-  DIPtrAuthData
-  // Enumerations
-  Linkage
-  Visibility
-  DllStorage
-  ThreadLocal
-  UnnamedAddr
-  ComdatSelection
-  CallingConv
-  SanitizerFlag
-  CodeModel
-  TailKind
-  CastOp
-  BinaryOp
-  RmwOp
-  Ordering
-  ICmpPredicate
-  FCmpPredicate
-  FastMathFlag
-  BinaryFlag
-  CastFlag
-  GepFlag
-  DIFlag
-  DISPFlag
-  DwarfTag
-  DwarfLang
-  DwarfLName
-  DwarfEncoding
-  DwarfCC
-  DwarfMacinfo
-  DwarfEnumKind
-  DwarfDialect
-  DIEmissionKind
-  DINameTableKind
-  DIChecksumKind
-  DIFixedPointKind
+  all_from(rhobin/llvm/attribute)
+  all_from(rhobin/llvm/builder)
+  all_from(rhobin/llvm/debug_info)
+  all_from(rhobin/llvm/decode)
+  all_from(rhobin/llvm/dwarf)
+  all_from(rhobin/llvm/function_visitor)
+  all_from(rhobin/llvm/global)
+  all_from(rhobin/llvm/handle)
+  all_from(rhobin/llvm/module_visitor)
+  all_from(rhobin/llvm/operation)
+  all_from(rhobin/llvm/text)
+  all_from(rhobin/llvm/type)

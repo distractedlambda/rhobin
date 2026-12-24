@@ -5,14 +5,15 @@
 // its types.
 
 import:
-  "codes.rhm" open
-  "data.rhm" open
-  "debug_info.rhm" open
   "function_builder.rhm" open
   "tables.rhm" open
-  "visitor.rhm" open
   "write.rhm" open
   rhobin/common/bytes_like open
+  rhobin/llvm/handle open
+  rhobin/llvm/module_visitor open
+  rhobin/llvm/private/codes open
+  rhobin/llvm/private/data open
+  rhobin/llvm/private/debug_info open
 
 export:
   ModuleBuilder

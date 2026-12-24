@@ -2,9 +2,12 @@
 
 (define collection 'multi)
 
-(define license '(MIT AND (Apache-2.0 WITH LLVM-exception)))
+(define license 'MIT)
 
 (define deps
   '("base"
-    "rhobin-common-lib"
+    "rhobin-llvm-builder-lib"
+    "rhobin-llvm-common-lib"
+    "rhobin-llvm-decode-lib"
+    "rhobin-llvm-text-lib"
     "rhombus-lib"))

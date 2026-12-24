@@ -5,11 +5,12 @@
 // anywhere.
 
 import:
-  "codes.rhm" open
-  "data.rhm" open
   "tables.rhm" open
-  "visitor.rhm" open
   rhobin/common/bytes_like open
+  rhobin/llvm/function_visitor open
+  rhobin/llvm/handle open
+  rhobin/llvm/private/codes open
+  rhobin/llvm/private/data open
 
 export:
   FunctionBuilder

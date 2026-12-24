@@ -18,12 +18,12 @@
 // have the smallest abbrev width, 2.
 
 import:
-  "bitstream.rhm" as bs
-  "codes.rhm" open
-  "data.rhm" open
   "tables.rhm" open
-  "vec.rhm" open
   rhobin/common/list open
+  rhobin/llvm/private/bitstream as bs
+  rhobin/llvm/private/codes open
+  rhobin/llvm/private/data open
+  rhobin/llvm/private/vec open
 
 export:
   write_module

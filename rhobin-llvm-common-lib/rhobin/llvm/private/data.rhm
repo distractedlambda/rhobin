@@ -3,7 +3,7 @@
 // The parts of LLVM IR that are plain data: types, attributes, and a few
 // others, which are immutable and compare structurally with `==`; and
 // functions on them. Everything else (values, metadata, instructions, and so
-// on) exists only as calls to a visitor; see `visitor.rhm`.
+// on) exists only as calls to a visitor; see `module_visitor.rhm`.
 //
 // Constructors check the constraints that LLVM's own constructors and its
 // bitcode reader impose.
