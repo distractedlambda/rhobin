@@ -6,6 +6,7 @@
 
 import:
   rhobin/aarch64
+  "checks.rhm" open
 
 // Words (from `llvm-mc -show-encoding`), and their text with aliases on and
 // off.
@@ -85,7 +86,7 @@ def cases :: List:
     [0xd503223f, "psb csync", "hint #0x11"],
     [0xd503213f, "hint #0x9", "hint #0x9"],
     [0xd5033fdf, "isb", "isb sy"],
-    [0xd50333df, "isb osh", "isb osh"],
+    [0xd50333df, "isb #0x3", "isb #0x3"],
     [0xd5033bbf, "dmb ish", "dmb ish"],
     [0xd5033f9f, "dsb sy", "dsb sy"],
     [0xd5033a3f, "dsb ishnxs", "dsb ishnxs"],
@@ -106,6 +107,9 @@ def cases :: List:
     [0xd538f200, "mrs x0, s3_0_c15_c2_0", "mrs x0, s3_0_c15_c2_0"],
     [0xd50342df, "msr daifset, #0x2", "msr daifset, #0x2"],
     [0xd50041bf, "msr spsel, #0x1", "msr spsel, #0x1"],
+    [0xd501411f, "msr allint, #0x1", "msr allint, #0x1"],
+    [0xd501431f, "msr pm, #0x1", "msr pm, #0x1"],
+    [0xd501403f, "msr s0_1_c4_c0_1, xzr", "msr s0_1_c4_c0_1, xzr"],
     [0xd503477f, "smstart", "msr svcrsmza, #0x1"],
     [0xd503427f, "smstop sm", "msr svcrsm, #0x0"],
     [0xb820003f, "stadd w0, [x1]", "ldadd w0, wzr, [x1]"],
@@ -229,6 +233,9 @@ check:
     skip_when i.to_string() == with_aliases && i.to_string(~aliases: #false) == without
     [w, i.to_string(), i.to_string(~aliases: #false)]
   ~is []
+
+// (The expected texts are ones that LLVM assembles to those words.)
+check_round_trip(for List ([w, _, _] in cases): w)
 
 //==============================================================================
 // Exactness

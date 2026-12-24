@@ -177,16 +177,15 @@ fun decode_barrier(w :~ Int, a :~ Int, crm :~ Int, op2 :~ Int) :~ maybe(Instruct
   | 2: mk(w, a, #'clrex, [imm(crm)])
   | 4: mk(w, a, #'dsb, [Barrier(crm)])
   | 5: mk(w, a, #'dmb, [Barrier(crm)])
-  | 6: mk(w, a, #'isb, [Barrier(crm)])
+  // (`sy` is the only option of `isb` with a name; the others are reserved.)
+  | 6: mk(w, a, #'isb, [if crm == 15 | Barrier(crm) | imm(crm)])
   | 7: mk_nc(w, a, #'sb, [], crm == 0)
   | ~else: generic_msr(w, a, 0)
 
 fun decode_pstate(w :~ Int, a :~ Int, op1 :~ Int, crm :~ Int, op2 :~ Int) :~ maybe(Instruction):
   fun pstate(field :~ Symbol): mk(w, a, #'msr, [PState(field), imm(crm)])
-  fun pstate1(field :~ Symbol):
-    if (crm bits.(>>) 1) == 0
-    | mk(w, a, #'msr, [PState(field), imm(crm)])
-    | generic_msr(w, a, 0)
+  // A field with a 1-bit value, which the rest of `crm` selects.
+  fun pstate1(field :~ Symbol): mk(w, a, #'msr, [PState(field), imm(crm bits.and 1)])
   match (op1 bits.(<<) 3) bits.or op2
   | 0b000000: mk_nc(w, a, #'cfinv, [], crm == 0)
   | 0b000001: mk_nc(w, a, #'xaflag, [], crm == 0)
@@ -194,15 +193,18 @@ fun decode_pstate(w :~ Int, a :~ Int, op1 :~ Int, crm :~ Int, op2 :~ Int) :~ may
   | 0b000011: pstate(#'uao)
   | 0b000100: pstate(#'pan)
   | 0b000101: pstate(#'spsel)
-  | 0b001000: pstate1(#'allint)
-  | 0b001001: pstate1(#'pm)
+  | 0b001000:
+      match crm bits.(>>) 1
+      | 0: pstate1(#'allint)
+      | 1: pstate1(#'pm)
+      | ~else: generic_msr(w, a, 0)
   | 0b011001: pstate(#'ssbs)
   | 0b011010: pstate(#'dit)
   | 0b011011:
       match crm bits.(>>) 1
-      | 1: mk(w, a, #'msr, [PState(#'svcrsm), imm(crm bits.and 1)])
-      | 2: mk(w, a, #'msr, [PState(#'svcrza), imm(crm bits.and 1)])
-      | 3: mk(w, a, #'msr, [PState(#'svcrsmza), imm(crm bits.and 1)])
+      | 1: pstate1(#'svcrsm)
+      | 2: pstate1(#'svcrza)
+      | 3: pstate1(#'svcrsmza)
       | ~else: generic_msr(w, a, 0)
   | 0b011100: pstate(#'tco)
   | 0b011110: pstate(#'daifset)

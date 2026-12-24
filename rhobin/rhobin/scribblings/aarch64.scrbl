@@ -927,9 +927,13 @@ The base of an address is a 64-bit general-purpose register
 ){
   The option of a barrier (@tt{dmb}, @tt{dsb}, or @tt{isb}),
   which prints by name (such as @tt{ish}) if it has one, and
-  otherwise as an immediate (such as @tt{#0x4}). If
-  @rhombus(nxs) is true, it is instead the option of the nXS
-  form of @tt{dsb} (such as @tt{ishnxs}), and
+  otherwise as an immediate (such as @tt{#0x4}). The only
+  option of @tt{isb} is @tt{sy}; its reserved ones decode as
+  @rhombus(aarch64.Imm, ~class)s, since the names of the
+  other barriers' options do not apply to it.
+
+  If @rhombus(nxs) is true, it is instead the option of the
+  nXS form of @tt{dsb} (such as @tt{ishnxs}), and
   @rhombus(option) must be one of @rhombus(3), @rhombus(7),
   @rhombus(11), and @rhombus(15).
 }
