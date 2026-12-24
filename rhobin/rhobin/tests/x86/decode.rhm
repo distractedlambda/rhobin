@@ -377,6 +377,10 @@ check exact("4483c001") ~is ".byte 0x44; addl $0x1, %eax"
 check exact("4800c0") ~is "rex64 addb %al, %al"
 check exact("e900000000") ~is "{disp32} jmp 0x5"
 check exact("66662e0f1f840000000000") ~is "data16 data16 {disp32} nopl %cs:(%rax,%rax)"
+// The hints `xacquire` and `xrelease`, which matter only with `lock`.
+check att("f2f00fb10a") ~is "lock repne cmpxchgl %ecx, (%rdx)"
+check att("f3f0480fc70f") ~is "lock rep cmpxchg16b (%rdi)"
+check att("f20fb10a") ~is "cmpxchgl %ecx, (%rdx)"
 // What LLVM can't produce: the reversed form of `add`, and `add` of a
 // small immediate with a 32-bit field.
 check exact("03c8") ~is ".byte 0x03, 0xc8"

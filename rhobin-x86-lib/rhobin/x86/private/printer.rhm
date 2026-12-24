@@ -341,12 +341,14 @@ fun natural_notation(
   def e = enc.entry
   // Like LLVM, show prefixes that may matter: `lock`, `notrack`, `rep`
   // (unless it's a mandatory prefix), and an unneeded 0x67.
+  def lock = has_prefix(bytes, enc, 0xF0)
+  // (After an 0F opcode byte, 0xF2 and 0xF3 matter only with `lock`, as
+  // `xacquire` and `xrelease`.)
   def rep:
-    if (enc.mandatory == 0 && enc.map == map_legacy) || enc.vex_code != vex_none
+    if (enc.mandatory == 0 && (enc.map == map_legacy || lock)) || enc.vex_code != vex_none
     | last_rep(bytes, enc)
     | 0
   def addr32 = has_prefix(bytes, enc, 0x67) && !enc.has_bit(enc_asize_used)
-  def lock = has_prefix(bytes, enc, 0xF0)
   // In Intel syntax, a 16-bit operand size that nothing else shows needs a
   // separate prefix (which LLVM doesn't print).
   def data16 = (style == #'intel && enc.has_bit(enc_osize_used) && enc.operand_size == 16

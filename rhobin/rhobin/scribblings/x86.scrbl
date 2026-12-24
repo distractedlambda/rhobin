@@ -564,17 +564,18 @@ the @rhombus(~exact) argument of
   text is the readable form of the instruction, with only
   those prefixes that may matter (@tt{lock}, @tt{notrack},
   @tt{rep} and @tt{repne} where they are not part of the
-  opcode, and an address-size prefix that the instruction
-  does not use, as @tt{addr32}), and with LLVM's @tt{{vex}}
-  or @tt{{evex}} where LLVM prints them, to tell a VEX and
-  an EVEX instruction with the same mnemonic and operands
-  apart (as for AVX-VNNI). LLVM's assembler turns it
-  into an equivalent instruction (the same mnemonic and
-  operands), but not necessarily the same bytes; prefixes
-  that do nothing (such as a segment override on a branch,
-  or a REX prefix with no effect) are left out, for
-  instance, and an assembler picks the shortest form of an
-  instruction that has several.},
+  opcode, or are the @tt{xrelease} and @tt{xacquire} hints
+  of an instruction with @tt{lock}, and an address-size
+  prefix that the instruction does not use, as @tt{addr32}),
+  and with LLVM's @tt{{vex}} or @tt{{evex}} where LLVM
+  prints them, to tell a VEX and an EVEX instruction with
+  the same mnemonic and operands apart (as for AVX-VNNI).
+  LLVM's assembler turns it into an equivalent instruction
+  (the same mnemonic and operands), but not necessarily the
+  same bytes; prefixes that do nothing (such as a segment
+  override on a branch, or a REX prefix with no effect) are
+  left out, for instance, and an assembler picks the
+  shortest form of an instruction that has several.},
 
   @item{In the @deftech{exact} mode, the text is such that
   LLVM's assembler turns it into exactly the original
