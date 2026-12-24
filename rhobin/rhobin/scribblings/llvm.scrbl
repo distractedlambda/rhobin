@@ -396,8 +396,9 @@ begins with ``unsupported'', unless noted otherwise:
   as calls and loads without explicit types), bitcode
   versions other than 2, linkages that imply a comdat or DLL
   storage class, and old-style aliases; also, @tt{switch}
-  instructions with case ranges, and files with several
-  modules.},
+  instructions with case ranges, files with several modules,
+  and files of any epoch other than 0, which LLVM 23 cannot
+  read either.},
 
   @item{Strings that the model keeps as strings, rather than
   byte strings (see @secref("llvm-names")), that are not

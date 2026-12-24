@@ -1722,6 +1722,13 @@ check:
                                    if r.code == 1 && ids == [8] | bs.Record(1, [3]) | r))
   ~throws "unsupported bitcode version"
 
+// The IDENTIFICATION block's EPOCH.
+check:
+  from_bytes(
+    rewrite("hello.bc", fun (r :: bs.Record, ids):
+                          if r.code == 2 && ids == [13] | bs.Record(2, [1]) | r))
+  ~throws values("llvm.Module.from_bytes: unsupported bitcode epoch", "epoch: 1")
+
 // Constant expressions that older versions of LLVM wrote, but LLVM 23 no
 // longer has: `mul` (for the `add` of `@binop`), `zext` (for the
 // `ptrtoint`s), and `fneg`.
@@ -1927,20 +1934,20 @@ block:
 block:
   def fn_ids = [8, 12]
   def md_ids = [8, 12, 15]
-  // The type of a local as metadata must be the local's; giving every
-  // value as metadata the type of the second (`ptr null`) changes those of
-  // `i32 %x` and the like.
+  // The type of a local as metadata must be the local's. The values as
+  // metadata are three constants, `i32 %x`, `ptr %p`, and `i32 %later`; here,
+  // the fourth gets the type of the fifth.
   block:
-    def mutable types :: List = []
+    def mutable values :: List.of(Array) = []
     rewrite("local-metadata.bc", fun (r :: bs.Record, ids):
                                    when ids == md_ids && r.code == 2
-                                   | types := types.add(r.fields[0])
+                                   | values := values.add(r.fields)
                                    r)
     check:
       from_bytes(
         rewrite("local-metadata.bc", fun (r :: bs.Record, ids):
-                                       if ids == md_ids && r.code == 2
-                                       | bs.Record(2, [types[1], r.fields[1]])
+                                       if ids == md_ids && r.code == 2 && r.fields == values[3]
+                                       | bs.Record(2, [values[4][0], r.fields[1]])
                                        | r))
       ~throws "metadata value's type differs from its local's"
   check:
@@ -2067,6 +2074,64 @@ block:
     attachments_rewrite(fn_ids, fun (fs :: List): if fs.length() == 3 | fs ++ fs.rest | fs)
     ~throws "llvm.Module.from_bytes: duplicate metadata attachment"
 
+// Constants as metadata, whose records hold their types as well, and the
+// names of metadata kinds and synchronization scopes.
+block:
+  fun atomic(scope :: String) :: llvm.Load:
+    llvm.Load(
+      i32, local("p"), ~align: 4, ~ordering: #'seq_cst, ~syncscope: scope,
+      ~name: scope ++ "_")
+  def m:
+    llvm.Module(
+      ~globals: [llvm.GlobalVariable("a", i32, ~metadata: {"x": 0, "y": 0})],
+      ~functions: [
+        llvm.Function(
+          "f", llvm.FunctionType(#'void, [ptr]),
+          ~param_names: ["p"],
+          ~blocks: [
+            llvm.Block(
+              "entry",
+              [atomic(""), atomic("singlethread"), atomic("agent"), llvm.Ret()])])],
+      ~metadata: [llvm.MDNode([int(i32, 1), int(i64, 2)])])
+  def bstr = m.to_bytes()
+  check from_bytes(bstr) ~is m
+  fun records_rewrite(block_ids, code, f) :: llvm.Module:
+    from_bytes(
+      rewrite(
+        bstr,
+        fun (r :: bs.Record, ids):
+          if ids == block_ids && r.code == code | f(r.fields.to_list()) | r))
+  // VALUE [type, value], with the first one's type for both.
+  check:
+    def mutable type = #false
+    records_rewrite(
+      [8, 15], 2,
+      fun ([t, id]):
+        unless type
+        | type := t
+        bs.Record(2, [type, id]))
+    ~throws "llvm.Module.from_bytes: metadata value's type differs from its constant's"
+  // KIND [id, name...], with an ID of 0 for every kind.
+  check:
+    records_rewrite([8, 22], 6, fun (fs :: List): bs.Record(6, fs.set(0, 0)))
+    ~throws "llvm.Module.from_bytes: duplicate metadata kind"
+  check:
+    records_rewrite([8, 22], 6, fun (fs): bs.Record(7, fs))
+    ~throws "llvm.Module.from_bytes: unknown metadata kind record"
+  // As in LLVM, the names of the first two scopes don't matter.
+  check:
+    def f = function(records_rewrite([8, 26], 1, fun (fs): bs.Record(1, [122, 122])), "f")
+    for List (i in 0 .. 3):
+      (f.blocks[0].instructions[i] :~ llvm.Load).syncscope
+    ~is ["", "singlethread", "zz"]
+  check:
+    records_rewrite([8, 26], 1, fun (fs): bs.Record(2, fs))
+    ~throws "llvm.Module.from_bytes: unknown sync scope record"
+  // An atomic load's last field is its scope.
+  check:
+    records_rewrite([8, 12], 41, fun (fs :: List): bs.Record(41, fs.set(fs.length() - 1, 3)))
+    ~throws values("llvm.Module.from_bytes: invalid sync scope ID", "ID: 3")
+
 // A function's symbol table names only its own values and blocks. (LLVM
 // rejects IDs out of range, but renames any global that is named here.)
 block:
@@ -2100,6 +2165,9 @@ block:
       rename(1, 3, [id, 122])
       ~throws values("llvm.Module.from_bytes: invalid value ID in a function's symbol table",
                      "value ID: " +& id)
+  check:
+    rename(1, 3, [4])
+    ~throws "llvm.Module.from_bytes: invalid value ID in a function's symbol table"
   check:
     rename(2, 0, [1, 122])
     ~throws "llvm.Module.from_bytes: invalid block index in a function's symbol table"

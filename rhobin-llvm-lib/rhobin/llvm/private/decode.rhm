@@ -356,12 +356,26 @@ fun decode_tree(tops :~ List, struct_numbers :~ maybe(Map)) :~ Decoded:
               values(b, strtab)
           | strtab_block_id:
               values(mb, strtab || strtab_blob_of(b))
+          | identification_block_id:
+              check_identification(b)
+              values(mb, strtab)
           | ~else: values(mb, strtab)
       | ~else: values(mb, strtab)
   unless module_block
   | fail("no module block in the bitcode")
   def st = St(strtab, struct_numbers)
   decode_module(st, module_block)
+
+// The producer's name is ignored, but the epoch says whether LLVM's reader
+// can read the file at all.
+fun check_identification(b :~ bs.Block) :~ Void:
+  for (r in b.items):
+    match r
+    | r :: bs.Record when r.code == identification_code_epoch:
+        check_length(r, 1, "epoch")
+        unless r.fields[0] == bitcode_current_epoch
+        | unsupported("bitcode epoch (only epoch 0 is supported)", val("epoch", r.fields[0]))
+    | ~else: #void
 
 fun strtab_blob_of(b :~ bs.Block) :~ Bytes:
   for values(blob = #"") (r in b.items):
@@ -1405,6 +1419,8 @@ fun decode_md_kinds(st :~ St, b :~ bs.Block) :~ Void:
 fun md_kind_record(st :~ St, r :~ bs.Record) :~ Void:
   check_length(r, 1, "metadata kind")
   def name = chars_string(r.fields, 1, r.fields.length(), "metadata kind")
+  when st.md_kinds.has_key(r.fields[0])
+  | fail("duplicate metadata kind", val("kind", r.fields[0]))
   st.md_kinds[r.fields[0]] := name
   st.md_kind_ids[name] := r.fields[0]
 
@@ -1434,7 +1450,12 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
             unless id is_a Int && (id :~ Int) < st.vals.count
             | fail("invalid value ID in metadata", val("value ID", id))
             match st.vals.get(id)
-            | c :: Constant: elems.add(c)
+            | c :: Constant:
+                unless st.vtys.get(id) == t
+                | fail(
+                    "metadata value's type differs from its constant's",
+                    val("type", t), val("constant", c))
+                elems.add(c)
             | l :: LocalRef:
                 // A function's values all have names by now, but not yet
                 // all types, which are checked once they do.
@@ -2132,19 +2153,17 @@ fun decode_sync_scopes(st :~ St, b :~ bs.Block) :~ Void:
       | fail("unknown sync scope record", val("code", r.code))
       record_string(r, "sync scope name"))
 
-// A sync scope's name, from its ID; without a block of names, 0 is
-// "singlethread" and 1 is the system scope ("").
+// A sync scope's name, from its ID. As in LLVM, 0 is always "singlethread" and
+// 1 the system scope (""), whatever the block of names (if any) says.
 fun sync_scope(st :~ St, id :~ Int) :~ String:
-  match st.sync_scopes
-  | names :: Array:
-      unless id < names.length()
+  match id
+  | 0: "singlethread"
+  | 1: ""
+  | _:
+      def names = st.sync_scopes
+      unless names && id < (names :~ Array).length()
       | fail("invalid sync scope ID", val("ID", id))
-      names[id]
-  | ~else:
-      match id
-      | 0: "singlethread"
-      | 1: ""
-      | _: fail("invalid sync scope ID", val("ID", id))
+      (names :~ Array)[id]
 
 //==============================================================================
 // Function blocks
@@ -2207,14 +2226,12 @@ fun function_layout(st :~ St, fr :~ FnRec) :~ Layout:
 fun layout_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Layout:
   def nmod = st.module_values
   // The symbol table, for the names of parameters, instructions, and blocks.
+  // As in LLVM, an empty name is no name.
   def value_names = MutableMap{}
   def block_names_raw = MutableMap{}
   fun add_name(names :~ MutableMap, r :~ bs.Record, what :~ String):
     check_length(r, 1, "value symbol table entry")
-    def name = chars_bytes(r.fields, 1, r.fields.length(), what)
-    // As in LLVM, an empty name is no name.
-    unless name.length() == 0
-    | names[r.fields[0]] := name
+    names[r.fields[0]] := chars_bytes(r.fields, 1, r.fields.length(), what)
   for (item in b.items):
     match item
     | vb :: bs.Block when vb.id == value_symtab_block_id:
@@ -2240,7 +2257,7 @@ fun layout_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Layout:
     match value_names.get(id, #false)
     | s :: Bytes:
         names_used := names_used + 1
-        s
+        if s == #"" | next_number() | s
     | ~else: next_number()
   def nparams = fr.type.params.length()
   def param_names:
@@ -2433,7 +2450,7 @@ def empty_map :~ Map = {}
 
 fun block_name(names :~ MutableMap, bb :~ Int, next) :~ PlainName:
   match names.get(bb, #false)
-  | s :: Bytes: s
+  | s :: Bytes when s != #"": s
   | ~else: next()
 
 // The value ID of the function's first instruction.
