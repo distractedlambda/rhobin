@@ -339,16 +339,17 @@ fun run_main(benchmarks :: List.of(Benchmark)) :: Void:
         ~help: "Number of functions that --profile shows (default 25)"
         cmdline.state[#'profile_rows] := n
       cmdline.flag "--profile-graph":
-        ~help: "Make --profile show the profiler's full call graph instead"
+        ~help: "Like --profile, but showing the profiler's full call graph"
+        cmdline.state[#'profile] := #true
         cmdline.state[#'profile_graph] := #true
       cmdline.flag "--list":
-        ~help: "List benchmark names"
+        ~help: "List the names of the selected benchmarks"
         cmdline.state[#'list] := #true
   def filters :: List.of(String) = config[#'filters]
   def budget_s :: Real = config[#'time]
   cond
   | config.get(#'list, #false):
-      for (b in benchmarks): println(b.name)
+      for (b in select(benchmarks, filters)): println(b.name)
   | config.get(#'profile, #false):
       for (b in select(benchmarks, filters)):
         println("=== " +& b.name)
