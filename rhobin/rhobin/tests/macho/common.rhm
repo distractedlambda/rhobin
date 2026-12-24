@@ -2,23 +2,37 @@
 
 import:
   lib("racket/base.rkt") as rkt
-  rhobin/macho
+  rhobin/common/bytes_like open
+  rhobin/macho/builder open
+  rhobin/macho/command open
+  rhobin/macho/decode open
+  rhobin/macho/visitor open
   rhombus/meta open
   rhombus/runtime_path
 
 export:
-  load
+  fixture_names
   fixture_bytes
-  find_section
-  section_index
-  find_symbol
-  symbol_index
-  find_command
-  round_trips
   u32
   patched
+  Ref
+  Call
+  record
+  record_bytes
+  build
+  reencode
+  round_trips
+  select
+  the_call
+  find_section
+  find_symbol
+  relocations_of
 
 runtime_path.def fixtures: "fixtures"
+
+def fixture_names = [
+  "hello-arm64.o", "hello-arm64_32.o", "hello-armv7.o", "hello-i386.o", "hello-x86_64.o",
+  "extras-i386.o"]
 
 fun fixture_bytes(name :: String) :: Bytes:
   def in = Port.Input.open_file(Path.add(fixtures, name))
@@ -26,10 +40,6 @@ fun fixture_bytes(name :: String) :: Bytes:
   in.copy_to(out)
   in.close()
   out.get_bytes()
-
-fun load(name :: String) :: macho.Object:
-  Port.Input.using ~file Path.add(fixtures, name):
-    macho.Object.read()
 
 fun u32(bstr :: Bytes, pos :: Nat, ~big: big = #false) :: Nat:
   rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 4)
@@ -40,37 +50,218 @@ fun patched(bstr :: Bytes, pos :: Nat, n :: Nat) :: Bytes:
   copy.copy_from(pos, rkt.#{integer->integer-bytes}(n, 4, #false, #false))
   copy
 
-fun section_index(obj :: macho.Object, segment :: String, name :: String) :: Nat:
-  (for any (s in obj.sections, i in 0 ..): s.segment is_now segment.utf8_bytes() && s.name is_now name.utf8_bytes() && i)
-    || error(
-         ~who: "section_index",
-         "no such section",
-         error.val(~label: "segment", segment),
-         error.val(~label: "name", name))
+//==============================================================================
+// Recording the calls that a visitor receives, to compare objects by
 
-fun find_section(obj :: macho.Object, segment :: String, name :: String) :: macho.Section:
-  obj.sections[section_index(obj, segment, name)]
+// What the recorder's methods return: the `index`th segment, section, or
+// symbol.
+class Ref(kind :: Symbol, index :: Nat)
 
-fun symbol_index(obj :: macho.Object, name :: String) :: Nat:
-  (for any (sym in obj.symbols, i in 0 ..): sym.name is_now name.utf8_bytes() && i)
-    || error(~who: "symbol_index", "no such symbol", error.val(~label: "name", name))
+// A call of the method `name`, with its positional arguments and all of its
+// options, including those that have their default values.
+class Call(name :: Symbol, args :: List, options :: Map = {})
 
-fun find_symbol(obj :: macho.Object, name :: String) :: macho.Symbol:
-  obj.symbols[symbol_index(obj, name)]
+class Recorder():
+  extends ObjectVisitor
+  field calls :: List.of(Call): []
+  field counts :: Map: {}
 
-// The object's only command satisfying `pred`.
-fun find_command(obj :: macho.Object, pred :: Function.of_arity(1)) :: macho.Command:
-  def [c] = for List (c in obj.commands): skip_when !pred(c); c
+  method add(name :: Symbol, args :: List, options :: Map = {}) :: False:
+    calls := calls.add(Call(name, args, options))
+    #false
+
+  method ref(kind :: Symbol) :: Ref:
+    def n :: Nat = counts.get(kind, 0)
+    counts := counts ++ {kind: n + 1}
+    Ref(kind, n)
+
+  override method set_header(
+    cpu_type, ~cls: cls = #'macho64, ~byte_order: byte_order = #'little,
+    ~cpu_subtype: cpu_subtype = 0, ~flags: flags = Set{},
+  ):
+    add(
+      #'set_header, [cpu_type],
+      {#'cls: cls, #'byte_order: byte_order, #'cpu_subtype: cpu_subtype, #'flags: flags})
+
+  override method segment(
+    name = #"", ~max_protection: max_protection = 7,
+    ~initial_protection: initial_protection = 7, ~flags: flags = 0,
+  ):
+    add(
+      #'segment, [to_bytes_like(name)],
+      {#'max_protection: max_protection, #'initial_protection: initial_protection,
+       #'flags: flags})
+    ref(#'segment)
+
+  override method section(
+    segment, segment_name, name, ~type: type = #'regular, ~attributes: attributes = Set{},
+    ~address: address = 0, ~alignment: alignment = 1, ~reserved2: reserved2 = 0,
+    ~content: content = #"",
+  ):
+    add(
+      #'section, [segment, to_bytes_like(segment_name), to_bytes_like(name)],
+      {#'type: type, #'attributes: attributes, #'address: address, #'alignment: alignment,
+       #'reserved2: reserved2, #'content: to_bytes_like(content)})
+    ref(#'section)
+
+  override method zerofill_section(
+    segment, segment_name, name, size, ~type: type = #'zerofill,
+    ~attributes: attributes = Set{}, ~address: address = 0, ~alignment: alignment = 1,
+  ):
+    add(
+      #'zerofill_section, [segment, to_bytes_like(segment_name), to_bytes_like(name), size],
+      {#'type: type, #'attributes: attributes, #'address: address, #'alignment: alignment})
+    ref(#'section)
+
+  override method symbol_table(): add(#'symbol_table, [])
+
+  override method dynamic_symbol_table(): add(#'dynamic_symbol_table, [])
+
+  override method build_version(platform, min_os, ~sdk: sdk = Version(0), ~tools: tools = []):
+    add(#'build_version, [platform, min_os], {#'sdk: sdk, #'tools: tools})
+
+  override method version_min(platform, min_os, ~sdk: sdk = Version(0)):
+    add(#'version_min, [platform, min_os], {#'sdk: sdk})
+
+  override method linker_option(options):
+    add(#'linker_option, [(options :~ List).map(to_bytes_like)])
+
+  override method link_edit_data(type, content):
+    add(#'link_edit_data, [type, to_bytes_like(content)])
+
+  override method raw_command(type, content):
+    add(#'raw_command, [type, to_bytes_like(content)])
+
+  override method symbol(
+    name, ~section: section = #'undefined, ~value: value = 0, ~external: external = #false,
+    ~private_external: private_external = #false, ~description: description = 0,
+  ):
+    add(
+      #'symbol, [to_bytes_like(name)],
+      {#'section: section, #'value: value, #'external: external,
+       #'private_external: private_external, #'description: description})
+    ref(#'symbol)
+
+  override method stab(
+    name, type, ~section_number: section_number = 0, ~value: value = 0,
+    ~description: description = 0,
+  ):
+    add(
+      #'stab, [to_bytes_like(name), type],
+      {#'section_number: section_number, #'value: value, #'description: description})
+    ref(#'symbol)
+
+  override method set_indirect_symbols(section, symbols):
+    add(#'set_indirect_symbols, [section, symbols])
+
+  override method relocations(section):
+    add(#'relocations, [section])
+    RelocationRecorder(this)
+
+  override method finish(): calls
+
+class RelocationRecorder(recorder :: Recorder):
+  extends RelocationVisitor
+
+  method add(name :: Symbol, & args):
+    recorder.add(name, args)
+
+  override method symbol_relocation(offset, type, length, symbol, pc_relative = #false):
+    add(#'symbol_relocation, offset, type, length, symbol, pc_relative)
+  override method section_relocation(offset, type, length, section, pc_relative = #false):
+    add(#'section_relocation, offset, type, length, section, pc_relative)
+  override method number_relocation(offset, type, length, number, pc_relative = #false):
+    add(#'number_relocation, offset, type, length, number, pc_relative)
+  override method scattered_relocation(offset, type, length, address, pc_relative = #false):
+    add(#'scattered_relocation, offset, type, length, address, pc_relative)
+  override method finish(): add(#'finish_relocations)
+
+//==============================================================================
+// In the tests, an object to build is a function that calls the methods of a
+// visitor, other than `finish`.
+
+// The calls that a function makes.
+fun record(make :: Function.of_arity(1)) :: List.of(Call):
+  def r = Recorder()
+  make(r)
+  r.finish()
+
+// The calls that decoding a file makes.
+fun record_bytes(source :: Bytes || Port.Input) :: List.of(Call):
+  decode(source, Recorder())
+
+// The file that a builder writes for a function's calls.
+fun build(make :: Function.of_arity(1)) :: Bytes:
+  def out = Port.Output.open_bytes()
+  def b = ObjectBuilder(out)
+  make(b)
+  b.finish()
+  out.get_bytes()
+
+fun reencode(source :: Bytes || Port.Input) :: Bytes:
+  def out = Port.Output.open_bytes()
+  decode(source, ObjectBuilder(out))
+  out.get_bytes()
+
+// Checks that building an object and then decoding it makes the same calls as
+// the function does (which must therefore make them in the decoder's order),
+// that decoding with a builder reproduces the same bytes, and that reading from
+// a port agrees with decoding bytes.
+fun round_trips(make :: Function.of_arity(1)) :: Boolean:
+  def bstr = build(make)
+  def calls = record(make)
+  record_bytes(bstr) == calls
+    && reencode(bstr) is_now bstr
+    && record_bytes(Port.Input.open_bytes(bstr)) == calls
+
+//==============================================================================
+// Finding calls
+
+// The calls of the methods with some names.
+fun select(calls :: List.of(Call), & names :: List.of(Symbol)) :: List.of(Call):
+  for List (c in calls):
+    skip_when c.name !in names
+    c
+
+// The only call of the method with a name.
+fun the_call(calls :: List.of(Call), name :: Symbol) :: Call:
+  def [c] = select(calls, name)
   c
 
-// Checks that encoding and then decoding produces an equal object, that
-// decoding and re-encoding reproduces the same bytes, and that writing to and
-// reading from ports agrees with converting to and from bytes.
-fun round_trips(obj :: macho.Object) :: Boolean:
-  def bstr = obj.to_bytes()
-  def obj2 = macho.Object.from_bytes(bstr)
-  def out = Port.Output.open_bytes()
-  obj2.write(out)
-  obj2 == obj
-    && out.get_bytes() is_now bstr
-    && macho.Object.read(Port.Input.open_bytes(bstr)) == obj
+// The call for a section, and what refers to that.
+fun find_section(
+  calls :: List.of(Call),
+  segment_name :: String,
+  name :: String,
+) :: values(Call, Ref):
+  def found:
+    for any (c in select(calls, #'section, #'zerofill_section), i in 0 ..):
+      c.args[1] is_now segment_name.utf8_bytes() && c.args[2] is_now name.utf8_bytes()
+        && [c, i]
+  match found
+  | [c, i]: values(c, Ref(#'section, i))
+  | ~else:
+      error(
+        ~who: "find_section",
+        "no such section",
+        error.val(~label: "segment", segment_name),
+        error.val(~label: "name", name))
+
+// The same for a symbol (or stab).
+fun find_symbol(calls :: List.of(Call), name :: String) :: values(Call, Ref):
+  def found:
+    for any (c in select(calls, #'symbol, #'stab), i in 0 ..):
+      c.args[0] is_now name.utf8_bytes() && [c, i]
+  match found
+  | [c, i]: values(c, Ref(#'symbol, i))
+  | ~else: error(~who: "find_symbol", "no such symbol", error.val(~label: "name", name))
+
+// The calls for the relocations of a section.
+fun relocations_of(calls :: List.of(Call), section :: Ref) :: List.of(Call):
+  def (found, _):
+    for values(found :: List = [], inside = #false) (c in calls):
+      match c.name
+      | #'relocations: values(found, c.args == [section])
+      | #'finish_relocations: values(found, #false)
+      | ~else: values(if inside | found.add(c) | found, inside)
+  found

@@ -1,0 +1,341 @@
+#lang rhombus/static
+
+// Writing a finished object: giving its sections and symbols their numbers,
+// laying out the file, and encoding whatever wasn't encoded when it was added.
+
+import:
+  "object.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/common/binary open
+  rhobin/common/string_table open
+
+export:
+  write_object
+
+def who = "macho.ObjectBuilder.finish"
+
+fun fail(msg :: String, detail, ...):
+  error(~who: who, msg, detail, ...)
+
+fun align_up(n :~ Int, alignment :~ Int) :~ Int:
+  if alignment <= 1
+  | n
+  | ((n + alignment - 1) div alignment) * alignment
+
+// The elements of a list that's in reverse order.
+fun reversed_array(lst :~ PairList) :~ Array:
+  rkt.#{list->vector}(rkt.reverse(lst))
+
+//==============================================================================
+// The order of symbols that LC_DYSYMTAB needs: locals (including stabs),
+// defined externals, and then undefined externals. An alias (N_INDR) can be
+// among the last, since it stands for a symbol defined elsewhere, or where its
+// N_EXT bit implies.
+
+fun is_external(s :~ ESymbol) :~ Boolean:
+  (s.n_type bits.and 0xE1) == 1
+
+fun is_alias(s :~ ESymbol) :~ Boolean:
+  (s.n_type bits.and 0xEE) == 0xA
+
+fun can_be_undefined(s :~ ESymbol) :~ Boolean:
+  def kind = s.n_type bits.and 0xEF
+  is_alias(s) || kind == 0x1 || kind == 0xD
+
+// Where the defined and undefined externals start, or `#false` for both if the
+// symbols aren't in order. The undefined range is as long as possible, which
+// gives the ranges of LLVM's assembler: it puts all aliases there.
+fun symbol_ranges(symbols :~ Array):
+  def undef_start:
+    recur loop(k :~ Int = symbols.length()):
+      if k > 0 && can_be_undefined(symbols[k - 1]) | loop(k - 1) | k
+  def extdef_start:
+    recur loop(k :~ Int = undef_start):
+      if k > 0 && is_external(symbols[k - 1]) | loop(k - 1) | k
+  // The defined externals are external, and either aliases or not undefined, but
+  // an undefined one could be among them.
+  def ok:
+    for all (k in 0 .. undef_start):
+      if k < extdef_start
+      | !is_external(symbols[k])
+      | is_alias(symbols[k]) || !can_be_undefined(symbols[k])
+  if ok | values(extdef_start, undef_start) | values(#false, #false)
+
+// The symbols in the order that LC_DYSYMTAB needs, which is the given one if
+// it's suitable, and where the defined and undefined externals start.
+fun order_symbols(symbols :~ Array):
+  match symbol_ranges(symbols)
+  | values(extdef_start :: Int, undef_start :: Int):
+      values(symbols, extdef_start, undef_start)
+  | ~else:
+      def (locals, defined, undefined):
+        for values(locals = PairList[], defined = PairList[], undefined = PairList[]):
+          each s :~ ESymbol in symbols
+          cond
+          | can_be_undefined(s): values(locals, defined, rkt.cons(s, undefined))
+          | is_external(s): values(locals, rkt.cons(s, defined), undefined)
+          | ~else: values(rkt.cons(s, locals), defined, undefined)
+      def extdef_start :~ Int = rkt.length(locals)
+      values(
+        rkt.#{list->vector}(
+          rkt.append(rkt.reverse(locals), rkt.reverse(defined), rkt.reverse(undefined))),
+        extdef_start,
+        extdef_start + (rkt.length(defined) :~ Int))
+
+//==============================================================================
+fun write_object(d :~ Data) :~ Bytes:
+  def wide = d.wide
+  def big = d.big
+  def pointer_size = d.pointer_size
+  def word_bits = d.word_bits
+
+  //----------------------------------------------------------------------------
+  // Sections, numbered in the order of the segment commands that hold them, and
+  // the indirect symbol table, which has their indirect symbols in order.
+  def given_commands = reversed_array(d.commands)
+  def sections :~ Array:
+    def rev:
+      for values(rev = PairList[]) (c in given_commands):
+        match c
+        | seg :: ESegment: rkt.append(seg.sections, rev)
+        | ~else: rev
+    reversed_array(rev)
+  def nindirect:
+    for values(count :~ Int = 0) (s :~ ESection in sections, i in 0 ..):
+      s.index := i
+      match s.entry_size
+      | stride :: Int:
+          def n = s.indirect_symbols.length()
+          unless n * stride == s.size
+          | fail(
+              "section's content does not have one entry per indirect symbol",
+              error.val(~label: "name", s.nm),
+              error.val(~label: "indirect symbols", n),
+              error.val(~label: "entry size", stride),
+              error.val(~label: "content length", s.size))
+          s.reserved1 := count
+          count + n
+      | ~else: count
+
+  //----------------------------------------------------------------------------
+  // Load commands, with those for symbols supplied if they're needed
+  def given_symbols = reversed_array(d.symbols)
+  def nsyms = given_symbols.length()
+  def add_symtab = !d.has_symtab && nsyms > 0
+  def add_dysymtab = !d.has_dysymtab && (add_symtab || nindirect > 0)
+  def has_symtab = d.has_symtab || add_symtab
+  def has_dysymtab = d.has_dysymtab || add_dysymtab
+  def commands :~ Array:
+    if add_symtab || add_dysymtab
+    | rkt.#{list->vector}(
+        rkt.append(
+          rkt.reverse(d.commands),
+          if add_symtab | PairList[#'symtab] | PairList[],
+          if add_dysymtab | PairList[#'dysymtab] | PairList[]))
+    | given_commands
+
+  def segment_header_size = if wide | 72 | 56
+  def section_header_size = if wide | 80 | 68
+  fun command_size(c) :~ Int:
+    match c
+    | b :: Bytes: b.length()
+    | seg :: ESegment: segment_header_size + seg.sections.length() * section_header_size
+    | _ :: LinkEdit: 16
+    | #'symtab: 24
+    | #'dysymtab: 80
+  def header_size = if wide | 32 | 28
+  def sizeofcmds:
+    for values(sum = 0) (c in commands): sum + command_size(c)
+
+  //----------------------------------------------------------------------------
+  // Symbols, numbered in the order that they are written in
+  def (symbols :~ Array, extdef_start :~ Int, undef_start :~ Int):
+    if has_dysymtab
+    | order_symbols(given_symbols)
+    | values(given_symbols, 0, 0)
+  for (s :~ ESymbol in symbols, k in 0 ..):
+    s.index := k
+
+  //----------------------------------------------------------------------------
+  // Layout: header, load commands, section contents, relocations, link-edit
+  // data, indirect symbols, symbols, then strings.
+  def after_contents:
+    for values(pos = header_size + sizeofcmds) (s :~ ESection in sections):
+      match s.content
+      | content :: Bytes:
+          def start = align_up(pos, math.min(s.alignment, pointer_size))
+          s.offset := start
+          start + s.size
+      | ~else: pos
+  def after_relocs:
+    for values(pos = align_up(after_contents, 4)) (s :~ ESection in sections):
+      match s.relocations
+      | r :: Relocations when r.count > 0:
+          s.relocations_offset := pos
+          pos + 8 * r.count
+      | ~else: pos
+  def after_link_edit:
+    for values(pos = after_relocs) (c in commands):
+      match c
+      | le :: LinkEdit:
+          def start = align_up(pos, pointer_size)
+          le.offset := start
+          start + le.content.length()
+      | ~else: pos
+  def indirect_offset = align_up(after_link_edit, 4)
+  def after_indirect = indirect_offset + 4 * nindirect
+  def symbol_offset = align_up(after_indirect, pointer_size)
+  def nlist_size = if wide | 16 | 12
+  def string_offset = symbol_offset + nsyms * nlist_size
+  def strings = d.strings
+  def string_table = if has_symtab | strings.finish(~alignment: pointer_size) | #""
+  def total = if has_symtab | string_offset + string_table.length() | after_indirect
+  check_uint(who, total, 32, "object file size")
+
+  //----------------------------------------------------------------------------
+  def buf = Bytes.make(total)
+  fun u32(pos :~ Int, n :~ Int) :~ Void:
+    u32_set(buf, pos, n, big)
+  // Writes an address or size, whose width depends on the object's class.
+  fun word(pos :~ Int, n :~ Int) :~ Void:
+    if wide | u64_set(buf, pos, n, big) | u32_set(buf, pos, n, big)
+
+  u32(0, if wide | 0xFEEDFACF | 0xFEEDFACE)
+  u32(4, d.cputype)
+  u32(8, d.cpu_subtype)
+  u32(12, 1) // MH_OBJECT
+  u32(16, commands.length())
+  u32(20, sizeofcmds)
+  u32(24, d.flags)
+
+  // Copies relocations, adding the numbers of what they refer to.
+  fun write_relocations(r :~ Relocations, offset :~ Int) :~ Void:
+    buf.copy_from(offset, r.bytes, 0, 8 * r.count)
+    def targets = r.targets
+    fun write_number(k :~ Int, n :~ Int) :~ Void:
+      check_uint(who, n, 24, "relocation's symbol number")
+      // The 24 bits after `r_address`.
+      def p = offset + 8 * k + 4
+      buf[p + 1] := (n bits.(>>) 8) bits.and 0xFF
+      if big
+      | buf[p] := n bits.(>>) 16
+        buf[p + 2] := n bits.and 0xFF
+      | buf[p] := n bits.and 0xFF
+        buf[p + 2] := n bits.(>>) 16
+    for (k in 0 .. r.count):
+      match targets[k]
+      | s :: ESymbol: write_number(k, s.index)
+      | s :: ESection: write_number(k, s.index + 1)
+      | ~else: #void
+
+  fun write_section(p :~ Int, s :~ ESection) :~ Void:
+    buf.copy_from(p, s.nm)
+    buf.copy_from(p + 16, s.segname)
+    word(p + 32, s.address)
+    word(p + 32 + pointer_size, s.size)
+    def q = p + 32 + 2 * pointer_size
+    u32(q, s.offset)
+    u32(q + 4, bits.length(s.alignment) - 1)
+    u32(q + 8, s.relocations_offset)
+    match s.relocations
+    | r :: Relocations:
+        u32(q + 12, r.count)
+        write_relocations(r, s.relocations_offset)
+    | ~else: #void
+    u32(q + 16, s.flags)
+    u32(q + 20, s.reserved1)
+    u32(q + 24, s.reserved2)
+    match s.content
+    | content :: Bytes: buf.copy_from(s.offset, content)
+    | ~else: #void
+
+  fun write_segment(pos :~ Int, seg :~ ESegment) :~ Void:
+    def secs :~ Array = reversed_array(seg.sections)
+    def vmsize:
+      for values(size = 0) (s :~ ESection in secs):
+        math.max(size, s.address + s.size)
+    def (start, end):
+      for values(start = #false, end = 0) (s :~ ESection in secs):
+        skip_when !s.content
+        values(start || s.offset, math.max(end, s.offset + s.size))
+    check_uint(who, vmsize, word_bits, "segment size")
+    u32(pos, if wide | 0x19 | 0x1)
+    u32(pos + 4, command_size(seg))
+    buf.copy_from(pos + 8, seg.nm)
+    word(pos + 24, 0)
+    word(pos + 24 + pointer_size, vmsize)
+    word(pos + 24 + 2 * pointer_size, start || 0)
+    word(pos + 24 + 3 * pointer_size, end - (start || 0))
+    def q = pos + 24 + 4 * pointer_size
+    u32(q, seg.max_protection)
+    u32(q + 4, seg.initial_protection)
+    u32(q + 8, secs.length())
+    u32(q + 12, seg.flags)
+    for (s :~ ESection in secs, k in 0 ..):
+      write_section(pos + segment_header_size + k * section_header_size, s)
+
+  fun write_symbols() :~ Void:
+    for (s :~ ESymbol in symbols, k in 0 ..):
+      def p = symbol_offset + k * nlist_size
+      u32(p, strings.offset(s.name_id))
+      buf[p + 4] := s.n_type
+      buf[p + 5] := (
+        match s.section
+        | sec :: ESection:
+            unless sec.index < 255
+            | fail(
+                "symbol's section ordinal does not fit in 8 bits",
+                error.val(~label: "name", s.nm),
+                error.val(~label: "ordinal", sec.index + 1))
+            sec.index + 1
+        | ~else: s.n_sect)
+      u16_set(buf, p + 6, s.description, big)
+      word(p + 8, if s.alias_id | strings.offset(s.alias_id) | s.value)
+
+  fun write_command(pos :~ Int, c) :~ Void:
+    match c
+    | b :: Bytes: buf.copy_from(pos, b)
+    | seg :: ESegment: write_segment(pos, seg)
+    | le :: LinkEdit:
+        u32(pos, le.type)
+        u32(pos + 4, 16)
+        u32(pos + 8, le.offset)
+        u32(pos + 12, le.content.length())
+        buf.copy_from(le.offset, le.content)
+    | #'symtab:
+        u32(pos, 0x2)
+        u32(pos + 4, 24)
+        u32(pos + 8, symbol_offset)
+        u32(pos + 12, nsyms)
+        u32(pos + 16, string_offset)
+        u32(pos + 20, string_table.length())
+        write_symbols()
+        buf.copy_from(string_offset, string_table)
+    | #'dysymtab:
+        u32(pos, 0xB)
+        u32(pos + 4, 80)
+        u32(pos + 12, extdef_start)
+        u32(pos + 16, extdef_start)
+        u32(pos + 20, undef_start - extdef_start)
+        u32(pos + 24, undef_start)
+        u32(pos + 28, nsyms - undef_start)
+        when nindirect > 0
+        | u32(pos + 56, indirect_offset)
+          u32(pos + 60, nindirect)
+
+  for values(pos = header_size) (c in commands):
+    write_command(pos, c)
+    pos + command_size(c)
+
+  for values(pos = indirect_offset) (s :~ ESection in sections):
+    for values(pos :~ Int = pos) (sym in s.indirect_symbols):
+      u32(
+        pos,
+        match sym
+        | #'local: 0x80000000
+        | #'absolute: 0x40000000
+        | #'local_absolute: 0xC0000000
+        | s :: ESymbol: s.index)
+      pos + 4
+
+  buf

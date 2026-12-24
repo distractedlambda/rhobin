@@ -1,0 +1,166 @@
+#lang rhombus/static
+
+// An object under construction: its header, its load commands, and the handles
+// that stand for its segments, sections, and symbols. The builder has checked
+// everything here that doesn't depend on the rest of the object, so annotations
+// are static only (`:~`).
+
+import:
+  rhobin/common/binary open
+  rhobin/common/string_table open
+  rhobin/macho/handle open
+
+export:
+  Data
+  ESegment
+  ESection
+  ESymbol
+  LinkEdit
+  Relocations
+  check_uint
+  check_name
+
+//==============================================================================
+// Checks
+
+// 2^64, so that checking a 64-bit value doesn't build it each time.
+def limit_64 = 1 bits.(<<) 64
+
+fun check_uint(who :~ String, n :~ Int, width :~ Int, what :~ String) :~ Void:
+  // The widths that are checked once per element are constants.
+  def limit:
+    match width
+    | 24: 0x1000000
+    | 31: 0x80000000
+    | 32: 0x100000000
+    | 64: limit_64
+    | _: 1 bits.(<<) width
+  unless 0 <= n && n < limit
+  | error(
+      ~who: who,
+      what +& " does not fit in " +& width +& " unsigned bits",
+      error.val(~label: "value", n))
+
+fun check_name(who :~ String, bstr :~ Bytes, what :~ String) :~ Void:
+  when find_byte(bstr, 0, 0, bstr.length())
+  | error(
+      ~who: who,
+      what +& " contains a NUL character",
+      error.val(~label: "name", bstr))
+
+//==============================================================================
+// Relocations of a section, which are encoded as they are added, other than the
+// numbers of the symbols and sections that they refer to.
+class Relocations(
+  mutable bytes :~ MutableBytes,
+  // The `ESymbol` or `ESection` that each one refers to, if any.
+  mutable targets :~ Array,
+  mutable count :~ Int,
+):
+  constructor ():
+    super(Bytes.make(8 * 8), Array.make(8, #false), 0)
+
+  // Makes room for another relocation, and returns its index.
+  method add(target) :~ Int:
+    def k = count
+    when k == targets.length()
+    | def new_bytes = Bytes.make(16 * k)
+      new_bytes.copy_from(0, bytes)
+      bytes := new_bytes
+      def new_targets = Array.make(2 * k, #false)
+      new_targets.copy_from(0, targets)
+      targets := new_targets
+    targets[k] := target
+    count := k + 1
+    k
+
+//==============================================================================
+class Data():
+  // `#'new` until the header is set, `#'open` from then on, and `#'finished`.
+  field state :~ Any: #'new
+
+  field wide :~ Boolean: #true
+  field big :~ Boolean: #false
+  // As a number for the header, and as decoding gives it.
+  field cputype :~ Int: 0
+  field cpu_type :~ Any: #false
+  field cpu_subtype :~ Int: 0
+  field flags :~ Int: 0
+
+  // In reverse order. Each is an `ESegment`, a `LinkEdit`, `#'symtab`,
+  // `#'dysymtab`, or for any other command, its bytes.
+  field commands :~ PairList: PairList[]
+  field has_symtab :~ Boolean: #false
+  field has_dysymtab :~ Boolean: #false
+
+  // In reverse order.
+  field symbols :~ PairList: PairList[]
+  field strings :~ StringTableBuilder: StringTableBuilder()
+
+  property pointer_size :~ Int:
+    if wide | 8 | 4
+  property word_bits :~ Int:
+    if wide | 64 | 32
+
+//==============================================================================
+// Handles. Each has the `Data` of the object that it belongs to.
+
+class ESegment(
+  data :~ Data,
+  nm :~ ImmutableBytes,
+  max_protection :~ Int,
+  initial_protection :~ Int,
+  flags :~ Int,
+  // In reverse order.
+  mutable sections :~ PairList,
+):
+  implements Segment
+  override property name: nm
+
+class ESection(
+  data :~ Data,
+  segname :~ ImmutableBytes,
+  nm :~ ImmutableBytes,
+  // The type and attributes.
+  flags :~ Int,
+  address :~ Int,
+  alignment :~ Int,
+  size :~ Int,
+  // `#false` for a zero-fill section.
+  content :~ maybe(Bytes),
+  reserved2 :~ Int,
+  // The size of the entries that have indirect symbols, if any do.
+  entry_size :~ maybe(Int),
+):
+  implements Section
+  override property segment_name: segname
+  override property name: nm
+  field indirect_symbols :~ List: []
+  field relocations :~ maybe(Relocations): #false
+  // What's known once the object is written.
+  field index :~ Int: 0
+  field offset :~ Int: 0
+  field relocations_offset :~ Int: 0
+  field reserved1 :~ Int: 0
+
+class ESymbol(
+  data :~ Data,
+  nm :~ ImmutableBytes,
+  // The names' IDs in the string table.
+  name_id :~ Int,
+  alias_id :~ maybe(Int),
+  n_type :~ Int,
+  n_sect :~ Int,
+  // The section that defines the symbol, in place of `n_sect`.
+  section :~ maybe(ESection),
+  description :~ Int,
+  value :~ Int,
+):
+  implements Symbol
+  override property name: nm
+  // What's known once the object is written.
+  field index :~ Int: 0
+
+// A command that refers to data elsewhere in the file.
+class LinkEdit(type :~ Int, content :~ Bytes):
+  field offset :~ Int: 0

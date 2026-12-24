@@ -11,15 +11,18 @@
 // RHOBIN_TEST_TRIALS also sets the number of trials for a longer run.
 
 import:
+  "common.rhm" open
   lib("racket/base.rkt") as rkt
-  rhombus/envvar
-  rhombus/random open
-  rhobin/macho
+  rhobin/macho/command open
   // Decoding random numbers gives each enumerated field its canonical form:
   // a symbol for a named value, or the number itself.
   rhobin/macho/private/codes
-  rhobin/macho/private/layout
-  "common.rhm" open
+  rhobin/macho/private/format
+  rhobin/macho/section open
+  rhobin/macho/symbol.Alias
+  rhobin/macho/visitor open
+  rhombus/envvar
+  rhombus/random open
 
 def seed_limit = 1 bits.(<<) 31
 
@@ -95,11 +98,39 @@ def indirect_types = [
   #'thread_local_variable_pointers, #'symbol_stubs]
 def zero_fill_types = [#'zerofill, #'gb_zerofill, #'thread_local_zerofill]
 
-fun random_version(rnd :: Random) :: macho.Version:
-  macho.Version(random_uint(rnd, 16), random_uint(rnd, 8), random_uint(rnd, 8))
+fun random_version(rnd :: Random) :: Version:
+  Version(random_uint(rnd, 16), random_uint(rnd, 8), random_uint(rnd, 8))
 
 //==============================================================================
-fun random_object(rnd :: Random) :: macho.Object:
+// Parts of a random object, which refer to sections and symbols by index.
+
+// A relocation whose `target` is the index of a symbol, a number, or an
+// address, depending on its `kind`.
+class RandomRelocation(
+  kind :: Any.of(#'symbol, #'number, #'scattered),
+  offset :: Nat,
+  type :: Nat,
+  length :: Nat,
+  target :: Nat,
+  pc_relative :: Boolean)
+
+// The arguments of `section`, or of `zerofill_section` if `content` is
+// `#false`.
+class RandomSection(
+  segment_name :: Bytes,
+  name :: Bytes,
+  type :: SectionType,
+  attributes :: Set,
+  address :: Nat,
+  alignment :: PosInt,
+  size :: Nat,
+  reserved2 :: Nat,
+  content :: maybe(Bytes),
+  indirect_symbols :: List,
+  relocations :: List.of(RandomRelocation))
+
+// Returns a function that visits a random object.
+fun random_object(rnd :: Random) :: Function.of_arity(1):
   def cls = pick(rnd, [#'macho32, #'macho64])
   def wide = cls == #'macho64
   def word_bits = if wide | 64 | 32
@@ -134,40 +165,49 @@ fun random_object(rnd :: Random) :: macho.Object:
   def has_symtab = chance(rnd, 0.8)
   def has_dysymtab = chance(rnd, 0.7)
 
-  // Symbols, which must be ordered as locals (including stabs), defined
-  // externals, and undefined externals when there is a dynamic symbol table.
-  // Aliases can also be defined externals, or be undefined when not external.
-  fun random_symbol(group :: Symbol) :: macho.SymbolEntry:
+  // Symbols, as functions that visit them given the sections. They are ordered
+  // as locals (including stabs), defined externals, and undefined externals
+  // when there is a dynamic symbol table, since the builder would put them in
+  // that order. Aliases can also be defined externals, or be undefined when not
+  // external.
+  fun random_symbol(group :: Symbol) :: Function.of_arity(2):
     def description = random_uint(rnd, 16)
     def value = random_uint(rnd, word_bits)
     if group == #'local && chance(rnd, 0.2)
-    | macho.Stab(
-        ~name: fresh_name(),
-        ~type: codes.decode_stab_type(rnd.random(0x20, 0x100)),
-        ~section_number: rnd.random(256),
-        ~description: description,
-        ~value: value)
+    | def name = fresh_name()
+      def type = codes.decode_stab_type(rnd.random(0x20, 0x100))
+      def section_number = rnd.random(256)
+      fun (v :: ObjectVisitor, sections):
+        v.stab(
+          name, type,
+          ~section_number: section_number, ~description: description, ~value: value)
     | fun not_in_section():
-        pick(rnd, [#'undefined, #'prebound, macho.Alias(fresh_name())])
+        pick(rnd, [#'undefined, #'prebound, Alias(fresh_name())])
       def section:
         cond
         | group == #'undefined: not_in_section()
-        | group == #'defined && chance(rnd, 0.2): macho.Alias(fresh_name())
+        | group == #'defined && chance(rnd, 0.2): Alias(fresh_name())
         | n > 0 && chance(rnd, 0.5): rnd.random(math.min(n, 255))
         | group == #'local && chance(rnd, 0.5): not_in_section()
         | ~else: #'absolute
-      macho.Symbol(
-        ~name: if chance(rnd, 0.9) | fresh_name() | "",
-        ~section: section,
-        ~external:
-          match group
-          | #'local: #false
-          | #'defined: #true
-          | #'undefined: section !is_a macho.Alias || chance(rnd, 0.7),
-        ~private_external: chance(rnd, 0.3),
-        ~description: description,
-        ~value: if section is_a macho.Alias | 0 | value)
-  def symbols :: List.of(macho.SymbolEntry):
+      def name = if chance(rnd, 0.9) | fresh_name() | #""
+      def external:
+        match group
+        | #'local: #false
+        | #'defined: #true
+        | #'undefined: section !is_a Alias || chance(rnd, 0.7)
+      def private_external = chance(rnd, 0.3)
+      fun (v :: ObjectVisitor, sections :: Array):
+        v.symbol(
+          name,
+          ~section: match section
+                    | i :: Nat: sections[i]
+                    | ~else: section,
+          ~external: external,
+          ~private_external: private_external,
+          ~description: description,
+          ~value: if section is_a Alias | 0 | value)
+  def symbols :: List.of(Function):
     if has_symtab
     | def all :: List:
         for values(acc :: List = []) (g in [#'local, #'defined, #'undefined]):
@@ -176,128 +216,176 @@ fun random_object(rnd :: Random) :: macho.Object:
     | []
   def nsyms = symbols.length()
 
-  fun random_indirect_symbol() :: macho.IndirectSymbol:
+  fun random_indirect_symbol():
     if nsyms > 0 && chance(rnd, 0.6)
     | rnd.random(nsyms)
     | pick(rnd, [#'local, #'absolute, #'local_absolute])
 
-  fun random_relocation() :: macho.RelocationEntry:
+  fun random_relocation() :: RandomRelocation:
     def type = rnd.random(16)
     def length = rnd.random(4)
     def pc_relative = chance(rnd, 0.5)
     if !x86_64 && chance(rnd, 0.3)
-    | macho.ScatteredRelocation(
-        ~offset: random_uint(rnd, 24), ~type: type, ~length: length, ~pc_relative: pc_relative,
-        ~value: random_uint(rnd, 32))
-    | def extern = nsyms > 0 && chance(rnd, 0.5)
-      macho.Relocation(
-        ~offset: random_uint(rnd, if x86_64 | 32 | 31), ~type: type, ~length: length,
-        ~pc_relative: pc_relative,
-        ~extern: extern,
-        ~symbol_number: if extern | rnd.random(nsyms) | random_uint(rnd, 24))
+    | RandomRelocation(
+        #'scattered, random_uint(rnd, 24), type, length, random_uint(rnd, 32), pc_relative)
+    | def offset = random_uint(rnd, if x86_64 | 32 | 31)
+      if nsyms > 0 && chance(rnd, 0.5)
+      | RandomRelocation(#'symbol, offset, type, length, rnd.random(nsyms), pc_relative)
+      | RandomRelocation(#'number, offset, type, length, random_uint(rnd, 24), pc_relative)
 
-  fun random_section() :: macho.Section:
-    def segment = random_short_name(rnd)
+  fun random_section() :: RandomSection:
+    def segment_name = random_short_name(rnd)
     def name = random_short_name(rnd)
     def attributes = codes.decode_section_attributes(random_uint(rnd, 32) bits.and 0xFFFFFF00)
     // Small enough that an address plus a size fits in a word.
     def address = random_uint(rnd, word_bits - 1)
     def alignment = 1 bits.(<<) pick(rnd, [0, 0, 1, 2, 3, 4, 12, word_bits - 1])
     if chance(rnd, 0.2)
-    | macho.ZeroFillSection(
-        ~segment: segment, ~name: name, ~attributes: attributes, ~address: address,
-        ~alignment: alignment,
-        ~type: pick(rnd, zero_fill_types),
-        ~size: random_uint(rnd, word_bits - 1))
-    | def type :: macho.SectionType:
+    | RandomSection(
+        segment_name, name, pick(rnd, zero_fill_types), attributes, address, alignment,
+        random_uint(rnd, word_bits - 1), 0, #false, [], [])
+    | def type :: SectionType:
         if chance(rnd, 0.3)
         | pick(rnd, indirect_types)
         | def t = codes.decode_section_type(rnd.random(256))
           if t in zero_fill_types || t in indirect_types | #'regular | t
-      def reserved2 = if type == #'symbol_stubs | pick(rnd, [0, 1, 6, 12, 16]) | random_uint(rnd, 32)
+      def reserved2:
+        if type == #'symbol_stubs | pick(rnd, [0, 1, 6, 12, 16]) | random_uint(rnd, 32)
       def stride = if type == #'symbol_stubs | reserved2 | pointer_size
       // Indirect symbols need a dynamic symbol table, and a stub size.
       def indirect_symbols:
         if type in indirect_types && has_dysymtab && stride > 0
         | random_list(rnd, 4, random_indirect_symbol)
         | []
-      macho.ContentSection(
-        ~segment: segment, ~name: name, ~attributes: attributes, ~address: address,
-        ~alignment: alignment,
-        ~type: type,
-        ~content:
-          if type in indirect_types
-          | Bytes.make(indirect_symbols.length() * stride, rnd.random(256)).snapshot()
-          | random_bytes(rnd, 32),
-        ~relocations: random_list(rnd, 4, random_relocation),
-        ~indirect_symbols: indirect_symbols,
-        ~reserved2: reserved2)
+      def content:
+        if type in indirect_types
+        | Bytes.make(indirect_symbols.length() * stride, rnd.random(256)).snapshot()
+        | random_bytes(rnd, 32)
+      RandomSection(
+        segment_name, name, type, attributes, address, alignment, content.length(), reserved2,
+        content, indirect_symbols, random_list(rnd, 4, random_relocation))
 
-  def sections = for List (i in 0 .. n): random_section()
+  def sections :: List.of(RandomSection): for List (i in 0 .. n): random_section()
 
   //----------------------------------------------------------------------------
-  // Segment commands split the sections into consecutive runs.
-  def segments :: List.of(macho.Command):
+  // Commands, as functions that visit them given another to call for each
+  // section of a segment. The segments split the sections into runs, which stay
+  // in order, since the sections are numbered by it.
+  def segments :: List.of(Function):
     def cuts = for List (i in 0 .. rnd.random(3)): rnd.random(n + 1)
     def bounds = [0] ++ cuts.sort() ++ [n]
     for List (start in bounds, end in bounds.drop(1)):
-      macho.SegmentCommand(
-        ~name: random_short_name(rnd),
-        ~sections: for List (i in start .. end): sections[i],
-        ~max_protection: random_uint(rnd, 32),
-        ~initial_protection: random_uint(rnd, 32),
-        ~flags: random_uint(rnd, 32))
+      def name = random_short_name(rnd)
+      def max_protection = random_uint(rnd, 32)
+      def initial_protection = random_uint(rnd, 32)
+      def flags = random_uint(rnd, 32)
+      fun (v :: ObjectVisitor, visit_section :: Function):
+        def seg:
+          v.segment(
+            name,
+            ~max_protection: max_protection, ~initial_protection: initial_protection,
+            ~flags: flags)
+        for (s in sections.sublist(start, end)): visit_section(seg, s)
 
-  fun random_other_command() :: macho.Command:
+  fun random_other_command() :: Function.of_arity(2):
     match rnd.random(5)
     | 0:
-        macho.BuildVersionCommand(
-          ~platform: codes.decode_platform(if chance(rnd, 0.5) | rnd.random(16) | random_uint(rnd, 32)),
-          ~min_os: random_version(rnd),
-          ~sdk: random_version(rnd),
-          ~tools:
-            random_list(
-              rnd, 3,
-              fun ():
-                macho.BuildTool(
-                  ~tool: codes.decode_tool(if chance(rnd, 0.5) | rnd.random(5) | random_uint(rnd, 32)),
-                  ~version: random_version(rnd))))
+        def platform:
+          codes.decode_platform(if chance(rnd, 0.5) | rnd.random(16) | random_uint(rnd, 32))
+        def min_os = random_version(rnd)
+        def sdk = random_version(rnd)
+        def tools:
+          random_list(
+            rnd, 3,
+            fun ():
+              BuildTool(
+                ~tool:
+                  codes.decode_tool(if chance(rnd, 0.5) | rnd.random(5) | random_uint(rnd, 32)),
+                ~version: random_version(rnd)))
+        fun (v :: ObjectVisitor, _): v.build_version(platform, min_os, ~sdk: sdk, ~tools: tools)
     | 1:
-        macho.VersionMinCommand(
-          ~platform: pick(rnd, [#'macos, #'ios, #'tvos, #'watchos]),
-          ~min_os: random_version(rnd),
-          ~sdk: random_version(rnd))
-    | 2: macho.LinkerOptionCommand(~options: random_list(rnd, 3, fresh_name))
+        def platform = pick(rnd, [#'macos, #'ios, #'tvos, #'watchos])
+        def min_os = random_version(rnd)
+        def sdk = random_version(rnd)
+        fun (v :: ObjectVisitor, _): v.version_min(platform, min_os, ~sdk: sdk)
+    | 2:
+        def options = random_list(rnd, 3, fresh_name)
+        fun (v :: ObjectVisitor, _): v.linker_option(options)
     | 3:
-        macho.LinkEditDataCommand(
-          ~type: pick(rnd, [#'data_in_code, #'linker_optimization_hint, #'function_starts, #'atom_info]),
-          ~content: random_bytes(rnd, 32))
+        def type:
+          pick(
+            rnd, [#'data_in_code, #'linker_optimization_hint, #'function_starts, #'atom_info])
+        def content = random_bytes(rnd, 32)
+        fun (v :: ObjectVisitor, _): v.link_edit_data(type, content)
     | ~else:
         def type:
           codes.decode_command_type(
             pick(rnd, [0x1B, 0x2A, 0x31, 0x8000001C, 0x100, random_uint(rnd, 32)]))
-        macho.RawCommand(
-          ~type: if layout.is_interpreted_command_type(type) | #'uuid | type,
-          ~content: Bytes.make(pointer_size * rnd.random(6), rnd.random(256)).snapshot())
+        def content = Bytes.make(pointer_size * rnd.random(6), rnd.random(256)).snapshot()
+        fun (v :: ObjectVisitor, _):
+          v.raw_command(if format.is_interpreted_command_type(type) | #'uuid | type, content)
 
-  def commands:
-    shuffle(
-      segments
-        ++ (if has_symtab | [macho.SymbolTableCommand(~symbols: symbols)] | [])
-        ++ (if has_dysymtab | [macho.DynamicSymbolTableCommand()] | [])
-        ++ random_list(rnd, 4, random_other_command),
-      rnd)
+  // The other commands go in random places among the segments.
+  def other_commands :: List.of(Function):
+    (if has_symtab | [fun (v :: ObjectVisitor, _): v.symbol_table()] | [])
+      ++ (if has_dysymtab | [fun (v :: ObjectVisitor, _): v.dynamic_symbol_table()] | [])
+      ++ random_list(rnd, 4, random_other_command)
+  def commands :: List.of(Function):
+    for values(cs :: List = segments) (c in other_commands):
+      cs.insert(rnd.random(cs.length() + 1), c)
 
-  macho.Object(
-    ~cls: cls,
-    ~byte_order: pick(rnd, [#'little, #'big]),
-    ~cpu_type: cpu_type,
-    ~cpu_subtype: random_uint(rnd, 32),
-    ~flags: codes.decode_header_flags(random_uint(rnd, 32)),
-    ~commands: commands)
+  def byte_order = pick(rnd, [#'little, #'big])
+  def cpu_subtype = random_uint(rnd, 32)
+  def flags = codes.decode_header_flags(random_uint(rnd, 32))
+
+  fun (v :: ObjectVisitor):
+    v.set_header(
+      cpu_type, ~cls: cls, ~byte_order: byte_order, ~cpu_subtype: cpu_subtype, ~flags: flags)
+    def section_values = Array.make(n, #false)
+    def mutable next_section = 0
+    fun visit_section(seg, s :: RandomSection):
+      section_values[next_section] := (
+        match s.content
+        | content :: Bytes:
+            v.section(
+              seg, s.segment_name, s.name,
+              ~type: s.type, ~attributes: s.attributes, ~address: s.address,
+              ~alignment: s.alignment, ~reserved2: s.reserved2, ~content: content)
+        | ~else:
+            v.zerofill_section(
+              seg, s.segment_name, s.name, s.size,
+              ~type: s.type, ~attributes: s.attributes, ~address: s.address,
+              ~alignment: s.alignment))
+      next_section := next_section + 1
+    for (c in commands): c(v, visit_section)
+    def symbol_values = for Array (s in symbols): s(v, section_values)
+    for (s in sections, i in 0 ..):
+      unless s.indirect_symbols == []
+      | v.set_indirect_symbols(
+          section_values[i],
+          for List (sym in s.indirect_symbols):
+            match sym
+            | k :: Nat: symbol_values[k]
+            | ~else: sym)
+    for (s in sections, i in 0 ..):
+      unless s.relocations == []
+      | def rv :: RelocationVisitor = v.relocations(section_values[i])
+        for (r in s.relocations):
+          match r.kind
+          | #'scattered: rv.scattered_relocation(r.offset, r.type, r.length, r.target, r.pc_relative)
+          | #'symbol:
+              rv.symbol_relocation(
+                r.offset, r.type, r.length, symbol_values[r.target], r.pc_relative)
+          | #'number:
+              // One that has a section's ordinal is a relocation against it.
+              if r.target >= 1 && r.target <= n && !format.holds_number(cpu_type, r.type)
+              | rv.section_relocation(
+                  r.offset, r.type, r.length, section_values[r.target - 1], r.pc_relative)
+              | rv.number_relocation(r.offset, r.type, r.length, r.target, r.pc_relative)
+        rv.finish()
 
 //==============================================================================
-class Failure(seed :: Nat, problem :: String, object :: maybe(macho.Object))
+class Failure(seed :: Nat, problem :: String, calls :: maybe(List.of(Call)))
 
 // Decodes `bstr` with a few bytes changed, or cut short. Returns `#false` if
 // that fails with one of the decoder's errors, or gives an object that round
@@ -317,28 +405,30 @@ fun corruption_problem(rnd :: Random, bstr :: Bytes) :: maybe(String):
     try:
       thunk()
       ~catch e :: Exn when e.message.starts_with(who +& ": "): e
-  match attempt("macho.Object.from_bytes", fun (): macho.Object.from_bytes(input))
+  match attempt("macho.decode", fun (): record_bytes(input))
   | _ :: Exn: #false
-  | obj :: macho.Object:
-      match attempt("macho.Object.to_bytes", fun (): round_trips(obj))
+  | calls :: List:
+      match attempt("macho.ObjectBuilder.finish", fun (): reencode(input))
       // A section can extend past the end of the address space.
       | e :: Exn: !e.message.contains("segment size does not fit") && e.message
-      | ok: !ok && "corrupted object doesn't round trip"
+      | bstr2 :: Bytes:
+          !(record_bytes(bstr2) == calls && reencode(bstr2) is_now bstr2)
+            && "corrupted object doesn't round trip"
 
 // Returns `#false` if the trial passes, and otherwise a failure that leads
 // with the seed to replay it.
 fun trial(seed :: Nat) :: maybe(Failure):
-  def mutable obj = #false
+  def mutable calls = #false
   try:
     def rnd = seeded(seed)
     def made = random_object(rnd)
-    obj := made
+    calls := record(made)
     if round_trips(made)
-    | def problem = corruption_problem(rnd, made.to_bytes())
-      problem && Failure(seed, problem, obj)
-    | Failure(seed, "round trip changed the object or its bytes", obj)
+    | def problem = corruption_problem(rnd, build(made))
+      problem && Failure(seed, problem, calls)
+    | Failure(seed, "round trip changed the object or its bytes", calls)
     ~catch e :: Exn:
-      Failure(seed, e.message, obj)
+      Failure(seed, e.message, calls)
 
 check:
   for any (i in 0 .. trials):

@@ -1,0 +1,84 @@
+#lang rhombus/static
+
+// Facts about the Mach-O format that both decoding and building rely on.
+
+import:
+  "../command.rhm" open:
+    only:
+      VersionMinPlatform
+  "codes.rhm" open
+
+export:
+  is_zero_fill_type
+  indirect_entry_size
+  holds_number
+  LinkEditDataType
+  VersionMinCommandType
+  version_min_platform
+  version_min_command_type
+  is_interpreted_command_type
+
+fun is_zero_fill_type(type :: SectionType) :: Boolean:
+  type == #'zerofill || type == #'gb_zerofill || type == #'thread_local_zerofill
+
+// The size of each entry in a section that has indirect symbols, or `#false`
+// for a section that has none.
+fun indirect_entry_size(type :: SectionType, reserved2 :: Nat, pointer_size :: Nat) :: maybe(Nat):
+  match type
+  | #'non_lazy_symbol_pointers || #'lazy_symbol_pointers || #'lazy_dylib_symbol_pointers
+      || #'thread_local_variable_pointers:
+      pointer_size
+  | #'symbol_stubs: reserved2 > 0 && reserved2
+  | _: #false
+
+// Whether a relocation of the given type that isn't external has a number other
+// than a section's ordinal in place of one: the addend of ARM64_RELOC_ADDEND, or
+// half of a value in the PAIR types of the older architectures.
+fun holds_number(cpu_type :: CpuType, type :: Int) :: Boolean:
+  match cpu_type
+  | #'arm64 || #'arm64_32: type == 10
+  | #'x86 || #'arm || #'powerpc || #'powerpc64: type == 1
+  | _: #false
+
+// Command types whose layout is that of a linkedit_data_command.
+enum LinkEditDataType
+| code_signature
+| segment_split_info
+| function_starts
+| data_in_code
+| dylib_code_sign_drs
+| linker_optimization_hint
+| dyld_exports_trie
+| dyld_chained_fixups
+| atom_info
+
+enum VersionMinCommandType
+| version_min_macosx
+| version_min_iphoneos
+| version_min_tvos
+| version_min_watchos
+
+fun version_min_platform(type :: VersionMinCommandType) :: VersionMinPlatform:
+  match type
+  | #'version_min_macosx: #'macos
+  | #'version_min_iphoneos: #'ios
+  | #'version_min_tvos: #'tvos
+  | #'version_min_watchos: #'watchos
+
+fun version_min_command_type(platform :: VersionMinPlatform) :: VersionMinCommandType:
+  match platform
+  | #'macos: #'version_min_macosx
+  | #'ios: #'version_min_iphoneos
+  | #'tvos: #'version_min_tvos
+  | #'watchos: #'version_min_watchos
+
+// Whether commands of the given type are decoded as something other than raw
+// commands.
+fun is_interpreted_command_type(type :: CommandType) :: Boolean:
+  match type
+  | #'segment || #'segment_64 || #'symtab || #'dysymtab || #'build_version
+      || #'linker_option:
+      #true
+  | _ :: LinkEditDataType: #true
+  | _ :: VersionMinCommandType: #true
+  | _: #false

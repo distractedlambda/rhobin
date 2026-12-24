@@ -1,0 +1,567 @@
+#lang rhombus/static
+
+// Building objects from scratch.
+
+import:
+  "common.rhm" open
+  rhobin/macho/builder open
+  rhobin/macho/command open
+  rhobin/macho/decode open
+  rhobin/macho/handle
+  rhobin/macho/header open
+  rhobin/macho/section open
+  rhobin/macho/symbol.Alias
+  rhobin/macho/visitor open
+
+// An object defining `_answer`, which returns 42 (in AArch64 code), and
+// `_answer_ptr`, which points to it.
+fun answer_object(
+  ~cls: cls :: Class = #'macho64,
+  ~byte_order: byte_order :: ByteOrder = #'little,
+) :: Function.of_arity(1):
+  def pointer_size = if cls == #'macho64 | 8 | 4
+  fun (v :: ObjectVisitor):
+    v.set_header(
+      if cls == #'macho64 | #'arm64 | #'arm64_32,
+      ~cls: cls,
+      ~byte_order: byte_order,
+      ~flags: {#'subsections_via_symbols})
+    def seg = v.segment()
+    def text:
+      v.section(
+        seg, "__TEXT", "__text",
+        ~attributes: {#'pure_instructions, #'some_instructions},
+        ~alignment: 4,
+        // mov w0, #42; ret
+        ~content: #"\x40\x05\x80\x52\xC0\x03\x5F\xD6")
+    def data:
+      v.section(
+        seg, "__DATA", "__data",
+        ~address: 8, ~alignment: pointer_size, ~content: Bytes.make(pointer_size))
+    v.build_version(
+      #'macos, Version(13),
+      ~sdk: Version(14, 2, 1),
+      ~tools: [BuildTool(~tool: #'clang, ~version: Version(1500, 3))])
+    v.symbol_table()
+    v.dynamic_symbol_table()
+    v.symbol("ltmp0", ~section: text)
+    def answer = v.symbol("_answer", ~section: text, ~external: #true)
+    v.symbol("_answer_ptr", ~section: data, ~external: #true, ~value: 8)
+    def rv :: RelocationVisitor = v.relocations(data)
+    rv.symbol_relocation(0, 0, if cls == #'macho64 | 3 | 2, answer) // ARM64_RELOC_UNSIGNED
+    rv.finish()
+
+check round_trips(answer_object()) ~is #true
+
+block:
+  def bstr = build(answer_object())
+  check u32(bstr, 0) ~is 0xFEEDFACF // MH_MAGIC_64
+  check u32(bstr, 4) ~is 0x0100000C // CPU_TYPE_ARM64
+  check u32(bstr, 12) ~is 1 // MH_OBJECT
+  check u32(bstr, 16) ~is 4 // ncmds
+  check u32(bstr, 24) ~is 0x2000 // MH_SUBSECTIONS_VIA_SYMBOLS
+  check u32(bstr, 32) ~is 0x19 // LC_SEGMENT_64
+  // The __data section's relocation, whose r_info has symbolnum 1, r_length
+  // 3, and r_extern set.
+  def reloff = u32(bstr, 32 + 72 + 80 + 56)
+  check u32(bstr, reloff + 4) ~is 0x0E000001
+  // The dynamic symbol table's ranges: 1 local, 2 defined externals, and no
+  // undefined externals.
+  def dysymtab = 32 + u32(bstr, 20) - 80
+  check u32(bstr, dysymtab) ~is 0xB // LC_DYSYMTAB
+  check (for List (i in 0 .. 6): u32(bstr, dysymtab + 8 + 4 * i)) ~is [0, 1, 1, 2, 3, 0]
+
+// The same object as 32-bit and big-endian.
+check round_trips(answer_object(~cls: #'macho32)) ~is #true
+check round_trips(answer_object(~byte_order: #'big)) ~is #true
+check round_trips(answer_object(~cls: #'macho32, ~byte_order: #'big)) ~is #true
+block:
+  def bstr = build(answer_object(~cls: #'macho32, ~byte_order: #'big))
+  check u32(bstr, 0, ~big: #true) ~is 0xFEEDFACE // MH_MAGIC
+  check u32(bstr, 4, ~big: #true) ~is 0x0200000C // CPU_TYPE_ARM64_32
+  // In big-endian files, r_info's bit fields are in the opposite order:
+  // symbolnum 1, r_length 2, and r_extern set.
+  def reloff = u32(bstr, 28 + 56 + 68 + 48, ~big: #true)
+  check u32(bstr, reloff + 4, ~big: #true) ~is 0x150
+
+// Numbers of symbols and sections that take all 24 bits of their field.
+block:
+  fun numbers(byte_order :: ByteOrder):
+    def bstr:
+      build(
+        fun (b :: ObjectBuilder):
+          b.set_header(#'arm64, ~byte_order: byte_order)
+          def s = b.section(b.segment(), "", "", ~content: #"")
+          def symbols = for List (i in 0 .. 0x10203): b.symbol("")
+          def rb = b.relocations(s)
+          rb.symbol_relocation(0, 0, 0, symbols[0x10202])
+          rb.number_relocation(0, 0, 0, 0xABCDEF)
+          rb.section_relocation(0, 0, 0, s))
+    for List (c in relocations_of(record_bytes(bstr), Ref(#'section, 0))): c.args[3]
+  def expected = [Ref(#'symbol, 0x10202), 0xABCDEF, Ref(#'section, 0)]
+  check numbers(#'little) ~is expected
+  check numbers(#'big) ~is expected
+
+// String tables share storage between a string and its suffixes.
+block:
+  fun make(v :: ObjectVisitor):
+    v.set_header(#'x86_64)
+    v.symbol_table()
+    v.symbol("_answer")
+    v.symbol("answer")
+    v.symbol("_x", ~section: Alias("_answer"))
+  check round_trips(make) ~is #true
+  def bstr = build(make)
+  def stroff = u32(bstr, 32 + 16)
+  check u32(bstr, 32 + 20) ~is 16 // strsize, padded to 8 bytes
+  check bstr.subbytes(stroff, stroff + 16) ~is_now #"\0_x\0_answer\0\0\0\0\0"
+
+// Values without symbolic names are preserved.
+block:
+  fun make(cpu_type :: CpuType) :: Function.of_arity(1):
+    fun (v :: ObjectVisitor):
+      v.set_header(cpu_type, ~cpu_subtype: 0x80000002, ~flags: {#'pie, 0x40000000})
+      v.raw_command(#'uuid, Bytes.make(16, 7))
+      v.raw_command(0x12345, #"abcdefgh")
+      def seg = v.segment("__SEG", ~max_protection: 5, ~initial_protection: 1, ~flags: 4)
+      def s0:
+        v.section(
+          seg, "0123456789abcdef", "0123456789abcdef",
+          ~type: 0x30,
+          ~attributes: {#'debug, 0x800},
+          ~address: 0x1000,
+          ~alignment: 1 bits.(<<) 31,
+          ~reserved2: 99,
+          ~content: #"xyz")
+      def s1 = v.zerofill_section(seg, "__DATA", "__tbss", 100, ~type: #'thread_local_zerofill)
+      v.build_version(
+        99, Version(0xFFFF, 255, 255), ~tools: [BuildTool(~tool: 77, ~version: Version(1))])
+      v.version_min(#'tvos, Version(9), ~sdk: Version(10, 1))
+      v.link_edit_data(#'function_starts, #"\x01\x02\x03")
+      v.linker_option(["", "-lλ", #"-l\xFF"])
+      v.linker_option([])
+      v.symbol_table()
+      v.dynamic_symbol_table()
+      v.stab("/tmp/", #'so)
+      v.stab("odd", 0x21, ~section_number: 200, ~value: 5, ~description: 0xFFFF)
+      v.symbol("abs", ~section: #'absolute, ~value: 1 bits.(<<) 63)
+      v.symbol(#"\xCE\x80\xFF", ~section: Alias(Bytes.copy(#"\xFE")))
+      v.symbol("pext", ~section: s1, ~private_external: #true, ~description: 0x1234)
+      v.symbol("ext", ~section: s0, ~external: #true, ~private_external: #true)
+      v.symbol("pbud", ~section: #'prebound, ~external: #true)
+      def rv :: RelocationVisitor = v.relocations(s0)
+      rv.number_relocation(2, 15, 1, 0xABCDEF, #true)
+      rv.scattered_relocation(0xFFFFFF, 1, 2, 0xFFFFFFFF)
+      rv.finish()
+  check round_trips(make(9999)) ~is #true
+  def calls = record_bytes(build(make(7)))
+  check the_call(calls, #'set_header).args ~is [#'x86]
+  check select(calls, #'scattered_relocation).length() ~is 1
+  // Names and options are byte strings, which needn't be UTF-8.
+  check select(calls, #'linker_option)[0].args ~is [[#"", #"-l\xCE\xBB", #"-l\xFF"]]
+  block:
+    def c = select(calls, #'symbol, #'stab)[3]
+    check c.args ~is [#"\xCE\x80\xFF"]
+    check c.options[#'section] ~is Alias(#"\xFE")
+
+// Contents are byte strings, which are copied if they're mutable.
+check:
+  def content = Bytes.make(8, 0)
+  def bstr:
+    build(
+      fun (b :: ObjectBuilder):
+        b.set_header(#'arm64)
+        b.section(b.segment(), "", "", ~content: content)
+        b.link_edit_data(#'function_starts, content)
+        b.raw_command(#'uuid, content)
+        content[0] := 1)
+  def zeros = Bytes.make(8, 0).snapshot()
+  def calls = record_bytes(bstr)
+  [the_call(calls, #'section).options[#'content] == zeros,
+   the_call(calls, #'link_edit_data).args[1] == zeros,
+   the_call(calls, #'raw_command).args[1] == zeros]
+  ~is [#true, #true, #true]
+
+//==============================================================================
+// Handles
+
+block:
+  def b = ObjectBuilder(Port.Output.open_bytes())
+  b.set_header(#'arm64)
+  def seg = b.segment("__SEG")
+  def s = b.section(seg, "__TEXT", "__text")
+  def z = b.zerofill_section(seg, "__DATA", "__bss", 8)
+  check seg.name ~is #"__SEG"
+  check [s.segment_name, s.name] ~is [#"__TEXT", #"__text"]
+  check [z.segment_name, z.name] ~is [#"__DATA", #"__bss"]
+  check (b.symbol("_f") :: handle.Symbol).name ~is #"_f"
+  check b.stab("a.c", #'so).name ~is #"a.c"
+
+//==============================================================================
+// What the builder supplies
+
+// The parts of an object that a compiler needs to give for a function.
+fun minimal(b :: ObjectBuilder):
+  b.set_header(#'arm64)
+  def text = b.section(b.segment(), "__TEXT", "__text", ~content: #"\xC0\x03\x5F\xD6")
+  b.symbol("_f", ~section: text, ~external: #true)
+
+// Commands for symbols are added after the others, if there are symbols.
+fun command_names(make :: Function.of_arity(1)) :: List.of(Symbol):
+  for List (c in record_bytes(build(make))):
+    skip_when c.name in [#'set_header, #'symbol, #'section, #'set_indirect_symbols]
+    c.name
+fun header_only(b :: ObjectBuilder):
+  b.set_header(#'arm64)
+check:
+  command_names(minimal)
+  ~is [#'segment, #'symbol_table, #'dynamic_symbol_table]
+check:
+  command_names(
+    fun (b :: ObjectBuilder):
+      minimal(b)
+      b.dynamic_symbol_table()
+      b.version_min(#'macos, Version(10)))
+  ~is [#'segment, #'dynamic_symbol_table, #'version_min, #'symbol_table]
+// An object with only a symbol table is left alone, unless it has indirect
+// symbols.
+check:
+  command_names(
+    fun (b :: ObjectBuilder):
+      b.set_header(#'arm64)
+      b.symbol_table()
+      b.symbol("_f"))
+  ~is [#'symbol_table]
+check command_names(header_only) ~is []
+check:
+  command_names(
+    fun (b :: ObjectBuilder):
+      b.set_header(#'arm64)
+      b.symbol_table()
+      def got:
+        b.section(
+          b.segment(), "__DATA", "__got",
+          ~type: #'non_lazy_symbol_pointers, ~content: Bytes.make(8))
+      b.set_indirect_symbols(got, [#'local]))
+  ~is [#'symbol_table, #'segment, #'dynamic_symbol_table]
+
+// Symbols are put in the order that a dynamic symbol table needs, but otherwise
+// stay in order, and what refers to them follows.
+block:
+  fun make(dynamic :: Boolean) :: Function.of_arity(1):
+    fun (b :: ObjectBuilder):
+      b.set_header(#'x86_64)
+      def s:
+        b.section(
+          b.segment(), "__DATA", "__got",
+          ~type: #'non_lazy_symbol_pointers, ~content: Bytes.make(if dynamic | 16 | 0))
+      b.symbol_table()
+      when dynamic
+      | b.dynamic_symbol_table()
+      def u1 = b.symbol("u1", ~external: #true)
+      def d1 = b.symbol("d1", ~section: s, ~external: #true)
+      b.symbol("a", ~section: Alias("u1"))
+      b.stab("s1", #'so)
+      def l1 = b.symbol("l1", ~section: s)
+      b.symbol("u2", ~section: #'prebound, ~external: #true)
+      b.symbol("d2", ~section: #'absolute, ~external: #true)
+      b.stab("s2", #'so)
+      when dynamic
+      | b.set_indirect_symbols(s, [u1, l1])
+      def rb = b.relocations(s)
+      rb.symbol_relocation(0, 0, 3, d1)
+      rb.symbol_relocation(8, 0, 3, u1)
+  fun names(dynamic :: Boolean) :: List:
+    for List (c in select(record_bytes(build(make(dynamic))), #'symbol, #'stab)): c.args[0]
+  check names(#false) ~is [#"u1", #"d1", #"a", #"s1", #"l1", #"u2", #"d2", #"s2"]
+  check names(#true) ~is [#"s1", #"l1", #"s2", #"d1", #"d2", #"u1", #"a", #"u2"]
+  def calls = record_bytes(build(make(#true)))
+  fun symbol(name :: String):
+    def (_, r) = find_symbol(calls, name)
+    r
+  check the_call(calls, #'set_indirect_symbols).args[1] ~is [symbol("u1"), symbol("l1")]
+  check:
+    for List (c in select(calls, #'symbol_relocation)): c.args[3]
+    ~is [symbol("d1"), symbol("u1")]
+
+// Sections can be added to any segment at any time, and are numbered by the
+// order of the segments. Relocations can be added in several steps.
+block:
+  def bstr:
+    build(
+      fun (b :: ObjectBuilder):
+        b.set_header(#'arm64)
+        def seg1 = b.segment("1")
+        def seg2 = b.segment("2")
+        def b2 = b.section(seg2, "2", "b")
+        def a1 = b.section(seg1, "1", "a")
+        b.symbol("in_b", ~section: b2)
+        b.relocations(b2).section_relocation(0, 0, 0, b2)
+        b.relocations(a1).section_relocation(1, 0, 0, b2)
+        b.relocations(b2).section_relocation(2, 0, 0, a1)
+        b.relocations(a1))
+  def calls = record_bytes(bstr)
+  check (for List (c in select(calls, #'section)): c.args) ~is:
+    [[Ref(#'segment, 0), #"1", #"a"], [Ref(#'segment, 1), #"2", #"b"]]
+  check the_call(calls, #'symbol).options[#'section] ~is Ref(#'section, 1)
+  check:
+    for List (c in select(calls, #'section_relocation)): [c.args[0], c.args[3]]
+    ~is [[1, Ref(#'section, 1)], [0, Ref(#'section, 1)], [2, Ref(#'section, 0)]]
+
+// Editing an object, by overriding methods of a builder: this removes the
+// sections of a segment, and renames symbols.
+block:
+  class Editor():
+    extends ObjectBuilder
+    override method section(segment, segment_name, name, ~& options):
+      if segment_name == #"__DATA"
+      | super.section(segment, "__OTHER", name, ~& options)
+      | super.section(segment, segment_name, name, ~& options)
+    override method symbol(name, ~& options):
+      super.symbol(#"_x" ++ (name :: Bytes), ~& options)
+  def bstr = build(answer_object())
+  def out = Port.Output.open_bytes()
+  decode(bstr, Editor(out))
+  def calls = record_bytes(out.get_bytes())
+  check (for List (c in select(calls, #'section)): c.args[1]) ~is [#"__TEXT", #"__OTHER"]
+  check (for List (c in select(calls, #'symbol)): c.args[0]) ~is:
+    [#"_xltmp0", #"_x_answer", #"_x_answer_ptr"]
+  check select(calls, #'symbol_relocation) ~is select(record_bytes(bstr), #'symbol_relocation)
+
+//==============================================================================
+// A number that has a symbol means the same as the symbol.
+block:
+  fun same(numeric :: Function.of_arity(1), symbolic :: Function.of_arity(1)) :: Boolean:
+    record_bytes(build(numeric)) == record(symbolic)
+  fun header(cpu_type :: CpuType) :: Function.of_arity(1):
+    fun (v :: ObjectVisitor): v.set_header(cpu_type)
+  check same(header(0x0100000C), header(#'arm64)) ~is #true
+  check:
+    build(
+      fun (b :: ObjectBuilder):
+        b.set_header(0x01000007)
+        b.relocations(b.section(b.segment(), "", "")).scattered_relocation(0, 0, 2, 0))
+    ~throws "x86-64 objects cannot have scattered relocations"
+
+  fun pointers(type :: SectionType) :: Function.of_arity(1):
+    fun (v :: ObjectVisitor):
+      v.set_header(#'arm64)
+      def s = v.section(v.segment(), "", "", ~type: type, ~content: Bytes.make(8))
+      v.dynamic_symbol_table()
+      v.set_indirect_symbols(s, [#'local])
+  check same(pointers(6), pointers(#'non_lazy_symbol_pointers)) ~is #true
+  fun zerofill(type :: SectionType) :: Function.of_arity(1):
+    fun (v :: ObjectVisitor):
+      v.set_header(#'arm64)
+      v.zerofill_section(v.segment(), "", "", 5, ~type: type)
+  check same(zerofill(0x12), zerofill(#'thread_local_zerofill)) ~is #true
+  fun data_in_code(type :: CommandType) :: Function.of_arity(1):
+    fun (v :: ObjectVisitor):
+      v.set_header(#'arm64)
+      v.link_edit_data(type, #"abcd")
+  check same(data_in_code(0x29), data_in_code(#'data_in_code)) ~is #true
+
+// x86-64 objects have no scattered relocations, so the high bit of `r_address`
+// is part of the offset.
+block:
+  def bstr:
+    build(
+      fun (b :: ObjectBuilder):
+        b.set_header(#'x86)
+        b.relocations(b.section(b.segment(), "", "")).scattered_relocation(0, 0, 0, 0))
+  def x86_64_bstr = bstr.copy()
+  x86_64_bstr[7] := 1 // CPU_TYPE_X86 to CPU_TYPE_X86_64
+  def s = Ref(#'section, 0)
+  check relocations_of(record_bytes(bstr), s) ~is:
+    [Call(#'scattered_relocation, [0, 0, 0, 0, #false])]
+  check relocations_of(record_bytes(x86_64_bstr), s) ~is:
+    [Call(#'number_relocation, [0x80000000, 0, 0, 0, #false])]
+
+// A relocation against a section is one whose number is a section's ordinal,
+// unless its type is one that has a number in place of that.
+block:
+  fun kinds(cpu_type :: CpuType, & relocations :: List.of(List.of(Int))) :: List:
+    def bstr:
+      build(
+        fun (b :: ObjectBuilder):
+          b.set_header(cpu_type)
+          def rb = b.relocations(b.section(b.segment(), "", ""))
+          for ([type, number] in relocations):
+            rb.number_relocation(0, type, 0, number))
+    for List (c in relocations_of(record_bytes(bstr), Ref(#'section, 0))):
+      if c.name == #'section_relocation | #'section | c.args[3]
+  check kinds(#'arm64, [0, 0], [0, 1], [0, 2], [10, 1]) ~is [0, #'section, 2, 1]
+  check kinds(#'arm64_32, [10, 1]) ~is [1]
+  check kinds(#'x86_64, [1, 1], [10, 1]) ~is [#'section, #'section]
+  check kinds(#'arm, [0, 1], [1, 1], [1, 0xFFFFFF]) ~is [#'section, 1, 0xFFFFFF]
+
+// Symbol-pointer and stub sections have one indirect symbol per entry, laid
+// out in section order.
+block:
+  fun make(v :: ObjectVisitor):
+    v.set_header(#'x86_64)
+    def seg = v.segment()
+    def stubs:
+      v.section(
+        seg, "__TEXT", "__stubs",
+        ~type: #'symbol_stubs, ~reserved2: 6, ~content: Bytes.make(12))
+    def got:
+      v.section(
+        seg, "__DATA", "__got",
+        ~type: #'non_lazy_symbol_pointers, ~content: Bytes.make(24))
+    v.section(seg, "__DATA", "__la_symbol_ptr", ~type: #'lazy_symbol_pointers)
+    v.symbol_table()
+    v.dynamic_symbol_table()
+    def f = v.symbol("_f", ~external: #true)
+    def g = v.symbol("_g", ~external: #true)
+    v.set_indirect_symbols(stubs, [g, f])
+    v.set_indirect_symbols(got, [f, #'local, #'absolute])
+  check round_trips(make) ~is #true
+  def bstr = build(make)
+  def reserved1s = for List (i in 0 .. 3): u32(bstr, 32 + 72 + 80 * i + 68)
+  check reserved1s ~is [0, 2, 5]
+  def dysymtab = 32 + u32(bstr, 20) - 80
+  def indirectsymoff = u32(bstr, dysymtab + 56)
+  check u32(bstr, dysymtab + 60) ~is 5
+  check:
+    for List (i in 0 .. 5): u32(bstr, indirectsymoff + 4 * i)
+    ~is [1, 0, 0, 0x80000000, 0x40000000]
+
+// The ranges of the dynamic symbol table. An alias belongs with the undefined
+// symbols, as far as the order allows, and otherwise in the range that its
+// `external` implies.
+block:
+  fun l(v :: ObjectVisitor): v.symbol("l", ~section: #'absolute)
+  fun d(v :: ObjectVisitor): v.symbol("d", ~section: #'absolute, ~external: #true)
+  fun u(v :: ObjectVisitor): v.symbol("u", ~external: #true)
+  fun n(v :: ObjectVisitor): v.symbol("n")
+  fun s(v :: ObjectVisitor): v.stab("s", #'so)
+  fun local_alias(v :: ObjectVisitor): v.symbol("a", ~section: Alias("u"))
+  fun external_alias(v :: ObjectVisitor): v.symbol("x", ~section: Alias("u"), ~external: #true)
+  fun make(symbols :: List) :: Function.of_arity(1):
+    fun (v :: ObjectVisitor):
+      v.set_header(#'arm64)
+      v.dynamic_symbol_table()
+      v.symbol_table()
+      for (add :: Function in symbols): add(v)
+  // The position of each range's first index and count.
+  def range_positions = [32 + 8, 32 + 12, 32 + 16, 32 + 20, 32 + 24, 32 + 28]
+  fun ranges(& symbols):
+    def bstr = build(make(symbols))
+    round_trips(make(symbols)) && (for List (pos in range_positions): u32(bstr, pos))
+  check ranges() ~is [0, 0, 0, 0, 0, 0]
+  check ranges(l, l, d, u, u, u) ~is [0, 2, 2, 1, 3, 3]
+  // An undefined symbol that isn't external (which assemblers don't make) and
+  // a stab are local.
+  check ranges(n, s, u) ~is [0, 2, 2, 0, 2, 1]
+  // In the order of LLVM's assembler:
+  check ranges(l, d, local_alias, external_alias, u) ~is [0, 1, 1, 1, 2, 3]
+  // In the order of `llvm-objcopy`, which gives the external alias to the
+  // defined symbols:
+  check ranges(l, local_alias, d, external_alias, u) ~is [0, 2, 2, 1, 3, 2]
+  check ranges(external_alias, d, u) ~is [0, 0, 0, 2, 2, 1]
+
+  // Orders that don't suit any ranges, which the builder changes.
+  fun reordered(& symbols):
+    def calls = record_bytes(build(make(symbols)))
+    for List (c in select(calls, #'symbol, #'stab)): (c.args[0] :: Bytes).utf8_string()
+  check reordered(d, local_alias, d) ~is ["d", "d", "a"]
+  check reordered(external_alias, l) ~is ["l", "x"]
+  check reordered(u, d, s) ~is ["s", "d", "u"]
+
+  // Decoding accepts any ranges that suit the symbols.
+  def object = make([l, local_alias, d, external_alias, u])
+  fun with_ranges(& ns) :: Bytes:
+    for values(bstr :: Bytes = build(object)) (pos in range_positions, n in ns):
+      patched(bstr, pos, n)
+  check record_bytes(with_ranges(0, 2, 2, 2, 4, 1)) ~is record(object)
+  for (ns in [
+         [0, 1, 1, 2, 3, 2], // an alias that isn't external, as a defined external
+         [0, 2, 2, 3, 5, 0], // an undefined symbol as a defined one
+         [0, 3, 3, 0, 3, 2], // an external symbol as a local
+         [0, 2, 2, 0, 2, 3], // a defined symbol as an undefined one
+         [0, 2, 2, 1, 3, 1], // too few symbols
+         [0, 2, 2, 1, 3, 3], // too many symbols
+         [1, 2, 2, 1, 3, 2], [0, 2, 1, 1, 3, 2], [0, 2, 2, 1, 2, 2], // gaps and overlaps
+       ]):
+    check:
+      record_bytes(with_ranges(& ns))
+      ~throws "LC_DYSYMTAB's symbol ranges do not match the symbol table"
+
+  // But no ranges suit symbols that are out of order.
+  check:
+    def bstr = build(make([l, d]))
+    // Swaps the `n_type`s of the two symbols.
+    def symoff = u32(bstr, 32 + 80 + 8)
+    def (type0, type1) = values(bstr[symoff + 4], bstr[symoff + 20])
+    def swapped = bstr.copy()
+    swapped[symoff + 4] := type1
+    swapped[symoff + 20] := type0
+    record_bytes(swapped)
+    ~throws "symbols are not ordered as locals"
+
+// An empty object is just a header.
+block:
+  fun make(cls :: Class) :: Function.of_arity(1):
+    fun (v :: ObjectVisitor): v.set_header(#'arm64, ~cls: cls)
+  check round_trips(make(#'macho64)) ~is #true
+  check build(make(#'macho64)).length() ~is 32
+  check round_trips(make(#'macho32)) ~is #true
+  check build(make(#'macho32)).length() ~is 28
+
+// The layout of the file: the load commands, the sections' contents, their
+// relocations, link-edit data, indirect symbols, symbols, and then strings.
+// Contents are aligned as their sections are, up to the size of a pointer.
+block:
+  fun make(v :: ObjectVisitor):
+    v.set_header(#'arm64)
+    v.symbol_table()
+    v.link_edit_data(#'data_in_code, #"12345")
+    def seg = v.segment()
+    def s0 = v.section(seg, "", "", ~content: #"a")
+    v.section(seg, "", "", ~content: #"bc", ~address: 0x10)
+    v.zerofill_section(seg, "", "", 0x30, ~address: 0x40, ~alignment: 64)
+    v.section(seg, "", "", ~content: #"def", ~address: 0x14, ~alignment: 4)
+    def s4:
+      v.section(
+        seg, "", "",
+        ~content: #"ghijklmn", ~address: 0x18, ~alignment: 64,
+        ~type: #'non_lazy_symbol_pointers)
+    v.zerofill_section(v.segment(), "", "", 1, ~address: 0x100)
+    v.segment()
+    v.dynamic_symbol_table()
+    def s = v.symbol("_s")
+    v.set_indirect_symbols(s4, [s])
+    for ([section, count :: Int] in [[s0, 1], [s4, 2]]):
+      def rv :: RelocationVisitor = v.relocations(section)
+      for (_ in 0 .. count): rv.number_relocation(0, 0, 0, 0)
+      rv.finish()
+  check round_trips(make) ~is #true
+  def bstr = build(make)
+  def symtab = 32
+  def data_in_code = symtab + 24
+  def segment = data_in_code + 16
+  def segment2 = segment + 72 + 5 * 80
+  def segment3 = segment2 + 72 + 80
+  def dysymtab = segment3 + 72
+  def contents = dysymtab + 80
+  fun sections_field(pos :: Nat) :: List:
+    for List (i in 0 .. 5): u32(bstr, segment + 72 + 80 * i + pos)
+  check contents mod 8 ~is 0
+  check sections_field(48) ~is [contents, contents + 1, 0, contents + 4, contents + 8]
+  check bstr.subbytes(contents, contents + 16) ~is_now #"abc\0def\0ghijklmn"
+  def relocations = contents + 16
+  check sections_field(56) ~is [relocations, 0, 0, 0, relocations + 8]
+  check u32(bstr, data_in_code + 8) ~is relocations + 24
+  def indirect_symbols = relocations + 24 + 8
+  check u32(bstr, dysymtab + 56) ~is indirect_symbols
+  check u32(bstr, symtab + 8) ~is indirect_symbols + 8
+  check u32(bstr, symtab + 16) ~is indirect_symbols + 8 + 16
+  check bstr.length() ~is indirect_symbols + 8 + 16 + 8
+
+  // Each segment covers the addresses and the contents of its sections.
+  fun extent(pos :: Nat) :: List:
+    for List (field in [24, 32, 40, 48]): u32(bstr, pos + field)
+  check extent(segment) ~is [0, 0x70, contents, 16]
+  check extent(segment2) ~is [0, 0x101, 0, 0]
+  check extent(segment3) ~is [0, 0, 0, 0]

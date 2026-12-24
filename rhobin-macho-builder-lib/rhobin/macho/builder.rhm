@@ -1,0 +1,520 @@
+#lang rhombus/static
+
+// Building Mach-O relocatable objects: visitors that write one.
+
+import:
+  "private/object.rhm" open
+  "private/write.rhm" open
+  rhobin/common/binary open
+  rhobin/common/bytes_like open
+  rhobin/macho/command open:
+    only:
+      BuildTool
+      Version
+      VersionMinPlatform
+  rhobin/macho/handle open
+  rhobin/macho/private/codes open
+  rhobin/macho/private/format open
+  rhobin/macho/symbol.Alias
+  rhobin/macho/visitor open
+
+export:
+  ObjectBuilder
+  RelocationBuilder
+
+// Checks that `v` is a handle of the object `d`, for an argument of the method
+// `who`.
+fun check_owner(who :~ String, v, owner :~ maybe(Data), d :~ Data, what :~ String) :~ Void:
+  unless owner === d
+  | error(~who: who, what +& " belongs to another object", error.val(~label: what, v))
+
+fun as_section(who :~ String, d :~ Data, section) :~ ESection:
+  check_owner(who, section, section is_a ESection && (section :~ ESection).data, d, "section")
+  section
+
+fun as_symbol(who :~ String, d :~ Data, symbol) :~ ESymbol:
+  check_owner(who, symbol, symbol is_a ESymbol && (symbol :~ ESymbol).data, d, "symbol")
+  symbol
+
+// Checks a name of a section or segment, which has a field of fixed size.
+fun check_short_name(who :~ String, bstr :~ Bytes, what :~ String) :~ Void:
+  check_name(who, bstr, what)
+  unless bstr.length() <= 16
+  | error(~who: who, what +& " is longer than 16 bytes", error.val(~label: "name", bstr))
+
+fun packed_version(v :~ Version) :~ Int:
+  (v.major bits.(<<) 16) bits.or (v.minor bits.(<<) 8) bits.or v.patch
+
+//==============================================================================
+class RelocationBuilder(private data :~ Data, private relocations :~ Relocations):
+  extends RelocationVisitor
+  internal _RelocationBuilder
+  constructor ~error
+
+  // Adds a relocation that isn't scattered, to a target or else with a number.
+  private method add(
+    who :~ String,
+    offset :~ Int,
+    type :~ Int,
+    length :~ Int,
+    extern :~ Int,
+    target,
+    number :~ Int,
+    pc_relative :~ Boolean,
+  ) :~ Void:
+    def d = data
+    check_uint(who, offset, if d.cpu_type == #'x86_64 | 32 | 31, "relocation offset")
+    def pc = if pc_relative | 1 | 0
+    // The bit fields of `r_info` are laid out in the opposite order in
+    // big-endian files.
+    def info:
+      if d.big
+      | def high = (number bits.(<<) 8) bits.or (pc bits.(<<) 7)
+        high bits.or (length bits.(<<) 5) bits.or (extern bits.(<<) 4) bits.or type
+      | def low = number bits.or (pc bits.(<<) 24) bits.or (length bits.(<<) 25)
+        low bits.or (extern bits.(<<) 27) bits.or (type bits.(<<) 28)
+    add_words(who, target, offset, info)
+
+  private method add_words(who :~ String, target, word0 :~ Int, word1 :~ Int) :~ Void:
+    unless data.state == #'open
+    | error(~who: who, "object is already finished")
+    def rs = relocations
+    def p = 8 * rs.add(target)
+    u32_set(rs.bytes, p, word0, data.big)
+    u32_set(rs.bytes, p + 4, word1, data.big)
+
+  override method symbol_relocation(
+    offset :: Nat,
+    type :: Int.in(0, 15),
+    length :: Int.in(0, 3),
+    symbol :: Symbol,
+    pc_relative :: Boolean = #false,
+  ) :: Void:
+    def who = "macho.RelocationBuilder.symbol_relocation"
+    add(who, offset, type, length, 1, as_symbol(who, data, symbol), 0, pc_relative)
+
+  override method section_relocation(
+    offset :: Nat,
+    type :: Int.in(0, 15),
+    length :: Int.in(0, 3),
+    section :: Section,
+    pc_relative :: Boolean = #false,
+  ) :: Void:
+    def who = "macho.RelocationBuilder.section_relocation"
+    add(who, offset, type, length, 0, as_section(who, data, section), 0, pc_relative)
+
+  override method number_relocation(
+    offset :: Nat,
+    type :: Int.in(0, 15),
+    length :: Int.in(0, 3),
+    number :: Int.in(0, 0xFFFFFF),
+    pc_relative :: Boolean = #false,
+  ) :: Void:
+    add(
+      "macho.RelocationBuilder.number_relocation",
+      offset, type, length, 0, #false, number, pc_relative)
+
+  override method scattered_relocation(
+    offset :: Nat,
+    type :: Int.in(0, 15),
+    length :: Int.in(0, 3),
+    address :: Int.in(0, 0xFFFFFFFF),
+    pc_relative :: Boolean = #false,
+  ) :: Void:
+    def who = "macho.RelocationBuilder.scattered_relocation"
+    when data.cpu_type == #'x86_64
+    | error(~who: who, "x86-64 objects cannot have scattered relocations")
+    check_uint(who, offset, 24, "scattered relocation offset")
+    def high:
+      0x80000000 bits.or (if pc_relative | 0x40000000 | 0) bits.or (length bits.(<<) 28)
+    add_words(who, #false, high bits.or (type bits.(<<) 24) bits.or offset, address)
+
+//==============================================================================
+// The object is written to `out` by `finish`. (The field is public so that the
+// constructor is the default one, which a subclass then extends without any
+// code.)
+class ObjectBuilder(out :: Port.Output):
+  extends ObjectVisitor
+  nonfinal
+
+  private field data :~ Data: Data()
+
+  // The object's data, if anything can be added to it.
+  private method open_data(who :~ String) :~ Data:
+    unless data.state == #'open
+    | error(
+        ~who: who,
+        if data.state == #'new
+        | "object's header has not been set"
+        | "object is already finished")
+    data
+
+  override method set_header(
+    cpu_type :: CpuType,
+    ~cls: cls :: Class = #'macho64,
+    ~byte_order: byte_order :: ByteOrder = #'little,
+    ~cpu_subtype: cpu_subtype :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~flags: flags :: Set.of(HeaderFlag) = Set{},
+  ) :: Void:
+    def who = "macho.ObjectBuilder.set_header"
+    unless data.state == #'new
+    | error(~who: who, "object's header is already set")
+    def header_flags = encode_header_flags(flags)
+    check_uint(who, header_flags, 32, "header flags")
+    data.wide := cls == #'macho64
+    data.big := byte_order == #'big
+    // A number that has a symbol means the same as the symbol, so an enumerated
+    // value is compared with symbols only in the form that decoding gives it.
+    data.cputype := encode_cpu_type(cpu_type)
+    data.cpu_type := decode_cpu_type(data.cputype)
+    data.cpu_subtype := cpu_subtype
+    data.flags := header_flags
+    data.state := #'open
+
+  //----------------------------------------------------------------------------
+  // Load commands
+
+  private method add_command(d :~ Data, c) :~ Void:
+    d.commands := PairList.cons(c, d.commands)
+
+  // Adds a command of the given type whose contents are 32-bit integers.
+  private method add_words(d :~ Data, type :~ Int, words :~ List.of(Int)) :~ Void:
+    def size = 8 + 4 * words.length()
+    def bstr = Bytes.make(size)
+    u32_set(bstr, 0, type, d.big)
+    u32_set(bstr, 4, size, d.big)
+    for (w in words, k in 0 ..):
+      u32_set(bstr, 8 + 4 * k, w, d.big)
+    add_command(d, bstr)
+
+  override method segment(
+    name :: bytes_like = #"",
+    ~max_protection: max_protection :: Int.in(0, 0xFFFFFFFF) = 7,
+    ~initial_protection: initial_protection :: Int.in(0, 0xFFFFFFFF) = 7,
+    ~flags: flags :: Int.in(0, 0xFFFFFFFF) = 0,
+  ) :: Segment:
+    def who = "macho.ObjectBuilder.segment"
+    def d = open_data(who)
+    check_short_name(who, name, "segment name")
+    def seg = ESegment(d, name, max_protection, initial_protection, flags, PairList[])
+    add_command(d, seg)
+    seg
+
+  // Checks what the two kinds of sections have in common, and adds one.
+  private method add_section(
+    who :~ String,
+    segment,
+    segment_name :~ ImmutableBytes,
+    name :~ ImmutableBytes,
+    type :~ SectionType,
+    attributes :~ Set.of(SectionAttribute),
+    address :~ Int,
+    alignment :~ Int,
+    size :~ Int,
+    content :~ maybe(Bytes),
+    reserved2 :~ Int,
+    entry_size :~ maybe(Int),
+  ) :~ ESection:
+    def d = open_data(who)
+    check_owner(
+      who, segment, segment is_a ESegment && (segment :~ ESegment).data, d, "segment")
+    def seg :~ ESegment = segment
+    check_short_name(who, segment_name, "segment name")
+    check_short_name(who, name, "section name")
+    def attribute_bits = encode_section_attributes(attributes)
+    unless (attribute_bits bits.and 0xFF) == 0
+    | error(
+        ~who: who,
+        "section attribute overlaps the section type",
+        error.val(~label: "name", name),
+        error.val(~label: "attributes", attributes))
+    check_uint(who, attribute_bits, 32, "section attributes")
+    check_uint(who, address, d.word_bits, "section address")
+    check_uint(who, size, d.word_bits, "section size")
+    unless (alignment bits.and (alignment - 1)) == 0
+    | error(
+        ~who: who,
+        "section alignment is not a power of two",
+        error.val(~label: "name", name),
+        error.val(~label: "alignment", alignment))
+    unless bits.length(alignment) <= d.word_bits
+    | error(
+        ~who: who,
+        "section alignment exceeds the address size",
+        error.val(~label: "name", name),
+        error.val(~label: "alignment", alignment))
+    def flags = attribute_bits bits.or encode_section_type(type)
+    def s:
+      ESection(
+        d, segment_name, name, flags, address, alignment, size, content, reserved2, entry_size)
+    seg.sections := PairList.cons(s, seg.sections)
+    s
+
+  override method section(
+    segment :: Segment,
+    segment_name :: bytes_like,
+    name :: bytes_like,
+    ~type: given_type :: SectionType = #'regular,
+    ~attributes: attributes :: Set.of(SectionAttribute) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: PosInt = 1,
+    ~reserved2: reserved2 :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~content: content :: bytes_snapshot = #"",
+  ) :: Section:
+    def who = "macho.ObjectBuilder.section"
+    def d = open_data(who)
+    def type = decode_section_type(encode_section_type(given_type))
+    when is_zero_fill_type(type)
+    | error(
+        ~who: who,
+        "section with contents has a zero-fill type",
+        error.val(~label: "name", name),
+        error.val(~label: "type", type))
+    def entry_size = indirect_entry_size(type, reserved2, d.pointer_size)
+    when type == #'symbol_stubs && !entry_size && content.length() > 0
+    | error(
+        ~who: who,
+        "symbol stub section has a reserved2 (stub size) of 0",
+        error.val(~label: "name", name))
+    add_section(
+      who, segment, segment_name, name, type, attributes, address, alignment,
+      content.length(), content, reserved2, entry_size)
+
+  override method zerofill_section(
+    segment :: Segment,
+    segment_name :: bytes_like,
+    name :: bytes_like,
+    size :: Nat,
+    ~type: given_type :: SectionType = #'zerofill,
+    ~attributes: attributes :: Set.of(SectionAttribute) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: PosInt = 1,
+  ) :: Section:
+    def who = "macho.ObjectBuilder.zerofill_section"
+    def type = decode_section_type(encode_section_type(given_type))
+    unless is_zero_fill_type(type)
+    | error(
+        ~who: who,
+        "section without contents does not have a zero-fill type",
+        error.val(~label: "name", name),
+        error.val(~label: "type", type))
+    add_section(
+      who, segment, segment_name, name, type, attributes, address, alignment,
+      size, #false, 0, #false)
+
+  override method symbol_table() :: Void:
+    def who = "macho.ObjectBuilder.symbol_table"
+    def d = open_data(who)
+    when d.has_symtab
+    | error(~who: who, "object already has a symbol table")
+    d.has_symtab := #true
+    add_command(d, #'symtab)
+
+  override method dynamic_symbol_table() :: Void:
+    def who = "macho.ObjectBuilder.dynamic_symbol_table"
+    def d = open_data(who)
+    when d.has_dysymtab
+    | error(~who: who, "object already has a dynamic symbol table")
+    d.has_dysymtab := #true
+    add_command(d, #'dysymtab)
+
+  override method build_version(
+    platform :: Platform,
+    min_os :: Version,
+    ~sdk: sdk :: Version = Version(0),
+    ~tools: tools :: List.of(BuildTool) = [],
+  ) :: Void:
+    def d = open_data("macho.ObjectBuilder.build_version")
+    add_words(
+      d, 0x32,
+      [
+        encode_platform(platform), packed_version(min_os), packed_version(sdk), tools.length(),
+        & (for List:
+             each t in tools
+             each w in [encode_tool(t.tool), packed_version(t.version)]
+             w)])
+
+  override method version_min(
+    platform :: VersionMinPlatform,
+    min_os :: Version,
+    ~sdk: sdk :: Version = Version(0),
+  ) :: Void:
+    def d = open_data("macho.ObjectBuilder.version_min")
+    add_words(
+      d, encode_command_type(version_min_command_type(platform)),
+      [packed_version(min_os), packed_version(sdk)])
+
+  override method linker_option(options :: List.of(bytes_like)) :: Void:
+    def who = "macho.ObjectBuilder.linker_option"
+    def d = open_data(who)
+    def unpadded_size:
+      for values(size = 12) (opt :~ Bytes in options):
+        check_name(who, opt, "linker option")
+        size + opt.length() + 1
+    def size = unpadded_size + (- unpadded_size) mod d.pointer_size
+    def bstr = Bytes.make(size)
+    u32_set(bstr, 0, 0x2D, d.big)
+    u32_set(bstr, 4, size, d.big)
+    u32_set(bstr, 8, options.length(), d.big)
+    for values(pos = 12) (opt :~ Bytes in options):
+      bstr.copy_from(pos, opt)
+      pos + opt.length() + 1
+    add_command(d, bstr)
+
+  override method link_edit_data(type :: CommandType, content :: bytes_snapshot) :: Void:
+    def who = "macho.ObjectBuilder.link_edit_data"
+    def d = open_data(who)
+    def code = encode_command_type(type)
+    unless decode_command_type(code) is_a LinkEditDataType
+    | error(
+        ~who: who,
+        "type is not a link-edit data command type",
+        error.val(~label: "type", type))
+    add_command(d, LinkEdit(code, content))
+
+  override method raw_command(type :: CommandType, content :: bytes_snapshot) :: Void:
+    def who = "macho.ObjectBuilder.raw_command"
+    def d = open_data(who)
+    def code = encode_command_type(type)
+    when is_interpreted_command_type(decode_command_type(code))
+    | error(
+        ~who: who,
+        "type is that of a command with a method of its own",
+        error.val(~label: "type", type))
+    unless content.length() mod d.pointer_size == 0
+    | error(
+        ~who: who,
+        "content length is not a multiple of " +& d.pointer_size,
+        error.val(~label: "length", content.length()))
+    def bstr = Bytes.make(8 + content.length())
+    u32_set(bstr, 0, code, d.big)
+    u32_set(bstr, 4, bstr.length(), d.big)
+    bstr.copy_from(8, content)
+    add_command(d, bstr)
+
+  //----------------------------------------------------------------------------
+  // Symbols
+
+  private method add_symbol(
+    who :~ String,
+    d :~ Data,
+    name :~ ImmutableBytes,
+    alias_id :~ maybe(Int),
+    n_type :~ Int,
+    n_sect :~ Int,
+    section :~ maybe(ESection),
+    description :~ Int,
+    value :~ Int,
+  ) :~ ESymbol:
+    def id:
+      d.strings.add(name)
+        || error(
+             ~who: who,
+             "symbol name contains a NUL character",
+             error.val(~label: "name", name))
+    def s = ESymbol(d, name, id, alias_id, n_type, n_sect, section, description, value)
+    d.symbols := PairList.cons(s, d.symbols)
+    s
+
+  override method symbol(
+    name :: bytes_like,
+    ~section: section :: Any.of(#'undefined, #'absolute, #'prebound) || Section || Alias = #'undefined,
+    ~value: value :: Nat = 0,
+    ~external: external :: Boolean = #false,
+    ~private_external: private_external :: Boolean = #false,
+    ~description: description :: Int.in(0, 0xFFFF) = 0,
+  ) :: Symbol:
+    def who = "macho.ObjectBuilder.symbol"
+    def d = open_data(who)
+    check_uint(who, value, d.word_bits, "symbol value")
+    def (kind, defining, alias_id):
+      match section
+      | #'undefined: values(0x0, #false, #false)
+      | #'absolute: values(0x2, #false, #false)
+      | #'prebound: values(0xC, #false, #false)
+      | a :: Alias:
+          unless value == 0
+          | error(
+              ~who: who,
+              "symbol that is an alias has a nonzero value",
+              error.val(~label: "name", name),
+              error.val(~label: "value", value))
+          // Checked first, so that no name is added if either is bad.
+          check_name(who, name, "symbol name")
+          values(
+            0xA, #false,
+            d.strings.add(a.name)
+              || error(
+                   ~who: who,
+                   "alias target name contains a NUL character",
+                   error.val(~label: "name", a.name)))
+      | ~else: values(0xE, as_section(who, d, section), #false)
+    def n_type:
+      kind bits.or (if external | 0x01 | 0) bits.or (if private_external | 0x10 | 0)
+    add_symbol(who, d, name, alias_id, n_type, 0, defining, description, value)
+
+  override method stab(
+    name :: bytes_like,
+    type :: StabType,
+    ~section_number: section_number :: Byte = 0,
+    ~value: value :: Nat = 0,
+    ~description: description :: Int.in(0, 0xFFFF) = 0,
+  ) :: Symbol:
+    def who = "macho.ObjectBuilder.stab"
+    def d = open_data(who)
+    check_uint(who, value, d.word_bits, "symbol value")
+    add_symbol(
+      who, d, name, #false, encode_stab_type(type), section_number, #false, description, value)
+
+  //----------------------------------------------------------------------------
+  // Whatever refers to symbols
+
+  // Each section of symbol pointers or stubs needs an indirect symbol for every
+  // entry, which `finish` checks for one that this isn't called for.
+  override method set_indirect_symbols(section :: Section, symbols :: List) :: Void:
+    def who = "macho.ObjectBuilder.set_indirect_symbols"
+    def d = open_data(who)
+    def s = as_section(who, d, section)
+    match s.entry_size
+    | stride :: Int:
+        unless symbols.length() * stride == s.size
+        | error(
+            ~who: who,
+            "section's content does not have one entry per indirect symbol",
+            error.val(~label: "name", s.nm),
+            error.val(~label: "indirect symbols", symbols.length()),
+            error.val(~label: "entry size", stride),
+            error.val(~label: "content length", s.size))
+    | ~else:
+        unless symbols == []
+        | error(
+            ~who: who,
+            "section's type does not allow indirect symbols",
+            error.val(~label: "name", s.nm))
+    for (sym in symbols):
+      match sym
+      | #'local || #'absolute || #'local_absolute: #void
+      | sym :: Symbol: as_symbol(who, d, sym)
+      | ~else: error(~who: who, "invalid indirect symbol", error.val(~label: "symbol", sym))
+    s.indirect_symbols := symbols
+
+  // The relocations are added after any that the section already has.
+  override method relocations(section :: Section) :: RelocationBuilder:
+    def who = "macho.ObjectBuilder.relocations"
+    def d = open_data(who)
+    def s = as_section(who, d, section)
+    unless s.content
+    | error(
+        ~who: who,
+        "section without contents cannot have relocations",
+        error.val(~label: "name", s.nm))
+    unless s.relocations
+    | s.relocations := Relocations()
+    _RelocationBuilder()(d, s.relocations)
+
+  //----------------------------------------------------------------------------
+
+  override method finish() :: Void:
+    out.write_bytes(write_object(open_data("macho.ObjectBuilder.finish")))
+    data.state := #'finished
+    out.flush()

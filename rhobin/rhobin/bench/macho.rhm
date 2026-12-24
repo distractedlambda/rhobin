@@ -1,14 +1,18 @@
 #lang rhombus/static
 
-// Benchmarks for decoding and encoding Mach-O objects, over the compiler
+// Benchmarks for decoding and building Mach-O objects, over the compiler
 // output in the tests' fixtures and over large synthetic objects whose
 // per-element costs dominate. Run directly with
 //   racket rhobin/rhobin/bench/macho.rhm --help
 
 import:
-  rhobin/macho
-  "harness.rhm" open
   "../tests/macho/common.rhm" as common
+  "harness.rhm" open
+  rhobin/macho/builder open
+  rhobin/macho/command open
+  rhobin/macho/decode open
+  rhobin/macho/header open
+  rhobin/macho/visitor open
 
 export:
   benchmarks
@@ -34,245 +38,253 @@ class Rng(mutable state :: Nat):
     (state bits.(>>) 33) mod limit
 
 //==============================================================================
-// Fixtures: small objects produced by compilers.
-
-def fixture_names = [
-  "hello-arm64.o", "hello-arm64_32.o", "hello-armv7.o", "hello-i386.o", "hello-x86_64.o",
-  "extras-i386.o"]
-
-def fixture_bytes :: Function.of_arity(0):
-  memo(fun (): for List (name in fixture_names): common.fixture_bytes(name))
-
-def fixture_objects :: Function.of_arity(0):
-  memo(
-    fun ():
-      for List (bstr in fixture_bytes() :~ List):
-        macho.Object.from_bytes(bstr))
-
-//==============================================================================
-// Synthetic objects.
+// Synthetic objects. Each function prepares the parts of one, such as names,
+// and returns a function that builds it.
 
 // A long, C++-like name, unique for each `i`.
-fun long_name(prefix :: String, i :: Nat) :: String:
-  "__ZN6rhobin5macho9synthetic" ++ prefix ++ "_module" ++ to_string(i div 100)
-    ++ "_function_with_a_long_name" ++ to_string(i) ++ "EPKcmRNS_6ObjectE"
+fun long_name(prefix :: String, i :: Nat) :: Bytes:
+  def name:
+    "__ZN6rhobin5macho9synthetic" ++ prefix ++ "_module" ++ to_string(i div 100)
+      ++ "_function_with_a_long_name" ++ to_string(i) ++ "EPKcmRNS_6ObjectE"
+  name.utf8_bytes().snapshot()
+
+fun zeros(size :: Nat) :: Bytes:
+  Bytes.make(size).snapshot()
 
 // Lots of symbols with long names, many of them sharing storage as suffixes of
 // others, in the order that a dynamic symbol table requires; a symbol-pointer
 // section with an indirect symbol for each undefined symbol; and a few
 // sections that the defined symbols are in.
 fun symbols_object(
-  cls :: macho.Class,
-  byte_order :: macho.ByteOrder,
-  cpu_type :: macho.CpuType,
+  cls :: Class,
+  byte_order :: ByteOrder,
+  cpu_type :: CpuType,
   count :: Nat,
-) :: macho.Object:
+) :: Function.of_arity(1):
   def rng = Rng(count)
   def pointer_size = if cls == #'macho64 | 8 | 4
   def nlocal = count * 4 div 10
   def nextdef = count * 3 div 10
   def nundef = count - nlocal - nextdef
-  fun name_for(i :: Nat) :: String:
-    def name = long_name("sym", i - i mod 2)
-    // Every other name is a suffix of the one before it.
-    if i mod 2 == 0 | name | name.substring(20, name.length())
-  def symbols :: List.of(macho.SymbolEntry):
-    for List (i in 0 .. count):
-      cond
-      | i < nlocal && i mod 10 == 0:
-          macho.Stab(
-            ~name: name_for(i), ~type: #'fun, ~section_number: 1,
-            ~description: rng.next(0x10000), ~value: rng.next(1 bits.(<<) 30))
-      | i < nlocal:
-          macho.Symbol(
-            ~name: name_for(i), ~section: rng.next(3),
-            ~description: rng.next(0x10000), ~value: rng.next(1 bits.(<<) 30))
-      | i < nlocal + nextdef:
-          macho.Symbol(
-            ~name: name_for(i), ~section: rng.next(3), ~external: #true,
-            ~private_external: i mod 3 == 0, ~value: rng.next(1 bits.(<<) 30))
-      | ~else:
-          macho.Symbol(~name: name_for(i), ~external: #true)
-  def sections :: List.of(macho.Section):
-    [macho.ContentSection(
-       ~segment: "__TEXT", ~name: "__text", ~attributes: Set{#'pure_instructions},
-       ~alignment: 4, ~content: Bytes.make(16384, 0xCC).snapshot()),
-     macho.ContentSection(
-       ~segment: "__DATA", ~name: "__data", ~address: 16384, ~alignment: 8,
-       ~content: Bytes.make(4096, 0x5A).snapshot()),
-     macho.ZeroFillSection(
-       ~segment: "__DATA", ~name: "__bss", ~address: 20480, ~alignment: 8, ~size: 65536),
-     macho.ContentSection(
-       ~segment: "__DATA", ~name: "__la_symbol_ptr", ~address: 86016,
-       ~alignment: pointer_size, ~type: #'lazy_symbol_pointers,
-       ~content: Bytes.make(nundef * pointer_size, 0).snapshot(),
-       ~indirect_symbols:
-         for List (i in nlocal + nextdef .. count):
-           if i mod 50 == 0 | #'local | i)]
-  macho.Object(
-    ~cls: cls,
-    ~byte_order: byte_order,
-    ~cpu_type: cpu_type,
-    ~flags: Set{#'subsections_via_symbols},
-    ~commands: [
-      macho.SegmentCommand(~sections: sections),
-      macho.SymbolTableCommand(~symbols: symbols),
-      macho.DynamicSymbolTableCommand()])
+  def names :: Array:
+    for Array (i in 0 .. count):
+      def name = long_name("sym", i - i mod 2)
+      // Every other name is a suffix of the one before it.
+      if i mod 2 == 0 | name | name.subbytes(20, name.length()).snapshot()
+  def section_numbers :: Array:
+    for Array (i in 0 .. count): rng.next(3)
+  def descriptions :: Array:
+    for Array (i in 0 .. count): rng.next(0x10000)
+  def offsets :: Array:
+    for Array (i in 0 .. count): rng.next(1 bits.(<<) 30)
+  def text = Bytes.make(16384, 0xCC).snapshot()
+  def data = Bytes.make(4096, 0x5A).snapshot()
+  def pointers = zeros(nundef * pointer_size)
+  fun (b :: ObjectBuilder):
+    b.set_header(
+      cpu_type, ~cls: cls, ~byte_order: byte_order, ~flags: {#'subsections_via_symbols})
+    def seg = b.segment()
+    def sections:
+      Array(
+        b.section(
+          seg, "__TEXT", "__text",
+          ~attributes: {#'pure_instructions}, ~alignment: 4, ~content: text),
+        b.section(seg, "__DATA", "__data", ~address: 16384, ~alignment: 8, ~content: data),
+        b.zerofill_section(seg, "__DATA", "__bss", 65536, ~address: 20480, ~alignment: 8))
+    def la_symbol_ptr:
+      b.section(
+        seg, "__DATA", "__la_symbol_ptr",
+        ~address: 86016, ~alignment: pointer_size, ~type: #'lazy_symbol_pointers,
+        ~content: pointers)
+    b.symbol_table()
+    b.dynamic_symbol_table()
+    for (i in 0 .. nlocal):
+      if i mod 10 == 0
+      | b.stab(
+          names[i], #'fun,
+          ~section_number: 1, ~value: offsets[i], ~description: descriptions[i])
+      | b.symbol(
+          names[i],
+          ~section: sections[section_numbers[i]], ~value: offsets[i],
+          ~description: descriptions[i])
+    for (i in nlocal .. nlocal + nextdef):
+      b.symbol(
+        names[i],
+        ~section: sections[section_numbers[i]], ~value: offsets[i], ~external: #true,
+        ~private_external: i mod 3 == 0)
+    b.set_indirect_symbols(
+      la_symbol_ptr,
+      for List (i in nlocal + nextdef .. count):
+        def sym = b.symbol(names[i], ~external: #true)
+        if i mod 50 == 0 | #'local | sym)
+    b.finish()
 
 // Many sections, each with many relocations. In 32-bit objects, a third of
 // the relocations are pairs of scattered relocations (as for
 // GENERIC_RELOC_SECTDIFF and GENERIC_RELOC_PAIR).
 fun relocations_object(
-  cls :: macho.Class,
-  byte_order :: macho.ByteOrder,
-  cpu_type :: macho.CpuType,
+  cls :: Class,
+  byte_order :: ByteOrder,
+  cpu_type :: CpuType,
   nsections :: Nat,
   per_section :: Nat,
-) :: macho.Object:
+) :: Function.of_arity(1):
   def rng = Rng(nsections * per_section)
   def scattered = cpu_type != #'x86_64
   def nsyms = 500
-  def symbols :: List.of(macho.SymbolEntry):
-    for List (i in 0 .. nsyms):
-      if i < 250
-      | macho.Symbol(~name: long_name("reloc", i), ~section: i mod nsections, ~value: i * 16)
-      | macho.Symbol(~name: long_name("extern", i), ~external: #true)
-  fun relocation(k :: Nat) :: macho.RelocationEntry:
-    def offset = 8 * k
-    cond
-    | scattered && k mod 6 == 0:
-        macho.ScatteredRelocation(
-          ~offset: offset, ~type: 2, ~length: 2, ~value: rng.next(1 bits.(<<) 32))
-    | scattered && k mod 6 == 1:
-        macho.ScatteredRelocation(
-          ~offset: 0, ~type: 1, ~length: 2, ~value: rng.next(1 bits.(<<) 32))
-    | k mod 2 == 0:
-        macho.Relocation(
-          ~offset: offset, ~type: rng.next(16), ~length: 3, ~pc_relative: #true,
-          ~extern: #true, ~symbol_number: rng.next(nsyms))
-    | ~else:
-        macho.Relocation(
-          ~offset: offset, ~type: rng.next(16), ~length: 2,
-          ~symbol_number: 1 + rng.next(nsections))
-  def sections :: List.of(macho.Section):
-    for List (s in 0 .. nsections):
-      macho.ContentSection(
-        ~segment: "__TEXT", ~name: "__text" ++ to_string(s), ~address: s * 8 * per_section,
-        ~alignment: 4, ~attributes: Set{#'pure_instructions, #'some_instructions},
-        ~content: Bytes.make(8 * per_section, s mod 256).snapshot(),
-        ~relocations: for List (k in 0 .. per_section): relocation(k))
-  macho.Object(
-    ~cls: cls,
-    ~byte_order: byte_order,
-    ~cpu_type: cpu_type,
-    ~commands: [
-      macho.SegmentCommand(~sections: sections),
-      macho.SymbolTableCommand(~symbols: symbols),
-      macho.DynamicSymbolTableCommand()])
+  def names :: Array:
+    for Array (i in 0 .. nsyms): long_name(if i < 250 | "reloc" | "extern", i)
+  def contents :: Array:
+    for Array (s in 0 .. nsections): Bytes.make(8 * per_section, s mod 256).snapshot()
+  def types :: Array:
+    for Array (k in 0 .. nsections * per_section): rng.next(16)
+  // Numbers of symbols or sections, or addresses.
+  def targets :: Array:
+    for Array (k in 0 .. nsections * per_section):
+      cond
+      | scattered && k mod per_section mod 6 < 2: rng.next(1 bits.(<<) 32)
+      | k mod per_section mod 2 == 0: rng.next(nsyms)
+      | ~else: rng.next(nsections)
+  fun (b :: ObjectBuilder):
+    b.set_header(cpu_type, ~cls: cls, ~byte_order: byte_order)
+    def seg = b.segment()
+    def sections:
+      for Array (s in 0 .. nsections):
+        b.section(
+          seg, "__TEXT", "__text" ++ to_string(s),
+          ~address: s * 8 * per_section, ~alignment: 4,
+          ~attributes: {#'pure_instructions, #'some_instructions},
+          ~content: contents[s])
+    b.symbol_table()
+    b.dynamic_symbol_table()
+    def symbols:
+      for Array (i in 0 .. nsyms):
+        if i < 250
+        | b.symbol(names[i], ~section: sections[i mod nsections], ~value: i * 16)
+        | b.symbol(names[i], ~external: #true)
+    for (section in sections, s in 0 ..):
+      def rb = b.relocations(section)
+      for (k in 0 .. per_section):
+        def offset = 8 * k
+        def i = s * per_section + k
+        cond
+        | scattered && k mod 6 == 0: rb.scattered_relocation(offset, 2, 2, targets[i])
+        | scattered && k mod 6 == 1: rb.scattered_relocation(0, 1, 2, targets[i])
+        | k mod 2 == 0: rb.symbol_relocation(offset, types[i], 3, symbols[targets[i]], #true)
+        | ~else: rb.section_relocation(offset, types[i], 2, sections[targets[i]])
+      rb.finish()
+    b.finish()
 
 // Many load commands of every kind, including many segment commands with a
 // few sections each.
 fun commands_object(
-  cls :: macho.Class,
-  byte_order :: macho.ByteOrder,
-  cpu_type :: macho.CpuType,
+  cls :: Class,
+  byte_order :: ByteOrder,
+  cpu_type :: CpuType,
   count :: Nat,
-) :: macho.Object:
+) :: Function.of_arity(1):
   def rng = Rng(count)
-  fun version() :: macho.Version:
-    macho.Version(rng.next(20), rng.next(10), rng.next(10))
-  fun command(i :: Nat) :: macho.Command:
-    match i mod 6
-    | 0:
-        macho.SegmentCommand(
-          ~name: "__SEG" ++ to_string(i),
-          ~sections:
-            for List (k in 0 .. 3):
-              macho.ContentSection(
-                ~segment: "__SEG" ++ to_string(i), ~name: "__sect" ++ to_string(k),
-                ~address: 64 * k, ~alignment: 4, ~content: Bytes.make(64, k).snapshot()))
-    | 1:
-        macho.BuildVersionCommand(
-          ~platform: #'macos, ~min_os: version(), ~sdk: version(),
-          ~tools: [
-            macho.BuildTool(~tool: #'clang, ~version: version()),
-            macho.BuildTool(~tool: #'ld, ~version: version())])
-    | 2: macho.VersionMinCommand(~platform: #'ios, ~min_os: version(), ~sdk: version())
-    | 3:
-        macho.LinkerOptionCommand(
-          ~options: ["-framework", "Foundation" ++ to_string(i), "-lc++"])
-    | 4:
-        macho.LinkEditDataCommand(
-          ~type: #'data_in_code,
-          ~content: Bytes.make(8 * (1 + rng.next(8)), i mod 256).snapshot())
-    | ~else:
-        macho.RawCommand(~type: #'uuid, ~content: Bytes.make(16, i mod 256).snapshot())
-  macho.Object(
-    ~cls: cls,
-    ~byte_order: byte_order,
-    ~cpu_type: cpu_type,
-    ~commands: for List (i in 0 .. count): command(i))
+  def versions :: Array:
+    for Array (i in 0 .. 4 * count): Version(rng.next(20), rng.next(10), rng.next(10))
+  def segment_contents:
+    for Array (k in 0 .. 3): Bytes.make(64, k).snapshot()
+  def contents :: Array:
+    for Array (i in 0 .. count):
+      Bytes.make(if i mod 6 == 4 | 8 * (1 + rng.next(8)) | 16, i mod 256).snapshot()
+  def names :: Array:
+    for Array (i in 0 .. count):
+      (if i mod 6 == 0 | "__SEG" | "Foundation") ++ to_string(i)
+  fun (b :: ObjectBuilder):
+    b.set_header(cpu_type, ~cls: cls, ~byte_order: byte_order)
+    for (i in 0 .. count):
+      match i mod 6
+      | 0:
+          def seg = b.segment(names[i])
+          for (k in 0 .. 3):
+            b.section(
+              seg, names[i], "__sect" ++ to_string(k),
+              ~address: 64 * k, ~alignment: 4, ~content: segment_contents[k])
+      | 1:
+          b.build_version(
+            #'macos, versions[4 * i],
+            ~sdk: versions[4 * i + 1],
+            ~tools: [
+              BuildTool(~tool: #'clang, ~version: versions[4 * i + 2]),
+              BuildTool(~tool: #'ld, ~version: versions[4 * i + 3])])
+      | 2: b.version_min(#'ios, versions[4 * i], ~sdk: versions[4 * i + 1])
+      | 3: b.linker_option(["-framework", names[i], "-lc++"])
+      | 4: b.link_edit_data(#'data_in_code, contents[i])
+      | ~else: b.raw_command(#'uuid, contents[i])
+    b.finish()
 
 //==============================================================================
-// Benchmarks: a decoding and an encoding benchmark for each input.
+// Each input yields benchmarks of decoding the object (with a visitor that does
+// nothing) and of re-encoding it; and, for a synthetic object, of building it.
 
-fun object_benchmarks(name :: String, make :: Function.of_arity(0)) :: List.of(Benchmark):
-  def object = memo(make)
-  def bytes = memo(fun (): (object() :~ macho.Object).to_bytes())
-  [Benchmark(
-     "macho/decode/" ++ name,
-     fun ():
-       def bstr :: Bytes = bytes()
-       Workload(fun (): macho.Object.from_bytes(bstr), ~bytes: bstr.length())),
-   Benchmark(
-     "macho/encode/" ++ name,
-     fun ():
-       def obj :: macho.Object = object()
-       Workload(fun (): obj.to_bytes(), ~bytes: (bytes() :~ Bytes).length()))]
+class Walker():
+  extends ObjectVisitor
+  override method relocations(section): RelocationVisitor()
 
-fun fixture_benchmarks(name :: String, indices :: List.of(Nat)) :: List.of(Benchmark):
-  [Benchmark(
-     "macho/decode/" ++ name,
-     fun ():
-       def bstrs :: List.of(Bytes) = for List (i in indices): (fixture_bytes() :~ List)[i]
-       Workload(
-         fun (): for (bstr in bstrs): macho.Object.from_bytes(bstr),
-         ~bytes: for values(sum = 0) (bstr in bstrs): sum + bstr.length())),
-   Benchmark(
-     "macho/encode/" ++ name,
-     fun ():
-       def objs :: List.of(macho.Object):
-         for List (i in indices): (fixture_objects() :~ List)[i]
-       Workload(
-         fun (): for (obj in objs): obj.to_bytes(),
-         ~bytes:
-           for values(sum = 0) (i in indices):
-             sum + ((fixture_bytes() :~ List)[i] :~ Bytes).length()))]
+fun build(make :: Function.of_arity(1)) :: Bytes:
+  def out = Port.Output.open_bytes()
+  make(ObjectBuilder(out))
+  out.get_bytes()
+
+// The `get` function returns the files that one call processes.
+fun decoding_benchmarks(name :: String, get :: Function.of_arity(0)) :: List.of(Benchmark):
+  for List (op in [#'decode, #'reencode]):
+    Benchmark(
+      "macho/" +& op +& "/" ++ name,
+      fun ():
+        def bstrs :: List.of(Bytes) = get()
+        Workload(
+          match op
+          | #'decode:
+              fun ():
+                for (bstr in bstrs): decode(bstr, Walker())
+          | #'reencode:
+              fun ():
+                for (bstr in bstrs):
+                  build(fun (b): decode(bstr, b)),
+          ~bytes: for values(sum = 0) (bstr in bstrs): sum + bstr.length()))
+
+fun fixture_benchmarks(name :: String, files :: List.of(String)) :: List.of(Benchmark):
+  decoding_benchmarks(name, memo(fun (): files.map(common.fixture_bytes)))
+
+fun synthetic_benchmarks(name :: String, prepare :: Function.of_arity(0)) :: List.of(Benchmark):
+  def make = memo(prepare)
+  def bytes = memo(fun (): build(make()))
+  decoding_benchmarks("synthetic-" ++ name, fun (): [bytes()])
+    ++ [Benchmark(
+          "macho/build/synthetic-" ++ name,
+          fun ():
+            def f :: Function = make()
+            Workload(fun (): build(f), ~bytes: (bytes() :~ Bytes).length()))]
 
 def benchmarks :: List.of(Benchmark):
-  fixture_benchmarks("fixture-arm64", [0])
-    ++ fixture_benchmarks("fixture-i386", [3])
-    ++ fixture_benchmarks("fixtures-all", for List (i in 0 .. fixture_names.length()): i)
-    ++ object_benchmarks(
-      "synthetic-symbols-10k",
+  fixture_benchmarks("fixture-arm64", ["hello-arm64.o"])
+    ++ fixture_benchmarks("fixture-i386", ["hello-i386.o"])
+    ++ fixture_benchmarks("fixtures-all", common.fixture_names)
+    ++ synthetic_benchmarks(
+      "symbols-10k",
       fun (): symbols_object(#'macho64, #'little, #'arm64, 10000))
-    ++ object_benchmarks(
-      "synthetic-symbols-10k-32be",
+    ++ synthetic_benchmarks(
+      "symbols-10k-32be",
       fun (): symbols_object(#'macho32, #'big, #'powerpc, 10000))
-    ++ object_benchmarks(
-      "synthetic-relocations-50k",
+    ++ synthetic_benchmarks(
+      "relocations-50k",
       fun (): relocations_object(#'macho64, #'little, #'x86_64, 50, 1000))
-    ++ object_benchmarks(
-      "synthetic-relocations-50k-32",
+    ++ synthetic_benchmarks(
+      "relocations-50k-32",
       fun (): relocations_object(#'macho32, #'little, #'x86, 50, 1000))
-    ++ object_benchmarks(
-      "synthetic-relocations-50k-32be",
+    ++ synthetic_benchmarks(
+      "relocations-50k-32be",
       fun (): relocations_object(#'macho32, #'big, #'powerpc, 50, 1000))
-    ++ object_benchmarks(
-      "synthetic-commands-3k",
+    ++ synthetic_benchmarks(
+      "commands-3k",
       fun (): commands_object(#'macho64, #'little, #'arm64, 3000))
-    ++ object_benchmarks(
-      "synthetic-commands-3k-32be",
+    ++ synthetic_benchmarks(
+      "commands-3k-32be",
       fun (): commands_object(#'macho32, #'big, #'powerpc, 3000))
 
 module main:
