@@ -88,14 +88,20 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
   field outside_symbols :: MutableMap = MutableMap()
   // Offsets of the labels to make, by section index.
   field wanted :: MutableMap = MutableMap()
-  // ELF section names that more than one section has.
-  field duplicate_names :: Set:
+  // ELF section names that don't refer to a section in assembly: those that
+  // more than one section has, or that a section with a `unique` ID has
+  // since it clashes with one that the assembler defines.
+  field ambiguous_names :: Set:
     def counts :: MutableMap = MutableMap()
     for (s :: Section in l.sections):
       counts[s.full_name] := (counts.get(s.full_name, 0) :~ Int) + 1
-    for Set ((k, v) in counts):
-      skip_when (v :~ Int) <= 1
-      k
+    for Set (s :: Section in l.sections):
+      def clashes:
+        match l.object
+        | obj :: elf.Object: clashes_with_predefined(obj.sections[s.index])
+        | ~else: #false
+      skip_when (counts[s.full_name] :~ Int) <= 1 && !clashes
+      s.full_name
   field generated :: Map:
     match l.object
     | obj :: macho.Object:
@@ -207,7 +213,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
   method location_text(loc :: Location) :: String:
     def sec :: maybe(Section) = sections.get(loc.section, #false)
     cond
-    | format == #'elf && sec && !duplicate_names.contains((sec :~ Section).name):
+    | format == #'elf && sec && !ambiguous_names.contains((sec :~ Section).name):
         name((sec :~ Section).name) ++ hex_signed(loc.offset)
     | placeable(loc):
         want(loc)
@@ -521,7 +527,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     match e.symbol
     | loc :: Location:
         e.specifier == "PLT" && l.arch == #'x86_64 && sections.has_key(loc.section)
-          && duplicate_names.contains((sections[loc.section] :~ Section).name)
+          && ambiguous_names.contains((sections[loc.section] :~ Section).name)
     | ~else: #false
 
   // The location of an instruction's target that its kept references
@@ -995,49 +1001,73 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     match sec
     | r :: elf.RawSection when r.type == #'llvm_addrsig: #void
     | ~else:
-        directive(".section " ++ elf_section_spec(obj, s, sec))
+        elf_section_directive(s)
         when sec.alignment > 1
         | directive(".p2align " ++ to_string(log2(sec.alignment)))
         body(s)
 
-  method elf_section_spec(obj :: elf.Object, s :: Section, sec :: elf.Section) :: String:
+  // Sections (by index) that have had a `.section` directive, which are the
+  // ones that another can link to.
+  field elf_started :: MutableSet = MutableSet()
+
+  // The `.section` directive of an ELF section, after that of the section
+  // that it links to, if that one hasn't been started yet. A link names a
+  // symbol in the section that's defined already, which is the section's
+  // own symbol if its name tells it apart, and otherwise a label.
+  method elf_section_directive(s :: Section) :: Void:
+    def obj = elf_object()
+    def is_started = elf_started.contains(s.index)
+    elf_started.add(s.index)
+    fun link_label(i :: Nat) :: String:
+      label_prefix(i) ++ "link"
+    def link:
+      match elf_link(obj, sections, s.index)
+      | i :: Nat:
+          unless elf_started.contains(i)
+          | elf_section_directive(sections[i])
+          def nm = (sections[i] :~ Section).name
+          if ambiguous_names.contains(nm) | link_label(i) | name(nm)
+      | ~else: "0"
+    directive(".section " ++ elf_section_spec(obj, s, obj.sections[s.index], link))
+    when !is_started && elf_linked.contains(s.index) && ambiguous_names.contains(s.name)
+    | emit(link_label(s.index) ++ ":")
+
+  // The sections that others link to.
+  field elf_linked :: Set:
+    match l.object
+    | obj :: elf.Object:
+        for Set (s :: Section in l.sections):
+          def link = elf_link(obj, sections, s.index)
+          skip_when !link
+          link
+    | ~else: Set{}
+
+  method elf_section_spec(
+    obj :: elf.Object,
+    s :: Section,
+    sec :: elf.Section,
+    link :: String,
+  ) :: String:
     def group = elf_group(obj, s.index)
-    def flags :: String:
-      String.append(
-        & for List (f in [[#'alloc, "a"], [#'write, "w"], [#'execinstr, "x"], [#'merge, "M"],
-                          [#'strings, "S"], [#'tls, "T"], [#'gnu_retain, "R"],
-                          [#'exclude, "e"], [#'link_order, "o"]]):
-          def [flag, letter] = f
-          skip_when !sec.flags.contains(flag)
-          letter,
-        if group | "G" | "",
-        & for List (f in sec.flags):
-          def letter:
-            match f
-            | 0x20000000 when l.arch == #'aarch64: "y"
-            | 0x10000000 when l.arch == #'x86_64: "l"
-            | ~else: #false
-          skip_when !letter
-          letter)
-    def (type, entsize, link):
+    def flags = elf_flags_text(if group | sec.flags ++ {#'group} | sec.flags, l.arch)
+    def (type, entsize):
       match sec
-      | r :: elf.RawSection: values(elf_type_name(r.type), r.entry_size, r.link)
-      | _ :: elf.NoBitsSection: values("@nobits", 0, #false)
+      | r :: elf.RawSection: values(elf_type_name(r.type), r.entry_size)
+      | _ :: elf.NoBitsSection: values("@nobits", 0)
     String.append(
       name(sec.name),
       ",\"",
       flags,
       "\",",
       type,
-      if sec.flags.contains(#'merge) | "," ++ to_string(entsize) | "",
+      if sec.flags.contains(#'merge) || type == "@llvm_cfi_jump_table"
+      | "," ++ to_string(entsize)
+      | "",
+      if sec.flags.contains(#'link_order) | "," ++ link | "",
       match group
       | [sig :: Bytes, comdat]: "," ++ name(sig) ++ (if comdat | ",comdat" | "")
       | ~else: "",
-      match link
-      | i :: Nat when sec.flags.contains(#'link_order) && i < obj.sections.length():
-          "," ++ name((obj.sections[i] :~ elf.Section).name)
-      | ~else: "",
-      if duplicate_names.contains(sec.name) | ",unique," ++ to_string(s.index) | "")
+      if elf_unique.contains(s.index) | ",unique," ++ to_string(s.index) | "")
 
   // The signature and COMDAT flag of the group that a section belongs to,
   // if any.
@@ -1062,6 +1092,24 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           each m: grp.members
           values(m, [sig, grp.comdat])
     | ~else: {}
+
+  // Sections that need a `unique` ID, since LLVM's assembler would take them
+  // for an earlier section: one with the same name, group, and linked-to
+  // section, or one that it defines itself.
+  field elf_unique :: Set:
+    match l.object
+    | obj :: elf.Object:
+        def (_, unique):
+          for values(seen :: Set = Set{}, unique :: Set = Set{}) (s :: Section in l.sections):
+            def group = elf_groups.get(s.index, #false)
+            def link = elf_link(obj, sections, s.index)
+            def key = [s.name, group, link]
+            if seen.contains(key)
+                 || (!group && !link && clashes_with_predefined(obj.sections[s.index]))
+            | values(seen, unique ++ {s.index})
+            | values(seen ++ {key}, unique)
+        unique
+    | ~else: Set{}
 
   //============================================================================
   // Mach-O
@@ -1198,6 +1246,14 @@ fun relocates_with_symbol(arch :: Arch, spec :: maybe(String)) :: Boolean:
 fun signed_term(n :: Int) :: String:
   if n < 0 | "- " ++ hex(-n) | "+ " ++ hex(n)
 
+// The index of the section that an ELF section with SHF_LINK_ORDER links to,
+// if it's among `sections` (a map by index).
+fun elf_link(obj :: elf.Object, sections :: Map, index :: Nat) :: maybe(Nat):
+  match obj.sections[index]
+  | r :: elf.RawSection when r.flags.contains(#'link_order):
+      r.link && sections.has_key(r.link) && r.link
+  | ~else: #false
+
 fun inst_text(word :: Int) :: String:
   ".inst 0x" ++ hex_padded(word, 8)
 
@@ -1230,6 +1286,61 @@ fun uleb_list(b :: Bytes) :: List.of(Nat):
       | loop(pos + 1, acc, v2, shift + 7)
       | loop(pos + 1, acc.add(v2), 0, 0)
 
+// The flags of a `.section` directive: letters, or a number if there are
+// flags without one (such as SHF_COMPRESSED).
+fun elf_flags_text(flags :: Set, arch :: Arch) :: String:
+  def table :: List:
+    [[#'alloc, "a", 0x2], [#'write, "w", 0x1], [#'execinstr, "x", 0x4], [#'merge, "M", 0x10],
+     [#'strings, "S", 0x20], [#'tls, "T", 0x400], [#'gnu_retain, "R", 0x200000],
+     [#'exclude, "e", 0x80000000], [#'link_order, "o", 0x80], [#'group, "G", 0x200],
+     [#'info_link, #false, 0x40], [#'os_nonconforming, #false, 0x100],
+     [#'compressed, #false, 0x800]]
+  fun letter_and_bit(f) :: List:
+    match f
+    | 0x20000000 when arch == #'aarch64: ["y", f]
+    | 0x10000000 when arch == #'x86_64: ["l", f]
+    | n :: Int: [#false, n]
+    | ~else: [#false, 0]
+  def rows:
+    (for List ([flag, letter, bit] in table):
+       skip_when !flags.contains(flag)
+       [letter, bit])
+      ++ (for List (f in flags):
+            skip_when !(f is_a Int)
+            letter_and_bit(f))
+  if (for all ([letter, _] in rows): letter)
+  | String.append(& for List ([letter, _] in rows): letter)
+  | "0x" ++ hex_digits(for values(n :: Int = 0) ([_, bit :: Int] in rows): n + bit)
+
+// Whether an ELF section has the name of one that LLVM's assembler defines
+// itself, but not the same type, flags, or entry size, which is an error
+// unless the section has a `unique` ID.
+fun clashes_with_predefined(sec :: elf.Section) :: Boolean:
+  def name = utf8_string(sec.name, 0, sec.name.length())
+  def expected:
+    cond
+    | name.starts_with(".debug_"):
+        def dwo = if name.ends_with(".dwo") | Set{#'exclude} | Set{}
+        if name.contains("_str.") || name.ends_with("_str")
+        | [#'progbits, {#'merge, #'strings} ++ dwo, 1]
+        | [#'progbits, dwo, 0]
+    | name.starts_with(".rodata.cst"):
+        [#'progbits, {#'alloc, #'merge}, String.to_int(name.substring(11, name.length()))]
+    | ~else:
+        match name
+        | ".text": [#'progbits, {#'alloc, #'execinstr}, 0]
+        | ".data" || ".data.rel.ro": [#'progbits, {#'alloc, #'write}, 0]
+        | ".bss": [#'nobits, {#'alloc, #'write}, 0]
+        | ".tdata": [#'progbits, {#'alloc, #'write, #'tls}, 0]
+        | ".tbss": [#'nobits, {#'alloc, #'write, #'tls}, 0]
+        | ".rodata" || ".gcc_except_table" || ".eh_frame": [#'progbits, {#'alloc}, 0]
+        | ~else: #false
+  def actual:
+    match sec
+    | r :: elf.RawSection: [r.type, r.flags, if r.flags.contains(#'merge) | r.entry_size | 0]
+    | ~else: [#'nobits, sec.flags, 0]
+  expected && actual != expected
+
 fun elf_type_name(type) :: String:
   match type
   | #'progbits: "@progbits"
@@ -1240,6 +1351,14 @@ fun elf_type_name(type) :: String:
   | #'llvm_linker_options: "@llvm_linker_options"
   | #'llvm_dependent_libraries: "@llvm_dependent_libraries"
   | #'llvm_offloading: "@llvm_offloading"
+  | #'llvm_odrtab: "@llvm_odrtab"
+  | #'llvm_jt_sizes: "@llvm_jt_sizes"
+  | #'llvm_cfi_jump_table: "@llvm_cfi_jump_table"
+  | #'llvm_call_graph: "@llvm_call_graph"
+  | #'llvm_part_ehdr: "@0x6fff4c06"
+  | #'llvm_part_phdr: "@0x6fff4c07"
+  | #'gnu_sframe: "@0x6ffffff4"
+  | #'gnu_attributes: "@0x6ffffff5"
   | #'llvm_lto: "@llvm_lto"
   | #'llvm_sympart: "@llvm_sympart"
   | #'llvm_bb_addr_map: "@llvm_bb_addr_map"

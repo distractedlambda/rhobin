@@ -553,7 +553,10 @@ More specifically, the assembly reproduces:
   @item{every section with contents, in the object's order,
   with a @tt{.section} directive for its flags, type, entry
   size, section group, and linked-to section (for ELF, with
-  a @tt{unique} ID where several sections share a name), or
+  a @tt{unique} ID where several sections share a name, or
+  where a section shares the name of one that LLVM's
+  assembler defines itself, such as @tt{.data}, but not its
+  type or flags), or
   for its segment, type, and attributes (for Mach-O),
   followed by a @tt{.p2align} for its alignment;},
 
@@ -657,9 +660,18 @@ The following are known not to round-trip:
 
   @item{In ELF, a second local symbol with the same name as
   another in the same object, which assembly cannot define;
-  a symbol beyond the end of its section; and the flag of a
-  compressed section (@tt{SHF_COMPRESSED}), whose contents
-  are reproduced as they are, but without the flag.},
+  a local symbol whose name starts with @tt{.L}, which the
+  assembler leaves out of the symbol table; a symbol beyond
+  the end of its section; the entry size of a section
+  without the @tt{SHF_MERGE} flag (such as GCC's
+  @tt{.init_array}); and the section symbol of a relocation
+  that needs a @tt{.reloc} directive, if its section needs a
+  @tt{unique} ID or is compressed, since the directive can
+  only name a label at the section's start instead.},
+
+  @item{An AArch64 @tt{movprfx} before an instruction that
+  cannot have one (as when data is decoded as code), which
+  LLVM's assembler rejects.},
 
   @item{In Mach-O, the @tt{LC_DATA_IN_CODE} entries (i.e.,
   @tt{.data_region} directives) and linker optimization

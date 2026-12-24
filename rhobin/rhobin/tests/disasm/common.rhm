@@ -81,11 +81,12 @@ def types_fixture_names :: List.of(String):
   for List (target in ["x86_64-linux-gnu", "i386-linux-gnu", "aarch64-linux-gnu"]):
     "types-" ++ target ++ ".o"
 
-// The fixtures assembled from other `.s` files: sections and symbols with
-// all kinds of attributes, branches between atoms, and sections of stubs with
-// indirect symbols, for Mach-O.
+// The fixtures assembled from other `.s` files: for ELF, sections and
+// symbols with all kinds of attributes; and for Mach-O, likewise, and
+// branches between atoms, and sections of stubs with indirect symbols.
 def attribute_fixture_names :: List.of(String):
-  ["attrs-x86_64-apple-macos11.o", "attrs-arm64-apple-macos11.o", "attrs-i386-apple-macos10.7.o",
+  ["sections-x86_64-linux-gnu.o", "flags-x86_64-linux-gnu.o",
+   "attrs-x86_64-apple-macos11.o", "attrs-arm64-apple-macos11.o", "attrs-i386-apple-macos10.7.o",
    "atoms-x86_64-apple-macos11.o",
    "stubs-arm64-apple-macos11.o", "stubs-i386-apple-macos10.7.o"]
 
