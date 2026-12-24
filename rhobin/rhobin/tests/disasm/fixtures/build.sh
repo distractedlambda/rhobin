@@ -22,7 +22,7 @@ for target in x86_64-linux-gnu aarch64-linux-gnu i386-linux-gnu x86_64-apple-mac
   $CC -O2 $o2 -std=c++17 prog.cc -o "cc-O2-$target.o"
   $CC -O0 $o0 -std=c++17 prog.cc -o "cc-O0-$target.o"
 done
-for source in relocs-*.s attrs-*.s atoms-*.s stubs-*.s; do
+for source in relocs-*.s types-*.s attrs-*.s atoms-*.s stubs-*.s; do
   name=${source%.s}
   llvm-mc -triple="${name#*-}" -filetype=obj "$source" -o "$name.o"
 done

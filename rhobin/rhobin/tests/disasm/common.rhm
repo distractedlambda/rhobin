@@ -20,6 +20,7 @@ export:
   vector_fixture_names
   reloc_fixture_names
   locals_fixture_names
+  types_fixture_names
   attribute_fixture_names
   llvm_mc
   find_tool
@@ -73,6 +74,12 @@ def reloc_fixture_names :: List.of(String):
 def locals_fixture_names :: List.of(String):
   for List (target in ["x86_64-linux-gnu", "i386-linux-gnu", "aarch64-linux-gnu"]):
     "locals-" ++ target ++ ".o"
+
+// The fixtures assembled from `types-*.s`, with relocations that LLVM's
+// assembler wouldn't make for the expressions that they stand for.
+def types_fixture_names :: List.of(String):
+  for List (target in ["x86_64-linux-gnu", "i386-linux-gnu", "aarch64-linux-gnu"]):
+    "types-" ++ target ++ ".o"
 
 // The fixtures assembled from other `.s` files: sections and symbols with
 // all kinds of attributes, branches between atoms, and sections of stubs with

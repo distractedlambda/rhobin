@@ -1,0 +1,189 @@
+#lang rhombus/static
+
+// Randomized round trips through LLVM's assembler:
+//
+// - of raw code that is random bytes, with symbols at random addresses in
+//   and around it, which must reassemble to the same bytes, without
+//   relocations; and
+// - of the ELF fixtures with some of their relocations changed to other
+//   types, symbols, and addends, which must reassemble to the same contents
+//   and relocations, even though the types often don't suit the
+//   instructions or data they apply to.
+//
+// The base seed is chosen afresh on every run; replay a run with
+//   RHOBIN_TEST_SEED=<seed> raco test <this file>
+// RHOBIN_TEST_TRIALS sets the number of trials of each kind (a piece of raw
+// code, or the changes to a fixture). Skipped without `llvm-mc`.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhombus/envvar
+  rhombus/random open
+  rhobin/elf
+  rhobin/disasm
+  lib("rhobin/disasm/private/reloc_names.rhm").elf_reloc_name
+  "common.rhm" open
+
+fun env_nat(name :: String, default :: Nat) :: Nat:
+  match envvar.getenv(name)
+  | s :: String:
+      match String.to_int(s)
+      | n :: Nat: n
+      | ~else: error(~who: "random.rhm", "expected a natural number", error.val(~label: name, s))
+  | ~else: default
+
+def base_seed = env_nat("RHOBIN_TEST_SEED", Random().random(1 bits.(<<) 31))
+def trials = env_nat("RHOBIN_TEST_TRIALS", 10)
+
+def rnd :: Random:
+  def r = Random()
+  parameterize { Random.current: r }:
+    rkt.#{random-seed}(base_seed)
+  r
+
+fun pick(items :: List):
+  items[rnd.random(items.length())]
+
+fun chance(p :: Real) :: Boolean:
+  rnd.random() < p
+
+fun syntaxes(arch :: disasm.Arch) :: List:
+  if arch == #'aarch64 | [#'att] | [#'att, #'intel]
+
+//==============================================================================
+// Raw code
+
+// Bytes that start a branch or a prefix (x86), or that are the last of a
+// PC-relative instruction (AArch64).
+fun likely_bytes(arch :: disasm.Arch) :: List.of(Byte):
+  match arch
+  | #'aarch64: [0x14, 0x97, 0x54, 0x34, 0x10, 0x90, 0x58, 0x36]
+  | ~else: [0xE8, 0xE9, 0xEB, 0x74, 0x0F, 0xC5, 0x62, 0x66, 0x48]
+
+fun random_code(arch :: disasm.Arch, n :: Nat) :: Bytes:
+  def b = Bytes.make(n)
+  for (i in 0 .. n):
+    def likely:
+      if arch == #'aarch64
+      | i mod 4 == 3 && chance(0.5)
+      | chance(0.2)
+    def byte = if likely | pick(likely_bytes(arch)) | rnd.random(256)
+    // (LLVM's assembler rejects an SVE `movprfx`, whose last byte is 0x04,
+    // before an instruction that can't have one.)
+    b[i] := if arch == #'aarch64 && byte == 0x04 | 0x05 | byte
+  b
+
+// What's wrong with a round trip of random code, or `#false`.
+fun raw_problem(arch :: disasm.Arch) :: maybe(List):
+  def n = 1 + rnd.random(1000)
+  def code = random_code(arch, n)
+  def address = pick([0, 0x1000, 0x7FFFFF00, 0xFFFFE000])
+  def symbols:
+    for Map (i in 0 .. rnd.random(12)):
+      values("s" ++ to_string(i), math.max(0, address - 100) + rnd.random(n + 200))
+  def l = disasm.disassemble_bytes(code, ~arch: arch, ~address: address, ~symbols: symbols)
+  def syntax = pick(syntaxes(arch))
+  def aliases = chance(0.5)
+  try:
+    def obj :~ elf.Object:
+      assemble(l.to_assembly(~aliases: aliases, ~syntax: syntax), l.triple ++ "-linux-gnu")
+    match code_sections(obj)
+    | [[_, content, []], & _]: content != code.snapshot() && [arch, syntax, "different code"]
+    | ~else: [arch, syntax, "relocations"]
+    ~catch e :: Exn: [arch, syntax, e.message]
+
+when llvm_mc
+| check:
+    for List:
+      each arch: [#'aarch64, #'x86_64, #'x86]
+      each i: 0 .. trials
+      def p = raw_problem(arch)
+      skip_when !p
+      ["seed", base_seed, "trial", i, p]
+    ~is []
+
+//==============================================================================
+// Relocations
+
+// The types of an ELF machine's relocations that objects have (rather than
+// only linked files).
+fun relocation_types(machine) :: List.of(Int):
+  for List (type in 1 .. 1100):
+    def name = elf_reloc_name(machine, type)
+    skip_when (!name
+                 || (for any (s in ["NONE", "COPY", "GLOB_DAT", "JUMP_SLOT", "RELATIVE", "DTPMOD"]):
+                       (name :~ String).contains(s)))
+    type
+
+// An object with some of its relocations changed.
+fun mutate(obj :: elf.Object) :: elf.Object:
+  def types = relocation_types(obj.machine)
+  def secs = obj.sections
+  fun random_symbol(table :: Nat) :: Nat:
+    def syms = (secs[table] :~ elf.SymbolTableSection).symbols
+    def i = rnd.random(syms.length())
+    def sym :~ elf.Symbol = syms[i]
+    if sym.type == #'file || (sym.type != #'section && (sym.name == #"" || is_mapping_symbol(sym)))
+    | random_symbol(table)
+    | i
+  elf.Object(
+    ~cls: obj.cls,
+    ~byte_order: obj.byte_order,
+    ~machine: obj.machine,
+    ~section_names: obj.section_names,
+    ~sections: for List (s in secs):
+                 match s
+                 | r :: elf.RelocationSection:
+                     def size = (secs[r.target] :~ elf.RawSection).content.length()
+                     def relocations:
+                       for List (rel :: elf.Relocation in r.relocations):
+                         if chance(0.5) && rel.offset + 8 <= size
+                         | elf.Relocation(
+                             ~offset: rel.offset,
+                             ~symbol: if chance(0.3) | random_symbol(r.symbol_table) | rel.symbol,
+                             ~type: pick(types),
+                             ~addend: if r.rela && chance(0.5) | rnd.random(40) - 20 | rel.addend)
+                         | rel
+                     elf.RelocationSection(
+                       ~name: r.name,
+                       ~flags: r.flags,
+                       ~alignment: r.alignment,
+                       ~symbol_table: r.symbol_table,
+                       ~target: r.target,
+                       ~rela: r.rela,
+                       ~relocations: relocations)
+                 | ~else: s)
+
+fun is_mapping_symbol(sym :: elf.Symbol) :: Boolean:
+  sym.name.length() >= 2 && sym.name[0] == Char"$".to_int()
+
+fun mutation_problem(name :: String) :: maybe(List):
+  def obj = mutate(load(name))
+  def l = disasm.disassemble(obj)
+  def syntax = pick(syntaxes(l.arch))
+  try:
+    def obj2 = assemble(l.to_assembly(~syntax: syntax), l.triple)
+    def differences:
+      for List:
+        each [a :: List, b :: List]:
+          for List (a in content_sections(obj), b in content_sections(obj2)): [a, b]
+        skip_when a == b
+        def [name, content, relocations :: List] = a
+        def lost:
+          for List (r in relocations):
+            skip_when (b[2] :~ List).contains(r)
+            r
+        [name, if content == b[1] | "relocations" | "contents", lost]
+    differences != [] && [name, syntax, & differences]
+    ~catch e :: Exn: [name, syntax, e.message]
+
+when llvm_mc
+| check:
+    for List:
+      each i: 0 .. trials
+      each target: ["x86_64-linux-gnu", "i386-linux-gnu", "aarch64-linux-gnu"]
+      def source :~ String = pick(["c-O0-", "c-O2-", "cc-O2-", "relocs-"])
+      def p = mutation_problem(source ++ target ++ ".o")
+      skip_when !p
+      ["seed", base_seed, "trial", i, p]
+    ~is []

@@ -177,13 +177,30 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           s
     set.add(loc.offset)
 
-  // Whether a label can be placed at a location.
+  // Whether a label can be placed at a location: where a line of code
+  // starts, or anywhere in data but inside a relocated field.
   method placeable(loc :: Location) :: Boolean:
     match sections.get(loc.section, #false)
     | s :: Section:
         loc.offset >= 0 && loc.offset <= s.size
-          && (!s.code || (boundaries[s.index] :~ Set).contains(loc.offset))
+          && (if s.code
+              | (boundaries[s.index] :~ Set).contains(loc.offset)
+              | !field_insides(s).contains(loc.offset))
     | ~else: #false
+
+  // The offsets inside the relocated fields of a data section.
+  field field_inside_cache :: MutableMap = MutableMap()
+  method field_insides(s :: Section) :: Set:
+    match field_inside_cache.get(s.index, #false)
+    | set :: Set: set
+    | ~else:
+        def set:
+          for Set:
+            each r :: Relocation: s.relocations
+            each off: r.offset + 1 .. r.offset + r.size
+            off
+        field_inside_cache[s.index] := set
+        set
 
   // The text for a location in an expression: the name of an ELF section
   // (as its section symbol) plus an offset, or a label.
@@ -326,6 +343,11 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
                                     r))
           | ~else: data(d)
     labels_at(s.size)
+    // Relocations at the end of the section or after it, which no line has
+    // (such as an R_X86_64_NONE that only refers to a symbol).
+    for (r :: Relocation in s.relocations):
+      when r.offset >= s.size
+      | directive(reloc_directive(r, r.offset - s.size))
     // Labels outside the section (from references beyond its end), and the
     // symbols of raw code outside it.
     for (off in extra):
@@ -349,8 +371,8 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     def covered :: List:
       if text.starts_with(".inst ")
       | []
-      | for List (r :: Ref in kept_refs(c)):
-          skip_when !text.contains(expr(r.expr))
+      | for List (r :: Ref in kept_refs(s, c)):
+          skip_when !text.contains(expr(ref_expr(c, r)))
           r.relocation
     if c.relocations == []
     | [text]
@@ -377,11 +399,37 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           ++ (match r.symbol | n :: Bytes: name_string(n) | ~else: "")
 
   // The references of an instruction that assembly can express: those
-  // whose relocations LLVM's assembler would make against the same symbol.
-  method kept_refs(c :: Code) :: List.of(Ref):
+  // whose relocations LLVM's assembler would make, with the same type and
+  // against the same symbol.
+  method kept_refs(s :: Section, c :: Code) :: List.of(Ref):
     for List (r :: Ref in c.refs):
-      skip_when !keeps_symbol(r.relocation, r.expr.specifier)
+      skip_when !(keeps_symbol(r.relocation, r.expr.specifier) && keeps_type(s, c, r))
       r
+
+  method keeps_type(s :: Section, c :: Code, r :: Ref) :: Boolean:
+    match r.relocation
+    | rel :: Relocation when format == #'elf:
+        def e = ref_expr(c, r)
+        match c.instruction
+        | i :: aarch64.Instruction:
+            a64_elf_makes_type(rel.type_name, i, e.specifier)
+              && !(a64_is_near(i) && is_resolved(rel, s))
+        | i :: x86.Instruction:
+            x64_elf_makes_type(rel.type_name, i, r.field :~ Int, e) && !is_section_plt(e)
+              && !(!e.specifier && is_resolved(rel, s))
+    | ~else: #true
+
+  // Whether LLVM's assembler computes a PC-relative reference in a section
+  // instead of making a relocation, since it's to a local symbol (or the
+  // section symbol) in the same section.
+  method is_resolved(r :: Relocation, s :: Section) :: Boolean:
+    r.pc_relative
+      && (match r.section
+          | i :: Nat: i == s.index
+          | ~else:
+              match elf_local_symbols.get(r.symbol, #false)
+              | sym :: elf.Symbol: sym.section == s.index
+              | ~else: #false)
 
   // Whether LLVM's assembler makes a relocation against the symbol that an
   // expression names (with the specifier `spec`), rather than against the
@@ -408,6 +456,26 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         | ~else: #true
     | ~else: #true
 
+  // Whether an ELF relocation's symbol is in a section, in which case LLVM's
+  // assembler computes its distance from there instead of making a
+  // relocation.
+  method is_symbol_in(r :: Relocation, s :: Section) :: Boolean:
+    match r.section
+    | i :: Nat: i == s.index
+    | ~else: elf_symbol_sections.get(r.symbol, #false) == s.index
+
+  // The sections (by index) that define ELF symbols, by name.
+  field elf_symbol_sections :: Map:
+    match l.object
+    | obj :: elf.Object:
+        for Map:
+          each s: obj.sections
+          skip_when !(s is_a elf.SymbolTableSection)
+          each sym :: elf.Symbol: (s :~ elf.SymbolTableSection).symbols
+          skip_when !(sym.section is_a Nat && sym.type != #'section)
+          values(sym.name, sym.section)
+    | ~else: {}
+
   // Local ELF symbols defined in sections, by name.
   field elf_local_symbols :: Map:
     match l.object
@@ -426,12 +494,42 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           | m
     | ~else: {}
 
+  // The expression of an instruction's reference, for the assembler. An
+  // x86-64 branch to a label gets a PLT32 relocation without the specifier
+  // too, and must do without it where it refers to a section by a label (see
+  // `location_text`), since the specifier would make the assembler keep the
+  // label in the relocation.
+  method ref_expr(c :: Code, r :: Ref) :: Expr:
+    def e = r.expr
+    match e.symbol
+    | loc :: Location when is_section_plt(e):
+        def target = Location(loc.section, loc.offset + e.addend)
+        if placeable(target) | Expr(~symbol: target) | e
+    | ~else:
+        match r.relocation
+        | rel :: Relocation when format == #'elf && l.arch == #'x86_64:
+            Expr(
+              ~symbol: e.symbol,
+              ~addend: e.addend,
+              ~specifier: x64_elf_specifier(rel.type_name, c.instruction, e),
+              ~minus: e.minus)
+        | ~else: e
+
+  // Whether an expression has the PLT specifier for a section that only a
+  // label can refer to.
+  method is_section_plt(e :: Expr) :: Boolean:
+    match e.symbol
+    | loc :: Location:
+        e.specifier == "PLT" && l.arch == #'x86_64 && sections.has_key(loc.section)
+          && duplicate_names.contains((sections[loc.section] :~ Section).name)
+    | ~else: #false
+
   // The location of an instruction's target that its kept references
   // leave as a number: where the listing found it, or else in the same
   // section.
   method branch_location(s :: Section, c :: Code, t :: Int) :: Location:
     match c.target
-    | loc :: Location when kept_refs(c).length() == c.refs.length(): loc
+    | loc :: Location when kept_refs(s, c).length() == c.refs.length(): loc
     | ~else: Location(s.index, t - s.address)
 
   // The text of the instruction's relocatable field (AArch64) or branch
@@ -462,12 +560,12 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         | ~else: #false
 
   method instruction_text(s :: Section, c :: Code) :: String:
-    def refs = kept_refs(c)
+    def refs = kept_refs(s, c)
     match c.instruction
     | i :: aarch64.Instruction:
         def field:
           match refs
-          | [r :: Ref, & _]: expr(r.expr)
+          | [r :: Ref, & _]: expr(ref_expr(c, r))
           | ~else: target_text(s, c, refs)
         // An instruction that can't have its field is `.inst`, and its
         // relocation then a `.reloc` (see `code_lines`).
@@ -482,7 +580,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
             // A field that can't keep its size with a symbol (see
             // `x86.Instruction.symbolize`) keeps its value, and its
             // relocation is then a `.reloc` (see `code_lines`).
-            acc.symbolize(r.field :~ Nat, x86.Symbolic(expr(r.expr)), ~relocated: #true)
+            acc.symbolize(r.field :~ Nat, x86.Symbolic(expr(ref_expr(c, r))), ~relocated: #true)
               || acc
         // A branch target without a relocation needs a label (where a
         // RIP-relative displacement can stay a number).
@@ -522,6 +620,13 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
   method local_target(loc :: Location, s :: Section, c :: Code) :: String:
     def target_sec :~ Section = sections[loc.section]
     def address = target_sec.address + loc.offset
+    // The address without wrapping around 32 bits, for offsets from it that
+    // the assembler can relate to the instruction.
+    def unwrapped:
+      if l.arch == #'x86
+      | def next = c.address + (c.instruction :~ x86.Instruction).size
+        next + ((address - next + 0x80000000) mod 0x100000000) - 0x80000000
+      | address
     def near = !has_atoms || same_atom(loc, s, c)
     match near && local_symbols.get([loc.section, loc.offset], #false)
     | n :: Bytes: name(n)
@@ -534,7 +639,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
             def [a :: Int, n :: Bytes] = raw_symbol_before(address)
             when a < target_sec.address || a > target_sec.address + target_sec.size
             | outside_symbols[n] := a
-            name(n) ++ hex_signed(address - a)
+            name(n) ++ hex_signed(unwrapped - a)
         | ~else:
             def here_name :: String:
               match local_symbols.get([s.index, c.offset], #false)
@@ -543,7 +648,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
                   def here = Location(s.index, c.offset)
                   want(here)
                   label_name(here)
-            here_name ++ hex_signed(address - c.address)
+            here_name ++ hex_signed(unwrapped - c.address)
 
   method same_atom(loc :: Location, s :: Section, c :: Code) :: Boolean:
     def numbers :~ MutableMap = atoms[s.index]
@@ -578,27 +683,20 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     def last:
       for values(pos :: Int = d.offset) (k in 0 .. evs.length()):
         def [off :: Int, r] = evs[k]
-        cond
-        | off < pos: pos // overlapping; the bytes are already out
+        bytes_items(items, s, d, pos, off)
+        match r
+        | rel :: Relocation:
+            // A relocation that shares bytes with the next one is emitted on
+            // its own, without its bytes.
+            def size = math.min(rel.size, end - off)
+            if k + 1 < evs.length() && ((evs[k + 1] :~ List)[0] :~ Int) < off + size
+            | items.add(reloc_directive(rel, 0))
+              off
+            | items.add(data_reloc(s, d, rel, off, size))
+              off + size
         | ~else:
-            bytes_items(items, s, d, pos, off)
-            match r
-            | rel :: Relocation:
-                // Another relocation at the same place is emitted first, on
-                // its own.
-                def shared:
-                  k + 1 < evs.length()
-                    && ((evs[k + 1] :~ List)[0] :~ Int) == off
-                    && (evs[k + 1] :~ List)[1] is_a Relocation
-                if shared
-                | items.add(reloc_directive(rel, 0))
-                  off
-                | def size = math.min(rel.size, end - off)
-                  items.add(data_reloc(s, d, rel, off, size))
-                  off + size
-            | ~else:
-                items.add(off)
-                off
+            items.add(off)
+            off
     bytes_items(items, s, d, last, end)
     items.snapshot()
 
@@ -660,7 +758,8 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           | ~else: #false
         match natural
         | [dir :: String, pcrel, n, & spec] when (n == size && zero
-                                                    && keeps_symbol(rel, specifier(spec))):
+                                                    && keeps_symbol(rel, specifier(spec))
+                                                    && !(pcrel && is_symbol_in(rel, s))):
             def sym:
               match rel.section
               | i :: Nat: Location(i, 0)
@@ -1092,7 +1191,7 @@ fun relocates_with_symbol(arch :: Arch, spec :: maybe(String)) :: Boolean:
           // offsets, and TLS offsets.
           s.starts_with("got") || s.starts_with("dtprel") || s.starts_with("tprel")
             || s == "plt"
-      | ~else: s == "GOT" || s == "PLT" || s == "GOTPCREL"
+      | ~else: s == "GOT" || s == "PLT" || s == "GOTPCREL" || s == "GOTPCREL_NORELAX"
   | ~else: #false
 
 // `+ 0x10` or `- 0x10`.

@@ -13,6 +13,8 @@ export:
   a64_kind
   a64_target
   a64_elf_ref
+  a64_elf_makes_type
+  a64_is_near
   a64_macho_ref
   a64_text
   a64_is_reserved
@@ -167,6 +169,56 @@ fun a64_elf_ref(
   | [spec, kind]:
       a64_kind(i) == kind
         && Ref(~expr: Expr(~symbol: symbol, ~addend: r.addend, ~specifier: spec), ~relocation: r)
+  | ~else: #false
+
+// Whether LLVM's assembler encodes an instruction in the same way with the
+// reference that `a64_elf_ref` gives for a relocation of the type
+// `type_name`, and gives it a relocation of that type.
+fun a64_elf_makes_type(
+  type_name :: String,
+  i :: aarch64.Instruction,
+  spec :: maybe(String),
+) :: Boolean:
+  cond
+  | type_name == "R_AARCH64_TLSDESC_LD_PREL19":
+      // (LLVM 23 makes an R_AARCH64_LD_PREL_LO19 for `:tlsdesc:` here.)
+      #false
+  | type_name.ends_with("_HI12"):
+      // The assembler shifts the immediate of an `add` with one of these.
+      is_shifted_add(i)
+  | spec && a64_kind(i) == #'mov: keeps_move(i, spec)
+  | ~else: #true
+
+// Whether an instruction's reference is one that LLVM's assembler computes
+// (whatever its specifier) if it's to a local symbol in the same section: a
+// distance from the instruction, rather than from its page.
+fun a64_is_near(i :: aarch64.Instruction) :: Boolean:
+  match a64_kind(i)
+  | #'b || #'bl || #'condbr || #'tstbr || #'literal || #'adr: #true
+  | ~else: #false
+
+// Whether LLVM's assembler encodes a `movz`, `movn`, or `movk` in the same
+// way with a specifier for its immediate. The specifier determines the
+// shift, and one for a signed group of a thread-local offset makes a `movz`
+// a `movn` (since the linker chooses between them by the sign), where GNU's
+// assembler keeps the `movz`.
+fun keeps_move(i :: aarch64.Instruction, spec :: String) :: Boolean:
+  def shift:
+    match i.operands
+    | [_, _, aarch64.Shift(_, n)]: n
+    | ~else: 0
+  def group:
+    for values(g = 0) (k in 0 .. 4):
+      if spec.contains("_g" ++ to_string(k)) | k | g
+  def is_signed_tls:
+    (spec.starts_with("tprel_") || spec.starts_with("dtprel_") || spec.starts_with("gottprel_"))
+      && !spec.ends_with("_nc")
+  shift == 16 * group && !(i.opcode == #'movz && is_signed_tls)
+
+// Whether an `add` of an immediate shifts it by 12 bits.
+fun is_shifted_add(i :: aarch64.Instruction) :: Boolean:
+  match i.operands
+  | [_, _, _, aarch64.Shift(_, 12)]: #true
   | ~else: #false
 
 //==============================================================================

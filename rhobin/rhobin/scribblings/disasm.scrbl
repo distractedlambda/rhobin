@@ -593,10 +593,15 @@ More specifically, the assembly reproduces:
 
 A relocation that has no symbolic form in LLVM's syntax,
 because its type has none (such as
-@tt{R_AARCH64_TLSDESC_CALL}, which merely marks a call) or
-because its instruction can be printed exactly only as
-bytes, is reproduced with a @tt{.reloc} directive in an ELF
-object; similarly, the relocations of an
+@tt{R_AARCH64_TLSDESC_CALL}, which merely marks a call),
+because LLVM's assembler would do something else with the
+expression there (such as choosing @tt{R_X86_64_PLT32}
+instead of @tt{R_X86_64_PC32} for a call, making a @tt{movz}
+for a signed thread-local offset a @tt{movn}, or resolving a
+reference to a local symbol in the same section), or because
+its instruction can be printed exactly only as bytes, is
+reproduced with a @tt{.reloc} directive in an ELF object;
+similarly, the relocations of an
 @tt{.llvm.call-graph-profile} section are reproduced with
 @tt{.reloc} directives, rather than as @tt{.cg_profile}
 directives.

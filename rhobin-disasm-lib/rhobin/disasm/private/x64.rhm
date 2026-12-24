@@ -12,6 +12,8 @@ export:
   x64_branch_target
   x64_target
   x64_elf_ref
+  x64_elf_makes_type
+  x64_elf_specifier
   x64_macho_ref
   i386_macho_ref
   i386_macho_expr
@@ -49,9 +51,9 @@ fun is_pc_relative_field(i :: x86.Instruction, f :: x86.Field) :: Boolean:
 //==============================================================================
 // ELF relocations: for each type that an instruction's field can carry, the
 // specifier that makes LLVM's assembler choose it; whether it's PC-relative
-// is the relocation's `pc_relative`. (R_386_GOTPC, an immediate relative to
-// the GOT, is instead what the assembler makes from
-// `_GLOBAL_OFFSET_TABLE_`.) For i386, whose relocations are REL, the addend
+// is the relocation's `pc_relative`. (R_X86_64_GOTPC32 is what the assembler
+// makes from `_GLOBAL_OFFSET_TABLE_`, as is R_386_GOTPC, an immediate
+// relative to the GOT.) For i386, whose relocations are REL, the addend
 // is the value in place.
 
 def elf_table :: Map:
@@ -65,6 +67,7 @@ def elf_table :: Map:
    "R_X86_64_TLSGD": "TLSGD",
    "R_X86_64_TLSLD": "TLSLD",
    "R_X86_64_GOTTPOFF": "GOTTPOFF",
+   "R_X86_64_GOTPC32": #false,
    "R_X86_64_GOTPC32_TLSDESC": "tlsdesc",
    "R_X86_64_64": #false,
    "R_X86_64_32": #false,
@@ -123,6 +126,88 @@ fun x64_elf_ref(
         ~expr: Expr(~symbol: symbol, ~addend: addend, ~specifier: spec),
         ~relocation: r)
   | ~else: #false
+
+// The specifier that makes LLVM's assembler give an instruction a
+// relocation of the type `type_name`, for a reference from `x64_elf_ref`:
+// its own, except that `GOTPCREL` would give a relaxable relocation to some
+// instructions.
+fun x64_elf_specifier(
+  type_name :: String,
+  i :: x86.Instruction,
+  expr :: Expr,
+) :: maybe(String):
+  if type_name == "R_X86_64_GOTPCREL" && expr.addend == 0 && is_relaxable_load(i)
+  | "GOTPCREL_NORELAX"
+  | expr.specifier
+
+// Whether LLVM's assembler gives a relocation of the type `type_name` to
+// `expr` in the field at offset `k` of an instruction, given that the
+// expression is a reference from `x64_elf_ref` (and so for a field of the
+// right size) with the specifier of `x64_elf_specifier`. Some types depend
+// on the instruction too, and LLVM's assembler chooses among them as its
+// `X86MCCodeEmitter` and `X86ELFObjectWriter` do.
+fun x64_elf_makes_type(
+  type_name :: String,
+  i :: x86.Instruction,
+  k :: Int,
+  expr :: Expr,
+) :: Boolean:
+  def enc :~ x86.Encoding = i.encoding
+  def f :~ x86.Field = x64_field(i, k)
+  def is_plain = expr.addend == 0
+  // This always gets a GOTPC relocation (whose addend, in a field that isn't
+  // PC-relative, counts from the start of the instruction).
+  def is_got_base = expr.symbol == #"_GLOBAL_OFFSET_TABLE_" && f.size >= 4
+  match type_name
+  | "R_386_GOTPC": is_got_base && !is_pc_relative_field(i, f)
+  | "R_X86_64_GOTPC32": is_got_base && is_pc_relative_field(i, f)
+  | _ when is_got_base: #false
+  | "R_X86_64_PC32": !(f.kind == #'relative && is_plain && is_near_branch(enc))
+  | "R_X86_64_32": !is_signed_field(enc, f)
+  | "R_X86_64_32S": is_signed_field(enc, f)
+  | "R_X86_64_GOTPCRELX": is_plain && is_relaxable_load(i) && enc.rex == 0
+  | "R_X86_64_REX_GOTPCRELX": is_plain && is_relaxable_load(i) && enc.rex != 0
+  | "R_386_GOT32": !is_relaxable_got_load(enc)
+  | "R_386_GOT32X": is_relaxable_got_load(enc)
+  | ~else: #true
+
+fun is_legacy(enc :: x86.Encoding) :: Boolean:
+  enc.map == 0 && !enc.vex
+
+// A `call`, `jmp`, or `jcc` with a 32-bit offset, which gets a PLT32
+// relocation.
+fun is_near_branch(enc :: x86.Encoding) :: Boolean:
+  (is_legacy(enc) && (enc.opcode == 0xE8 || enc.opcode == 0xE9))
+    || (enc.map == 1 && !enc.vex && enc.opcode >= 0x80 && enc.opcode <= 0x8F)
+
+// Whether a 32-bit field of a 64-bit-mode instruction is sign-extended: a
+// displacement, or the immediate of a 64-bit operation or of a `push`.
+fun is_signed_field(enc :: x86.Encoding, f :: x86.Field) :: Boolean:
+  if f.kind == #'displacement
+  | // (Not the offset of a `mov` between the accumulator and memory.)
+    !(is_legacy(enc) && enc.opcode >= 0xA0 && enc.opcode <= 0xA3)
+  | enc.operand_size == 64 || (is_legacy(enc) && enc.opcode == 0x68)
+
+// Whether an instruction with a RIP-relative operand is one that a linker
+// can relax if it loads from the GOT: a 32-bit or 64-bit `mov` or ALU
+// operation with a memory source, `test`, `leaq`, or an indirect `call` or
+// `jmp`.
+fun is_relaxable_load(i :: x86.Instruction) :: Boolean:
+  def enc :~ x86.Encoding = i.encoding
+  is_legacy(enc)
+    && (match enc.opcode
+        | 0x03 || 0x0B || 0x13 || 0x1B || 0x23 || 0x2B || 0x33 || 0x3B || 0x85 || 0x8B:
+            enc.operand_size >= 32
+        | 0x8D: enc.operand_size == 64
+        | 0xFF:
+            def reg = (enc.modrm bits.(>>) 3) bits.and 7
+            reg == 2 || reg == 4
+        | ~else: #false)
+
+// Whether an instruction in 32-bit mode is a `movl` from memory at a base
+// register plus a displacement, without an index.
+fun is_relaxable_got_load(enc :: x86.Encoding) :: Boolean:
+  is_legacy(enc) && enc.opcode == 0x8B && enc.operand_size == 32 && enc.mod == 2 && enc.sib == -1
 
 //==============================================================================
 // Mach-O relocations, whose addends are in place. For a PC-relative one, the
