@@ -1,7 +1,7 @@
 #lang rhombus/static
 
-// A linker's memory is unmapped once the linker is unreachable. This is
-// checked through /proc/self/maps, so only on Linux.
+// A linker's memory is unmapped once the linker is unreachable, and what it
+// was given stays reachable until then.
 
 import:
   ffi open
@@ -10,34 +10,52 @@ import:
   rhombus/thread open
   "common.rhm" open
 
-// Whether `address` is in a mapping of this process.
 fun mapped(address :: Int) :: Boolean:
-  Port.Input.using ~file "/proc/self/maps":
-    for any (line in Port.Input.current().lines()):
-      def [range, & _] = line.split(" ")
-      def [start, end] = range.split("-")
-      String.to_int(start, ~radix: 16) <= address && address < String.to_int(end, ~radix: 16)
+  permissions(address) !is_a False
 
-// Links the basic fixture, and returns the address of a function in it. When
-// `cyclic`, the callback refers to the linker.
-fun load(cyclic :: Boolean) :: Int:
+// Links two of the fixtures, and returns the address of a function in each.
+// When `cyclic`, the callback refers to the linker.
+fun load(cyclic :: Boolean) :: List.of(Int):
   def linker = jitlink.Linker()
   linker.add_library(Lib.load(#false))
   fun callback(x):
     if cyclic && linker | x + 1 | x + 1
   linker.define("callback", cast ~from ((int_t) -> int_t) ~to (ptr_t) callback)
   linker.add_object(fixture_bytes(host_fixture("basic", "elf")))
+  linker.add_object(fixture_bytes(host_fixture("other", "elf")))
   check int_fun(linker, "selftest")() ~is 0
-  ptr_to_uintptr(linker.resolve("selftest"))
+  def addresses:
+    for List (name in ["selftest", "other_sum"]):
+      ptr_to_uintptr(linker.resolve(name))
+  check (for all (a in addresses): mapped(a)) ~is #true
+  // Keeps the linker reachable until here.
+  check linker.resolve("selftest") is_a ptr_t ~is #true
+  addresses
 
 when system.os() == #'linux
 | for (cyclic in [#false, #true]):
-    def address = load(cyclic)
-    check mapped(address) ~is #true
+    def addresses = load(cyclic)
     // Finalizers run in their own thread after a collection, so wait a bit.
     check:
       for any (i in 0 .. 100):
         memory.gc()
         Thread.sleep(0.01)
-        !mapped(address)
+        for all (a in addresses): !mapped(a)
       ~is #true
+
+// Callbacks stay reachable through the linker alone.
+block:
+  def linker = jitlink.Linker()
+  linker.add_library(Lib.load(#false))
+  fun define_callback():
+    def offset = Box(1)
+    linker.define("callback", cast ~from ((int_t) -> int_t) ~to (ptr_t) (fun (x): x + offset.value))
+  define_callback()
+  linker.add_object(fixture_bytes(host_fixture("basic", "elf")))
+  for (_ in 0 .. 3):
+    memory.gc()
+    // Reuses the memory of anything that was collected.
+    for List (i in 0 .. 100): cast ~from ((int_t) -> int_t) ~to (ptr_t) (fun (x): x - i)
+    check int_int_fun(linker, "call_back")(20) ~is 42
+  // Keeps the linker reachable until here.
+  check linker.resolve("call_back") is_a ptr_t ~is #true

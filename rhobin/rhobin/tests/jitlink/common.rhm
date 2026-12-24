@@ -16,6 +16,7 @@ export:
   new_linker
   int_fun
   int_int_fun
+  permissions
 
 runtime_path.def fixtures: "fixtures"
 
@@ -53,3 +54,14 @@ fun int_fun(linker :: jitlink.Linker, name :: String) :: Function.of_arity(0):
 
 fun int_int_fun(linker :: jitlink.Linker, name :: String) :: Function.of_arity(1):
   cast ((int_t) -> int_t) linker.resolve(name)
+
+// The permissions of the memory at `address` (such as "r-xp"), or `#false` if
+// it isn't mapped. This reads /proc/self/maps, so it works only on Linux.
+fun permissions(address :: Int) :: maybe(String):
+  Port.Input.using ~file "/proc/self/maps":
+    for any (line in Port.Input.current().lines()):
+      def [range, permissions, & _] = line.split(" ")
+      def [start, end] = range.split("-")
+      String.to_int(start, ~radix: 16) <= address
+        && address < String.to_int(end, ~radix: 16)
+        && permissions

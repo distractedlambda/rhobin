@@ -1,0 +1,86 @@
+#lang rhombus/static
+
+// The memory that objects are loaded into: how it is protected, that it holds
+// what it should, and that a failed batch leaves none behind.
+
+import:
+  ffi open
+  rhobin/elf
+  rhobin/jitlink
+  "common.rhm" open
+  "objects.rhm" open
+
+fun address(linker :: jitlink.Linker, name :: String) :: Int:
+  ptr_to_uintptr(linker.resolve(name))
+
+// Each section can be accessed only as it needs to be, including when several
+// of them, from different objects, share a segment.
+when system.os() == #'linux
+| def linker = jitlink.Linker()
+  fun object(suffix :: String):
+    elf_object(
+      host_arch,
+      [code(words(0, 0)), rodata(#"constant"), data(#"variable"), zeros(100000)],
+      for List (name in ["code", "rodata", "data", "bss"], i in 0 ..):
+        global(name ++ suffix, i))
+  linker.add_objects([object("1"), object("2")])
+  for (suffix in ["1", "2"]):
+    check permissions(address(linker, "code" ++ suffix)) ~is "r-xp"
+    check permissions(address(linker, "rodata" ++ suffix)) ~is "r--p"
+    check permissions(address(linker, "data" ++ suffix)) ~is "rw-p"
+    check permissions(address(linker, "bss" ++ suffix)) ~is "rw-p"
+    check permissions(address(linker, "bss" ++ suffix) + 99999) ~is "rw-p"
+
+// Zero-filled data is zero to begin with, and separate from the data that
+// precedes it.
+block:
+  def linker = jitlink.Linker()
+  linker.add_object(
+    elf_object(host_arch, [data(#"\xFF\xFF\xFF", ~alignment: 1), zeros(100001, ~alignment: 1)],
+               [global("ones", 0), global("zeros", 1)]))
+  def zeros_ptr = cast (uint8_t*) linker.resolve("zeros")
+  check (for all (i in 0 .. 100001): mem zeros_ptr[i] == 0) ~is #true
+  for (i in 0 .. 100001):
+    mem zeros_ptr[i] := i mod 251
+  check (for all (i in 0 .. 100001): mem zeros_ptr[i] == i mod 251) ~is #true
+  def ones_ptr = cast (uint8_t*) linker.resolve("ones")
+  check (for List (i in 0 .. 3): mem ones_ptr[i]) ~is [255, 255, 255]
+
+// A batch that fails after its memory has been mapped, whether because a
+// value doesn't fit or because a definition conflicts, leaves none of it
+// behind.
+when system.os() == #'linux
+| fun virtual_memory() :: Nat:
+    Port.Input.using ~file "/proc/self/status":
+      for any (line in Port.Input.current().lines()):
+        line.starts_with("VmSize:")
+          && block:
+               def [n, "kB"] = line.split(":")[1].trim().split(" ")
+               1024 * String.to_int(n) :: Nat
+  def gigabyte = 2 ** 30
+  def linker = jitlink.Linker()
+  linker.define("taken", uintptr_to_ptr(0x1000))
+  def [conflicting, overflowing]:
+    [elf_object(host_arch, [zeros(gigabyte)], [global("taken", 0)]),
+     // R_AARCH64_ABS16 or R_X86_64_32S of the address of the data itself
+     elf_object(
+       host_arch, [data(Bytes.make(8)), zeros(gigabyte)], [global("d", 0)],
+       {0: [[0, if host_arch == #'aarch64 | 0x103 | 11, "d", 0]]})]
+  def before = virtual_memory()
+  for (_ in 0 .. 10):
+    check linker.add_object(conflicting) ~throws "symbol is already defined"
+    check linker.add_object(overflowing) ~throws "relocation value is out of range"
+  check virtual_memory() - before < gigabyte ~is #true
+  // The measure works.
+  linker.add_object(elf_object(host_arch, [zeros(gigabyte)], [global("big", 0)]))
+  check virtual_memory() - before >= gigabyte ~is #true
+
+// Absolute symbols aren't relocated, and an object that has nothing else
+// needs no memory.
+block:
+  def linker = jitlink.Linker()
+  linker.add_object(
+    elf_object(
+      host_arch, [],
+      [elf.Symbol(~name: "absolute", ~section: #'absolute, ~value: 0x12340, ~binding: #'global)]))
+  check address(linker, "absolute") ~is 0x12340
