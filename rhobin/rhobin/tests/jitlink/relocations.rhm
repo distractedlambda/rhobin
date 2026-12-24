@@ -242,6 +242,15 @@ block:
     | result :: Bytes:
         check adrp.field.ref(result) ~is 4096 * pages
 
+// The very end of a region's contents can be relocated, however small the
+// place is.
+for ([type, size] in [[0x101, 8], [0x102, 4], [0x103, 2]]):
+  def obj:
+    elf_object(
+      #'aarch64, [data(Bytes.make(size), ~alignment: 1)], [], {0: [[0, type, #false, 0x1234]]})
+  def (_, image, _) = link([obj])
+  check image ~is_now le_bytes([0x1234], size)
+
 // Relocations for an instruction that they don't apply to are rejected,
 // rather than corrupting it.
 block:

@@ -58,9 +58,12 @@ fun apply_fixup(
     unless ok
     | fail("value is out of range", v)
     store(v, bytes)
-  def insn = u32_ref(image, pos, #false)
+  // Only for kinds that apply to an instruction, since the image can end less
+  // than 4 bytes after `pos` for others.
+  fun instruction() :: Int:
+    u32_ref(image, pos, #false)
   fun set_insn(keep_mask :: Int, field :: Int):
-    u32_set(image, pos, (insn bits.and keep_mask) bits.or field, #false)
+    u32_set(image, pos, (instruction() bits.and keep_mask) bits.or field, #false)
   // A word-aligned displacement of `width` bits (including the two implicit
   // zero bits), stored shifted right by two at bit `at`.
   fun branch(v :: Int, width :: PosInt, at :: Nat, keep_mask :: Int):
@@ -101,6 +104,7 @@ fun apply_fixup(
       | fail("value is out of range", x - p)
       adr_imm(x - p)
   | #'pageoff12:
+      def insn = instruction()
       def scale:
         cond
         // ADD or SUB (immediate), possibly setting flags.
