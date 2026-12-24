@@ -15,7 +15,7 @@ export:
   a64_elf_ref
   a64_macho_ref
   a64_text
-  a64_is_register
+  a64_is_reserved
   a64_elf_data_directive
 
 //==============================================================================
@@ -219,18 +219,25 @@ fun a64_text(
   | ~else:
       i.to_string(~aliases: aliases, ~exact: exact, ~separator: separator)
 
-// Whether a name would parse as a register, and so needs quotes.
-fun a64_is_register(s :: String) :: Boolean:
+// The names, besides those of numbered registers, that parse as a register,
+// or as the shift or extension that may follow one.
+def reserved_names :: Set.of(String):
+  {"sp", "wsp", "wsp_hi", "xzr", "wzr", "wzr_hi", "lr", "fp", "nzcv", "fpcr", "fpmr", "fpsr", "ffr",
+   "vg", "za", "zt0",
+   "lsl", "lsr", "asr", "ror", "msl", "uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw",
+   "sxtx"}
+
+// Whether a name would parse as something other than a symbol, and so needs
+// quotes.
+fun a64_is_reserved(s :: String) :: Boolean:
   def l = s.downcase()
-  match l
-  | "sp" || "wsp" || "xzr" || "wzr" || "lr" || "fp" || "nzcv": #true
-  | ~else:
-      l.length() >= 2
-        && (match l[0]
-            | Char"x" || Char"w" || Char"b" || Char"h" || Char"s" || Char"d" || Char"q"
-                || Char"v" || Char"z" || Char"p" || Char"c":
-                for all (c in l.substring(1, l.length())): c >= Char"0" && c <= Char"9"
-            | ~else: #false)
+  reserved_names.contains(l)
+    || (l.length() >= 2
+          && (match l[0]
+              | Char"x" || Char"w" || Char"b" || Char"h" || Char"s" || Char"d" || Char"q"
+                  || Char"v" || Char"z" || Char"p" || Char"c":
+                  for all (c in l.substring(1, l.length())): c >= Char"0" && c <= Char"9"
+              | ~else: #false))
 
 // The directive that gives an ELF AArch64 relocation of data, by type
 // name: the directive and whether the expression is PC-relative; `#false`

@@ -53,29 +53,35 @@ fun name_string(name :: Bytes) :: String:
   utf8_string(name, 0, name.length())
 
 // Whether `name` can appear in assembly unquoted: an identifier that isn't
-// a register's name.
-fun is_plain_name(s :: String, is_register :: Function.of_arity(1)) :: Boolean:
+// reserved (as a register's name is). A name that starts with `$` would
+// parse as an immediate in AT&T syntax, and `.` is the current position.
+fun is_plain_name(s :: String, is_reserved :: Function.of_arity(1)) :: Boolean:
   s.length() > 0
+    && s != "."
     && (for all (c in s, i in 0 ..):
           (c >= Char"a" && c <= Char"z") || (c >= Char"A" && c <= Char"Z") || c == Char"_"
-            || c == Char"." || c == Char"$" || (i > 0 && c >= Char"0" && c <= Char"9"))
-    && !is_register(s)
+            || c == Char"."
+            || (i > 0 && (c == Char"$" || (c >= Char"0" && c <= Char"9"))))
+    && !is_reserved(s)
 
 // A name for assembly: as it is if that parses as a symbol, and quoted
 // otherwise.
 fun quote_name(
   name :: Bytes,
-  ~is_register: is_register :: Function.of_arity(1) = fun (s): #false,
+  ~is_reserved: is_reserved :: Function.of_arity(1) = fun (s): #false,
 ) :: String:
   def s = name_string(name)
-  if is_plain_name(s, is_register)
+  if is_plain_name(s, is_reserved)
   | s
   | def out = Port.Output.open_string()
     out.write_string("\"")
     for (c in s):
-      when c == Char"\"" || c == Char"\\"
-      | out.write_string("\\")
-      out.write_char(c)
+      match c
+      | Char"\n": out.write_string("\\n")
+      | Char"\"" || Char"\\":
+          out.write_string("\\")
+          out.write_char(c)
+      | ~else: out.write_char(c)
     out.write_string("\"")
     out.get_string()
 

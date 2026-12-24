@@ -16,6 +16,7 @@ export:
   i386_macho_ref
   i386_macho_expr
   x64_elf_data_directive
+  x64_is_reserved
 
 // The field of an instruction at an offset in it, if any.
 fun x64_field(i :: x86.Instruction, k :: Int) :: maybe(x86.Field):
@@ -264,3 +265,33 @@ fun x64_elf_data_directive(type_name :: String) :: maybe(List):
   | "R_386_GOTOFF": [".long", #false, 4, "GOTOFF"]
   | "R_386_TLS_LDO_32": [".long", #false, 4, "dtpoff"]
   | ~else: #false
+
+//==============================================================================
+// Names
+
+// The names, besides those of registers that instructions here can have,
+// that LLVM's parser of Intel syntax doesn't take for symbols: other
+// registers, and keywords for sizes, types, and operators.
+def intel_keywords :: Set.of(String):
+  {"st", "ssp", "ip", "flags", "eflags", "rflags", "dirflag", "mxcsr", "fpcr", "fpsr", "fpsw",
+   "fs.base", "gs.base", "tmmcfg",
+   "byte", "word", "dword", "fword", "qword", "mmword", "tbyte", "oword", "xword", "xmmword",
+   "ymmword", "zmmword", "offset", "flat", "near", "far", "short",
+   "and", "eq", "ge", "gt", "le", "lt", "mod", "ne", "not", "or", "shl", "shr", "xor"}
+
+// Whether a name would parse as something other than a symbol in Intel
+// syntax (in which registers have no `%`), and so needs quotes.
+fun x64_is_reserved(s :: String) :: Boolean:
+  def l = s.downcase()
+  fun is_numbered(prefix :: String, suffixes :: List.of(String) = [""]) :: Boolean:
+    for any (suffix in suffixes):
+      l.starts_with(prefix) && l.ends_with(suffix)
+        && l.length() > prefix.length() + suffix.length()
+        && (for all (c in l.substring(prefix.length(), l.length() - suffix.length())):
+              c >= Char"0" && c <= Char"9")
+  intel_keywords.contains(l)
+    || x86.register_by_name(l) is_a x86.Register
+    || is_numbered("r", ["", "d", "w", "b"])
+    || is_numbered("tmm")
+    || is_numbered("fp")
+    || is_numbered("db")

@@ -637,8 +637,11 @@ defaults.}
 Names are never demangled in assembly, since assembly must
 name the symbols that the object actually defines and
 refers to; a name that is not a valid identifier in
-assembly (or that is the name of an AArch64 register) is
-quoted instead. For x86 in Intel syntax, the assembly begins
+assembly is quoted instead, as is one that the assembler
+would take for something else: for AArch64, that of a
+register, or of a shift or extension (such as @tt{lsl}); and
+for x86 in Intel syntax, that of a register, or a keyword
+(such as @tt{offset}, @tt{byte}, or @tt{and}). For x86 in Intel syntax, the assembly begins
 with @tt{.intel_syntax noprefix}.
 
 The following are known not to round-trip:

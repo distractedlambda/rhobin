@@ -138,7 +138,12 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     | s :: String: s
     | ~else:
         def s:
-          quote_name(n, ~is_register: if l.arch == #'aarch64 | a64_is_register | fun (s): #false)
+          quote_name(
+            n,
+            ~is_reserved: cond
+                          | l.arch == #'aarch64: a64_is_reserved
+                          | syntax == #'intel: x64_is_reserved
+                          | ~else: fun (s): #false)
         names[n.snapshot()] := s
         s
 

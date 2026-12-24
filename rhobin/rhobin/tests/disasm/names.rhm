@@ -1,0 +1,74 @@
+#lang rhombus/static
+
+// Round trips of objects whose symbols have unusual names: those that
+// assembly must quote, and those that some assembler's syntax would take for
+// something else (registers, operators, sizes, shifts, numbers, labels). For
+// each target, one object has every name as a global function, with code and
+// data that refer to it, and another has them all undefined; both come from
+// `llvm-mc`, with every name quoted. Skipped without it.
+
+import:
+  rhobin/disasm
+  "common.rhm" open
+
+def names :: List.of(String):
+  ["ordinary", "_u", ".dot", "..", "$dollar", "$", "a$b", "1digit", "0", "0x10", "1f", "-1",
+   "with space", "quo\\\"te", "back\\\\slash", "new\\nline", "tab\\there", "semi;colon", "h#ash",
+   "#hash", "at@sign", "pl+us", "mi-nus", "co,mma", "co:lon", "eq=ual", "pct%rax", "%rax",
+   "//comment", "\303\251t\303\251", "{x}", "<x>", "'q'", "sym.1", "a?b", "ltmp",
+   // Registers.
+   "rax", "EAX", "al", "ss", "rip", "st", "k1", "xmm0", "r8d", "fpsr", "dirflag",
+   "x0", "w0", "X30", "lr", "sp", "xzr", "fp", "v0", "d0", "z0", "p0", "za", "zt0", "vg", "ffr",
+   "nzcv", "fpcr",
+   // Operators, sizes, shifts, and conditions.
+   "byte", "dword", "xmmword", "ptr", "offset", "flat", "short", "and", "not", "or", "mod",
+   "shl", "eq", "ne", "lt", "lsl", "ror", "msl", "uxtw", "sxtx", "mul", "cs", "nv", "lo12"]
+
+// Code and data that refer to a name (as `NAME`, already quoted), by target.
+def templates :: Map:
+  {"x86_64-linux-gnu": [
+     "callq NAME\nmovl NAME(%rip), %eax\nmovl $NAME, %ecx\nmovq NAME@GOTPCREL(%rip), %rax\n"
+       ++ "movabsq $NAME, %rdx\nleaq NAME+3(%rdi,%rcx,2), %rsi\njne NAME\n",
+     ".quad NAME\n.long NAME-.\n.long NAME@PLT+4\n"],
+   "i386-linux-gnu": [
+     "calll NAME@PLT\nmovl NAME, %eax\nmovl $NAME, %ecx\nmovl NAME@GOT(%ebx), %eax\n"
+       ++ "leal NAME@GOTOFF(%edi,%ecx,2), %esi\njne NAME\n",
+     ".long NAME\n.long NAME-.\n"],
+   "aarch64-linux-gnu": [
+     "bl NAME\nb.ne NAME\ncbz x0, NAME\ntbz x0, #3, NAME\nadr x0, NAME\nadrp x0, NAME\n"
+       ++ "adrp x1, :got:NAME\nadd x0, x0, :lo12:NAME\nldr x0, [x0, :lo12:NAME]\n"
+       ++ "ldr x1, [x1, :got_lo12:NAME]\nldr x0, NAME\nmovz x0, #:abs_g0:NAME\n",
+     ".xword NAME\n.word NAME-.\n"],
+   "x86_64-apple-macos11": [
+     "callq NAME\nmovl NAME(%rip), %eax\nmovq NAME@GOTPCREL(%rip), %rax\n"
+       ++ "leaq NAME+3(%rip), %rsi\njne NAME\nmovq NAME@TLVP(%rip), %rdi\n",
+     ".quad NAME\n"],
+   "arm64-apple-macos11": [
+     "bl NAME\nadrp x0, NAME@PAGE\nadrp x1, NAME@GOTPAGE\nadd x0, x0, NAME@PAGEOFF\n"
+       ++ "ldr x0, [x0, NAME@PAGEOFF]\nldr x1, [x1, NAME@GOTPAGEOFF]\n",
+     ".quad NAME\n"],
+   "i386-apple-macos10.7": [
+     "calll NAME\nmovl NAME, %eax\nmovl $NAME, %ecx\njne NAME\n",
+     ".long NAME\n"]}
+
+fun source(target :: String, defined :: Boolean) :: String:
+  def [code :: String, data :: String] = templates[target]
+  fun lines(template :: String) :: String:
+    String.append(& for List (n in names): template.replace("NAME", "\"" ++ n ++ "\"", ~all: #true))
+  def label = if defined | ".globl NAME\nNAME:\n" | ""
+  ".text\n" ++ lines(label ++ code) ++ ".data\n" ++ lines(data)
+
+when llvm_mc
+| check:
+    for List:
+      each target: templates.keys()
+      each defined: [#true, #false]
+      def obj = assemble(source(target, defined), target)
+      def l = disasm.disassemble(obj)
+      each syntax: if target.contains("86") | [#'att, #'intel] | [#'att]
+      def obj2 = assemble(l.to_assembly(~syntax: syntax), l.triple)
+      each problem:
+        [& (if content_sections(obj) == content_sections(obj2) | [] | ["contents"]),
+         & (if attributes(obj) == attributes(obj2) | [] | ["attributes"])]
+      [target, defined, syntax, problem]
+    ~is []
