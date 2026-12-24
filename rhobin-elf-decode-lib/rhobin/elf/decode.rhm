@@ -1,0 +1,417 @@
+#lang rhombus/static
+
+// Decoding object files, by calling the methods of a visitor.
+
+import:
+  rhobin/common/binary open
+  rhobin/elf/private/codes open
+  rhobin/elf/symbol.ReservedSection
+  rhobin/elf/visitor open
+
+export:
+  decode
+
+def who = "elf.decode"
+
+fun fail(msg :: String, detail, ...):
+  error(~who: who, msg, detail, ...)
+
+//==============================================================================
+// A section header, as stored in the file.
+class Shdr(
+  name :~ Nat,
+  type :~ Nat,
+  flags :~ Nat,
+  addr :~ Nat,
+  offset :~ Nat,
+  size :~ Nat,
+  link :~ Nat,
+  info :~ Nat,
+  align :~ Nat,
+  entsize :~ Nat)
+
+// The string at `offset` in a string table. ELF permits a string table to be
+// empty, in which case 0 is still a valid offset.
+fun string_at(table :~ Bytes, offset :~ Nat, what :~ String) :~ ImmutableBytes:
+  def len = table.length()
+  cond
+  | offset < len:
+      nul_terminated_bytes(table, offset, len)
+        || fail(
+             what +& " name is not NUL-terminated",
+             error.val(~label: "offset", offset))
+  | offset .= 0: #""
+  | ~else:
+      fail(
+        what +& " name offset is outside its string table",
+        error.val(~label: "offset", offset),
+        error.val(~label: "string table size", len))
+
+//==============================================================================
+// Visits the object in an ELF relocatable object file, and returns what the
+// visitor's `finish` does.
+fun decode(source :: Bytes || Port.Input, visitor :: ObjectVisitor):
+  def bstr :~ Bytes:
+    match source
+    | b :: Bytes: b
+    | p :: Port.Input:
+        def out = Port.Output.open_bytes()
+        p.copy_to(out)
+        out.get_bytes()
+  unless bstr.length() >= 16 && bstr.subbytes(0, 4).snapshot() == #"\x7FELF"
+  | fail("not an ELF file")
+  def cls :: Class:
+    decode_class(bstr[4])
+      || fail("unsupported ELF class", error.val(~label: "EI_CLASS", bstr[4]))
+  def byte_order :: ByteOrder:
+    decode_byte_order(bstr[5])
+      || fail("unsupported ELF data encoding", error.val(~label: "EI_DATA", bstr[5]))
+  unless bstr[6] .= 1
+  | fail("unsupported ELF version", error.val(~label: "EI_VERSION", bstr[6]))
+  def wide = cls == #'elf64
+  def big = byte_order == #'big
+  def file_size = bstr.length()
+
+  // Every read is preceded by a `check_span` that covers it.
+  fun check_span(offset :~ Nat, size :~ Nat, what :~ String) :~ Void:
+    unless offset + size <= file_size
+    | fail(
+        what +& " extends past the end of the file",
+        error.val(~label: "offset", offset),
+        error.val(~label: "size", size),
+        error.val(~label: "file size", file_size))
+  fun u8(pos) :~ Nat:
+    bstr[pos]
+  fun u16(pos) :~ Nat:
+    u16_ref(bstr, pos, big)
+  fun u32(pos) :~ Nat:
+    u32_ref(bstr, pos, big)
+  fun u64(pos) :~ Nat:
+    u64_ref(bstr, pos, big)
+  // An address, offset, or size, whose width depends on the ELF class.
+  fun word(pos) :~ Nat:
+    if wide | u64_ref(bstr, pos, big) | u32_ref(bstr, pos, big)
+  fun sword(pos) :~ Int:
+    if wide | s64_ref(bstr, pos, big) | s32_ref(bstr, pos, big)
+  def word_size = if wide | 8 | 4
+
+  check_span(0, if wide | 64 | 52, "ELF header")
+
+  def e_type = u16(16)
+  unless e_type .= 1
+  | fail("not a relocatable object file", error.val(~label: "e_type", e_type))
+  def machine = decode_machine(u16(18))
+  unless u32(20) .= 1
+  | fail("unsupported ELF version", error.val(~label: "e_version", u32(20)))
+  // Later fields' positions depend on the width of e_entry, e_phoff, and e_shoff.
+  def flags_pos = if wide | 48 | 36
+  def e_shoff = word(flags_pos - word_size)
+  def e_flags = u32(flags_pos)
+  def e_phnum = u16(flags_pos + 8)
+  def e_shentsize = u16(flags_pos + 10)
+  def e_shnum = u16(flags_pos + 12)
+  def e_shstrndx = u16(flags_pos + 14)
+  unless e_phnum .= 0
+  | fail("relocatable object has program headers", error.val(~label: "e_phnum", e_phnum))
+
+  fun read_shdr(pos :~ Nat) :~ Shdr:
+    if wide
+    | Shdr(
+        u32(pos), u32(pos + 4), u64(pos + 8), u64(pos + 16),
+        u64(pos + 24), u64(pos + 32), u32(pos + 40), u32(pos + 44),
+        u64(pos + 48), u64(pos + 56))
+    | Shdr(
+        u32(pos), u32(pos + 4), u32(pos + 8), u32(pos + 12),
+        u32(pos + 16), u32(pos + 20), u32(pos + 24), u32(pos + 28),
+        u32(pos + 32), u32(pos + 36))
+
+  // All section headers except the null one at index 0, and the index of the
+  // section-name string table.
+  def (shdrs :: Array, shstrndx :: Nat):
+    if e_shoff .= 0
+    | unless e_shnum .= 0
+      | fail("section header table has no offset", error.val(~label: "e_shnum", e_shnum))
+      values(Array(), 0)
+    | def entsize = (if wide | 64 | 40)
+      unless e_shentsize .= entsize
+      | fail("unexpected section header size", error.val(~label: "e_shentsize", e_shentsize))
+      check_span(e_shoff, entsize, "section header table")
+      def null_hdr = read_shdr(e_shoff)
+      def shnum = if e_shnum .= 0 | null_hdr.size | e_shnum
+      check_span(e_shoff, shnum * entsize, "section header table")
+      values(
+        // (If `shnum` is 0, there are no headers at all.)
+        for Array.of_length(math.max(shnum - 1, 0)) (i in 1 .. math.max(shnum, 1)):
+          read_shdr(e_shoff + i * entsize),
+        if e_shstrndx .= 0xFFFF | null_hdr.link | e_shstrndx)
+  def n = shdrs.length()
+
+  // Converts an ELF section index (counting the null section) to an index in
+  // the decoded section list.
+  fun section_ref(elf_index :~ Nat, what :~ String) :~ Nat:
+    unless 1 <= elf_index && elf_index <= n
+    | fail(
+        "invalid section index in " +& what,
+        error.val(~label: "index", elf_index),
+        error.val(~label: "section count", n + 1))
+    elf_index - 1
+
+  fun hdr(elf_index :~ Nat) :~ Shdr:
+    shdrs[elf_index - 1]
+
+  fun has_type(elf_index :~ Nat, type :~ Nat) :~ Boolean:
+    1 <= elf_index && elf_index <= n && hdr(elf_index).type .= type
+
+  fun content(h :~ Shdr, what :~ String) :~ Bytes:
+    check_span(h.offset, h.size, what +& " contents")
+    bstr.subbytes(h.offset, h.offset + h.size)
+
+  // Returns the number of fixed-size entries in a table section, after checking
+  // its entry size and bounds.
+  fun entry_count(h :~ Shdr, entsize :~ Nat, what :~ String) :~ Nat:
+    unless h.entsize .= entsize
+    | fail("unexpected " +& what +& " entry size", error.val(~label: "sh_entsize", h.entsize))
+    unless h.size mod entsize .= 0
+    | fail(
+        what +& " size is not a multiple of its entry size",
+        error.val(~label: "sh_size", h.size))
+    check_span(h.offset, h.size, what)
+    h.size div entsize
+
+  def symbol_entry_size = if wide | 24 | 16
+
+  // Number of entries in a symbol table, including the null symbol, which is
+  // counted even if the table is empty.
+  fun symbol_count(elf_index :~ Nat) :~ Nat:
+    math.max(entry_count(hdr(elf_index), symbol_entry_size, "symbol table"), 1)
+
+  //----------------------------------------------------------------------------
+  def section_names :: maybe(Nat):
+    cond
+    | shstrndx .= 0: #false
+    | ~else:
+        def i = section_ref(shstrndx, "e_shstrndx")
+        unless hdr(shstrndx).type .= 3
+        | fail(
+            "section-name table is not a string table",
+            error.val(~label: "e_shstrndx", shstrndx))
+        i
+  def name_table :: maybe(Bytes):
+    section_names && content(hdr(shstrndx), "section-name table")
+
+  fun section_name(h :~ Shdr) :~ ImmutableBytes:
+    match name_table
+    | table :: Bytes: string_at(table, h.name, "section")
+    | ~else:
+        unless h.name .= 0
+        | fail("section has a name but the object has no section-name table")
+        #""
+
+  // String tables whose contents are fully determined by section and symbol
+  // names, so they're decoded as `StringTableSection`s, by ELF index.
+  def string_tables = Array.make(n + 1, #false)
+  when section_names
+  | string_tables[shstrndx] := name_table
+  for (h :~ Shdr in shdrs):
+    skip_when h.type .!= 2
+    unless has_type(h.link, 3)
+    | fail("symbol table's link is not a string table", error.val(~label: "sh_link", h.link))
+    unless string_tables[h.link]
+    | string_tables[h.link] := content(hdr(h.link), "string table")
+
+  // Extended-index sections, by the ELF index of their symbol table.
+  def index_tables = Array.make(n + 1, #false)
+  for (h :~ Shdr in shdrs):
+    skip_when h.type .!= 18 || !has_type(h.link, 2)
+    when index_tables[h.link]
+    | fail(
+        "symbol table has more than one extended-index section",
+        error.val(~label: "symbol table", h.link))
+    index_tables[h.link] := h
+
+  // Section flags, by their encoding, since many sections share them.
+  def flag_sets :: MutableMap = MutableMap{}
+  fun section_flags(n :~ Nat) :~ Set:
+    flag_sets.get(n, #false)
+      || (block:
+            def flags = decode_section_flags(n)
+            flag_sets[n] := flags
+            flags)
+
+  // MIPS64 uses a nonstandard relocation format, so its relocation sections
+  // are left raw.
+  def standard_relocations = !(wide && machine == #'mips)
+
+  //----------------------------------------------------------------------------
+  // The header, and then all of the sections, before anything that refers to
+  // one.
+  visitor.set_header(
+    machine,
+    ~cls: cls,
+    ~byte_order: byte_order,
+    ~os_abi: decode_os_abi(bstr[7]),
+    ~abi_version: bstr[8],
+    ~flags: e_flags)
+
+  // How each section is visited, by index: as the method of that name.
+  def kinds = Array.make(n, #'section)
+
+  fun kind_of(h :~ Shdr, elf_index :~ Nat) :~ Symbol:
+    def type = h.type
+    cond
+    | type .= 2: #'symbol_table
+    | type .= 3 && string_tables[elf_index]: #'string_table
+    | type .= 8: #'nobits_section
+    | type .= 18 && has_type(h.link, 2): #'symbol_index_table
+    | (type .= 4 || type .= 9) && standard_relocations
+        && has_type(h.link, 2) && 1 <= h.info && h.info <= n:
+        #'relocation_section
+    | type .= 17 && has_type(h.link, 2) && h.entsize .= 4
+        && h.size >= 4 && h.size mod 4 .= 0
+        && 1 <= h.info && h.info < symbol_count(h.link):
+        #'group_section
+    | ~else: #'section
+
+  // What the visitor returned for each section, by index.
+  def sections = Array.make(n, #false)
+  for (h :~ Shdr in shdrs, i in 0 ..):
+    def kind = kind_of(h, i + 1)
+    kinds[i] := kind
+    def name = section_name(h)
+    def flags = section_flags(h.flags)
+    sections[i] := (
+      match kind
+      | #'section:
+          check_span(h.offset, h.size, "section contents")
+          visitor.section(
+            name, ~type: decode_section_type(h.type), ~flags: flags, ~address: h.addr,
+            ~alignment: h.align, ~entry_size: h.entsize, ~info: h.info,
+            ~content: immutable_subbytes(bstr, h.offset, h.offset + h.size))
+      | #'nobits_section:
+          visitor.nobits_section(
+            name, h.size, ~flags: flags, ~address: h.addr, ~alignment: h.align)
+      | #'string_table:
+          visitor.string_table(name, ~flags: flags, ~address: h.addr, ~alignment: h.align)
+      | #'symbol_table:
+          visitor.symbol_table(name, ~flags: flags, ~address: h.addr, ~alignment: h.align)
+      | #'symbol_index_table:
+          visitor.symbol_index_table(name, ~flags: flags, ~address: h.addr, ~alignment: h.align)
+      | #'relocation_section:
+          visitor.relocation_section(
+            name, ~rela: h.type .= 4, ~flags: flags, ~address: h.addr, ~alignment: h.align)
+      | #'group_section:
+          visitor.group_section(name, ~flags: flags, ~address: h.addr, ~alignment: h.align))
+
+  //----------------------------------------------------------------------------
+  // References between sections
+  match section_names
+  | i :: Nat: visitor.set_section_names(sections[i])
+  | ~else: #void
+  for (h :~ Shdr in shdrs, i in 0 ..):
+    match kinds[i]
+    | #'section:
+        unless h.link .= 0
+        | visitor.set_link(sections[i], sections[section_ref(h.link, "section link")])
+    | #'symbol_table: visitor.set_string_table(sections[i], sections[h.link - 1])
+    | #'symbol_index_table: visitor.set_symbol_table(sections[i], sections[h.link - 1])
+    | ~else: #void
+
+  //----------------------------------------------------------------------------
+  // Symbols
+
+  // Visits the symbols of the table at an ELF index, returning an array of what
+  // the visitor returned for them, where that of the null symbol is `#false`.
+  fun visit_symbols(elf_index :~ Nat) :~ Array:
+    def h = hdr(elf_index)
+    def table = sections[elf_index - 1]
+    def count = symbol_count(elf_index)
+    def strings :~ Bytes = string_tables[h.link]
+    def index_table :~ maybe(Shdr) = index_tables[elf_index]
+    match index_table
+    | x :: Shdr:
+        unless count .= 1 || x.size >= count * 4
+        | fail("extended-index section is smaller than its symbol table")
+        check_span(x.offset, x.size, "extended-index section")
+    | ~else: #void
+    def values_of = Array.make(count, #false)
+    for (k in 1 .. count):
+      def p = h.offset + k * symbol_entry_size
+      def (st_name, st_info :~ Nat, st_other :~ Nat, st_shndx :~ Nat, st_value, st_size):
+        if wide
+        | values(u32(p), u8(p + 4), u8(p + 5), u16(p + 6), u64(p + 8), u64(p + 16))
+        | values(u32(p), u8(p + 12), u8(p + 13), u16(p + 14), u32(p + 4), u32(p + 8))
+      def section:
+        cond
+        | st_shndx .= 0: #'undefined
+        | st_shndx < 0xFF00: sections[section_ref(st_shndx, "symbol section index")]
+        | st_shndx .= 0xFFF1: #'absolute
+        | st_shndx .= 0xFFF2: #'common
+        | st_shndx .= 0xFFFF:
+            match index_table
+            | x :: Shdr:
+                sections[section_ref(u32(x.offset + k * 4), "extended symbol section index")]
+            | ~else:
+                fail(
+                  "symbol has an extended section index, but there is no SHT_SYMTAB_SHNDX section")
+        | ~else: ReservedSection(st_shndx)
+      values_of[k] := visitor.symbol(
+        table,
+        string_at(strings, st_name, "symbol"),
+        ~section: section,
+        ~value: st_value,
+        ~size: st_size,
+        ~type: decode_symbol_type(st_info bits.and 0xF),
+        ~binding: decode_symbol_binding(st_info bits.(>>) 4),
+        ~visibility: decode_symbol_visibility(st_other bits.and 0x3),
+        ~other: st_other bits.and 0xFC)
+    values_of
+
+  // By the ELF index of their table.
+  def symbols = Array.make(n + 1, #false)
+  for (kind in kinds, i in 0 ..):
+    when kind == #'symbol_table
+    | symbols[i + 1] := visit_symbols(i + 1)
+
+  //----------------------------------------------------------------------------
+  // Whatever refers to symbols
+  for (h :~ Shdr in shdrs, i in 0 ..):
+    skip_when kinds[i] != #'group_section
+    check_span(h.offset, h.size, "section group")
+    visitor.set_group(
+      sections[i],
+      sections[h.link - 1],
+      (symbols[h.link] :~ Array)[h.info],
+      for List (j in 1 .. h.size div 4):
+        sections[section_ref(u32(h.offset + j * 4), "section group")],
+      ~comdat: (u32(h.offset) bits.and 1) .!= 0)
+
+  fun visit_relocations(h :~ Shdr, section) :~ Void:
+    def rela = h.type .= 4
+    def w = word_size
+    def entsize = (if rela | 3 | 2) * w
+    def count = entry_count(h, entsize, "relocation table")
+    def table :~ Array = symbols[h.link]
+    def symbol_count = table.length()
+    def type_bits = if wide | 32 | 8
+    def type_mask = if wide | 0xFFFFFFFF | 0xFF
+    match visitor.relocations(section, sections[h.link - 1], sections[h.info - 1])
+    | rv :: RelocationVisitor:
+        for (k in 0 .. count):
+          def p = h.offset + k * entsize
+          def info = word(p + w)
+          def sym = info bits.(>>) type_bits
+          unless sym < symbol_count
+          | fail(
+              "relocation's symbol index is out of range",
+              error.val(~label: "symbol index", sym),
+              error.val(~label: "symbol count", symbol_count))
+          rv.relocation(
+            word(p), info bits.and type_mask, table[sym], if rela | sword(p + 2 * w) | 0)
+        rv.finish()
+        #void
+    | ~else: #void
+  for (h :~ Shdr in shdrs, i in 0 ..):
+    when kinds[i] == #'relocation_section
+    | visit_relocations(h, sections[i])
+
+  visitor.finish()

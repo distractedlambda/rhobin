@@ -1,15 +1,18 @@
 #lang rhombus/static
 
-// Benchmarks for `rhobin/elf`: decoding and encoding compiler-output fixtures,
-// and synthetic objects large enough that per-symbol, per-relocation, and
-// per-section costs dominate.
+// Benchmarks for the ELF libraries: decoding compiler-output fixtures, and
+// synthetic objects large enough that per-symbol, per-relocation, and
+// per-section costs dominate; re-encoding them; and building the latter.
 //
 //   racket rhobin/rhobin/bench/elf.rhm --help
 
 import:
-  rhobin/elf
   "harness.rhm" open
   "../tests/elf/common.rhm" open
+  rhobin/elf/builder open
+  rhobin/elf/decode open
+  rhobin/elf/header open
+  rhobin/elf/visitor open
 
 export:
   benchmarks
@@ -27,14 +30,19 @@ fun memo(make :: Function.of_arity(0)) :: Function.of_arity(0):
       ready := #true
     cache
 
-// A pair of an object and its encoding.
-class Input(object :: elf.Object, bytes :: Bytes)
+// An object file, and for a synthetic one, a function that visits its contents.
+class Input(bytes :: Bytes, build :: maybe(Function.of_arity(1)))
 
-fun input_of_object(obj :: elf.Object) :: Input:
-  Input(obj, obj.to_bytes())
+fun build_bytes(build :: Function.of_arity(1)) :: Bytes:
+  def out = Port.Output.open_bytes()
+  build(ObjectBuilder(out))
+  out.get_bytes()
+
+fun input_of_object(build :: Function.of_arity(1)) :: Input:
+  Input(build_bytes(build), build)
 
 fun input_of_bytes(bstr :: Bytes) :: Input:
-  Input(elf.Object.from_bytes(bstr), bstr)
+  Input(bstr, #false)
 
 //------------------------------------------------------------------------------
 // Synthetic objects. Each takes its class and byte order, so that the same
@@ -42,156 +50,162 @@ fun input_of_bytes(bstr :: Bytes) :: Input:
 
 // Many symbols with long names, like those of C++ code, where every other name
 // is a suffix of the one before it, so string tables share storage.
-fun symbols_object(cls :: elf.Class, byte_order :: elf.ByteOrder, count :: Nat) :: elf.Object:
+fun symbols_object(cls :: Class, byte_order :: ByteOrder, count :: Nat) :: Function:
   def locals = count div 4
-  def symbols:
+  def names:
     for List (i in 0 .. count):
       def stem = "number_" +& (i div 2) +& "_with_a_long_tail_shared_by_many_symbols"
-      elf.Symbol(
-        ~name: if i mod 2 == 0 | "_ZN6rhobin3elf8function" ++ stem | stem,
+      (if i mod 2 == 0 | "_ZN6rhobin3elf8function" ++ stem | stem).utf8_bytes().snapshot()
+  fun (v :: ObjectVisitor):
+    v.set_header(#'x86_64, ~cls: cls, ~byte_order: byte_order)
+    def strtab = v.string_table(".strtab")
+    def text:
+      v.section(
+        ".text", ~flags: Set{#'alloc, #'execinstr}, ~alignment: 16,
+        ~content: Bytes.make(4096, 0xC3))
+    def data:
+      v.section(
+        ".data", ~flags: Set{#'alloc, #'write}, ~alignment: 8, ~content: Bytes.make(4096, 0))
+    v.nobits_section(".bss", 4096, ~flags: Set{#'alloc, #'write})
+    def symtab = v.symbol_table(".symtab", ~alignment: 8)
+    v.set_section_names(strtab)
+    v.set_string_table(symtab, strtab)
+    for (name in names, i in 0 ..):
+      v.symbol(
+        symtab,
+        name,
         ~value: i * 16,
         ~size: 16,
         ~type: if i mod 3 == 0 | #'object | #'func,
         ~binding: if i < locals | #'local | #'global,
         ~visibility: if i mod 5 == 0 | #'hidden | #'default,
-        ~section: if i mod 7 == 0 | #'undefined | 1 + i mod 2)
-  elf.Object(
-    ~cls: cls,
-    ~byte_order: byte_order,
-    ~machine: #'x86_64,
-    ~section_names: 0,
-    ~sections: [
-      elf.StringTableSection(~name: ".strtab"),
-      elf.RawSection(
-        ~name: ".text", ~flags: Set{#'alloc, #'execinstr}, ~alignment: 16,
-        ~content: Bytes.make(4096, 0xC3).snapshot()),
-      elf.RawSection(
-        ~name: ".data", ~flags: Set{#'alloc, #'write}, ~alignment: 8,
-        ~content: Bytes.make(4096, 0).snapshot()),
-      elf.NoBitsSection(~name: ".bss", ~flags: Set{#'alloc, #'write}, ~size: 4096),
-      elf.SymbolTableSection(
-        ~name: ".symtab", ~alignment: 8, ~string_table: 0, ~symbols: symbols)])
+        ~section: cond
+                  | i mod 7 == 0: #'undefined
+                  | i mod 2 == 0: text
+                  | ~else: data)
+    v.finish()
 
 // One relocation section with many relocations, against a modest symbol table.
 fun relocations_object(
-  cls :: elf.Class,
-  byte_order :: elf.ByteOrder,
+  cls :: Class,
+  byte_order :: ByteOrder,
   rela :: Boolean,
   count :: Nat,
-) :: elf.Object:
+) :: Function:
   def symbol_count = 1000
-  def symbols:
-    for List (i in 0 .. symbol_count):
-      elf.Symbol(
-        ~name: "symbol_" +& i, ~binding: #'global, ~type: #'func,
-        ~section: if i mod 2 == 0 | #'undefined | 1)
-  def relocations:
-    for List (k in 0 .. count):
-      elf.Relocation(
-        ~offset: k * 4,
-        ~type: 1 + k mod 5,
-        ~symbol: if k mod 11 == 0 | #false | k mod symbol_count,
-        ~addend: if rela | k mod 17 - 8 | 0)
-  elf.Object(
-    ~cls: cls,
-    ~byte_order: byte_order,
-    ~machine: #'x86_64,
-    ~section_names: 0,
-    ~sections: [
-      elf.StringTableSection(~name: ".strtab"),
-      elf.RawSection(
-        ~name: ".text", ~flags: Set{#'alloc, #'execinstr}, ~alignment: 16,
-        ~content: Bytes.make(count * 4, 0x90).snapshot()),
-      elf.SymbolTableSection(
-        ~name: ".symtab", ~alignment: 8, ~string_table: 0, ~symbols: symbols),
-      elf.RelocationSection(
-        ~name: if rela | ".rela.text" | ".rel.text", ~flags: Set{#'info_link},
-        ~alignment: 8, ~symbol_table: 2, ~target: 1, ~rela: rela,
-        ~relocations: relocations)])
+  fun (v :: ObjectVisitor):
+    v.set_header(#'x86_64, ~cls: cls, ~byte_order: byte_order)
+    def strtab = v.string_table(".strtab")
+    def text:
+      v.section(
+        ".text", ~flags: Set{#'alloc, #'execinstr}, ~alignment: 16,
+        ~content: Bytes.make(count * 4, 0x90))
+    def symtab = v.symbol_table(".symtab", ~alignment: 8)
+    def relocs:
+      v.relocation_section(
+        if rela | ".rela.text" | ".rel.text", ~flags: Set{#'info_link}, ~alignment: 8,
+        ~rela: rela)
+    v.set_section_names(strtab)
+    v.set_string_table(symtab, strtab)
+    def symbols:
+      for Array (i in 0 .. symbol_count):
+        v.symbol(
+          symtab, "symbol_" +& i, ~binding: #'global, ~type: #'func,
+          ~section: if i mod 2 == 0 | #'undefined | text)
+    match v.relocations(relocs, symtab, text)
+    | rv :: RelocationVisitor:
+        for (k in 0 .. count):
+          rv.relocation(
+            k * 4,
+            1 + k mod 5,
+            if k mod 11 == 0 | #false | symbols[k mod symbol_count],
+            if rela | k mod 17 - 8 | 0)
+        rv.finish()
+    | ~else: #void
+    v.finish()
 
 // Many small sections, as from C++ inline functions compiled with
 // -ffunction-sections: per function, a COMDAT group holding its code and its
 // relocations, a local section symbol, and a weak symbol naming the group.
-fun comdat_object(cls :: elf.Class, byte_order :: elf.ByteOrder, count :: Nat) :: elf.Object:
-  def first = 2 // Index of the first function's group section.
+fun comdat_object(cls :: Class, byte_order :: ByteOrder, count :: Nat) :: Function:
   fun mangled(i :: Nat) :: String:
     "_ZN6rhobin6inline8functionILi" +& i +& "EEEvRKNS_6objectE"
-  def symbols:
-    for List (j in 0 .. 2 * count):
-      if j < count
-      | elf.Symbol(~type: #'section, ~section: first + 3 * j + 1)
-      | def i = j - count
-        elf.Symbol(
-          ~name: mangled(i), ~type: #'func, ~binding: #'weak, ~size: 32,
-          ~section: first + 3 * i + 1)
-  def functions:
-    for List (i in 0 .. count):
-      def group = first + 3 * i
-      [elf.GroupSection(
-         ~name: ".group", ~alignment: 4, ~symbol_table: 1, ~signature: count + i,
-         ~members: [group + 1, group + 2]),
-       elf.RawSection(
-         ~name: ".text." ++ mangled(i), ~alignment: 16,
-         ~flags: Set{#'alloc, #'execinstr, #'group},
-         ~content: Bytes.make(32, 0xCC).snapshot()),
-       elf.RelocationSection(
-         ~name: ".rela.text." ++ mangled(i), ~alignment: 8,
-         ~flags: Set{#'info_link, #'group},
-         ~symbol_table: 1, ~target: group + 1,
-         ~relocations:
-           for List (k in 0 .. 4):
-             elf.Relocation(
-               ~offset: 8 * k, ~type: 2, ~symbol: (i + k) mod count, ~addend: -4))]
-  elf.Object(
-    ~cls: cls,
-    ~byte_order: byte_order,
-    ~machine: #'x86_64,
-    ~section_names: 0,
-    ~sections: [
-      elf.StringTableSection(~name: ".strtab"),
-      elf.SymbolTableSection(
-        ~name: ".symtab", ~alignment: 8, ~string_table: 0, ~symbols: symbols),
-      & (for List:
-           each fs :~ List: functions
-           each s: fs
-           s)])
+  fun (v :: ObjectVisitor):
+    v.set_header(#'x86_64, ~cls: cls, ~byte_order: byte_order)
+    def strtab = v.string_table(".strtab")
+    def symtab = v.symbol_table(".symtab", ~alignment: 8)
+    // The group, code, and relocations of each function.
+    def functions:
+      for Array (i in 0 .. count):
+        [v.group_section(".group", ~alignment: 4),
+         v.section(
+           ".text." ++ mangled(i), ~alignment: 16,
+           ~flags: Set{#'alloc, #'execinstr, #'group},
+           ~content: Bytes.make(32, 0xCC)),
+         v.relocation_section(
+           ".rela.text." ++ mangled(i), ~alignment: 8,
+           ~flags: Set{#'info_link, #'group})]
+    v.set_section_names(strtab)
+    v.set_string_table(symtab, strtab)
+    def section_symbols:
+      for Array ([_, code, _] :~ List in functions):
+        v.symbol(symtab, "", ~type: #'section, ~section: code)
+    def symbols:
+      for Array ([_, code, _] :~ List in functions, i in 0 ..):
+        v.symbol(
+          symtab, mangled(i), ~type: #'func, ~binding: #'weak, ~size: 32, ~section: code)
+    for ([group, code, relocs] :~ List in functions, i in 0 ..):
+      v.set_group(group, symtab, symbols[i], [code, relocs])
+    for ([_, code, relocs] :~ List in functions, i in 0 ..):
+      match v.relocations(relocs, symtab, code)
+      | rv :: RelocationVisitor:
+          for (k in 0 .. 4):
+            rv.relocation(8 * k, 2, section_symbols[(i + k) mod count], -4)
+          rv.finish()
+      | ~else: #void
+    v.finish()
 
 //==============================================================================
-// Each input yields a decoding and an encoding benchmark.
+// Each input yields benchmarks of decoding it (with a visitor that does nothing)
+// and of re-encoding it, and a synthetic one also a benchmark of building it.
 
-def inputs :: List:
-  [["fixture-x86_64", memo(fun (): input_of_bytes(fixture_bytes("hello-x86_64.o")))],
-   ["fixture-ppc64", memo(fun (): input_of_bytes(fixture_bytes("hello-ppc64.o")))],
-   ["fixture-mips", memo(fun (): input_of_bytes(fixture_bytes("hello-mips.o")))],
-   ["fixture-inline-x86_64", memo(fun (): input_of_bytes(fixture_bytes("inline-x86_64.o")))],
-   ["synthetic-symbols-10k-elf64le",
-    memo(fun (): input_of_object(symbols_object(#'elf64, #'little, 10000)))],
-   ["synthetic-symbols-10k-elf32be",
-    memo(fun (): input_of_object(symbols_object(#'elf32, #'big, 10000)))],
-   ["synthetic-rela-20k-elf64le",
-    memo(fun (): input_of_object(relocations_object(#'elf64, #'little, #true, 20000)))],
-   ["synthetic-rel-20k-elf32be",
-    memo(fun (): input_of_object(relocations_object(#'elf32, #'big, #false, 20000)))],
-   ["synthetic-comdat-2k-elf64le",
-    memo(fun (): input_of_object(comdat_object(#'elf64, #'little, 2000)))],
-   ["synthetic-comdat-2k-elf32be",
-    memo(fun (): input_of_object(comdat_object(#'elf32, #'big, 2000)))]]
+class Walker():
+  extends ObjectVisitor
+  override method relocations(section, symbol_table, target): RelocationVisitor()
+
+def fixtures = ["x86_64", "ppc64", "mips", "inline-x86_64"]
+
+fun fixture(name :: String) :: Bytes:
+  fixture_bytes((if name.starts_with("inline") | name | "hello-" ++ name) ++ ".o")
+
+def synthetic :: List.of(List):
+  [["synthetic-symbols-10k-elf64le", fun (): symbols_object(#'elf64, #'little, 10000)],
+   ["synthetic-symbols-10k-elf32be", fun (): symbols_object(#'elf32, #'big, 10000)],
+   ["synthetic-rela-20k-elf64le", fun (): relocations_object(#'elf64, #'little, #true, 20000)],
+   ["synthetic-rel-20k-elf32be", fun (): relocations_object(#'elf32, #'big, #false, 20000)],
+   ["synthetic-comdat-2k-elf64le", fun (): comdat_object(#'elf64, #'little, 2000)],
+   ["synthetic-comdat-2k-elf32be", fun (): comdat_object(#'elf32, #'big, 2000)]]
+
+def inputs :: List.of(List):
+  (for List (name in fixtures):
+     ["fixture-" ++ name, memo(fun (): input_of_bytes(fixture(name))), [#'decode, #'reencode]])
+    ++ (for List ([name, make :: Function] in synthetic):
+          [name, memo(fun (): input_of_object(make())), [#'decode, #'reencode, #'build]])
 
 def benchmarks :: List.of(Benchmark):
   for List:
-    each entry :~ List: inputs
-    each op: [#'decode, #'encode]
-    def [name :: String, get :: Function] = entry
+    each [name, get :: Function, ops :: List] in inputs
+    each op in ops
     Benchmark(
       "elf/" +& op +& "/" +& name,
       fun ():
         def input :: Input = get()
         def bstr = input.bytes
-        def obj = input.object
         Workload(
-          if op == #'decode
-          | fun (): elf.Object.from_bytes(bstr)
-          | fun (): obj.to_bytes(),
+          match op
+          | #'decode: fun (): decode(bstr, Walker())
+          | #'reencode: fun (): decode(bstr, ObjectBuilder(Port.Output.open_bytes()))
+          | #'build: fun (): build_bytes(input.build),
           ~bytes: bstr.length()))
 
 module main:

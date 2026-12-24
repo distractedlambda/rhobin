@@ -1,79 +1,285 @@
-#lang rhombus/static
+#lang rhombus/static/and_meta
 
 import:
-  rhobin/elf
+  rhobin/elf/builder open
+  rhobin/elf/decode open
+  rhobin/elf/header open
+  rhobin/elf/symbol open
+  rhobin/elf/visitor open
   rhombus/meta open
   rhombus/runtime_path
 
 export:
-  load
+  fixture_names
   fixture_bytes
-  find_section
-  section_index
-  symbol_table
-  find_symbol
-  same_object
+  build
+  reencode
+  Sec
+  Sym
+  Call
+  Recorder
+  record
+  play
+  build_calls
+  same_calls
   round_trips
+  Contents
+  contents
   is_raised_by
 
 runtime_path.def fixtures: "fixtures"
 
+def fixture_names = [
+  "hello-x86_64.o",
+  "hello-aarch64.o",
+  "hello-aarch64-gcc.o",
+  "hello-i386.o",
+  "hello-ppc64.o",
+  "hello-mips.o",
+  "inline-x86_64.o"]
+
 fun fixture_bytes(name :: String) :: Bytes:
-  def in = Port.Input.open_file(Path.add(fixtures, name))
+  Closeable.let in = Port.Input.open_file(Path.add(fixtures, name))
   def out = Port.Output.open_bytes()
   in.copy_to(out)
-  in.close()
   out.get_bytes()
 
-fun load(name :: String) :: elf.Object:
-  Port.Input.using ~file Path.add(fixtures, name):
-    elf.Object.read()
-
-fun section_index(obj :: elf.Object, name :: String) :: Nat:
-  (for any (s in obj.sections, i in 0 ..): s.name is_now name.utf8_bytes() && i)
-    || error(~who: "section_index", "no such section", error.val(~label: "name", name))
-
-fun find_section(obj :: elf.Object, name :: String) :: elf.Section:
-  obj.sections[section_index(obj, name)]
-
-// The object's only symbol table.
-fun symbol_table(obj :: elf.Object) :: elf.SymbolTableSection:
-  def [table, _, ...] :~ List:
-    for List (s in obj.sections):
-      skip_when !(s is_a elf.SymbolTableSection)
-      s
-  table
-
-fun find_symbol(obj :: elf.Object, name :: String) :: elf.Symbol:
-  (for any (sym in symbol_table(obj).symbols): sym.name is_now name.utf8_bytes() && sym)
-    || error(~who: "find_symbol", "no such symbol", error.val(~label: "name", name))
-
-// Whether two objects are equal, comparing their sections one at a time.
-// Racket CS's `equal?` can take quadratic time on a long list when the
-// elements of one side share a value that the other side's elements hold
-// separate (but equal) copies of, which is the case when comparing a decoded
-// object (whose sections share flag sets) to one built from scratch. Each
-// separate `==` starts its search afresh, which avoids that.
-fun same_object(a :: elf.Object, b :: elf.Object) :: Boolean:
-  (a with (sections = [])) == (b with (sections = []))
-    && a.sections.length() == b.sections.length()
-    && (for all (s1 in a.sections, s2 in b.sections): s1 == s2)
-
-// Checks that encoding and then decoding produces an equal object, that
-// decoding and re-encoding reproduces the same bytes, and that writing to and
-// reading from ports agrees with converting to and from bytes.
-fun round_trips(obj :: elf.Object) :: Boolean:
-  def bstr = obj.to_bytes()
-  def obj2 = elf.Object.from_bytes(bstr)
+// The object that a function builds, which leaves finishing it (and by default,
+// setting its header) to this one.
+fun build(
+  visit :: Function.of_arity(1),
+  ~machine: machine :: Machine = #'x86_64,
+  ~cls: cls :: Class = #'elf64,
+  ~byte_order: byte_order :: ByteOrder = #'little,
+) :: Bytes:
   def out = Port.Output.open_bytes()
-  obj2.write(out)
-  same_object(obj2, obj)
-    && out.get_bytes() is_now bstr
-    && same_object(elf.Object.read(Port.Input.open_bytes(bstr)), obj)
+  def b = ObjectBuilder(out)
+  b.set_header(machine, ~cls: cls, ~byte_order: byte_order)
+  visit(b)
+  b.finish()
+  out.get_bytes()
 
-// Whether an error is one that the function `who` raises on purpose, rather
-// than one from an operation it uses internally.
+fun reencode(bstr :: Bytes) :: Bytes:
+  def out = Port.Output.open_bytes()
+  decode(bstr, ObjectBuilder(out))
+  out.get_bytes()
+
+//==============================================================================
+// Visits as data: the calls of a visitor's methods, where sections are
+// represented by their ELF indices, and symbols by those of their table and in
+// the table (all of which count the null section or symbol).
+
+class Sec(index :: Nat)
+class Sym(table :: Nat, index :: Nat)
+
+// The calls of a `RelocationVisitor` follow that of `relocations`, and its
+// `finish` is recorded as `finish_relocations`.
+class Call(name :: Symbol, args :: List, kws :: Map)
+
+// Overrides methods to pass their names and arguments to `record`.
+class_clause.macro 'recording [$(name :: Identifier), ...]':
+  '«
+    override method $name (& args, ~& kws):
+      this.record(#'$name, args, kws)
+    ...
+  »'
+
+class Recorder():
+  extends ObjectVisitor
+  field calls :: MutableList: MutableList()
+  field sections :: Nat: 0
+  // The number of symbols in each table.
+  field symbols :: MutableMap: MutableMap{}
+  // Whether to visit relocations.
+  field has_relocations :: Boolean: #true
+
+  method record(name :: Symbol, args :: List, kws :: Map):
+    calls.add(Call(name, args, kws))
+    match name
+    | #'section || #'nobits_section || #'string_table || #'symbol_table || #'symbol_index_table
+        || #'relocation_section || #'group_section:
+        sections := sections + 1
+        Sec(sections)
+    | #'symbol:
+        def [table :: Sec, & _] = args
+        def n :: Nat = symbols.get(table, 0) + 1
+        symbols[table] := n
+        Sym(table.index, n)
+    | ~else: #false
+
+  recording [
+    set_header, section, nobits_section, string_table, symbol_table, symbol_index_table,
+    relocation_section, group_section, set_section_names, set_link, set_string_table,
+    set_symbol_table, symbol, set_group]
+
+  override method relocations(section, symbol_table, target):
+    calls.add(Call(#'relocations, [section, symbol_table, target], {}))
+    has_relocations && RelocationRecorder(calls)
+
+  override method finish(): calls.snapshot()
+
+class RelocationRecorder(calls :: MutableList):
+  extends RelocationVisitor
+  override method relocation(& args):
+    calls.add(Call(#'relocation, args, {}))
+  override method finish():
+    calls.add(Call(#'finish_relocations, [], {}))
+
+// The calls that decoding an object makes.
+fun record(source :: Bytes || Port.Input) :: List.of(Call):
+  decode(source, Recorder())
+
+// Functions that call the methods of a visitor, by name.
+defn.macro 'def_methods $(id :: Identifier) [$(name :: Identifier), ...]':
+  '«
+    def $id :: Map:
+      {$('«#'$name: fun (v :: ObjectVisitor, args, kws): v . $name(& args, ~& kws)»'), ...}
+  »'
+
+def_methods methods [
+  set_header, section, nobits_section, string_table, symbol_table, symbol_index_table,
+  relocation_section, group_section, set_section_names, set_link, set_string_table,
+  set_symbol_table, symbol, set_group, relocations]
+
+// Makes recorded calls to a visitor.
+fun play(calls :: List.of(Call), v :: ObjectVisitor):
+  def sections :: MutableMap = MutableMap{}
+  def symbols :: MutableMap = MutableMap{}
+  def mutable relocs :: maybe(RelocationVisitor) = #false
+  // The number of symbols in each table.
+  def counts :: MutableMap = MutableMap{}
+  fun actual(arg):
+    match arg
+    | s :: Sec: sections[s]
+    | s :: Sym: symbols[s]
+    | l :: List: l.map(actual)
+    | ~else: arg
+  for (c in calls):
+    match c.name
+    | #'relocation:
+        match relocs
+        | rv :: RelocationVisitor:
+            def [offset, type, symbol, addend] = c.args
+            rv.relocation(offset, type, actual(symbol), addend)
+        | ~else: #void
+    | #'finish_relocations:
+        match relocs
+        | rv :: RelocationVisitor: rv.finish()
+        | ~else: #void
+    | name:
+        def kws:
+          for Map ((k, arg) in c.kws):
+            values(k, actual(arg))
+        def result = (methods[name] :: Function)(v, c.args.map(actual), kws)
+        match name
+        | #'relocations: relocs := result
+        | #'symbol:
+            def [table :: Sec, & _] = c.args
+            def n :: Nat = counts.get(table, 0) + 1
+            counts[table] := n
+            symbols[Sym(table.index, n)] := result
+        | #'set_header || #'set_section_names || #'set_link || #'set_string_table
+            || #'set_symbol_table || #'set_group:
+            #void
+        | ~else: sections[Sec(sections.length() + 1)] := result
+  v.finish()
+
+fun build_calls(calls :: List.of(Call)) :: Bytes:
+  def out = Port.Output.open_bytes()
+  play(calls, ObjectBuilder(out))
+  out.get_bytes()
+
+// Whether two lists of calls are equal, comparing them one at a time. Racket
+// CS's `equal?` can take quadratic time on a long list when the elements of one
+// side share a value that the other side's elements hold separate (but equal)
+// copies of, as the sections of a decoded object share sets of flags. Each
+// separate `==` starts its search afresh, which avoids that.
+fun same_calls(a :: List.of(Call), b :: List.of(Call)) :: Boolean:
+  a.length() == b.length() && (for all (x in a, y in b): x == y)
+
+// Checks that decoding what is built from recorded calls gives the same calls,
+// that re-encoding reproduces the same bytes, and that reading from a port
+// agrees with decoding bytes.
+fun round_trips(calls :: List.of(Call)) :: Boolean:
+  def bstr = build_calls(calls)
+  all(
+    same_calls(record(bstr), calls),
+    reencode(bstr) is_now bstr,
+    same_calls(record(Port.Input.open_bytes(bstr)), calls))
+
+//==============================================================================
+// Recorded calls, arranged by what they are about. The keys of maps are the ELF
+// indices of sections.
+class Contents(
+  header :: Call,
+  // The section with ELF index `i` is at `i - 1`.
+  sections :: List.of(Call),
+  section_names :: maybe(Nat),
+  links :: Map.of(Nat, Nat),
+  string_tables :: Map.of(Nat, Nat),
+  symbol_tables :: Map.of(Nat, Nat),
+  symbols :: Map.of(Nat, List.of(Call)),
+  groups :: Map.of(Nat, Call),
+  // Each is the call of `relocations`, and then those of `relocation`.
+  relocations :: Map.of(Nat, List.of(Call)),
+):
+  method section(i :: Nat) :: Call: sections[i - 1]
+
+  // The ELF index of the section with a name, which must be the only one.
+  method index_of(name :: Bytes) :: Nat:
+    def [i]:
+      for List (c in sections, i in 1 ..):
+        skip_when c.args[0] != name
+        i
+    i
+
+  // The symbols of the object's only symbol table.
+  property only_symbols :: List.of(Call):
+    def [syms] = symbols.values()
+    syms
+
+  method symbol(name :: Bytes) :: Call:
+    def [sym]:
+      for List (c in only_symbols):
+        skip_when c.args[1] != name
+        c
+    sym
+
+fun contents(calls :: List.of(Call)) :: Contents:
+  def [header, & rest] = calls
+  def sections :: MutableList = MutableList()
+  def mutable section_names = #false
+  def links :: MutableMap = MutableMap{}
+  def string_tables :: MutableMap = MutableMap{}
+  def symbol_tables :: MutableMap = MutableMap{}
+  def symbols :: MutableMap = MutableMap{}
+  def groups :: MutableMap = MutableMap{}
+  def relocations :: MutableMap = MutableMap{}
+  def mutable current = #false
+  fun append(map :: MutableMap, key, c :: Call):
+    map[key] := (map.get(key, []) :: List).add(c)
+  for (c :: Call in rest):
+    match [c.name, & c.args]
+    | [#'set_section_names, Sec(i)]: section_names := i
+    | [#'set_link, Sec(i), Sec(j)]: links[i] := j
+    | [#'set_string_table, Sec(i), Sec(j)]: string_tables[i] := j
+    | [#'set_symbol_table, Sec(i), Sec(j)]: symbol_tables[i] := j
+    | [#'symbol, Sec(i), & _]: append(symbols, i, c)
+    | [#'set_group, Sec(i), & _]: groups[i] := c
+    | [#'relocations, Sec(i), & _]:
+        current := i
+        append(relocations, i, c)
+    | [#'relocation, & _]: append(relocations, current, c)
+    | [#'finish_relocations]: #void
+    | ~else:
+        sections.add(c)
+        when c.name == #'symbol_table
+        | symbols[sections.length()] := []
+  Contents(
+    header, sections.snapshot(), section_names, links.snapshot(), string_tables.snapshot(),
+    symbol_tables.snapshot(), symbols.snapshot(), groups.snapshot(), relocations.snapshot())
+
+// Whether an error is one that the functions whose names start with `who` raise
+// on purpose, rather than one from an operation that they use internally.
 fun is_raised_by(e :: Exn, who :: String) :: Boolean:
-  def prefix = who ++ ": "
-  def len = prefix.length()
-  e.message.length() >= len && e.message.substring(0, len) == prefix
+  e.message.starts_with(who)

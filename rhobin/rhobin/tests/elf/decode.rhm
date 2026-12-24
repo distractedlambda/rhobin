@@ -3,31 +3,20 @@
 // Decoding objects produced by real toolchains; see fixtures/build.sh.
 
 import:
-  rhobin/elf
   "common.rhm" open
+  rhobin/elf/decode open
+  rhobin/elf/header open
+  rhobin/elf/visitor open
 
-def fixtures = [
-  "hello-x86_64.o",
-  "hello-aarch64.o",
-  "hello-aarch64-gcc.o",
-  "hello-i386.o",
-  "hello-ppc64.o",
-  "hello-mips.o",
-  "inline-x86_64.o"]
+fun load(name :: String) :: Contents:
+  contents(record(fixture_bytes(name)))
 
-check:
-  for all (name in fixtures):
-    round_trips(load(name))
-  ~is #true
-
-// Re-encoding a decoded object preserves section contents, even though file
+// Building an object from what decoding it visits preserves everything that was
+// visited (and in particular, the contents of sections), even though file
 // offsets and string-table layout may differ.
 check:
-  for all (name in fixtures):
-    def obj = load(name)
-    def obj2 = elf.Object.from_bytes(obj.to_bytes())
-    for all (s in obj.sections, s2 in obj2.sections):
-      s == s2
+  for all (name in fixture_names):
+    round_trips(record(fixture_bytes(name)))
   ~is #true
 
 //==============================================================================
@@ -35,116 +24,167 @@ check:
 // and symbol names.
 block:
   def obj = load("hello-x86_64.o")
-  check obj.cls ~is #'elf64
-  check obj.byte_order ~is #'little
-  check obj.machine ~is #'x86_64
-  check obj.flags ~is 0
+  check:
+    obj.header
+    ~is Call(
+      #'set_header, [#'x86_64],
+      {#'~cls: #'elf64, #'~byte_order: #'little, #'~os_abi: #'none, #'~abi_version: 0,
+       #'~flags: 0})
 
-  def strtab = section_index(obj, ".strtab")
+  def strtab = obj.index_of(#".strtab")
+  def symtab = obj.index_of(#".symtab")
   check obj.section_names ~is strtab
-  check obj.sections[strtab] is_a elf.StringTableSection ~is #true
-  check symbol_table(obj).string_table ~is strtab
+  check obj.section(strtab).name ~is #'string_table
+  check obj.string_tables ~is {symtab: strtab}
 
-  def text = section_index(obj, ".text")
-  match obj.sections[text]
-  | s :: elf.RawSection:
-      check s.type ~is #'progbits
-      check s.section_type ~is #'progbits
-      check s.flags ~is {#'alloc, #'execinstr}
-      check s.content.length() > 0 ~is #true
-
-  match find_section(obj, ".bss")
-  | s :: elf.NoBitsSection:
-      check s.section_type ~is #'nobits
-      check s.flags ~is {#'alloc, #'write}
-      check s.size >= 4 ~is #true
-
-  check find_symbol(obj, "hello.c") ~is elf.Symbol(~name: "hello.c", ~type: #'file, ~section: #'absolute)
+  def text = obj.index_of(#".text")
   block:
-      def sym = find_symbol(obj, "answer")
-      check sym.type ~is #'func
-      check sym.binding ~is #'global
-      check sym.visibility ~is #'default
-      check sym.section ~is text
-      check sym.size > 0 ~is #true
-  check find_symbol(obj, "counter").binding ~is #'local
-  check find_symbol(obj, "common_var").section ~is #'common
-  check find_symbol(obj, "printf").section ~is #'undefined
+    def s = obj.section(text)
+    check s.name ~is #'section
+    check s.kws[#'~type] ~is #'progbits
+    check s.kws[#'~flags] ~is {#'alloc, #'execinstr}
+    check (s.kws[#'~content] :~ Bytes).length() > 0 ~is #true
+
   block:
-      def sym = find_symbol(obj, "tls_var")
-      check sym.type ~is #'tls
-      check #'tls in obj.sections[sym.section :~ Nat].flags ~is #true
+    def s = obj.section(obj.index_of(#".bss"))
+    check s.name ~is #'nobits_section
+    check s.kws[#'~flags] ~is {#'alloc, #'write}
+    check (s.args[1] :~ Int) >= 4 ~is #true
+
+  check:
+    obj.symbol(#"hello.c")
+    ~is Call(
+      #'symbol, [Sec(symtab), #"hello.c"],
+      {#'~section: #'absolute, #'~value: 0, #'~size: 0, #'~type: #'file, #'~binding: #'local,
+       #'~visibility: #'default, #'~other: 0})
+  block:
+    def sym = obj.symbol(#"answer")
+    check sym.kws[#'~type] ~is #'func
+    check sym.kws[#'~binding] ~is #'global
+    check sym.kws[#'~visibility] ~is #'default
+    check sym.kws[#'~section] ~is Sec(text)
+    check (sym.kws[#'~size] :~ Int) > 0 ~is #true
+  check obj.symbol(#"counter").kws[#'~binding] ~is #'local
+  check obj.symbol(#"common_var").kws[#'~section] ~is #'common
+  check obj.symbol(#"printf").kws[#'~section] ~is #'undefined
+  block:
+    def sym = obj.symbol(#"tls_var")
+    check sym.kws[#'~type] ~is #'tls
+    def Sec(i) = sym.kws[#'~section]
+    check #'tls in (obj.section(i).kws[#'~flags] :~ Set) ~is #true
 
   // Locals precede globals, as the ELF spec requires.
   check:
-    def bindings = for List (sym in symbol_table(obj).symbols): sym.binding
+    def bindings = for List (sym in obj.only_symbols): sym.kws[#'~binding]
     def [#'local, ..., _ :: matching(!#'local), ...] = bindings
     #true
     ~is #true
 
-  match find_section(obj, ".rela.text")
-  | s :: elf.RelocationSection:
-      check s.section_type ~is #'rela
-      check s.rela ~is #true
-      check s.target ~is text
-      check obj.sections[s.symbol_table] is_a elf.SymbolTableSection ~is #true
-      check #'info_link in s.flags ~is #true
-      def symbols = symbol_table(obj).symbols
-      def printf_relocs:
-        for List (r in s.relocations):
-          skip_when !(r.symbol && symbols[r.symbol :~ Nat].name == #"printf")
-          r
-      def [r :: elf.Relocation] = printf_relocs
-      check r.type ~is 4 // R_X86_64_PLT32
-      check r.addend ~is -4
+  block:
+    def i = obj.index_of(#".rela.text")
+    check obj.section(i).name ~is #'relocation_section
+    check obj.section(i).kws[#'~rela] ~is #true
+    check #'info_link in (obj.section(i).kws[#'~flags] :~ Set) ~is #true
+    def relocs = obj.relocations[i].drop(1)
+    check obj.relocations[i][0].args ~is [Sec(i), Sec(symtab), Sec(text)]
+    def [printf_reloc :: Call]:
+      for List (r in relocs):
+        def [_, _, symbol, _] = r.args
+        skip_when !(match symbol
+                    | Sym(_, k): obj.only_symbols[k - 1].args[1] == #"printf"
+                    | ~else: #false)
+        r
+    check printf_reloc.args[1] ~is 4 // R_X86_64_PLT32
+    check printf_reloc.args[3] ~is -4
 
 //==============================================================================
 // GCC uses separate string tables for section and symbol names.
 block:
   def obj = load("hello-aarch64-gcc.o")
-  check obj.machine ~is #'aarch64
-  check obj.sections[obj.section_names :~ Nat].name ~is #".shstrtab"
-  check obj.sections[symbol_table(obj).string_table].name ~is #".strtab"
-  check find_symbol(obj, "answer").binding ~is #'global
+  check obj.header.args ~is [#'aarch64]
+  check obj.section_names ~is obj.index_of(#".shstrtab")
+  check obj.string_tables ~is {obj.index_of(#".symtab"): obj.index_of(#".strtab")}
+  check obj.symbol(#"answer").kws[#'~binding] ~is #'global
 
 // A 32-bit object with relocations that have implicit addends.
 block:
   def obj = load("hello-i386.o")
-  check obj.cls ~is #'elf32
-  check obj.machine ~is #'x86
-  match find_section(obj, ".rel.text")
-  | s :: elf.RelocationSection:
-      check s.section_type ~is #'rel
-      check s.rela ~is #false
-      check s.relocations.length() > 0 ~is #true
-      check (for all (r in s.relocations): r.addend == 0) ~is #true
+  check obj.header.args ~is [#'x86]
+  check obj.header.kws[#'~cls] ~is #'elf32
+  def i = obj.index_of(#".rel.text")
+  check obj.section(i).name ~is #'relocation_section
+  check obj.section(i).kws[#'~rela] ~is #false
+  def relocs = obj.relocations[i].drop(1)
+  check relocs.length() > 0 ~is #true
+  check (for all (r in relocs): r.args[3] == 0) ~is #true
 
 // Big-endian objects, 64-bit and 32-bit.
 block:
   def obj = load("hello-ppc64.o")
-  check obj.cls ~is #'elf64
-  check obj.byte_order ~is #'big
-  check obj.machine ~is #'ppc64
-  check find_symbol(obj, "answer").binding ~is #'global
+  check obj.header.args ~is [#'ppc64]
+  check obj.header.kws[#'~cls] ~is #'elf64
+  check obj.header.kws[#'~byte_order] ~is #'big
+  check obj.symbol(#"answer").kws[#'~binding] ~is #'global
 
 block:
   def obj = load("hello-mips.o")
-  check obj.cls ~is #'elf32
-  check obj.byte_order ~is #'big
-  check obj.machine ~is #'mips
-  check obj.flags != 0 ~is #true // ABI and ISA flags
-  check find_symbol(obj, "main").type ~is #'func
+  check obj.header.args ~is [#'mips]
+  check obj.header.kws[#'~cls] ~is #'elf32
+  check obj.header.kws[#'~byte_order] ~is #'big
+  check obj.header.kws[#'~flags] != 0 ~is #true // ABI and ISA flags
+  check obj.symbol(#"main").kws[#'~type] ~is #'func
 
 // A COMDAT group from a C++ inline function's static local.
 block:
   def obj = load("inline-x86_64.o")
-  def [group :: elf.GroupSection]:
-    for List (s in obj.sections):
-      skip_when !(s is_a elf.GroupSection)
-      s
-  check group.section_type ~is #'group
-  check group.comdat ~is #true
-  check obj.sections[group.symbol_table] is_a elf.SymbolTableSection ~is #true
-  check symbol_table(obj).symbols[group.signature].name ~is #"_ZZ1fiE1s"
-  check group.members ~is [section_index(obj, ".bss._ZZ1fiE1s")]
-  check #'group in find_section(obj, ".bss._ZZ1fiE1s").flags ~is #true
+  def [group :: Call] = obj.groups.values()
+  def symtab = obj.index_of(#".symtab")
+  def bss = obj.index_of(#".bss._ZZ1fiE1s")
+  def [Sec(i), table, Sym(_, k), members] = group.args
+  check obj.section(i).name ~is #'group_section
+  check table ~is Sec(symtab)
+  check obj.only_symbols[k - 1].args[1] ~is #"_ZZ1fiE1s"
+  check members ~is [Sec(bss)]
+  check group.kws ~is {#'~comdat: #true}
+  check #'group in (obj.section(bss).kws[#'~flags] :~ Set) ~is #true
+
+//==============================================================================
+// The protocol
+
+// The kinds of calls are in a fixed order, and `finish` comes last.
+block:
+  def calls = record(fixture_bytes("inline-x86_64.o"))
+  def phases:
+    for List (c in calls):
+      match c.name
+      | #'set_header: 0
+      | #'set_section_names || #'set_link || #'set_string_table || #'set_symbol_table: 2
+      | #'symbol: 3
+      | #'set_group: 4
+      | #'relocations || #'relocation || #'finish_relocations: 5
+      | ~else: 1
+  check phases ~is phases.sort()
+  check (for Set (p in phases): p) ~is Set{0, 1, 2, 3, 4, 5}
+
+// A visitor that overrides nothing visits an object to no effect.
+check decode(fixture_bytes("hello-x86_64.o"), ObjectVisitor()) ~is #void
+
+// The result is that of `finish`.
+check:
+  class Counter(mutable n :: Int):
+    extends ObjectVisitor
+    override method symbol(table, name, ~& kws): n := n + 1
+    override method finish(): n
+  decode(fixture_bytes("hello-x86_64.o"), Counter(0))
+  ~is load("hello-x86_64.o").only_symbols.length()
+
+// Relocations are visited only if `relocations` returns a visitor.
+check:
+  def calls = record(fixture_bytes("hello-x86_64.o"))
+  def r = Recorder()
+  r.has_relocations := #false
+  def skipped = decode(fixture_bytes("hello-x86_64.o"), r)
+  skipped == (for List (c in calls):
+                skip_when c.name == #'relocation || c.name == #'finish_relocations
+                c)
+  ~is #true

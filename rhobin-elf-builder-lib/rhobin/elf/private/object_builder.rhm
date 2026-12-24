@@ -1,0 +1,424 @@
+#lang rhombus/static/and_meta
+
+// The builder: a visitor that keeps what it visits in the handles of
+// `tables.rhm`, and writes it all at once (see `write.rhm`), since names and
+// symbols are laid out only when all of them are known.
+
+import:
+  "tables.rhm" open
+  "write.rhm" open
+  rhobin/common/binary open
+  rhobin/common/bytes_like open
+  rhobin/elf/handle open
+  rhobin/elf/private/codes open
+  rhobin/elf/symbol.ReservedSection
+  rhobin/elf/visitor open
+
+export:
+  ObjectBuilder
+  RelocationBuilder
+
+annot.macro 'Word32': 'Int.in(0, 0xFFFFFFFF)'
+
+class RelocationBuilder(
+  private section :~ RelocationSec,
+  private table :~ SymbolTableSec,
+  private wide :~ Boolean,
+  private big :~ Boolean,
+):
+  extends RelocationVisitor
+  internal _RelocationBuilder
+  constructor ~error
+
+  override method relocation(
+    offset :: Nat,
+    type :: Nat,
+    symbol :: maybe(Symbol) = #false,
+    addend :: Int = 0,
+  ) :: Void:
+    def who = "elf.RelocationBuilder.relocation"
+    def rela = section.rela
+    def word = if wide | 8 | 4
+    def word_bits = 8 * word
+    def type_bits = if wide | 32 | 8
+    def sym :~ Int:
+      match symbol
+      | s :: Sym when s.table === table: s.index
+      | #false: 0
+      | ~else: fail(who, "not a symbol of the symbol table", error.val(~label: "symbol", symbol))
+    check_uint(who, offset, word_bits, "relocation offset")
+    check_uint(who, type, type_bits, "relocation type")
+    if rela
+    | check_sint(who, addend, word_bits, "relocation addend")
+    | unless addend == 0
+      | fail(
+          who,
+          "relocation in a section without addends has a nonzero addend",
+          error.val(~label: "addend", addend))
+    def p = section.size
+    def end = p + (if rela | 3 | 2) * word
+    when end > section.content.length()
+    | def bigger = Bytes.make(math.max(2 * end, 256))
+      bigger.copy_from(0, section.content, 0, p)
+      section.content := bigger
+    def buf = section.content
+    if wide
+    | u64_set(buf, p, offset, big)
+      u64_set(buf, p + 8, (sym bits.(<<) 32) bits.or type, big)
+      when rela
+      | s64_set(buf, p + 16, addend, big)
+    | check_uint(who, sym, 24, "relocation symbol index")
+      u32_set(buf, p, offset, big)
+      u32_set(buf, p + 4, (sym bits.(<<) 8) bits.or type, big)
+      when rela
+      | s32_set(buf, p + 8, addend, big)
+    section.size := end
+
+  override method finish() :: Void:
+    #void
+
+//==============================================================================
+// The object file is written to `out` by `finish`.
+class ObjectBuilder(out :: Port.Output):
+  extends ObjectVisitor
+  nonfinal
+
+  // `#false` before `set_header`.
+  private field header :~ maybe(Header): #false
+  // In reverse.
+  private field sections :~ PairList: PairList[]
+  private field count :~ Int: 0
+  private field section_names :~ maybe(StringTableSec): #false
+  private field is_finished :~ Boolean: #false
+  // Encoded section flags, by the identity of their sets, since sections often
+  // share a set (as when decoded, or written with the same literal).
+  private field flag_codes :~ MutableMap: MutableMap.by(===){}
+
+  override method set_header(
+    machine :: Machine,
+    ~cls: cls :: Class = #'elf64,
+    ~byte_order: byte_order :: ByteOrder = #'little,
+    ~os_abi: os_abi :: OsAbi = #'none,
+    ~abi_version: abi_version :: Byte = 0,
+    ~flags: flags :: Word32 = 0,
+  ) :: Void:
+    when header
+    | fail("elf.ObjectBuilder.set_header", "header is already set")
+    header := Header(
+      encode_machine(machine), cls == #'elf64, byte_order == #'big, encode_os_abi(os_abi),
+      abi_version, flags)
+
+  private method the_header(who :~ String) :~ Header:
+    header || fail(who, "header is not set")
+
+  //----------------------------------------------------------------------------
+  // Sections
+
+  // Makes a section with `make`, from the fields of `Sec`.
+  private method add(
+    who :~ String, make :~ Function, name :~ ImmutableBytes, type :~ Int, flags :~ Set,
+    address :~ Int, alignment :~ Int,
+  ) :~ Sec:
+    def word_bits = the_header(who).word_bits
+    def flag_code :~ Int:
+      flag_codes.get(flags, #false)
+        || (block:
+              def code = encode_section_flags(flags)
+              check_uint(who, code, word_bits, "section flags")
+              flag_codes[flags] := code
+              code)
+    check_name(who, name, "section")
+    check_uint(who, address, word_bits, "section address")
+    check_uint(who, alignment, word_bits, "section alignment")
+    unless alignment == 0 || (alignment bits.and (alignment - 1)) == 0
+    | fail(
+        who,
+        "section alignment is not a power of two",
+        error.val(~label: "name", name),
+        error.val(~label: "alignment", alignment))
+    def s = make(this, count + 1, name, type, flag_code, address, alignment)
+    sections := PairList.cons(s, sections)
+    count := count + 1
+    s
+
+  override method section(
+    name :: bytes_like,
+    ~type: type :: SectionType = #'progbits,
+    ~flags: flags :: Set.of(SectionFlag) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: Nat = 1,
+    ~entry_size: entry_size :: Nat = 0,
+    ~info: info :: Word32 = 0,
+    ~content: content :: bytes_snapshot = #"",
+  ) :: Section:
+    def who = "elf.ObjectBuilder.section"
+    check_uint(who, entry_size, the_header(who).word_bits, "section entry size")
+    add(
+      who,
+      fun (owner, index, nm, ty, fl, addr, align):
+        ContentSec(owner, index, nm, ty, fl, addr, align, content, info, entry_size),
+      name, encode_section_type(type), flags, address, alignment)
+
+  override method nobits_section(
+    name :: bytes_like,
+    size :: Nat,
+    ~flags: flags :: Set.of(SectionFlag) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: Nat = 1,
+  ) :: Section:
+    def who = "elf.ObjectBuilder.nobits_section"
+    check_uint(who, size, the_header(who).word_bits, "section size")
+    add(
+      who,
+      fun (owner, index, nm, ty, fl, addr, align):
+        NoBitsSec(owner, index, nm, ty, fl, addr, align, size),
+      name, 8, flags, address, alignment)
+
+  override method string_table(
+    name :: bytes_like,
+    ~flags: flags :: Set.of(SectionFlag) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: Nat = 1,
+  ) :: Section:
+    add("elf.ObjectBuilder.string_table", StringTableSec, name, 3, flags, address, alignment)
+
+  override method symbol_table(
+    name :: bytes_like,
+    ~flags: flags :: Set.of(SectionFlag) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: Nat = 1,
+  ) :: Section:
+    add("elf.ObjectBuilder.symbol_table", SymbolTableSec, name, 2, flags, address, alignment)
+
+  override method symbol_index_table(
+    name :: bytes_like,
+    ~flags: flags :: Set.of(SectionFlag) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: Nat = 1,
+  ) :: Section:
+    add(
+      "elf.ObjectBuilder.symbol_index_table", SymbolIndexSec, name, 18, flags, address, alignment)
+
+  override method relocation_section(
+    name :: bytes_like,
+    ~rela: rela :: Boolean = #true,
+    ~flags: flags :: Set.of(SectionFlag) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: Nat = 1,
+  ) :: Section:
+    def who = "elf.ObjectBuilder.relocation_section"
+    def h = the_header(who)
+    // It has relocations in a nonstandard format.
+    when h.wide && h.machine == 8
+    | fail(who, "relocation sections are not supported for MIPS64", error.val(~label: "name", name))
+    add(
+      who,
+      fun (owner, index, nm, ty, fl, addr, align):
+        RelocationSec(owner, index, nm, ty, fl, addr, align, rela),
+      name, if rela | 4 | 9, flags, address, alignment)
+
+  override method group_section(
+    name :: bytes_like,
+    ~flags: flags :: Set.of(SectionFlag) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: Nat = 1,
+  ) :: Section:
+    add("elf.ObjectBuilder.group_section", GroupSec, name, 17, flags, address, alignment)
+
+  //----------------------------------------------------------------------------
+  // References between sections
+
+  private method bad_section(who :~ String, section, what :~ String):
+    fail(who, "not " +& what +& " of the object", error.val(~label: "section", section))
+
+  private method as_section(who :~ String, section) :~ Sec:
+    match section
+    | s :: Sec when s.owner === this: s
+    | ~else: bad_section(who, section, "a section")
+
+  private method as_string_table(who :~ String, section) :~ StringTableSec:
+    match section
+    | s :: StringTableSec when s.owner === this: s
+    | ~else: bad_section(who, section, "a string table")
+
+  private method as_symbol_table(who :~ String, section) :~ SymbolTableSec:
+    match section
+    | s :: SymbolTableSec when s.owner === this: s
+    | ~else: bad_section(who, section, "a symbol table")
+
+  override method set_section_names(string_table :: Section) :: Void:
+    section_names := as_string_table("elf.ObjectBuilder.set_section_names", string_table)
+
+  override method set_link(section :: Section, link :: Section) :: Void:
+    def who = "elf.ObjectBuilder.set_link"
+    match section
+    | s :: ContentSec when s.owner === this: s.link := as_section(who, link)
+    | ~else: bad_section(who, section, "a section with uninterpreted contents")
+
+  override method set_string_table(symbol_table :: Section, string_table :: Section) :: Void:
+    def who = "elf.ObjectBuilder.set_string_table"
+    def t = as_symbol_table(who, symbol_table)
+    def strings = as_string_table(who, string_table)
+    when t.string_table
+    | fail(who, "symbol table already has a string table", error.val(~label: "name", t.nm))
+    t.string_table := strings
+
+  override method set_symbol_table(symbol_index_table :: Section, symbol_table :: Section) :: Void:
+    def who = "elf.ObjectBuilder.set_symbol_table"
+    match symbol_index_table
+    | x :: SymbolIndexSec when x.owner === this:
+        def t = as_symbol_table(who, symbol_table)
+        when t.index_table && !(t.index_table === x)
+        | fail(
+            who,
+            "symbol table already has a table of section indices",
+            error.val(~label: "symbol table", t.nm))
+        match x.symbol_table
+        | old :: SymbolTableSec: old.index_table := #false
+        | ~else: #void
+        x.symbol_table := t
+        t.index_table := x
+    | ~else: bad_section(who, symbol_index_table, "a table of section indices")
+
+  //----------------------------------------------------------------------------
+  // Symbols
+
+  override method symbol(
+    symbol_table :: Section,
+    name :: bytes_like,
+    ~section: section :: (Section || Any.of(#'undefined, #'absolute, #'common)
+                            || ReservedSection) = #'undefined,
+    ~value: value :: Nat = 0,
+    ~size: size :: Nat = 0,
+    ~type: type :: SymbolType = #'notype,
+    ~binding: binding :: SymbolBinding = #'local,
+    ~visibility: visibility :: SymbolVisibility = #'default,
+    ~other: other :: Byte = 0,
+  ) :: Symbol:
+    def who = "elf.ObjectBuilder.symbol"
+    def table = as_symbol_table(who, symbol_table)
+    def word_bits = the_header(who).word_bits
+    def (sec :~ maybe(Sec), shndx):
+      match section
+      | #'undefined: values(#false, 0)
+      | #'absolute: values(#false, 0xFFF1)
+      | #'common: values(#false, 0xFFF2)
+      | r :: ReservedSection: values(#false, r.index)
+      | ~else: values(as_section(who, section), 0)
+    check_uint(who, value, word_bits, "symbol value")
+    check_uint(who, size, word_bits, "symbol size")
+    unless (other bits.and 0x3) == 0
+    | fail(
+        who,
+        "symbol's other field includes visibility bits",
+        error.val(~label: "other", other))
+    // Adding the name to a string table checks it, too.
+    def name_id :~ Int:
+      match table.string_table
+      | t :: StringTableSec:
+          t.strings.add(name) || bad_name(who, name, "symbol")
+      | ~else:
+          check_name(who, name, "symbol")
+          -1
+    def binding_code = encode_symbol_binding(binding)
+    def index = table.count + 1
+    def sym:
+      Sym(
+        table, index, name, sec, shndx, value, size,
+        (binding_code bits.(<<) 4) bits.or encode_symbol_type(type),
+        other bits.or encode_symbol_visibility(visibility),
+        name_id)
+    when binding_code == 0
+    | when table.local_count < table.count
+      | table.is_reordered := #true
+      table.local_count := table.local_count + 1
+    match sec
+    | s :: Sec when s.index >= 0xFF00: table.needs_indices := #true
+    | ~else: #void
+    table.symbols := PairList.cons(sym, table.symbols)
+    table.count := index
+    sym
+
+  //----------------------------------------------------------------------------
+  // Whatever refers to symbols
+
+  override method set_group(
+    group_section :: Section,
+    symbol_table :: Section,
+    signature :: Symbol,
+    members :: List.of(Section),
+    ~comdat: comdat :: Boolean = #true,
+  ) :: Void:
+    def who = "elf.ObjectBuilder.set_group"
+    match group_section
+    | g :: GroupSec when g.owner === this:
+        def t = as_symbol_table(who, symbol_table)
+        match signature
+        | s :: Sym when s.table === t: #void
+        | ~else:
+            fail(who, "not a symbol of the symbol table", error.val(~label: "symbol", signature))
+        for (m in members): as_section(who, m)
+        g.symbol_table := t
+        g.signature := signature
+        g.members := members
+        g.comdat := comdat
+    | ~else: bad_section(who, group_section, "a section group")
+
+  override method relocations(
+    relocation_section :: Section,
+    symbol_table :: Section,
+    target :: Section,
+  ) :: RelocationBuilder:
+    def who = "elf.ObjectBuilder.relocations"
+    match relocation_section
+    | r :: RelocationSec when r.owner === this:
+        def t = as_symbol_table(who, symbol_table)
+        def s = as_section(who, target)
+        when r.symbol_table
+        | fail(
+            who,
+            "relocations of the section have already been started",
+            error.val(~label: "name", r.nm))
+        r.symbol_table := t
+        r.target := s
+        def h = the_header(who)
+        _RelocationBuilder()(r, t, h.wide, h.big)
+    | ~else: bad_section(who, relocation_section, "a relocation section")
+
+  //----------------------------------------------------------------------------
+
+  override method finish() :: Void:
+    def who = "elf.ObjectBuilder.finish"
+    def h = the_header(who)
+    when is_finished
+    | fail(who, "object is already finished")
+    check_complete(who, sections)
+    supply_tables(who)
+    is_finished := #true
+    out.write_bytes(write_object(who, h, sections, count, section_names))
+    out.flush()
+
+  // Adds the tables that are needed, but weren't visited: those of extended
+  // section indices, and of the names of symbols and sections. If neither have
+  // one, they share it.
+  private method supply_tables(who :~ String) :~ Void:
+    fun is_missing(s :~ Sec) :~ Boolean:
+      match s
+      | t :: SymbolTableSec: !t.string_table
+      | ~else: #false
+    for (s in sections):
+      match s
+      | t :: SymbolTableSec when t.needs_indices && !t.index_table:
+          set_symbol_table(
+            add(who, SymbolIndexSec, #".symtab_shndx", 18, Set{}, 0, 4), t)
+      | ~else: #void
+    when (for any (s in sections): is_missing(s))
+    | def strings = add(who, StringTableSec, #".strtab", 3, Set{}, 0, 1)
+      for (s in sections):
+        match s
+        | t :: SymbolTableSec when !t.string_table: t.string_table := strings
+        | ~else: #void
+      unless section_names
+      | section_names := strings
+    when !section_names && (for any (s :~ Sec in sections): s.nm.length() > 0)
+    | section_names := add(who, StringTableSec, #".shstrtab", 3, Set{}, 0, 1)

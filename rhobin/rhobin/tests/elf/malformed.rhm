@@ -3,12 +3,14 @@
 // Decoding objects with particular header fields and table entries changed,
 // in every combination of class and byte order. The positions of the fields
 // here are those of the ELF specification, so these tests also check that the
-// encoder and decoder agree with it, rather than only with each other.
+// builder and decoder agree with it, rather than only with each other.
 
 import:
   "common.rhm" open
   lib("racket/base.rkt") as rkt
-  rhobin/elf
+  rhobin/elf/builder open
+  rhobin/elf/header open
+  rhobin/elf/section open
 
 // Positions and sizes of fields, in ELFCLASS32 and then ELFCLASS64.
 def ehdr_fields = {
@@ -47,7 +49,7 @@ def rela_fields = {
   #'addend: [8, 4, 16, 8],
 }
 
-// An encoded object and its layout. The `with_` methods return a copy with a
+// An object file and its layout. The `with_` methods return a copy with a
 // field changed; sections, symbols, and relocations are given by their ELF
 // indices, which count the null section and symbol.
 class Image(bstr :: Bytes, wide :: Boolean, big :: Boolean):
@@ -96,12 +98,16 @@ class Image(bstr :: Bytes, wide :: Boolean, big :: Boolean):
     def (pos, size) = field(rela_fields, name)
     with_content(i, k * size_of(12, 24) + pos, size, value)
 
-  method decode() :: elf.Object:
-    elf.Object.from_bytes(bstr)
+  // The calls that decoding the object makes.
+  method calls() :: List.of(Call):
+    record(bstr)
 
-  // The decoded section at an ELF index.
-  method section(i :: Nat) :: elf.Section:
-    decode().sections[i - 1]
+  method parsed() :: Contents:
+    contents(record(bstr))
+
+  // The call for the section at an ELF index.
+  method section(i :: Nat) :: Call:
+    parsed().section(i)
 
 // ELF indices of the test object's sections.
 def strtab = 1
@@ -112,69 +118,67 @@ def group = 5
 def shndx = 6
 def count = 7
 
-fun make_object(cls :: elf.Class, byte_order :: elf.ByteOrder) :: elf.Object:
-  elf.Object(
+fun make_object(cls :: Class, byte_order :: ByteOrder) :: Bytes:
+  build(
     ~cls: cls,
     ~byte_order: byte_order,
-    ~machine: #'x86_64,
-    ~section_names: strtab - 1,
-    ~sections: [
-      elf.StringTableSection(~name: ".strtab"),
-      elf.RawSection(
-        ~name: ".text", ~flags: {#'alloc, #'group}, ~alignment: 16, ~content: Bytes.make(16, 0x90)),
-      elf.RelocationSection(
-        ~name: ".rela.text", ~alignment: 8, ~symbol_table: symtab - 1, ~target: text - 1,
-        ~relocations: [
-          elf.Relocation(~offset: 1, ~type: 2, ~symbol: 1, ~addend: -4),
-          elf.Relocation(~offset: 8, ~type: 0)]),
-      elf.SymbolTableSection(
-        ~name: ".symtab", ~alignment: 8, ~string_table: strtab - 1,
-        ~symbols: [
-          elf.Symbol(~type: #'section, ~section: text - 1),
-          elf.Symbol(~name: "f", ~type: #'func, ~binding: #'global, ~section: text - 1)]),
-      elf.GroupSection(
-        ~name: ".group", ~alignment: 4, ~symbol_table: symtab - 1, ~signature: 1,
-        ~members: [text - 1, rela - 1]),
-      elf.SymbolIndexSection(
-        ~name: ".symtab_shndx", ~alignment: 4, ~symbol_table: symtab - 1)])
+    fun (b :: ObjectBuilder):
+      def strtab = b.string_table(".strtab")
+      def text:
+        b.section(
+          ".text", ~flags: {#'alloc, #'group}, ~alignment: 16, ~content: Bytes.make(16, 0x90))
+      def rela = b.relocation_section(".rela.text", ~alignment: 8)
+      def symtab = b.symbol_table(".symtab", ~alignment: 8)
+      def group = b.group_section(".group", ~alignment: 4)
+      def shndx = b.symbol_index_table(".symtab_shndx", ~alignment: 4)
+      b.set_section_names(strtab)
+      b.set_string_table(symtab, strtab)
+      b.set_symbol_table(shndx, symtab)
+      def sec_sym = b.symbol(symtab, "", ~type: #'section, ~section: text)
+      def f = b.symbol(symtab, "f", ~type: #'func, ~binding: #'global, ~section: text)
+      b.set_group(group, symtab, f, [text, rela])
+      def rb = b.relocations(rela, symtab, text)
+      rb.relocation(1, 2, sec_sym, -4)
+      rb.relocation(8, 0)
+      rb.finish())
 
-fun is_raw(s :: elf.Section, type :: elf.SectionType) :: Boolean:
-  s is_a elf.RawSection && s.section_type == type
+fun is_raw(c :: Call, type :: SectionType) :: Boolean:
+  c.name == #'section && c.kws[#'~type] == type
 
-fun test(cls :: elf.Class, byte_order :: elf.ByteOrder):
-  def obj = make_object(cls, byte_order)
-  def image = Image(obj.to_bytes(), cls == #'elf64, byte_order == #'big)
+fun test(cls :: Class, byte_order :: ByteOrder):
+  def image = Image(make_object(cls, byte_order), cls == #'elf64, byte_order == #'big)
+  def calls = image.calls()
   def end = image.bstr.length()
-  check image.decode() ~is obj
+  check round_trips(calls) ~is #true
 
   // Every proper prefix of the file is missing something, since the section
   // headers come last.
   check:
     for any (len in 0 .. end):
       try:
-        elf.Object.from_bytes(image.bstr.subbytes(0, len))
+        record(image.bstr.subbytes(0, len))
         [len, "decoded"]
         ~catch e :: Exn:
-          !is_raised_by(e, "elf.Object.from_bytes") && [len, e.message]
+          !is_raised_by(e, "elf.decode: ") && [len, e.message]
     ~is #false
 
   //----------------------------------------------------------------------------
   // The ELF header.
-  check image.with_uint(6, 1, 2).decode() ~throws "unsupported ELF version"
-  check image.with_ehdr(#'version, 0).decode() ~throws "unsupported ELF version"
-  check image.with_ehdr(#'phnum, 1).decode() ~throws "relocatable object has program headers"
-  check image.with_ehdr(#'shentsize, 48).decode() ~throws "unexpected section header size"
-  check image.with_ehdr(#'shoff, 0).decode() ~throws "section header table has no offset"
-  check image.with_ehdr(#'shoff, end).decode() ~throws "section header table extends past the end"
-  check image.with_ehdr(#'shnum, count + 1).decode() ~throws "section header table extends past the end"
-  check image.with_ehdr(#'shstrndx, count).decode() ~throws "invalid section index in e_shstrndx"
-  check image.with_ehdr(#'shstrndx, 0).decode() ~throws "the object has no section-name table"
+  check image.with_uint(6, 1, 2).calls() ~throws "unsupported ELF version"
+  check image.with_ehdr(#'version, 0).calls() ~throws "unsupported ELF version"
+  check image.with_ehdr(#'phnum, 1).calls() ~throws "relocatable object has program headers"
+  check image.with_ehdr(#'shentsize, 48).calls() ~throws "unexpected section header size"
+  check image.with_ehdr(#'shoff, 0).calls() ~throws "section header table has no offset"
+  check image.with_ehdr(#'shoff, end).calls() ~throws "section header table extends past the end"
+  check image.with_ehdr(#'shnum, count + 1).calls() ~throws "section header table extends past the end"
+  check image.with_ehdr(#'shstrndx, count).calls() ~throws "invalid section index in e_shstrndx"
+  check image.with_ehdr(#'shstrndx, 0).calls() ~throws "the object has no section-name table"
 
   // An object without sections, with or without a section header table.
-  def no_sections = obj with (sections = [], section_names = #false)
-  check image.with_ehdr(#'shoff, 0).with_ehdr(#'shnum, 0).decode() ~is no_sections
-  check image.with_ehdr(#'shnum, 1).with_ehdr(#'shstrndx, 0).decode() ~is no_sections
-  check image.with_ehdr(#'shnum, 0).with_ehdr(#'shstrndx, 0).decode() ~is no_sections
+  def no_sections = [calls[0]]
+  check image.with_ehdr(#'shoff, 0).with_ehdr(#'shnum, 0).calls() ~is no_sections
+  check image.with_ehdr(#'shnum, 1).with_ehdr(#'shstrndx, 0).calls() ~is no_sections
+  check image.with_ehdr(#'shnum, 0).with_ehdr(#'shstrndx, 0).calls() ~is no_sections
 
   // Extended section numbering is allowed even when it isn't needed.
   block:
@@ -182,69 +186,77 @@ fun test(cls :: elf.Class, byte_order :: elf.ByteOrder):
       image
         .with_ehdr(#'shnum, 0).with_shdr(0, #'size, count)
         .with_ehdr(#'shstrndx, 0xFFFF).with_shdr(0, #'link, strtab)
-    check extended.decode() ~is obj
-    check extended.with_shdr(0, #'size, count + 1).decode() ~throws "section header table extends past the end"
-    check extended.with_shdr(0, #'size, 0xFFFFFFFF).decode() ~throws "section header table extends past the end"
-    check extended.with_shdr(0, #'link, 0xFFFFFFFF).decode() ~throws "invalid section index in e_shstrndx"
+    check extended.calls() ~is calls
+    check extended.with_shdr(0, #'size, count + 1).calls() ~throws "section header table extends past the end"
+    check extended.with_shdr(0, #'size, 0xFFFFFFFF).calls() ~throws "section header table extends past the end"
+    check extended.with_shdr(0, #'link, 0xFFFFFFFF).calls() ~throws "invalid section index in e_shstrndx"
 
   //----------------------------------------------------------------------------
   // Section headers.
-  check image.with_shdr(text, #'offset, end + 1).decode() ~throws "section contents extends past the end"
-  check image.with_shdr(text, #'size, end).decode() ~throws "section contents extends past the end"
-  check image.with_shdr(text, #'size, 0xFFFFFFFF).decode() ~throws "section contents extends past the end"
-  check image.with_shdr(text, #'link, count).decode() ~throws "invalid section index in section link"
+  check image.with_shdr(text, #'offset, end + 1).calls() ~throws "section contents extends past the end"
+  check image.with_shdr(text, #'size, end).calls() ~throws "section contents extends past the end"
+  check image.with_shdr(text, #'size, 0xFFFFFFFF).calls() ~throws "section contents extends past the end"
+  check image.with_shdr(text, #'link, count).calls() ~throws "invalid section index in section link"
   // Only its size matters for a section without contents.
   check:
     image.with_shdr(text, #'type, 8).with_shdr(text, #'offset, 0xFFFFFFFF).section(text)
-    ~is elf.NoBitsSection(~name: ".text", ~flags: {#'alloc, #'group}, ~alignment: 16, ~size: 16)
+    ~is Call(
+      #'nobits_section, [#".text", 16],
+      {#'~flags: {#'alloc, #'group}, #'~address: 0, #'~alignment: 16})
 
   // Strings.
   block:
     def size = image.shdr(strtab, #'size)
-    check image.with_shdr(text, #'name, size).decode() ~throws "section name offset is outside its string table"
-    check image.with_sym(symtab, 2, #'name, size).decode() ~throws "symbol name offset is outside its string table"
+    check image.with_shdr(text, #'name, size).calls() ~throws "section name offset is outside its string table"
+    check image.with_sym(symtab, 2, #'name, size).calls() ~throws "symbol name offset is outside its string table"
     def unterminated = image.with_content(strtab, size - 1, 1, 0x61)
-    check unterminated.with_shdr(text, #'name, size - 1).decode() ~throws "section name is not NUL-terminated"
-    check unterminated.with_sym(symtab, 2, #'name, size - 1).decode() ~throws "name is not NUL-terminated"
-    check image.with_shdr(strtab, #'size, end).decode() ~throws "section-name table contents extends past the end"
+    check unterminated.with_shdr(text, #'name, size - 1).calls() ~throws "section name is not NUL-terminated"
+    check unterminated.with_sym(symtab, 2, #'name, size - 1).calls() ~throws "name is not NUL-terminated"
+    check image.with_shdr(strtab, #'size, end).calls() ~throws "section-name table contents extends past the end"
   // An empty string table has no NUL for offset 0 to refer to, but the
   // specification allows it if nothing refers to any other offset.
   block:
     def unnamed:
-      obj with (
-        section_names = #false,
-        sections = [
-          elf.StringTableSection(),
-          elf.RawSection(),
-          elf.SymbolTableSection(
-            ~string_table: 0, ~symbols: [elf.Symbol(~type: #'section, ~section: 1)])])
-    def empty = Image(unnamed.to_bytes(), image.wide, image.big).with_shdr(1, #'size, 0)
-    check empty.decode() ~is unnamed
-    check empty.with_ehdr(#'shstrndx, 1).decode() ~is unnamed with (section_names = 0)
-    check empty.with_sym(3, 1, #'name, 1).decode() ~throws "symbol name offset is outside its string table"
+      build(
+        ~cls: cls, ~byte_order: byte_order,
+        fun (b :: ObjectBuilder):
+          def strtab = b.string_table("")
+          def sec = b.section("")
+          def symtab = b.symbol_table("")
+          b.set_string_table(symtab, strtab)
+          b.symbol(symtab, "", ~type: #'section, ~section: sec))
+    def empty = Image(unnamed, image.wide, image.big).with_shdr(1, #'size, 0)
+    check empty.calls() ~is record(unnamed)
+    check empty.parsed().section_names ~is #false
+    check:
+      def [header, & rest] = empty.with_ehdr(#'shstrndx, 1).calls()
+      [header, & rest.filter(~skip: fun (c :: Call): c.name == #'set_section_names)]
+      ~is record(unnamed)
+    check empty.with_ehdr(#'shstrndx, 1).parsed().section_names ~is 1
+    check empty.with_sym(3, 1, #'name, 1).calls() ~throws "symbol name offset is outside its string table"
 
   //----------------------------------------------------------------------------
   // Symbol tables.
-  check image.with_shdr(symtab, #'link, text).decode() ~throws "symbol table's link is not a string table"
-  check image.with_shdr(symtab, #'link, 0).decode() ~throws "symbol table's link is not a string table"
-  check image.with_shdr(symtab, #'link, count).decode() ~throws "symbol table's link is not a string table"
-  check image.with_shdr(symtab, #'entsize, 32).decode() ~throws "unexpected symbol table entry size"
-  check image.with_shdr(symtab, #'size, 40).decode() ~throws "symbol table size is not a multiple of its entry size"
-  check image.with_shdr(symtab, #'offset, end).decode() ~throws "symbol table extends past the end"
-  check image.with_sym(symtab, 1, #'shndx, count).decode() ~throws "invalid section index in symbol section index"
+  check image.with_shdr(symtab, #'link, text).calls() ~throws "symbol table's link is not a string table"
+  check image.with_shdr(symtab, #'link, 0).calls() ~throws "symbol table's link is not a string table"
+  check image.with_shdr(symtab, #'link, count).calls() ~throws "symbol table's link is not a string table"
+  check image.with_shdr(symtab, #'entsize, 32).calls() ~throws "unexpected symbol table entry size"
+  check image.with_shdr(symtab, #'size, 40).calls() ~throws "symbol table size is not a multiple of its entry size"
+  check image.with_shdr(symtab, #'offset, end).calls() ~throws "symbol table extends past the end"
+  check image.with_sym(symtab, 1, #'shndx, count).calls() ~throws "invalid section index in symbol section index"
   // A symbol table without even the null symbol.
   block:
     def empty:
       image
         .with_shdr(symtab, #'size, 0).with_shdr(shndx, #'size, 0)
         .with_rela(rela, 0, #'info, 2)
-    check (empty.section(symtab) :~ elf.SymbolTableSection).symbols ~is []
+    check empty.parsed().symbols ~is {symtab: []}
     check:
-      for List (r in (empty.section(rela) :~ elf.RelocationSection).relocations): r.symbol
+      for List (r in empty.parsed().relocations[rela].drop(1)): r.args[2]
       ~is [#false, #false]
     check is_raw(empty.section(group), #'group) ~is #true
     check:
-      empty.with_rela(rela, 0, #'info, 1 bits.(<<) image.size_of(8, 32)).decode()
+      empty.with_rela(rela, 0, #'info, 1 bits.(<<) image.size_of(8, 32)).calls()
       ~throws "relocation's symbol index is out of range"
 
   // Extended section indices.
@@ -252,55 +264,60 @@ fun test(cls :: elf.Class, byte_order :: elf.ByteOrder):
     def extended = image.with_sym(symtab, 2, #'shndx, 0xFFFF)
     fun index(i :: Nat) :: Image:
       extended.with_content(shndx, 8, 4, i)
-    check index(text).decode() ~is obj
-    check index(0).decode() ~throws "invalid section index in extended symbol section index"
-    check index(count).decode() ~throws "invalid section index in extended symbol section index"
-    check index(text).with_shdr(shndx, #'size, 8).decode() ~throws "extended-index section is smaller than its symbol table"
-    check index(text).with_shdr(shndx, #'offset, end).decode() ~throws "extended-index section extends past the end"
-    check index(text).with_shdr(shndx, #'type, 1).decode() ~throws "there is no SHT_SYMTAB_SHNDX section"
-    check image.with_shdr(group, #'type, 18).decode() ~throws "symbol table has more than one extended-index section"
+    check index(text).calls() ~is calls
+    check index(0).calls() ~throws "invalid section index in extended symbol section index"
+    check index(count).calls() ~throws "invalid section index in extended symbol section index"
+    check index(text).with_shdr(shndx, #'size, 8).calls() ~throws "extended-index section is smaller than its symbol table"
+    check index(text).with_shdr(shndx, #'offset, end).calls() ~throws "extended-index section extends past the end"
+    check index(text).with_shdr(shndx, #'type, 1).calls() ~throws "there is no SHT_SYMTAB_SHNDX section"
+    check image.with_shdr(group, #'type, 18).calls() ~throws "symbol table has more than one extended-index section"
     // One whose link isn't to a symbol table is kept as is.
     check is_raw(image.with_shdr(shndx, #'link, text).section(shndx), #'symtab_shndx) ~is #true
 
   //----------------------------------------------------------------------------
-  // Problems that decoding tolerates, but not encoding.
+  // Problems that decoding tolerates.
   block:
     def misaligned = image.with_shdr(text, #'addralign, 3)
-    check misaligned.section(text).alignment ~is 3
-    check misaligned.decode().to_bytes() ~throws "section alignment is not a power of two"
+    check misaligned.section(text).kws[#'~alignment] ~is 3
+    check reencode(misaligned.bstr) ~throws "section alignment is not a power of two"
   block:
-    // A global section symbol, and then a local function.
+    // A global section symbol, and then a local function, which the builder puts
+    // first.
     def misordered = image.with_sym(symtab, 1, #'info, 0x13).with_sym(symtab, 2, #'info, 0x02)
-    check:
-      for List (s in (misordered.section(symtab) :~ elf.SymbolTableSection).symbols):
-        [s.binding, s.type]
-      ~is [[#'global, #'section], [#'local, #'func]]
-    check misordered.decode().to_bytes() ~throws "local symbol follows a non-local symbol"
+    fun symbols(obj :: Contents) :: List:
+      for List (c in obj.only_symbols): [c.kws[#'~binding], c.kws[#'~type]]
+    check symbols(misordered.parsed()) ~is [[#'global, #'section], [#'local, #'func]]
+    def reordered = contents(record(reencode(misordered.bstr)))
+    check symbols(reordered) ~is [[#'local, #'func], [#'global, #'section]]
+    check reordered.relocations[rela][1].args ~is [1, 2, Sym(symtab, 2), -4]
+    check reordered.groups[group].args[2] ~is Sym(symtab, 1)
 
   //----------------------------------------------------------------------------
   // Relocations.
-  check image.with_shdr(rela, #'entsize, 4).decode() ~throws "unexpected relocation table entry size"
-  check image.with_shdr(rela, #'size, 13).decode() ~throws "relocation table size is not a multiple of its entry size"
-  check image.with_shdr(rela, #'offset, end).decode() ~throws "relocation table extends past the end"
+  check image.with_shdr(rela, #'entsize, 4).calls() ~throws "unexpected relocation table entry size"
+  check image.with_shdr(rela, #'size, 13).calls() ~throws "relocation table size is not a multiple of its entry size"
+  check image.with_shdr(rela, #'offset, end).calls() ~throws "relocation table extends past the end"
   check:
-    image.with_rela(rela, 0, #'info, 3 bits.(<<) image.size_of(8, 32)).decode()
+    image.with_rela(rela, 0, #'info, 3 bits.(<<) image.size_of(8, 32)).calls()
     ~throws "relocation's symbol index is out of range"
   for ([name, value] in [[#'link, text], [#'link, 0], [#'info, 0], [#'info, count]]):
     check is_raw(image.with_shdr(rela, name, value).section(rela), #'rela) ~is #true
   // Only 64-bit MIPS has its own relocation format.
   block:
-    def mips = image.with_ehdr(#'machine, 8).decode()
-    check mips.sections[rela - 1] is_a elf.RelocationSection ~is !image.wide
-    check elf.Object.from_bytes(mips.to_bytes()) ~is mips
+    def mips = image.with_ehdr(#'machine, 8)
+    check mips.section(rela).name ~is if image.wide | #'section | #'relocation_section
+    check round_trips(mips.calls()) ~is #true
 
   //----------------------------------------------------------------------------
   // Section groups.
-  check image.with_content(group, 4, 4, 0).decode() ~throws "invalid section index in section group"
-  check image.with_content(group, 8, 4, count).decode() ~throws "invalid section index in section group"
-  check image.with_shdr(group, #'offset, end).decode() ~throws "section group extends past the end"
+  check image.with_content(group, 4, 4, 0).calls() ~throws "invalid section index in section group"
+  check image.with_content(group, 8, 4, count).calls() ~throws "invalid section index in section group"
+  check image.with_shdr(group, #'offset, end).calls() ~throws "section group extends past the end"
   // Flags other than GRP_COMDAT (1) are ignored.
-  check (image.with_content(group, 0, 4, 0x100001).section(group) :~ elf.GroupSection).comdat ~is #true
-  check (image.with_content(group, 0, 4, 0x100000).section(group) :~ elf.GroupSection).comdat ~is #false
+  for ([flags, comdat] in [[1, #true], [0x100001, #true], [0x100000, #false]]):
+    check:
+      image.with_content(group, 0, 4, flags).parsed().groups[group].kws
+      ~is {#'~comdat: comdat}
   for ([name, value] in [
     [#'link, text], [#'info, 0], [#'info, 3], [#'entsize, 0],
     [#'size, 0], [#'size, 6]]):

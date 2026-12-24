@@ -6,26 +6,25 @@ import:
   "common.rhm" open
   "generate.rhm" open
   lib("racket/base.rkt") as rkt
-  rhobin/elf
   rhombus/random open
 
 //==============================================================================
 // Round trips: objects generated at random must survive encoding and decoding
 // unchanged, and re-encoding must reproduce the same bytes.
 
-class Failure(seed :: Nat, problem :: String, object :: maybe(elf.Object))
+class Failure(seed :: Nat, problem :: String, calls :: maybe(List.of(Call)))
 
 // Returns `#false` if the trial passes, and otherwise a failure that leads
 // with the seed to replay it.
 fun trial(seed :: Nat) :: maybe(Failure):
-  def mutable obj = #false
+  def mutable calls = #false
   try:
-    obj := random_object(seeded(seed))
-    if round_trips(obj)
+    calls := random_object(seeded(seed))
+    if round_trips(calls)
     | #false
-    | Failure(seed, "round trip changed the object or its bytes", obj)
+    | Failure(seed, "round trip changed the object or its bytes", calls)
     ~catch e :: Exn:
-      Failure(seed, e.message, obj)
+      Failure(seed, e.message, calls)
 
 check:
   for any (i in 0 .. trial_count(1000)):
@@ -34,9 +33,9 @@ check:
 
 //==============================================================================
 // Damaged objects: however the bytes of an object change, decoding either
-// succeeds or raises one of its own errors, and so does encoding what it
-// decoded. Encoding can fail because decoding tolerates some things that
-// encoding doesn't, such as an alignment that isn't a power of two.
+// succeeds or raises one of its own errors, and so does building what it visited
+// again. Building can fail because decoding tolerates some things that the
+// builder doesn't, such as an alignment that isn't a power of two.
 
 def fixtures :: Array:
   for Array (
@@ -78,25 +77,37 @@ fun permit_error(who :: String, thunk :: Function.of_arity(0)):
     ~catch e :: Exn:
       if is_raised_by(e, who) | #false | throw e
 
+// Whether a symbol table has a local symbol after one that isn't, which the
+// builder reorders.
+fun is_misordered(calls :: List.of(Call)) :: Boolean:
+  for any (syms :: List in contents(calls).symbols.values()):
+    def bindings:
+      for List (c :: Call in syms): c.kws[#'~binding] == #'local
+    for any (a in bindings, b in bindings.drop(math.min(1, bindings.length()))): !a && b
+
 fun damage_trial(seed :: Nat) :: maybe(Failure):
   def rnd = seeded(seed)
   def bstr = damaged(rnd, fixtures[rnd.random(fixtures.length())])
-  def mutable obj :: maybe(elf.Object) = #false
-  // Whether encoding `o` works or fails as it should.
-  fun encodes(o :: elf.Object) :: Boolean:
-    match permit_error("elf.Object.to_bytes", fun (): o.to_bytes())
-    | encoded :: Bytes: same_object(elf.Object.from_bytes(encoded), o)
+  def mutable calls :: maybe(List.of(Call)) = #false
+  // Whether building an object again works or fails as it should.
+  fun builds(cs :: List.of(Call)) :: Boolean:
+    match permit_error("elf.ObjectBuilder.", fun (): build_calls(cs))
+    | built :: Bytes:
+        any(
+          is_misordered(cs) && record(built).length() == cs.length(),
+          same_calls(record(built), cs))
     | ~else: #true
   try:
-    obj := permit_error("elf.Object.from_bytes", fun (): elf.Object.from_bytes(bstr))
-    match obj
-    | o :: elf.Object:
-        // Encoding with a huge alignment would make a huge file.
-        def small = for all (s in o.sections): s.alignment < 0x10000
-        small && !encodes(o) && Failure(seed, "round trip changed the object", o)
+    calls := permit_error("elf.decode: ", fun (): record(bstr))
+    match calls
+    | cs :: List:
+        // A huge alignment would make a huge file.
+        def small:
+          for all (c :: Call in contents(cs).sections): c.kws[#'~alignment] < 0x10000
+        small && !builds(cs) && Failure(seed, "round trip changed the object", cs)
     | ~else: #false
     ~catch e :: Exn:
-      Failure(seed, e.message, obj)
+      Failure(seed, e.message, calls)
 
 check:
   for any (i in 0 .. trial_count(5000)):

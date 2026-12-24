@@ -1,0 +1,311 @@
+#lang rhombus/static
+
+// Writing an object file from the handles of a builder, which have been checked
+// already, other than for completeness.
+
+import:
+  "tables.rhm" open
+  rhobin/common/binary open
+  rhobin/common/string_table open
+
+export:
+  Header
+  check_complete
+  write_object
+
+// The header, with encoded fields.
+class Header(
+  machine :~ Int,
+  wide :~ Boolean,
+  big :~ Boolean,
+  os_abi :~ Int,
+  abi_version :~ Int,
+  flags :~ Int,
+):
+  property word_bits :~ Int: if wide | 64 | 32
+
+fun align_up(n :~ Int, alignment :~ Int) :~ Int:
+  if alignment <= 1
+  | n
+  | ((n + alignment - 1) div alignment) * alignment
+
+// Checks that everything that a section needs to refer to has been visited.
+fun check_complete(who :~ String, sections :~ PairList) :~ Void:
+  fun check(ref, s :~ Sec, msg :~ String):
+    unless ref
+    | fail(who, msg, error.val(~label: "name", s.nm))
+  for (s in sections):
+    match s
+    | x :: SymbolIndexSec:
+        check(x.symbol_table, x, "table of section indices has no symbol table")
+    | r :: RelocationSec:
+        check(r.symbol_table, r, "relocation section has no symbol table and target")
+    | g :: GroupSec:
+        check(g.symbol_table, g, "section group has no signature")
+    | ~else: #void
+
+//==============================================================================
+// A section's header fields and contents, ready to be laid out. The contents are
+// the first `size` bytes of `content`, or `#false` for a section that occupies
+// no space in the file.
+class Encoded(
+  link :~ Int,
+  info :~ Int,
+  entsize :~ Int,
+  size :~ Int,
+  content :~ maybe(Bytes))
+
+// The object file with `n` sections, which are in reverse.
+fun write_object(
+  who :~ String,
+  header :~ Header,
+  reversed_sections :~ PairList,
+  n :~ Int,
+  section_names :~ maybe(StringTableSec),
+) :~ Bytes:
+  def wide = header.wide
+  def big = header.big
+  def word_size = if wide | 8 | 4
+  def sections = reversed_to_array(reversed_sections, n)
+
+  // Integer writes in the object's byte order and, for words, class.
+  fun put_u16(buf :~ Bytes, pos, x) :~ Void:
+    u16_set(buf, pos, x, big)
+  fun put_u32(buf :~ Bytes, pos, x) :~ Void:
+    u32_set(buf, pos, x, big)
+  fun put_u64(buf :~ Bytes, pos, x) :~ Void:
+    u64_set(buf, pos, x, big)
+  fun put_word(buf :~ Bytes, pos, x) :~ Void:
+    if wide | u64_set(buf, pos, x, big) | u32_set(buf, pos, x, big)
+
+  //----------------------------------------------------------------------------
+  // Names: the IDs of section names in their table, by section, and those of
+  // symbols that aren't in their table yet.
+  def section_name_ids :~ Array:
+    match section_names
+    | table :: StringTableSec:
+        for Array.of_length(n) (s :~ Sec in sections): table.strings.add(s.nm)
+    | ~else: Array.make(n, 0)
+
+  // The symbols of each symbol table, in the order in which they are written, by
+  // section.
+  def symbol_arrays = Array.make(n, #false)
+  for (s in sections, i in 0 ..):
+    match s
+    | t :: SymbolTableSec:
+        def symbols = ordered_symbols(t)
+        def strings = (t.string_table :~ StringTableSec).strings
+        symbol_arrays[i] := symbols
+        for (sym :~ Sym in symbols):
+          when sym.name_id < 0
+          | sym.name_id := strings.add(sym.nm)
+    | ~else: #void
+
+  for (s in sections):
+    match s
+    | t :: StringTableSec: t.content := t.strings.finish()
+    | ~else: #void
+
+  //----------------------------------------------------------------------------
+  // The extended section indices of each symbol table that has a section for
+  // them, by the ELF index of the symbol table.
+  def extended_indices = Array.make(n + 1, #false)
+
+  fun encode_symbol_table(i :~ Int, t :~ SymbolTableSec) :~ Encoded:
+    def strings = (t.string_table :~ StringTableSec).strings
+    def entsize = if wide | 24 | 16
+    def count = t.count + 1
+    def buf = Bytes.make(count * entsize)
+    def xindex :~ maybe(Array) = t.index_table && Array.make(count, 0)
+    extended_indices[t.index] := xindex
+    def symbols :~ Array = symbol_arrays[i]
+    for (sym :~ Sym in symbols, k :~ Int in 1 ..):
+      def shndx:
+        match sym.section
+        | s :: Sec:
+            if s.index < 0xFF00
+            | s.index
+            | (xindex :~ Array)[k] := s.index
+              0xFFFF
+        | ~else: sym.shndx
+      def st_name = strings.offset(sym.name_id)
+      def p = k * entsize
+      if wide
+      | put_u32(buf, p, st_name)
+        buf[p + 4] := sym.info
+        buf[p + 5] := sym.other
+        put_u16(buf, p + 6, shndx)
+        put_u64(buf, p + 8, sym.value)
+        put_u64(buf, p + 16, sym.size)
+      | put_u32(buf, p, st_name)
+        put_u32(buf, p + 4, sym.value)
+        put_u32(buf, p + 8, sym.size)
+        buf[p + 12] := sym.info
+        buf[p + 13] := sym.other
+        put_u16(buf, p + 14, shndx)
+    Encoded(
+      (t.string_table :~ StringTableSec).index, t.local_count + 1, entsize, buf.length(), buf)
+
+  fun encode_relocations(r :~ RelocationSec) :~ Encoded:
+    def t :~ SymbolTableSec = r.symbol_table
+    def entsize = (if r.rela | 3 | 2) * word_size
+    when t.is_reordered
+    | // The symbols by their original indices.
+      def symbols = reversed_to_array(t.symbols, t.count)
+      for (k in 0 .. r.size div entsize):
+        def p = k * entsize + word_size
+        def info = if wide | u64_ref(r.content, p, big) | u32_ref(r.content, p, big)
+        def type_bits = if wide | 32 | 8
+        def sym = info bits.(>>) type_bits
+        unless sym == 0
+        | def new = (symbols[sym - 1] :~ Sym).final_index
+          check_uint(who, new, if wide | 32 | 24, "relocation symbol index")
+          put_word(
+            r.content, p, (info - (sym bits.(<<) type_bits)) + (new bits.(<<) type_bits))
+    Encoded(t.index, (r.target :~ Sec).index, entsize, r.size, r.content)
+
+  fun encode_group(g :~ GroupSec) :~ Encoded:
+    def buf = Bytes.make(4 * (g.members.length() + 1))
+    put_u32(buf, 0, if g.comdat | 1 | 0)
+    for (m :~ Sec in g.members, k :~ Int in 1 ..):
+      put_u32(buf, 4 * k, m.index)
+    Encoded(
+      (g.symbol_table :~ SymbolTableSec).index, (g.signature :~ Sym).final_index, 4,
+      buf.length(), buf)
+
+  fun encode_symbol_indices(x :~ SymbolIndexSec) :~ Encoded:
+    def t :~ SymbolTableSec = x.symbol_table
+    def indices :~ Array = extended_indices[t.index]
+    def buf = Bytes.make(4 * indices.length())
+    for (x in indices, k :~ Int in 0 ..):
+      put_u32(buf, 4 * k, x)
+    Encoded(t.index, 0, 4, buf.length(), buf)
+
+  // Symbol tables first, since they determine extended section indices.
+  def encoded = Array.make(n, #false)
+  for (s in sections, i in 0 ..):
+    match s
+    | t :: SymbolTableSec: encoded[i] := encode_symbol_table(i, t)
+    | ~else: #void
+  for (s in sections, i in 0 ..):
+    match s
+    | _ :: SymbolTableSec: #void
+    | c :: ContentSec:
+        def link:
+          match c.link
+          | l :: Sec: l.index
+          | ~else: 0
+        encoded[i] := Encoded(link, c.info, c.entry_size, c.content.length(), c.content)
+    | z :: NoBitsSec: encoded[i] := Encoded(0, 0, 0, z.size, #false)
+    | t :: StringTableSec: encoded[i] := Encoded(0, 0, 0, t.content.length(), t.content)
+    | x :: SymbolIndexSec: encoded[i] := encode_symbol_indices(x)
+    | r :: RelocationSec: encoded[i] := encode_relocations(r)
+    | g :: GroupSec: encoded[i] := encode_group(g)
+
+  //----------------------------------------------------------------------------
+  // Layout: ELF header, section contents in order, then section headers.
+  def ehsize = if wide | 64 | 52
+  def shentsize = if wide | 64 | 40
+  def shnum = if n == 0 | 0 | n + 1
+  def offsets = Array.make(n, 0)
+  def end_of_contents:
+    for values(offset = ehsize) (s :~ Sec in sections, e :~ Encoded in encoded, i in 0 ..):
+      def start = align_up(offset, s.alignment)
+      offsets[i] := start
+      if e.content | start + e.size | start
+  def shoff = if n == 0 | 0 | align_up(end_of_contents, word_size)
+  def total = if n == 0 | ehsize | shoff + shnum * shentsize
+  check_uint(who, total, header.word_bits, "object file size")
+
+  def buf = Bytes.make(total)
+
+  // ELF header.
+  buf.copy_from(0, #"\x7FELF")
+  buf[4] := if wide | 2 | 1
+  buf[5] := if big | 2 | 1
+  buf[6] := 1
+  buf[7] := header.os_abi
+  buf[8] := header.abi_version
+  put_u16(buf, 16, 1) // ET_REL
+  put_u16(buf, 18, header.machine)
+  put_u32(buf, 20, 1)
+  def flags_pos = if wide | 48 | 36
+  put_word(buf, flags_pos - word_size, shoff)
+  put_u32(buf, flags_pos, header.flags)
+  put_u16(buf, flags_pos + 4, ehsize)
+  put_u16(buf, flags_pos + 10, shentsize)
+  def shstrndx:
+    match section_names
+    | t :: StringTableSec: t.index
+    | ~else: 0
+  put_u16(buf, flags_pos + 12, if shnum < 0xFF00 | shnum | 0)
+  put_u16(buf, flags_pos + 14, if shstrndx < 0xFF00 | shstrndx | 0xFFFF)
+
+  fun write_shdr(
+    pos :~ Int, name :~ Int, type :~ Int, flags :~ Int, addr :~ Int,
+    offset :~ Int, size :~ Int, link :~ Int, info :~ Int,
+    align :~ Int, entsize :~ Int,
+  ) :~ Void:
+    put_u32(buf, pos, name)
+    put_u32(buf, pos + 4, type)
+    if wide
+    | put_u64(buf, pos + 8, flags)
+      put_u64(buf, pos + 16, addr)
+      put_u64(buf, pos + 24, offset)
+      put_u64(buf, pos + 32, size)
+      put_u32(buf, pos + 40, link)
+      put_u32(buf, pos + 44, info)
+      put_u64(buf, pos + 48, align)
+      put_u64(buf, pos + 56, entsize)
+    | put_u32(buf, pos + 8, flags)
+      put_u32(buf, pos + 12, addr)
+      put_u32(buf, pos + 16, offset)
+      put_u32(buf, pos + 20, size)
+      put_u32(buf, pos + 24, link)
+      put_u32(buf, pos + 28, info)
+      put_u32(buf, pos + 32, align)
+      put_u32(buf, pos + 36, entsize)
+
+  when n > 0
+  | // The null section header holds the section count and section-name table
+    // index when they don't fit in the ELF header.
+    write_shdr(
+      shoff, 0, 0, 0, 0, 0,
+      if shnum < 0xFF00 | 0 | shnum,
+      if shstrndx < 0xFF00 | 0 | shstrndx,
+      0, 0, 0)
+    for (s :~ Sec in sections, e :~ Encoded in encoded, i :~ Int in 0 ..):
+      def offset = offsets[i]
+      def name:
+        match section_names
+        | t :: StringTableSec: t.strings.offset(section_name_ids[i])
+        | ~else: 0
+      write_shdr(
+        shoff + s.index * shentsize, name, s.type, s.flags, s.address,
+        offset, e.size, e.link, e.info, s.alignment, e.entsize)
+      match e.content
+      | content :: Bytes: buf.copy_from(offset, content, 0, e.size)
+      | ~else: #void
+
+  buf
+
+fun reversed_to_array(lst :~ PairList, n :~ Int) :~ Array:
+  def arr = Array.make(n, #false)
+  for (v in lst, i in 1 ..):
+    arr[n - i] := v
+  arr
+
+// The symbols of a table in the order in which they are written, with local
+// ones first, as ELF requires; sets their final indices.
+fun ordered_symbols(t :~ SymbolTableSec) :~ Array:
+  def arr = reversed_to_array(t.symbols, t.count)
+  if t.is_reordered
+  | def ordered = Array.make(t.count, #false)
+    for values(local = 0, other = t.local_count) (sym :~ Sym in arr):
+      def is_local = sym.info < 0x10
+      def i = if is_local | local | other
+      ordered[i] := sym
+      sym.final_index := i + 1
+      if is_local | values(local + 1, other) | values(local, other + 1)
+    ordered
+  | arr

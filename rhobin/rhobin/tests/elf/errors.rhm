@@ -1,10 +1,13 @@
 #lang rhombus/static
 
-// Malformed input and objects that can't be encoded.
+// Malformed input, and mistakes in building objects.
 
 import:
   "common.rhm" open
-  rhobin/elf
+  rhobin/elf/builder open
+  rhobin/elf/header open
+  rhobin/elf/section open
+  rhobin/elf/symbol open
 
 def hello = fixture_bytes("hello-x86_64.o")
 
@@ -16,194 +19,264 @@ fun patched(bstr :: Bytes, pos :: Nat, byte :: Byte) :: Bytes:
 //==============================================================================
 // Decoding.
 
-check elf.Object.from_bytes(#"") ~throws "not an ELF file"
-check elf.Object.from_bytes(#"\x7FELG\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00") ~throws "not an ELF file"
-check elf.Object.from_bytes(patched(hello, 4, 3)) ~throws "unsupported ELF class"
-check elf.Object.from_bytes(patched(hello, 5, 0)) ~throws "unsupported ELF data encoding"
-check elf.Object.from_bytes(hello.subbytes(0, 40)) ~throws "ELF header extends past the end of the file"
-check elf.Object.from_bytes(patched(hello, 16, 2)) ~throws "not a relocatable object file"
-check elf.Object.from_bytes(hello.subbytes(0, hello.length() - 1)) ~throws "section header table extends past the end"
-check elf.Object.read(Port.Input.open_bytes(#"\x7FELF")) ~throws "not an ELF file"
+check record(#"") ~throws "not an ELF file"
+check record(#"\x7FELG\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00") ~throws "not an ELF file"
+check record(patched(hello, 4, 3)) ~throws "unsupported ELF class"
+check record(patched(hello, 5, 0)) ~throws "unsupported ELF data encoding"
+check record(hello.subbytes(0, 40)) ~throws "ELF header extends past the end of the file"
+check record(patched(hello, 16, 2)) ~throws "not a relocatable object file"
+check record(hello.subbytes(0, hello.length() - 1)) ~throws "section header table extends past the end"
+check record(Port.Input.open_bytes(#"\x7FELF")) ~throws "not an ELF file"
 
 // The section-name table index (e_shstrndx) points at a non-string-table.
 check:
-  def obj = load("hello-x86_64.o")
-  def text = section_index(obj, ".text") + 1
-  elf.Object.from_bytes(patched(hello, 62, text))
+  def text = contents(record(hello)).index_of(#".text")
+  record(patched(hello, 62, text))
   ~throws "section-name table is not a string table"
 
 //==============================================================================
-// Encoding.
+// Building. Each function adds something to an object with a string table, a
+// `.text` section, and a symbol table with a symbol.
 
-def base = elf.Object(~machine: #'x86_64)
+class Parts(b :: ObjectBuilder, strtab, text, symtab, sym)
 
-fun with_symbols(symbols :: List.of(elf.Symbol)) :: elf.Object:
-  base with (
-    section_names = 0,
-    sections = [
-      elf.StringTableSection(~name: ".strtab"),
-      elf.RawSection(~name: ".text"),
-      elf.SymbolTableSection(~name: ".symtab", ~string_table: 0, ~symbols: symbols)])
+fun parts(b :: ObjectBuilder) :: Parts:
+  def strtab = b.string_table(".strtab")
+  def text = b.section(".text")
+  def symtab = b.symbol_table(".symtab")
+  b.set_section_names(strtab)
+  b.set_string_table(symtab, strtab)
+  Parts(b, strtab, text, symtab, b.symbol(symtab, "s"))
 
-check with_symbols([elf.Symbol(~name: "ok", ~section: 1)]).to_bytes() is_a Bytes ~is #true
+fun with_parts(
+  add :: Function.of_arity(1),
+  ~machine: machine :: Machine = #'x86_64,
+  ~cls: cls :: Class = #'elf64,
+  ~byte_order: byte_order :: ByteOrder = #'little,
+) :: Bytes:
+  build(
+    ~machine: machine, ~cls: cls, ~byte_order: byte_order,
+    fun (b :: ObjectBuilder): add(parts(b)))
+
+fun new_builder() :: ObjectBuilder:
+  def b = ObjectBuilder(Port.Output.open_bytes())
+  b.set_header(#'x86_64)
+  b
+
+// Handles of another object.
+def others :: Parts = parts(new_builder())
+
+check with_parts(fun (p :: Parts): p.b.symbol(p.symtab, "ok", ~section: p.text)) is_a Bytes ~is #true
+
+// The header comes first, and only once, and so does finishing last.
+check ObjectBuilder(Port.Output.open_bytes()).section("") ~throws "elf.ObjectBuilder.section: header is not set"
+check ObjectBuilder(Port.Output.open_bytes()).finish() ~throws "elf.ObjectBuilder.finish: header is not set"
+check new_builder().set_header(#'x86_64) ~throws "header is already set"
 check:
-  with_symbols([elf.Symbol(~name: "g", ~binding: #'global), elf.Symbol(~name: "l")]).to_bytes()
-  ~throws "local symbol follows a non-local symbol"
+  def b = new_builder()
+  b.finish()
+  b.finish()
+  ~throws "object is already finished"
+
+//------------------------------------------------------------------------------
+// Symbols
 check:
-  with_symbols([elf.Symbol(~name: "s", ~section: 3)]).to_bytes()
-  ~throws "refers to a nonexistent section"
+  with_parts(fun (p :: Parts): p.b.symbol(p.symtab, "s", ~section: others.text))
+  ~throws "elf.ObjectBuilder.symbol: not a section of the object"
 check:
-  with_symbols([elf.Symbol(~name: "v", ~visibility: #'hidden, ~other: 2)]).to_bytes()
+  with_parts(fun (p :: Parts): p.b.symbol(others.symtab, "s"))
+  ~throws "not a symbol table of the object"
+check:
+  with_parts(fun (p :: Parts): p.b.symbol(p.text, "s"))
+  ~throws "not a symbol table of the object"
+check:
+  with_parts(fun (p :: Parts): p.b.symbol(p.symtab, "v", ~visibility: #'hidden, ~other: 2))
   ~throws "other field includes visibility bits"
 check:
-  with_symbols([elf.Symbol(~name: "a\0b")]).to_bytes()
+  with_parts(fun (p :: Parts): p.b.symbol(p.symtab, "a\0b"))
+  ~throws "symbol name contains a NUL character"
+// The same, for a symbol table that doesn't have a string table yet.
+check:
+  with_parts(fun (p :: Parts): p.b.symbol(p.b.symbol_table(""), "a\0b"))
   ~throws "symbol name contains a NUL character"
 check:
-  (with_symbols([elf.Symbol(~name: "big", ~value: 1 bits.(<<) 32)]) with (cls = #'elf32)).to_bytes()
+  with_parts(~cls: #'elf32, fun (p :: Parts): p.b.symbol(p.symtab, "big", ~value: 1 bits.(<<) 32))
   ~throws "symbol value does not fit in 32 unsigned bits"
 
-check:
-  (base with (sections = [elf.RawSection(~name: ".text")])).to_bytes()
-  ~throws "section has a name, but section_names is #false"
-check:
-  (base with (sections = [elf.RawSection(~name: ".text")], section_names = 0)).to_bytes()
-  ~throws "section_names does not refer to a string table"
-check:
-  (base with (sections = [elf.RawSection()], section_names = 1)).to_bytes()
-  ~throws "section_names refers to a nonexistent section"
-check:
-  (base with (sections = [elf.RawSection(~alignment: 12)])).to_bytes()
-  ~throws "section alignment is not a power of two"
-check:
-  (base with (sections = [elf.RawSection(~link: 1)])).to_bytes()
-  ~throws "section link refers to a nonexistent section"
-check:
-  (base with (sections = [elf.SymbolTableSection(~string_table: 0)])).to_bytes()
-  ~throws "string_table does not refer to a string table"
+//------------------------------------------------------------------------------
+// Sections
+check new_builder().section("", ~alignment: 12) ~throws "section alignment is not a power of two"
+check new_builder().section(#"a\0") ~throws "section name contains a NUL character"
+check new_builder().string_table(#"a\0") ~throws "section name contains a NUL character"
 
+// References to sections of another object, or of the wrong kind.
+check with_parts(fun (p :: Parts): p.b.set_link(p.text, p.symtab)) is_a Bytes ~is #true
+check:
+  with_parts(fun (p :: Parts): p.b.set_link(p.text, others.symtab))
+  ~throws "elf.ObjectBuilder.set_link: not a section of the object"
+for (get :: Function in [fun (p :: Parts): p.symtab, fun (p :: Parts): others.text]):
+  check:
+    with_parts(fun (p :: Parts): p.b.set_link(get(p), p.text))
+    ~throws "not a section with uninterpreted contents of the object"
+for (get :: Function in [fun (p :: Parts): p.text, fun (p :: Parts): others.strtab]):
+  check:
+    with_parts(fun (p :: Parts): p.b.set_section_names(get(p)))
+    ~throws "elf.ObjectBuilder.set_section_names: not a string table of the object"
+  check:
+    with_parts(fun (p :: Parts): p.b.set_string_table(p.b.symbol_table(""), get(p)))
+    ~throws "elf.ObjectBuilder.set_string_table: not a string table of the object"
+check:
+  with_parts(fun (p :: Parts): p.b.set_string_table(p.symtab, p.strtab))
+  ~throws "symbol table already has a string table"
+for (get :: Function in [fun (p :: Parts): p.text, fun (p :: Parts): others.symtab]):
+  check:
+    with_parts(fun (p :: Parts): p.b.set_string_table(get(p), p.strtab))
+    ~throws "elf.ObjectBuilder.set_string_table: not a symbol table of the object"
+  check:
+    with_parts(fun (p :: Parts): p.b.set_symbol_table(p.b.symbol_index_table(""), get(p)))
+    ~throws "elf.ObjectBuilder.set_symbol_table: not a symbol table of the object"
+  check:
+    with_parts(
+      fun (p :: Parts): p.b.relocations(p.b.relocation_section(""), get(p), p.text))
+    ~throws "elf.ObjectBuilder.relocations: not a symbol table of the object"
+  check:
+    with_parts(fun (p :: Parts): p.b.set_group(p.b.group_section(""), get(p), p.sym, []))
+    ~throws "elf.ObjectBuilder.set_group: not a symbol table of the object"
+check:
+  with_parts(fun (p :: Parts): p.b.set_symbol_table(p.text, p.symtab))
+  ~throws "not a table of section indices of the object"
+check:
+  with_parts(fun (p :: Parts): p.b.relocations(p.text, p.symtab, p.text))
+  ~throws "not a relocation section of the object"
+check:
+  with_parts(
+    fun (p :: Parts): p.b.relocations(p.b.relocation_section(""), p.symtab, others.text))
+  ~throws "not a section of the object"
+check:
+  with_parts(fun (p :: Parts): p.b.set_group(p.text, p.symtab, p.sym, []))
+  ~throws "not a section group of the object"
+check:
+  with_parts(fun (p :: Parts): p.b.set_group(p.b.group_section(""), p.symtab, others.sym, []))
+  ~throws "elf.ObjectBuilder.set_group: not a symbol of the symbol table"
+check:
+  with_parts(
+    fun (p :: Parts):
+      p.b.set_group(p.b.group_section(""), p.symtab, p.sym, [p.text, others.text]))
+  ~throws "not a section of the object"
+check:
+  with_parts(
+    fun (p :: Parts):
+      for (i in 0 .. 2): p.b.set_symbol_table(p.b.symbol_index_table(""), p.symtab))
+  ~throws "symbol table already has a table of section indices"
+
+// What a section refers to can be missing only until the object is finished.
+check with_parts(fun (p :: Parts): p.b.symbol_index_table("x")) ~throws "table of section indices has no symbol table"
+check with_parts(fun (p :: Parts): p.b.relocation_section("x")) ~throws "relocation section has no symbol table and target"
+check with_parts(fun (p :: Parts): p.b.group_section("x")) ~throws "section group has no signature"
+
+//------------------------------------------------------------------------------
+// Relocations
 block:
-  def symbols = [elf.Symbol(~name: "s")]
-  fun with_relocations(relocs :: List.of(elf.Relocation), ~rela: rela = #true) :: elf.Object:
-    base with (
-      section_names = 0,
-      sections = [
-        elf.StringTableSection(~name: ".strtab"),
-        elf.RawSection(~name: ".text"),
-        elf.SymbolTableSection(~name: ".symtab", ~string_table: 0, ~symbols: symbols),
-        elf.RelocationSection(
-          ~name: ".rela.text", ~symbol_table: 2, ~target: 1,
-          ~rela: rela, ~relocations: relocs)])
-  check with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~symbol: 0)]).to_bytes() is_a Bytes ~is #true
+  fun with_relocation(
+    relocation :: List,
+    ~rela: rela = #true,
+    ~cls: cls :: Class = #'elf64,
+    ~machine: machine :: Machine = #'x86_64,
+    ~byte_order: byte_order :: ByteOrder = #'little,
+  ) :: Bytes:
+    with_parts(
+      ~cls: cls, ~machine: machine, ~byte_order: byte_order,
+      fun (p :: Parts):
+        def r = p.b.relocation_section(".rela.text", ~rela: rela)
+        def rb = p.b.relocations(r, p.symtab, p.text)
+        match relocation
+        | [offset, type, symbol, addend]:
+            rb.relocation(offset, type, if symbol == #'s | p.sym | symbol, addend)
+        | []: #void)
+  check with_relocation([0, 1, #'s, 0]) is_a Bytes ~is #true
   check:
-    with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~symbol: 1)]).to_bytes()
-    ~throws "relocation refers to a nonexistent symbol"
+    with_relocation([0, 1, others.sym, 0])
+    ~throws "elf.RelocationBuilder.relocation: not a symbol of the symbol table"
+  check with_relocation([0, 1, #false, 4], ~rela: #false) ~throws "nonzero addend"
   check:
-    with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~addend: 4)], ~rela: #false).to_bytes()
-    ~throws "nonzero addend"
-  check:
-    (with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~addend: 1 bits.(<<) 31)]) with (cls = #'elf32)).to_bytes()
+    with_relocation([0, 1, #false, 1 bits.(<<) 31], ~cls: #'elf32)
     ~throws "relocation addend does not fit in 32 signed bits"
   check:
-    (base with (sections = [elf.RelocationSection(~symbol_table: 0, ~target: 0)])).to_bytes()
-    ~throws "symbol_table does not refer to a symbol table"
-
-  check:
-    def obj = with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~addend: -(1 bits.(<<) 31) - 1)])
-    (obj with (cls = #'elf32)).to_bytes()
+    with_relocation([0, 1, #false, -(1 bits.(<<) 31) - 1], ~cls: #'elf32)
     ~throws "relocation addend does not fit in 32 signed bits"
   check:
-    with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~addend: 1 bits.(<<) 63)]).to_bytes()
+    with_relocation([0, 1, #false, 1 bits.(<<) 63])
     ~throws "relocation addend does not fit in 64 signed bits"
   check:
-    with_relocations([elf.Relocation(~offset: 1 bits.(<<) 64, ~type: 1)]).to_bytes()
+    with_relocation([1 bits.(<<) 64, 1, #false, 0])
     ~throws "relocation offset does not fit in 64 unsigned bits"
   check:
-    with_relocations([elf.Relocation(~offset: 0, ~type: 1 bits.(<<) 32)]).to_bytes()
+    with_relocation([0, 1 bits.(<<) 32, #false, 0])
     ~throws "relocation type does not fit in 32 unsigned bits"
   // Relocations in MIPS64 objects have a format of their own, unlike those in
   // 32-bit MIPS objects.
   check:
-    (with_relocations([]) with (machine = #'mips)).to_bytes()
-    ~throws "RelocationSection is not supported for MIPS64"
+    with_relocation([], ~machine: #'mips)
+    ~throws "relocation sections are not supported for MIPS64"
   check:
-    (with_relocations([]) with (machine = 8, byte_order = #'big)).to_bytes()
-    ~throws "RelocationSection is not supported for MIPS64"
-  check round_trips(with_relocations([]) with (machine = #'mips, cls = #'elf32)) ~is #true
+    with_relocation([], ~machine: 8, ~byte_order: #'big)
+    ~throws "relocation sections are not supported for MIPS64"
+  check round_trips(record(with_relocation([], ~machine: #'mips, ~cls: #'elf32))) ~is #true
 
-// Each kind of reference to a section, out of range or to the wrong kind of
-// section.
-block:
-  fun with_section(s :: elf.Section) :: elf.Object:
-    base with (
-      sections = [
-        elf.StringTableSection(),
-        elf.SymbolTableSection(~string_table: 0, ~symbols: [elf.Symbol()]),
-        s])
-  check with_section(elf.RawSection(~link: 2)).to_bytes() is_a Bytes ~is #true
-  check:
-    with_section(elf.SymbolTableSection(~string_table: 3)).to_bytes()
-    ~throws "symbol table's string_table refers to a nonexistent section"
-  check:
-    with_section(elf.RelocationSection(~symbol_table: 3, ~target: 0)).to_bytes()
-    ~throws "relocation section's symbol_table refers to a nonexistent section"
-  check:
-    with_section(elf.RelocationSection(~symbol_table: 1, ~target: 3)).to_bytes()
-    ~throws "relocation section's target refers to a nonexistent section"
-  check:
-    with_section(elf.SymbolIndexSection(~symbol_table: 3)).to_bytes()
-    ~throws "SymbolIndexSection refers to a nonexistent section"
-  check:
-    with_section(elf.SymbolIndexSection(~symbol_table: 0)).to_bytes()
-    ~throws "SymbolIndexSection does not refer to a symbol table"
-  check:
-    with_section(elf.GroupSection(~symbol_table: 3, ~signature: 0)).to_bytes()
-    ~throws "section group's symbol_table refers to a nonexistent section"
-  check:
-    with_section(elf.GroupSection(~symbol_table: 0, ~signature: 0)).to_bytes()
-    ~throws "section group's symbol_table does not refer to a symbol table"
-  check:
-    with_section(elf.GroupSection(~symbol_table: 1, ~signature: 1)).to_bytes()
-    ~throws "section group's signature refers to a nonexistent symbol"
-  check:
-    with_section(elf.GroupSection(~symbol_table: 1, ~signature: 0, ~members: [0, 3])).to_bytes()
-    ~throws "section group member refers to a nonexistent section"
-  check:
-    def index = elf.SymbolIndexSection(~symbol_table: 1)
-    def obj = with_section(index)
-    (obj with (sections = obj.sections.add(index))).to_bytes()
-    ~throws "symbol table has more than one SymbolIndexSection"
+check:
+  with_parts(
+    fun (p :: Parts):
+      def r = p.b.relocation_section("")
+      for (i in 0 .. 2): p.b.relocations(r, p.symtab, p.text))
+  ~throws "relocations of the section have already been started"
 
+//------------------------------------------------------------------------------
 // Fields of section headers that don't fit, where 32-bit objects have less
 // room. The largest values that fit are fine.
 block:
   def words = [[#'elf32, 32], [#'elf64, 64]]
-  for ([cls, width] :~ [elf.Class, Nat] in words):
+  for ([cls, width] :~ [Class, Nat] in words):
     def limit = 1 bits.(<<) width
-    fun with_section(s :: elf.Section) :: elf.Object:
-      base with (cls = cls, sections = [s])
+    fun with_builder(add :: Function.of_arity(1)) :: Bytes:
+      build(~cls: cls, add)
+    fun with_section(
+      ~flags: flags :: Set.of(SectionFlag) = Set{},
+      ~address: address = 0,
+      ~alignment: alignment = 1,
+      ~entry_size: entry_size = 0,
+      ~info: info = 0,
+    ) :: Bytes:
+      with_builder(
+        fun (b :: ObjectBuilder):
+          b.section(
+            "", ~flags: flags, ~address: address, ~alignment: alignment,
+            ~entry_size: entry_size, ~info: info))
     check:
       for all (
-        s in [
-          elf.RawSection(~address: limit - 1, ~entry_size: limit - 1),
-          elf.RawSection(~flags: {limit div 4}, ~info: 0xFFFFFFFF),
-          elf.NoBitsSection(~size: limit - 1)]):
-        round_trips(with_section(s))
+        bstr in [
+          with_section(~address: limit - 1, ~entry_size: limit - 1),
+          with_section(~flags: {limit div 4}, ~info: 0xFFFFFFFF),
+          with_builder(fun (b :: ObjectBuilder): b.nobits_section("", limit - 1))]):
+        round_trips(record(bstr))
       ~is #true
-    check with_section(elf.RawSection(~address: limit)).to_bytes() ~throws "section address does not fit"
-    check with_section(elf.RawSection(~entry_size: limit)).to_bytes() ~throws "section entry size does not fit"
-    check with_section(elf.RawSection(~flags: {limit})).to_bytes() ~throws "section flags does not fit"
-    check with_section(elf.NoBitsSection(~size: limit)).to_bytes() ~throws "section size does not fit"
-    // The alignment would put the contents out of reach.
-    check with_section(elf.RawSection(~alignment: limit)).to_bytes() ~throws "object file size does not fit"
+    check with_section(~address: limit) ~throws "section address does not fit"
+    check with_section(~entry_size: limit) ~throws "section entry size does not fit"
+    check with_section(~flags: {limit}) ~throws "section flags does not fit"
+    check with_section(~alignment: limit) ~throws "section alignment does not fit"
     check:
-      (with_symbols([elf.Symbol(~size: limit)]) with (cls = cls)).to_bytes()
+      with_builder(fun (b :: ObjectBuilder): b.nobits_section("", limit))
+      ~throws "section size does not fit"
+    // The alignments would put the second section's contents out of reach.
+    check:
+      with_builder(
+        fun (b :: ObjectBuilder):
+          for (i in 0 .. 2): b.section("", ~alignment: limit div 2, ~content: #"a"))
+      ~throws "object file size does not fit"
+    check:
+      with_parts(~cls: cls, fun (p :: Parts): p.b.symbol(p.symtab, "", ~size: limit))
       ~throws "symbol size does not fit"
 
-check:
-  (with_symbols([]) with (sections = [elf.StringTableSection(~name: #"a\0")])).to_bytes()
-  ~throws "section name contains a NUL character"
-
-check elf.ReservedSection(0xFFF2) ~throws "use #'absolute or #'common instead"
-check elf.ReservedSection(0xFEFF) ~throws "ReservedSection"
-check elf.ReservedSection(0xFFF1) ~throws "use #'absolute or #'common instead"
-check elf.ReservedSection(0xFFFF) ~throws "ReservedSection"
+check ReservedSection(0xFFF2) ~throws "use #'absolute or #'common instead"
+check ReservedSection(0xFEFF) ~throws "ReservedSection"
+check ReservedSection(0xFFF1) ~throws "use #'absolute or #'common instead"
+check ReservedSection(0xFFFF) ~throws "ReservedSection"

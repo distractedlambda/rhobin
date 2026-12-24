@@ -1,0 +1,157 @@
+#lang rhombus/static
+
+// The handles of a builder, which hold everything that it writes, and the
+// checks of their fields.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhobin/common/binary open
+  rhobin/common/string_table open
+  rhobin/elf/handle open
+  rhombus/fixnum as fx
+
+export:
+  fail
+  check_uint
+  check_sint
+  check_name
+  bad_name
+  Sec
+  ContentSec
+  NoBitsSec
+  StringTableSec
+  SymbolTableSec
+  SymbolIndexSec
+  RelocationSec
+  GroupSec
+  Sym
+
+fun fail(who :~ String, msg :~ String, detail, ...):
+  error(~who: who, msg, detail, ...)
+
+// Checks run once per symbol, relocation, or section, so they take a fast path
+// for the usual case of a fixnum and a width at which every nonnegative fixnum
+// fits, avoiding the bignum `1 bits.(<<) width`.
+
+fun check_uint(who :~ String, n :~ Int, width :~ Nat, what :~ String) :~ Void:
+  unless (if rkt.#{fixnum?}(n)
+          | n >= 0 && (width >= 61 || (n fx.bits.(>>) width) fx.(==) 0)
+          | 0 <= n && n < (1 bits.(<<) width))
+  | fail(
+      who,
+      what +& " does not fit in " +& width +& " unsigned bits",
+      error.val(~label: "value", n))
+
+fun check_sint(who :~ String, n :~ Int, width :~ Nat, what :~ String) :~ Void:
+  unless (rkt.#{fixnum?}(n) && width >= 62)
+    || (block:
+          def half = 1 bits.(<<) (width - 1)
+          -half <= n && n < half)
+  | fail(
+      who,
+      what +& " does not fit in " +& width +& " signed bits",
+      error.val(~label: "value", n))
+
+fun check_name(who :~ String, name :~ Bytes, what :~ String) :~ Void:
+  when find_byte(name, 0, 0, name.length())
+  | bad_name(who, name, what)
+
+fun bad_name(who :~ String, name :~ Bytes, what :~ String):
+  fail(who, what +& " name contains a NUL character", error.val(~label: "name", name))
+
+//==============================================================================
+// Sections, by their ELF index (which counts the null section). Each belongs to
+// a builder, its `owner`, and `flags` and `type` are encoded.
+
+class Sec(
+  owner :~ Any,
+  index :~ Int,
+  nm :~ ImmutableBytes,
+  type :~ Int,
+  flags :~ Int,
+  address :~ Int,
+  alignment :~ Int,
+):
+  nonfinal
+  opaque
+  implements Section
+  override property name: nm
+
+class ContentSec(content :~ Bytes, info :~ Int, entry_size :~ Int):
+  opaque
+  extends Sec
+  field link :~ maybe(Sec): #false
+
+class NoBitsSec(size :~ Int):
+  opaque
+  extends Sec
+
+class StringTableSec():
+  opaque
+  extends Sec
+  // The names in the table, and when writing, its contents.
+  field strings :~ StringTableBuilder: StringTableBuilder()
+  field content :~ Bytes: #""
+
+class.together:
+  class SymbolTableSec():
+    opaque
+    extends Sec
+    field string_table :~ maybe(StringTableSec): #false
+    // The symbols, in reverse.
+    field symbols :~ PairList: PairList[]
+    field count :~ Int: 0
+    field local_count :~ Int: 0
+    // Whether a local symbol follows one that isn't, so that writing changes the
+    // symbols' indices.
+    field is_reordered :~ Boolean: #false
+    // Whether a symbol's section has an index that doesn't fit in the symbol, and
+    // the section that holds such indices.
+    field needs_indices :~ Boolean: #false
+    field index_table :~ maybe(SymbolIndexSec): #false
+
+  class SymbolIndexSec():
+    opaque
+    extends Sec
+    field symbol_table :~ maybe(SymbolTableSec): #false
+
+  class RelocationSec(rela :~ Boolean):
+    opaque
+    extends Sec
+    field symbol_table :~ maybe(SymbolTableSec): #false
+    field target :~ maybe(Sec): #false
+    // The encoded relocations, which are followed by unused bytes. Their symbols'
+    // indices are the ones from before reordering.
+    field content :~ MutableBytes: Bytes.make(0)
+    field size :~ Int: 0
+
+  class GroupSec():
+    opaque
+    extends Sec
+    field symbol_table :~ maybe(SymbolTableSec): #false
+    field signature :~ maybe(Sym): #false
+    field members :~ List.of(Sec): []
+    field comdat :~ Boolean: #true
+
+  // A symbol, with its index (which counts the null symbol) in the order in which
+  // the symbols of its table were added. The section that defines it is `section`,
+  // or if that's `#false`, given by the reserved index `shndx`. The `info` and
+  // `other` are encoded.
+  class Sym(
+    table :~ SymbolTableSec,
+    index :~ Int,
+    nm :~ ImmutableBytes,
+    section :~ maybe(Sec),
+    shndx :~ Int,
+    value :~ Int,
+    size :~ Int,
+    info :~ Int,
+    other :~ Int,
+    // The ID of the name in the string table, or -1 if it isn't added yet.
+    mutable name_id :~ Int,
+  ):
+    opaque
+    implements Symbol
+    override property name: nm
+    // The index in the order in which the symbols are written.
+    field final_index :~ Int: index

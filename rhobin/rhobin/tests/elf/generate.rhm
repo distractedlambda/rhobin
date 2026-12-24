@@ -1,6 +1,6 @@
 #lang rhombus/static
 
-// Random objects, for randomized tests.
+// Random objects, as recorded calls (see common.rhm), for randomized tests.
 //
 // Each trial of a test has its own seed, derived from a base seed that is
 // chosen afresh on every run. A failure reports the failing trial's seed;
@@ -9,11 +9,14 @@
 // RHOBIN_TEST_TRIALS also sets the number of trials for a longer run.
 
 import:
+  "common.rhm" open
   lib("racket/base.rkt") as rkt
-  rhobin/elf
+  rhobin/elf/header open
   // Decoding random numbers gives each enumerated field its canonical form:
   // a symbol for a named value, or the number itself.
   rhobin/elf/private/codes
+  rhobin/elf/section open
+  rhobin/elf/symbol open
   rhombus/envvar
   rhombus/random open
 
@@ -92,8 +95,9 @@ def kinds = [
   #'symindex, #'reloc, #'reloc, #'group]
 
 //==============================================================================
-fun random_object(rnd :: Random) :: elf.Object:
-  def cls = pick(rnd, [#'elf32, #'elf64])
+// The calls that decoding the object makes, in the same order.
+fun random_object(rnd :: Random) :: List.of(Call):
+  def cls :: Class = pick(rnd, [#'elf32, #'elf64])
   def wide = cls == #'elf64
   def word_bits = if wide | 64 | 32
   def machine = codes.decode_machine(if chance(rnd, 0.5) | rnd.random(300) | rnd.random(0x10000))
@@ -142,30 +146,32 @@ fun random_object(rnd :: Random) :: elf.Object:
     unless i == section_names || (for any ((_, j) in symtab_strings): j == i)
     | section_kinds[i] := #'raw
 
-  fun random_section_ref() :: elf.SymbolSection:
+  fun random_section_ref():
     match rnd.random(5)
     | 0: #'undefined
     | 1: #'absolute
     | 2: #'common
-    | 3: elf.ReservedSection(pick(rnd, [0xFF00, 0xFF01, 0xFF1F, 0xFF20, 0xFFFE, rnd.random(0xFF00, 0xFFF1)]))
-    | ~else: (n > 0 && rnd.random(n)) || #'undefined
+    | 3: ReservedSection(
+          pick(rnd, [0xFF00, 0xFF01, 0xFF1F, 0xFF20, 0xFFFE, rnd.random(0xFF00, 0xFFF1)]))
+    | ~else: (n > 0 && Sec(rnd.random(n) + 1)) || #'undefined
 
-  fun random_symbols() :: List.of(elf.Symbol):
+  fun random_symbols(table :: Nat) :: List.of(Call):
     def count = rnd.random(9)
     def locals = rnd.random(count + 1)
     for List (k in 0 .. count):
-      elf.Symbol(
-        ~name: if chance(rnd, 0.9) | fresh_name() | "",
-        ~value: random_uint(rnd, word_bits),
-        ~size: random_uint(rnd, word_bits),
-        ~type: codes.decode_symbol_type(rnd.random(16)),
-        ~binding: if k < locals | #'local | codes.decode_symbol_binding(rnd.random(1, 16)),
-        ~visibility: pick(rnd, [#'default, #'internal, #'hidden, #'protected]),
-        ~other: rnd.random(256) bits.and 0xFC,
-        ~section: random_section_ref())
+      Call(
+        #'symbol,
+        [Sec(table + 1), if chance(rnd, 0.9) | fresh_name() | #""],
+        {#'~value: random_uint(rnd, word_bits),
+         #'~size: random_uint(rnd, word_bits),
+         #'~type: codes.decode_symbol_type(rnd.random(16)),
+         #'~binding: if k < locals | #'local | codes.decode_symbol_binding(rnd.random(1, 16)),
+         #'~visibility: pick(rnd, [#'default, #'internal, #'hidden, #'protected]),
+         #'~other: rnd.random(256) bits.and 0xFC,
+         #'~section: random_section_ref()})
 
   def symbols :: Map:
-    for Map (i in symtabs): values(i, random_symbols())
+    for Map (i in symtabs): values(i, random_symbols(i))
   fun symbol_count(i :: Nat) :: Nat:
     (symbols[i] :~ List).length()
 
@@ -193,7 +199,7 @@ fun random_object(rnd :: Random) :: elf.Object:
     link && section_kinds[link] == #'symtab
 
   // A raw section's type, excluding those that would decode as another kind.
-  fun raw_type(link :: maybe(Nat)) :: elf.SectionType:
+  fun raw_type(link :: maybe(Nat)) :: SectionType:
     def type:
       match rnd.random(3)
       | 0: rnd.random(20)
@@ -203,72 +209,87 @@ fun random_object(rnd :: Random) :: elf.Object:
     | #'progbits
     | codes.decode_section_type(type)
 
-  def sections :: List.of(elf.Section):
+  // The links of raw sections, by index.
+  def links :: MutableMap = MutableMap{}
+  def sections :: List.of(Call):
     for List (i in 0 .. n):
-      def name = if section_names | fresh_name() | ""
+      def name = if section_names | fresh_name() | #""
       def flags:
         codes.decode_section_flags(
           if chance(rnd, 0.5) | rnd.random(0x1000) | random_uint(rnd, word_bits))
-      def address = random_uint(rnd, word_bits)
-      // Large alignments would make huge files.
-      def alignment = pick(rnd, [0, 1, 1, 2, 4, 8, 16, 64, 4096])
+      def common = {
+        #'~flags: flags,
+        #'~address: random_uint(rnd, word_bits),
+        // Large alignments would make huge files.
+        #'~alignment: pick(rnd, [0, 1, 1, 2, 4, 8, 16, 64, 4096])}
       match section_kinds[i]
-      | #'strtab:
-          elf.StringTableSection(~name: name, ~flags: flags, ~address: address, ~alignment: alignment)
-      | #'symtab:
-          elf.SymbolTableSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~string_table: symtab_strings[i],
-            ~symbols: symbols[i])
-      | #'symindex:
-          elf.SymbolIndexSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~symbol_table: index_tables[i])
+      | #'strtab: Call(#'string_table, [name], common)
+      | #'symtab: Call(#'symbol_table, [name], common)
+      | #'symindex: Call(#'symbol_index_table, [name], common)
       | #'reloc:
-          def table = pick(rnd, symtabs)
-          def count = symbol_count(table)
-          def rela = chance(rnd, 0.5)
-          elf.RelocationSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~symbol_table: table,
-            ~target: rnd.random(n),
-            ~rela: rela,
-            ~relocations: random_list(
-              rnd, 6,
-              fun ():
-                elf.Relocation(
-                  ~offset: random_uint(rnd, word_bits),
-                  ~type: random_uint(rnd, if wide | 32 | 8),
-                  ~symbol: count > 0 && chance(rnd, 0.8) && rnd.random(count),
-                  ~addend: if rela | random_sint(rnd, word_bits) | 0)))
-      | #'group:
-          def table = pick(rnd, group_tables)
-          elf.GroupSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~symbol_table: table,
-            ~signature: rnd.random(symbol_count(table)),
-            ~comdat: chance(rnd, 0.5),
-            ~members: random_list(rnd, 4, fun (): rnd.random(n)))
-      | #'nobits:
-          elf.NoBitsSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~size: random_uint(rnd, word_bits))
+          Call(#'relocation_section, [name], common ++ {#'~rela: chance(rnd, 0.5)})
+      | #'group: Call(#'group_section, [name], common)
+      | #'nobits: Call(#'nobits_section, [name, random_uint(rnd, word_bits)], common)
       | #'raw:
           def link = chance(rnd, 0.5) && rnd.random(n)
-          elf.RawSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~type: raw_type(link),
-            ~content: random_bytes(rnd, 32),
-            ~link: link,
-            ~info: random_uint(rnd, 32),
-            ~entry_size: random_uint(rnd, word_bits))
+          when link
+          | links[i] := link
+          Call(
+            #'section,
+            [name],
+            common ++ {
+              #'~type: raw_type(link),
+              #'~entry_size: random_uint(rnd, word_bits),
+              #'~info: random_uint(rnd, 32),
+              #'~content: random_bytes(rnd, 32)})
 
-  elf.Object(
-    ~cls: cls,
-    ~byte_order: pick(rnd, [#'little, #'big]),
-    ~os_abi: codes.decode_os_abi(rnd.random(256)),
-    ~abi_version: rnd.random(256),
-    ~machine: machine,
-    ~flags: random_uint(rnd, 32),
-    ~sections: sections,
-    ~section_names: section_names)
+  fun random_group(i :: Nat) :: Call:
+    def table :: Nat = pick(rnd, group_tables)
+    Call(
+      #'set_group,
+      [Sec(i + 1), Sec(table + 1), Sym(table + 1, rnd.random(symbol_count(table)) + 1),
+       random_list(rnd, 4, fun (): Sec(rnd.random(n) + 1))],
+      {#'~comdat: chance(rnd, 0.5)})
+
+  fun random_relocations(i :: Nat) :: List.of(Call):
+    def table :: Nat = pick(rnd, symtabs)
+    def count = symbol_count(table)
+    def rela = sections[i].kws[#'~rela]
+    [Call(#'relocations, [Sec(i + 1), Sec(table + 1), Sec(rnd.random(n) + 1)], {}),
+     & random_list(
+         rnd, 6,
+         fun ():
+           Call(
+             #'relocation,
+             [random_uint(rnd, word_bits),
+              random_uint(rnd, if wide | 32 | 8),
+              count > 0 && chance(rnd, 0.8) && Sym(table + 1, rnd.random(count) + 1),
+              if rela | random_sint(rnd, word_bits) | 0],
+             {})),
+     Call(#'finish_relocations, [], {})]
+
+  fun append_all(lists :: List.of(List)) :: List:
+    for values(all :: List = []) (l in lists): all ++ l
+
+  [Call(
+     #'set_header,
+     [machine],
+     {#'~cls: cls,
+      #'~byte_order: pick(rnd, [#'little, #'big]),
+      #'~os_abi: codes.decode_os_abi(rnd.random(256)),
+      #'~abi_version: rnd.random(256),
+      #'~flags: random_uint(rnd, 32)}),
+   & sections,
+   & (if section_names | [Call(#'set_section_names, [Sec(section_names + 1)], {})] | []),
+   & (for List (i in 0 .. n):
+        def (method, to):
+          match section_kinds[i]
+          | #'raw: values(#'set_link, links.get(i, #false))
+          | #'symtab: values(#'set_string_table, symtab_strings[i])
+          | #'symindex: values(#'set_symbol_table, index_tables[i])
+          | ~else: values(#false, #false)
+        skip_when !to
+        Call(method, [Sec(i + 1), Sec((to :~ Nat) + 1)], {})),
+   & append_all(for List (i in symtabs): symbols[i]),
+   & (for List (i in indices_of(#'group)): random_group(i)),
+   & append_all(for List (i in indices_of(#'reloc)): random_relocations(i))]

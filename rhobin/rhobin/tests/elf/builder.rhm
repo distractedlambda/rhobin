@@ -1,0 +1,475 @@
+#lang rhombus/static
+
+// Building objects from scratch.
+
+import:
+  "common.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/elf/builder open
+  rhobin/elf/decode open
+  rhobin/elf/handle open:
+    except: Symbol
+  rhobin/elf/header open
+  rhobin/elf/symbol open
+  rhobin/elf/visitor open
+
+fun u16(bstr :: Bytes, pos :: Nat, ~big: big = #false) :: Nat:
+  rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 2)
+
+// An AArch64 object defining `answer`, which returns 42, and `answer_ptr`,
+// which points to it.
+fun answer_object(
+  ~cls: cls :: Class = #'elf64,
+  ~byte_order: byte_order :: ByteOrder = #'little,
+  // R_AARCH64_ABS64, or R_AARCH64_P32_ABS32 for ILP32
+  ~abs_reloc: abs_reloc :: Nat = if cls == #'elf64 | 257 | 1,
+) :: Bytes:
+  build(
+    ~machine: #'aarch64,
+    ~cls: cls,
+    ~byte_order: byte_order,
+    fun (b :: ObjectBuilder):
+      def strtab = b.string_table(".strtab")
+      def text:
+        b.section(
+          ".text",
+          ~flags: {#'alloc, #'execinstr},
+          ~alignment: 4,
+          // mov w0, #42; ret
+          ~content: #"\x40\x05\x80\x52\xC0\x03\x5F\xD6")
+      def data:
+        b.section(
+          ".data", ~flags: {#'alloc, #'write}, ~alignment: 8, ~content: Bytes.make(8))
+      def rela = b.relocation_section(".rela.data", ~flags: {#'info_link}, ~alignment: 8)
+      def symtab = b.symbol_table(".symtab", ~alignment: 8)
+      b.set_section_names(strtab)
+      b.set_string_table(symtab, strtab)
+      b.symbol(symtab, "answer.c", ~type: #'file, ~section: #'absolute)
+      def answer:
+        b.symbol(symtab, "answer", ~type: #'func, ~binding: #'global, ~section: text, ~size: 8)
+      b.symbol(
+        symtab, "answer_ptr", ~type: #'object, ~binding: #'global, ~section: data, ~size: 8)
+      def rb = b.relocations(rela, symtab, data)
+      rb.relocation(0, abs_reloc, answer)
+      rb.finish())
+
+block:
+  def bstr = answer_object()
+  check bstr.subbytes(0, 4) ~is_now #"\x7FELF"
+  check bstr[4] ~is 2 // ELFCLASS64
+  check bstr[5] ~is 1 // ELFDATA2LSB
+  check u16(bstr, 16) ~is 1 // ET_REL
+  check u16(bstr, 18) ~is 183 // EM_AARCH64
+  check u16(bstr, 60) ~is 6 // e_shnum, including the null section
+  check u16(bstr, 62) ~is 1 // e_shstrndx
+  check reencode(bstr) ~is_now bstr
+
+// What decoding the object visits, in every combination of class and byte order.
+for:
+  each cls :: Class in [#'elf64, #'elf32]
+  each byte_order :: ByteOrder in [#'little, #'big]
+  def bstr = answer_object(~cls: cls, ~byte_order: byte_order)
+  check u16(bstr, 18, ~big: byte_order == #'big) ~is 183
+  check round_trips(record(bstr)) ~is #true
+  def plain = {#'~flags: Set{}, #'~address: 0, #'~alignment: 1}
+  def uninterpreted = plain ++ {#'~type: #'progbits, #'~entry_size: 0, #'~info: 0}
+  def plain_symbol = {
+    #'~value: 0, #'~size: 8, #'~binding: #'global, #'~visibility: #'default, #'~other: 0}
+  check:
+    record(bstr)
+    ~is [
+      Call(
+        #'set_header, [#'aarch64],
+        {#'~cls: cls, #'~byte_order: byte_order, #'~os_abi: #'none, #'~abi_version: 0,
+         #'~flags: 0}),
+      Call(#'string_table, [#".strtab"], plain),
+      Call(
+        #'section, [#".text"],
+        uninterpreted ++ {
+          #'~flags: {#'alloc, #'execinstr}, #'~alignment: 4,
+          #'~content: #"\x40\x05\x80\x52\xC0\x03\x5F\xD6"}),
+      Call(
+        #'section, [#".data"],
+        uninterpreted ++ {
+          #'~flags: {#'alloc, #'write}, #'~alignment: 8, #'~content: #"\0\0\0\0\0\0\0\0"}),
+      Call(
+        #'relocation_section, [#".rela.data"],
+        plain ++ {#'~rela: #true, #'~flags: {#'info_link}, #'~alignment: 8}),
+      Call(#'symbol_table, [#".symtab"], plain ++ {#'~alignment: 8}),
+      Call(#'set_section_names, [Sec(1)], {}),
+      Call(#'set_string_table, [Sec(5), Sec(1)], {}),
+      Call(
+        #'symbol, [Sec(5), #"answer.c"],
+        plain_symbol ++ {
+          #'~section: #'absolute, #'~type: #'file, #'~size: 0, #'~binding: #'local}),
+      Call(
+        #'symbol, [Sec(5), #"answer"], plain_symbol ++ {#'~section: Sec(2), #'~type: #'func}),
+      Call(
+        #'symbol, [Sec(5), #"answer_ptr"],
+        plain_symbol ++ {#'~section: Sec(3), #'~type: #'object}),
+      Call(#'relocations, [Sec(4), Sec(5), Sec(3)], {}),
+      Call(#'relocation, [0, if cls == #'elf64 | 257 | 1, Sym(5, 2), 0], {}),
+      Call(#'finish_relocations, [], {})]
+
+// ELF32 relocation types have only 8 bits.
+check:
+  answer_object(~cls: #'elf32, ~abs_reloc: 257)
+  ~throws "relocation type does not fit in 8 unsigned bits"
+
+// String tables share storage between a string and its suffixes.
+block:
+  def bstr:
+    build(
+      fun (b :: ObjectBuilder):
+        b.set_section_names(b.string_table(".strtab"))
+        for (name in [".rela.text", ".text", "text", ".text"]): b.section(name))
+  check round_trips(record(bstr)) ~is #true
+  // The table follows the ELF header.
+  check bstr.subbytes(64, 84) ~is_now #"\0.rela.text\0.strtab\0"
+
+// Names are byte strings, which needn't be UTF-8; strings and mutable byte
+// strings are converted to immutable byte strings.
+block:
+  def mutable names :: List = []
+  def content = Bytes.make(2, 0)
+  def bstr:
+    build(
+      fun (b :: ObjectBuilder):
+        def name = Bytes.copy(#".strtab")
+        def strtab = b.string_table(name)
+        def lambda = b.section("λ", ~content: content)
+        // What was passed is copied if it's mutable.
+        name[0] := 0
+        content[0] := 1
+        def symtab = b.symbol_table(#".symtab\xFF")
+        def sym = b.symbol(symtab, #"\xCE\x80\xFF", ~section: lambda)
+        b.set_section_names(strtab)
+        b.set_string_table(symtab, strtab)
+        names := [strtab.name, lambda.name, symtab.name, sym.name])
+  check names ~is [#".strtab", #"\xCE\xBB", #".symtab\xFF", #"\xCE\x80\xFF"]
+  check (for all (n in names): n is_a ImmutableBytes) ~is #true
+  check round_trips(record(bstr)) ~is #true
+  def obj = contents(record(bstr))
+  check obj.sections.map(fun (c :: Call): c.args[0]) ~is [#".strtab", #"\xCE\xBB", #".symtab\xFF"]
+  check obj.section(2).kws[#'~content] ~is #"\0\0"
+  check obj.only_symbols[0].args[1] ~is #"\xCE\x80\xFF"
+check:
+  build(fun (b :: ObjectBuilder): b.section("", ~content: "text"))
+  ~throws "does not satisfy annotation"
+
+// Values without symbolic names are preserved.
+block:
+  fun custom(machine :: Machine, os_abi :: OsAbi) :: Bytes:
+    def out = Port.Output.open_bytes()
+    def b = ObjectBuilder(out)
+    b.set_header(machine, ~os_abi: os_abi, ~abi_version: 3, ~flags: 0xDEADBEEF)
+    def strtab = b.string_table(".strtab")
+    def custom:
+      b.section(
+        ".custom",
+        ~type: 0x70000001,
+        ~flags: {#'alloc, 0x10000000},
+        ~info: 12345,
+        ~entry_size: 16,
+        ~alignment: 0,
+        ~address: 0x1000,
+        ~content: #"abc")
+    def symtab = b.symbol_table(".symtab")
+    b.nobits_section(".tbss", 100, ~flags: {#'alloc, #'write, #'tls})
+    b.set_section_names(strtab)
+    b.set_link(custom, symtab)
+    b.set_string_table(symtab, strtab)
+    b.symbol(
+      symtab,
+      "lcommon",
+      ~binding: #'global,
+      ~type: 13,
+      ~visibility: #'protected,
+      ~other: 0x80,
+      ~section: ReservedSection(0xFF02))
+    b.symbol(symtab, "unique", ~binding: #'gnu_unique, ~type: #'gnu_ifunc, ~section: custom)
+    b.finish()
+    out.get_bytes()
+  def obj = contents(record(custom(9999, 97)))
+  check round_trips(record(custom(9999, 97))) ~is #true
+  check obj.header.args ~is [9999]
+  check obj.header.kws[#'~os_abi] ~is 97
+  check obj.header.kws[#'~abi_version] ~is 3
+  check obj.header.kws[#'~flags] ~is 0xDEADBEEF
+  check:
+    obj.section(2)
+    ~is Call(
+      #'section, [#".custom"],
+      {#'~type: 0x70000001, #'~flags: {#'alloc, 0x10000000}, #'~info: 12345, #'~entry_size: 16,
+       #'~alignment: 0, #'~address: 0x1000, #'~content: #"abc"})
+  check obj.links ~is {2: 3}
+  check obj.section(4).args ~is [#".tbss", 100]
+  check:
+    obj.symbol(#"lcommon").kws
+    ~is {
+      #'~binding: #'global, #'~type: 13, #'~visibility: #'protected, #'~other: 0x80,
+      #'~section: ReservedSection(0xFF02), #'~value: 0, #'~size: 0}
+  check obj.symbol(#"unique").kws[#'~binding] ~is #'gnu_unique
+  check obj.symbol(#"unique").kws[#'~type] ~is #'gnu_ifunc
+  // Numbers with symbolic names decode to the names.
+  def named = contents(record(custom(62, 3)))
+  check named.header.args ~is [#'x86_64]
+  check named.header.kws[#'~os_abi] ~is #'gnu
+
+// An empty object has no section header table.
+for ([cls :: Class, size] in [[#'elf64, 64], [#'elf32, 52]]):
+  def bstr = build(~machine: #'riscv, ~cls: cls, fun (b): #void)
+  check bstr.length() ~is size
+  check round_trips(record(bstr)) ~is #true
+
+// The builder writes nothing until it's finished, to wherever the output port
+// already is.
+check:
+  def out = Port.Output.open_bytes()
+  out.write_bytes(#"before")
+  def b = ObjectBuilder(out)
+  b.set_header(#'x86_64)
+  b.section(".text")
+  def unfinished = out.get_bytes().snapshot()
+  b.finish()
+  [unfinished, out.get_bytes().subbytes(0, 10).snapshot()]
+  ~is [#"before", #"before\x7FELF"]
+
+//==============================================================================
+// What the builder supplies
+
+fun section_names(obj :: Contents) :: List:
+  obj.sections.map(fun (c :: Call): c.args[0])
+
+fun bindings(syms :: List.of(Call)) :: List:
+  syms.map(fun (c :: Call): [c.args[1], c.kws[#'~binding]])
+
+// A string table for the names of sections and symbols, if neither have one.
+block:
+  def obj:
+    contents(
+      record(
+        build(
+          fun (b :: ObjectBuilder):
+            def text = b.section(".text")
+            b.symbol(b.symbol_table(".symtab"), "f", ~section: text))))
+  check section_names(obj) ~is [#".text", #".symtab", #".strtab"]
+  check obj.section_names ~is 3
+  check obj.string_tables ~is {2: 3}
+  check obj.section(3) ~is Call(
+    #'string_table, [#".strtab"], {#'~flags: Set{}, #'~address: 0, #'~alignment: 1})
+  check obj.symbol(#"f").kws[#'~section] ~is Sec(1)
+
+// Several symbol tables share it, other than those that have their own.
+block:
+  def obj:
+    contents(
+      record(
+        build(
+          fun (b :: ObjectBuilder):
+            def own = b.string_table("own")
+            def [t1, t2, t3] = for List (name in ["t1", "t2", "t3"]): b.symbol_table(name)
+            b.set_string_table(t2, own)
+            for (t :: Section in [t1, t2, t3]): b.symbol(t, #"of " ++ t.name))))
+  check section_names(obj) ~is [#"own", #"t1", #"t2", #"t3", #".strtab"]
+  check obj.section_names ~is 5
+  check obj.string_tables ~is {2: 5, 3: 1, 4: 5}
+  check:
+    for List (i in 2 ..= 4): obj.symbols[i][0].args[1]
+    ~is [#"of t1", #"of t2", #"of t3"]
+
+// A table for the names of only sections, or only symbols.
+block:
+  def obj:
+    contents(
+      record(
+        build(
+          fun (b :: ObjectBuilder):
+            def symtab = b.symbol_table(".symtab")
+            b.set_string_table(symtab, b.string_table(".strtab")))))
+  check section_names(obj) ~is [#".symtab", #".strtab", #".shstrtab"]
+  check obj.section_names ~is 3
+  check obj.string_tables ~is {1: 2}
+block:
+  def obj:
+    contents(
+      record(
+        build(
+          fun (b :: ObjectBuilder):
+            b.symbol_table(".symtab")
+            b.set_section_names(b.string_table(".shstrtab")))))
+  check section_names(obj) ~is [#".symtab", #".shstrtab", #".strtab"]
+  check obj.section_names ~is 2
+  check obj.string_tables ~is {1: 3}
+
+// No table if there are no names.
+check:
+  section_names(contents(record(build(fun (b :: ObjectBuilder): b.section("")))))
+  ~is [#""]
+
+// Local symbols are written before the others, in the same order otherwise, and
+// what refers to symbols follows them.
+for (cls :: Class in [#'elf64, #'elf32]):
+  def obj:
+    contents(
+      record(
+        build(
+          ~cls: cls,
+          fun (b :: ObjectBuilder):
+            def text = b.section(".text")
+            def rela = b.relocation_section(".rela.text")
+            def symtab = b.symbol_table(".symtab")
+            def group = b.group_section(".group")
+            def g1 = b.symbol(symtab, "g1", ~binding: #'global)
+            def rb = b.relocations(rela, symtab, text)
+            rb.relocation(0, 1, g1, 5)
+            def l1 = b.symbol(symtab, "l1")
+            rb.relocation(1, 2, l1, -6)
+            rb.relocation(2, 3, #false)
+            def w1 = b.symbol(symtab, "w1", ~binding: #'weak)
+            def l2 = b.symbol(symtab, "l2")
+            rb.relocation(3, 4, w1)
+            rb.relocation(4, 5, l2)
+            rb.finish()
+            b.set_group(group, symtab, g1, [text, rela]))))
+  check:
+    bindings(obj.only_symbols)
+    ~is [[#"l1", #'local], [#"l2", #'local], [#"g1", #'global], [#"w1", #'weak]]
+  check:
+    for List (r in obj.relocations[2].drop(1)): r.args
+    ~is [[0, 1, Sym(3, 3), 5], [1, 2, Sym(3, 1), -6], [2, 3, #false, 0], [3, 4, Sym(3, 4), 0],
+         [4, 5, Sym(3, 2), 0]]
+  check obj.groups[4].args ~is [Sec(4), Sec(3), Sym(3, 3), [Sec(1), Sec(2)]]
+
+// The relocations of several sections can be added at the same time, and a
+// section can have many (or none).
+block:
+  def obj:
+    contents(
+      record(
+        build(
+          fun (b :: ObjectBuilder):
+            def text = b.section(".text")
+            def symtab = b.symbol_table(".symtab")
+            def syms = for List (i in 0 .. 3): b.symbol(symtab, "s" +& i, ~binding: #'global)
+            def [r1 :: RelocationBuilder, r2 :: RelocationBuilder, _]:
+              for List (rela in [#true, #false, #true]):
+                b.relocations(b.relocation_section("", ~rela: rela), symtab, text)
+            for (i in 0 .. 1000):
+              r1.relocation(i, 1, syms[i mod 3], -i)
+              when i mod 2 == 0 | r2.relocation(i, 2, syms[2]))))
+  check:
+    for List (r in obj.relocations[3].drop(1)): r.args
+    ~is (for List (i in 0 .. 1000): [i, 1, Sym(2, i mod 3 + 1), -i])
+  check:
+    for List (r in obj.relocations[4].drop(1)): r.args
+    ~is (for List (i in 0 .. 500): [2 * i, 2, Sym(2, 3), 0])
+  check obj.relocations[5].length() ~is 1
+
+//==============================================================================
+// More than SHN_LORESERVE sections: the section count, section-name table
+// index, and some symbols' section indices don't fit in their usual fields.
+block:
+  def count = 0xFF10
+  // With symbols in the given fillers, and perhaps a table of section indices.
+  fun many_sections(in_fillers :: List.of(Nat), indices :: Boolean) :: Bytes:
+    build(
+      fun (b :: ObjectBuilder):
+        def fillers = for List (i in 0 .. count): b.section(".s" +& i)
+        def strtab = b.string_table(".strtab")
+        def symtab = b.symbol_table(".symtab")
+        when indices
+        | b.set_symbol_table(b.symbol_index_table(".symtab_shndx", ~alignment: 4), symtab)
+        b.set_section_names(strtab)
+        b.set_string_table(symtab, strtab)
+        for (i in in_fillers): b.symbol(symtab, "in" +& i, ~section: fillers[i]))
+  def bstr = many_sections([5, count - 1], #true)
+  check u16(bstr, 60) ~is 0 // e_shnum
+  check u16(bstr, 62) ~is 0xFFFF // e_shstrndx = SHN_XINDEX
+  check reencode(bstr) ~is_now bstr
+  def obj = contents(record(bstr))
+  check obj.sections.length() ~is count + 3
+  check obj.section_names ~is count + 1
+  check obj.symbol_tables ~is {count + 3: count + 2}
+  check:
+    for List (s in obj.only_symbols): s.kws[#'~section]
+    ~is [Sec(6), Sec(count)]
+
+  // Without a table of section indices, the builder supplies one, but only if a
+  // symbol needs it.
+  check many_sections([5, count - 1], #false) ~is_now bstr
+  check contents(record(many_sections([5, 0], #false))).symbol_tables ~is {}
+
+// The section count and section-name table index move out of the ELF header
+// exactly when they reach SHN_LORESERVE (0xFF00), independently, and only then
+// does a symbol need an extended section index.
+block:
+  fun make_object(filler_count :: Nat) :: Bytes:
+    build(
+      fun (b :: ObjectBuilder):
+        def last:
+          for values(last = #false) (i in 0 .. filler_count): b.section(".s")
+        def strtab = b.string_table(".strtab")
+        def symtab = b.symbol_table(".symtab")
+        b.set_section_names(strtab)
+        b.set_string_table(symtab, strtab)
+        b.symbol(symtab, "last", ~section: last))
+  // e_shnum, the null section's sh_size, e_shstrndx, and the null section's
+  // sh_link.
+  fun numbering(filler_count :: Nat) :: List:
+    def bstr = make_object(filler_count)
+    unless reencode(bstr) is_now bstr
+    | error(~who: "numbering", "round trip changed the object")
+    fun uint(pos, size):
+      rkt.#{integer-bytes->integer}(bstr, #false, #false, pos, pos + size)
+    def shoff = uint(40, 8)
+    [uint(60, 2), uint(shoff + 32, 8), uint(62, 2), uint(shoff + 40, 4)]
+  check numbering(0xFEFC) ~is [0xFEFF, 0, 0xFEFD, 0]
+  check numbering(0xFEFD) ~is [0, 0xFF00, 0xFEFE, 0]
+  check numbering(0xFEFF) ~is [0, 0xFF02, 0xFFFF, 0xFF00]
+  // With the table of section indices.
+  check numbering(0xFF00) ~is [0, 0xFF04, 0xFFFF, 0xFF01]
+
+// Contents are aligned within the file as specified, whatever precedes them.
+block:
+  def alignments = [0, 1, 2, 4, 16, 4096, 1, 8]
+  def bstr:
+    build(
+      fun (b :: ObjectBuilder):
+        for (a in alignments): b.section("", ~alignment: a, ~content: #"abc"))
+  def shoff = rkt.#{integer-bytes->integer}(bstr, #false, #false, 40, 48)
+  check shoff mod 8 ~is 0
+  check:
+    for all (a in alignments, i in 1 ..):
+      def pos = shoff + 64 * i + 24
+      def offset = rkt.#{integer-bytes->integer}(bstr, #false, #false, pos, pos + 8)
+      offset mod math.max(a, 1) == 0 && bstr.subbytes(offset, offset + 3) is_now #"abc"
+    ~is #true
+
+//==============================================================================
+// Editing an object, by overriding methods of the builder
+
+block:
+  class Editor():
+    extends ObjectBuilder
+    // Renames `.data`, and drops `.comment`.
+    override method section(name, ~& kws):
+      match name
+      | #".comment": #false
+      | #".data": super.section(".renamed", ~& kws)
+      | ~else: super.section(name, ~& kws)
+    override method symbol(table, name, ~& kws):
+      super.symbol(table, if name == #"answer" | #"question" | name, ~& kws)
+  def out = Port.Output.open_bytes()
+  decode(fixture_bytes("hello-x86_64.o"), Editor(out))
+  def before = contents(record(fixture_bytes("hello-x86_64.o")))
+  def after = contents(record(out.get_bytes()))
+  check:
+    section_names(after)
+    ~is (for List (n in section_names(before)):
+           skip_when n == #".comment"
+           if n == #".data" | #".renamed" | n)
+  check:
+    for List (c in after.only_symbols): c.args[1]
+    ~is (for List (c in before.only_symbols):
+           if c.args[1] == #"answer" | #"question" | c.args[1])
