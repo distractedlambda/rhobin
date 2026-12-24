@@ -4,7 +4,8 @@
 // random bytes must print, in exact mode, as text that `llvm-mc` assembles
 // back into the same bytes, and in the natural mode, as text that assembles
 // into an equivalent instruction, in both AT&T and Intel syntax, and in
-// both 64-bit and 32-bit mode.
+// both 64-bit and 32-bit mode. Besides, each must have an encoding that
+// agrees with its bytes, and not decode when cut short.
 //
 // Each trial decodes one instruction, from either uniformly random bytes or
 // bytes built to be likely to decode (random prefixes, an opcode that the
@@ -194,6 +195,58 @@ fun report(failures :: List, what :: String):
                     | d: to_string(d)))
   check failures.length() ~is 0
 
+// The first length at which an instruction, cut short, doesn't decode as an
+// `Unknown` of all that's left (whatever follows the end), or `#false`.
+fun bad_cut(insn :: x86.Instruction, mode :: Int) :: maybe(Int):
+  for values(bad = #false) (n in 1 .. insn.size):
+    def cut = x86.decode(insn.bytes, ~end: n, ~address: insn.address, ~mode: mode)
+    bad || (!(cut is_a x86.Unknown && cut.size == n) && n)
+
+// Whether the encoding's offsets and bytes agree with the instruction's, and
+// its parts follow each other up to the end.
+fun encoding_fits(insn :: x86.Instruction) :: Any.to_boolean:
+  def enc :: x86.Encoding = insn.encoding
+  def bytes = insn.bytes
+  def modrm_offset = enc.opcode_offset + 1
+  def sib_offset = modrm_offset + (if enc.modrm < 0 | 0 | 1)
+  def disp_offset = sib_offset + (if enc.sib < 0 | 0 | 1)
+  def imm_offset = disp_offset + enc.disp_size
+  def imm2_offset = imm_offset + enc.imm_size
+  def end = imm2_offset + enc.imm2_size
+  fun has_prefix(b :: Int) :: Boolean:
+    for any (i in 0 .. enc.prefix_end): bytes[i] == b
+  all(
+    enc.prefix_end <= enc.opcode_offset,
+    bytes[enc.opcode_offset] == enc.opcode,
+    enc.modrm < 0 || bytes[modrm_offset] == enc.modrm,
+    enc.sib < 0 || bytes[sib_offset] == enc.sib,
+    enc.disp_size == 0 || enc.disp_offset == disp_offset,
+    enc.imm_size == 0 || enc.imm_offset == imm_offset,
+    enc.imm2_size == 0 || enc.imm2_offset == imm2_offset,
+    // (Or an `is4` byte is left, which holds no immediate.)
+    end == insn.size || (enc.vex && enc.map == 3 && end + 1 == insn.size),
+    enc.segment == 0 || has_prefix(enc.segment),
+    enc.vex || enc.rex == 0 || bytes[enc.prefix_end] == enc.rex,
+    enc.vex || enc.mandatory == 0 || has_prefix(enc.mandatory))
+
+// What needs no assembler.
+fun check_decoding(mode :: Int, insns :: List):
+  def decoded:
+    for List (insn in insns):
+      skip_when insn is_a x86.Unknown
+      insn
+  def cuts:
+    for List (insn :: x86.Instruction in decoded):
+      def n = bad_cut(insn, mode)
+      skip_when !n
+      Failure("mode " +& mode, insn, insn.to_string(), "cut to " +& n)
+  report(cuts, "truncated")
+  def encodings:
+    for List (insn :: x86.Instruction in decoded):
+      skip_when encoding_fits(insn)
+      Failure("mode " +& mode, insn, insn.to_string(), insn.encoding)
+  report(encodings, "encoding")
+
 fun run_trials(mode :: Int, style :: Symbol, insns :: List):
   def what = "mode " +& mode +& ", " +& style
   // Exact mode: the same bytes.
@@ -258,10 +311,14 @@ fun run_trials(mode :: Int, style :: Symbol, insns :: List):
         failure
     report(failures, "natural")
 
+def insns64 = make_trials(64, trials)
+def insns32 = make_trials(32, trials div 4)
+
+check_decoding(64, insns64)
+check_decoding(32, insns32)
+
 when llvm_mc
-| def insns64 = make_trials(64, trials)
-  run_trials(64, #'att, insns64)
+| run_trials(64, #'att, insns64)
   run_trials(64, #'intel, insns64)
-  def insns32 = make_trials(32, trials div 4)
   run_trials(32, #'att, insns32)
   run_trials(32, #'intel, insns32)
