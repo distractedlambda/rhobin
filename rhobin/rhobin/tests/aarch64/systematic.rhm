@@ -1,0 +1,20 @@
+#lang rhombus/static
+
+// Round trips through LLVM (see `checks.rhm`) of words that reach every
+// instruction and every named system operand (see `words.rhm`), including
+// the ones that random words rarely hit.
+//
+// A failure reports the base seed, which picks the operands; replay it with
+//   RHOBIN_TEST_SEED=<seed> raco test <this file>
+
+import:
+  "checks.rhm" open
+  "common.rhm" open
+  "words.rhm" open
+
+def rnd = seeded(base_seed)
+
+for (words in [class_words(rnd), table_words(rnd), system_words()]):
+  check_round_trip(words)
+  check_decoded(words)
+  check_symbolic(words)

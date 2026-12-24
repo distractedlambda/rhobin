@@ -1,0 +1,228 @@
+#lang rhombus/static
+
+// Words that reach every instruction: for each class of encodings, every value
+// of the fields that select an instruction, with the other fields filled at
+// random, but often with the values that instructions treat specially (such as
+// register 31, or an immediate's extremes).
+
+import:
+  rhobin/aarch64
+  rhobin/aarch64/private/sme_table open
+  rhobin/aarch64/private/sve_table open
+  rhombus/random open
+
+export:
+  class_words
+  table_words
+  system_words
+
+// Classes of encodings, as the bits of a word from bit 31 down, and how many
+// times to fill each of its variants:
+//   0, 1  fixed
+//   *     every value
+//   r     a register (five in a row), which is often 0, 30, or 31
+//   i, j  an immediate (as many in a row), which is often an extreme
+//   .     random
+def classes :: List:
+  [
+    // Data processing (immediate)
+    ["*..10000iiiiiiiiiiiiiiiiiiirrrrr", 16],  // PC-relative addressing
+    ["***100010*iiiiiiiiiiiirrrrrrrrrr", 16],  // add/subtract
+    ["1*0100011*iiiiii..jjjjrrrrrrrrrr", 8],   // add/subtract with tags
+    ["***1000111****iiiiiiiirrrrrrrrrr", 1],   // min/max
+    ["***100100*iiiiiijjjjjjrrrrrrrrrr", 16],  // logical
+    ["***100101**iiiiiiiiiiiiiiiirrrrr", 6],   // move wide
+    ["***100110*iiiiiijjjjjjrrrrrrrrrr", 16],  // bitfield
+    ["***100111**rrrrriiiiiirrrrrrrrrr", 2],   // extract
+    ["1111001110*iiiiiiiiiiiiiiii11111", 4],   // authentication relative to PC
+    // Data processing (register)
+    ["***01010***rrrrriiiiiirrrrrrrrrr", 3],   // logical
+    ["***01011**0rrrrriiiiiirrrrrrrrrr", 4],   // add/subtract (shifted)
+    ["***01011**1rrrrr***iiirrrrrrrrrr", 4],   // add/subtract (extended)
+    ["***11010000rrrrr******rrrrrrrrrr", 1],   // with carry
+    ["10111010000iiiiii00001rrrrr0jjjj", 8],   // rotate into flags
+    ["00111010000000000*0010rrrrr01101", 2],    // evaluate into flags
+    ["***11010010rrrrr....**rrrrr*iiii", 1],   // conditional compare
+    ["***11010100rrrrr....**rrrrrrrrrr", 3],   // conditional select
+    ["*0*11010110rrrrr******rrrrrrrrrr", 2],   // 2 sources
+    ["*10110101100000*******rrrrrrrrrr", 3],   // 1 source
+    ["1101101011000001******rrrrr11110", 8],   // 1 source, on the link register
+    ["***11011***rrrrr*rrrrrrrrrrrrrrr", 2],   // 3 sources
+    // Branches, exceptions, and system instructions
+    ["0000000000000000iiiiiiiiiiiiiiii", 8],   // `udf`
+    ["*00101iiiiiiiiiiiiiiiiiiiiiiiiii", 16],
+    ["*011010*iiiiiiiiiiiiiiiiiiirrrrr", 8],
+    ["*011011*.....iiiiiiiiiiiiiirrrrr", 16],
+    ["01010100iiiiiiiiiiiiiiiiiii*****", 2],
+    ["01010101***iiiiiiiiiiiiiiii11111", 4],   // return, authenticated by PC
+    ["*1110100***rrrrr**iiiiiiiiirrrrr", 4],   // compare registers and branch
+    ["*1110101***iiiiii*jjjjjjjjjrrrrr", 4],   // compare with immediate and branch
+    ["11010100***iiiiiiiiiiiiiiii*****", 1],   // exceptions
+    ["11010100111000*.....iiiiiii00000", 4],   // `tenter`
+    ["1101010110******000000rrrrrrrrrr", 2],   // `tchangef` and `tchangeb`
+    ["1101010110******....iiiiiiirrrrr", 2],
+    ["1101011****11111******rrrrrrrrrr", 1],   // branch to a register
+    ["1101011****111110000**11111rrrrr", 6],
+    ["1101011****11111000000rrrrr00000", 4],
+    ["1101010100000***0001*******rrrrr", 1],   // `wfet` and `wfit`
+    ["1101010100*00***0010.......rrrrr", 4],   // `hinte`
+    ["11010101000000110010*******11111", 1],   // hints
+    ["11010101000000110011*******11111", 1],   // barriers
+    ["1101010100000***0100*******11111", 1],   // PSTATE fields
+    ["1101010100***..............rrrrr", 8],   // system instructions and registers
+    ["1101010101***..............rrrrr", 24],  // 128-bit ones
+    // Loads and stores
+    ["**001000***rrrrr*rrrrrrrrrrrrrrr", 16],  // exclusive, and compare and swap
+    ["0*0010000*1rrrrr*11111rrrrrrrrrr", 16],
+    ["**001001***rrrrr*rrrrrrrrrrrrrrr", 16],  // unprivileged ones
+    ["**011*00iiiiiiiiiiiiiiiiiiirrrrr", 8],   // literal
+    ["**101*0***iiiiiiirrrrrrrrrrrrrrr", 8],   // pairs
+    ["**111*00**0iiiiiiiii**rrrrrrrrrr", 4],   // signed immediate offset
+    ["**111*01**iiiiiiiiiiiirrrrrrrrrr", 8],   // unsigned immediate offset
+    ["**111*00**1rrrrr***.10rrrrrrrrrr", 2],   // register offset
+    ["**111*00**1rrrrr****00rrrrrrrrrr", 3],   // atomic operations
+    ["11111000001rrrrr****00rrrrrrrrrr", 16],  // of 64 bytes
+    ["**111100**1rrrrr1***00rrrrr11111", 1],   // on floating-point numbers
+    ["**111*00**1iiiiiiiii*1rrrrrrrrrr", 3],   // authenticated
+    ["**011*01**0iiiiiiiii**rrrrrrrrrr", 2],   // unscaled load-acquire
+    ["00011*01**0.....****01..........", 3],   // memory copy and set
+    ["00011101110.....****00..........", 2],
+    ["**011001**0rrrrr****10rrrrrrrrrr", 4],   // ordered pairs
+    ["1101100100011111****11rrrrrrrrrr", 1],   // guarded control stack
+    ["11011001**1iiiiiiiii**rrrrrrrrrr", 8],   // memory tags
+    ["11011001**100000000000rrrrrrrrrr", 4],
+    ["0*011001**1rrrrr******rrrrrrrrrr", 6],   // 128-bit atomic operations
+    ["0*001100**0rrrrr******rrrrrrrrrr", 2],   // multiple structures
+    ["0*001101***rrrrr******rrrrrrrrrr", 2],   // single structures
+    ["0*0011010*000001100001rrrrrrrrrr", 2],
+    // Floating point
+    ["*0011110**0*****iiiiiirrrrrrrrrr", 2],   // conversion with fixed point
+    ["*0011110**1*****000000rrrrrrrrrr", 2],   // conversion with integers
+    ["00011110**1******10000rrrrrrrrrr", 1],   // 1 source
+    ["00011110**1rrrrr**1000rrrrr*****", 1],   // compare
+    ["00011110**1iiiiiiii100*****rrrrr", 1],   // immediate
+    ["00011110**1rrrrr....01rrrrr*....", 2],   // conditional compare
+    ["00011110**1rrrrr****10rrrrrrrrrr", 1],   // 2 sources
+    ["00011110**1rrrrr....11rrrrrrrrrr", 2],   // conditional select
+    ["00011111***rrrrr*rrrrrrrrrrrrrrr", 2],   // 3 sources
+    // Advanced SIMD
+    ["0**01110**10000*****10rrrrrrrrrr", 2],   // 2 registers
+    ["0**01110*111100*****10rrrrrrrrrr", 1],
+    ["0**01110**11000*****10rrrrrrrrrr", 1],   // across lanes
+    ["0**01110**1rrrrr*****1rrrrrrrrrr", 2],   // 3 registers of one type
+    ["0**01110**0rrrrr00***1rrrrrrrrrr", 1],
+    ["0**01110**0rrrrr1****1rrrrrrrrrr", 1],
+    ["0**01110**1rrrrr****00rrrrrrrrrr", 1],   // 3 registers of two types
+    ["0**01110000iiiii0****1rrrrrrrrrr", 8],   // copy
+    ["0**01110**0rrrrr0*****rrrrrrrrrr", 2],   // table lookup, permute, extract
+    ["0**0111100000iii*****1jjjjjrrrrr", 4],   // modified immediate
+    ["0**011110iiiiiii*****1rrrrrrrrrr", 12],  // shift by immediate
+    ["0**01111**......****.0rrrrrrrrrr", 3],   // by element
+    ["01*11110**10000*****10rrrrrrrrrr", 1],   // scalar ones
+    ["01*11110*111100*****10rrrrrrrrrr", 1],
+    ["01*11110**11000*****10rrrrrrrrrr", 1],
+    ["01*11110**1rrrrr*****1rrrrrrrrrr", 1],
+    ["01*11110**0rrrrr00***1rrrrrrrrrr", 1],
+    ["01*11110**0rrrrr1****1rrrrrrrrrr", 1],
+    ["01*11110**1rrrrr****00rrrrrrrrrr", 1],
+    ["01*11110000iiiii0****1rrrrrrrrrr", 8],
+    ["01*111110iiiiiii*****1rrrrrrrrrr", 8],
+    ["01*11111**......****.0rrrrrrrrrr", 1],
+    ["0*001110**10100*****10rrrrrrrrrr", 1],   // cryptography
+    ["01011110**0rrrrr0***00rrrrrrrrrr", 1],
+    ["01011110**10100*****10rrrrrrrrrr", 1],
+    ["11001110***rrrrr******rrrrrrrrrr", 1],
+    ["110011101100000010****rrrrrrrrrr", 1],
+  ]
+
+// The runs of equal characters in a class's bits, as the character, its
+// lowest bit, and its width, splitting the runs of registers.
+fun fields(pat :: String) :: List:
+  def width = pat.length()
+  recur loop (i = 0, out :~ List = []):
+    if i == width
+    | out
+    | def c = pat[i]
+      def limit = if c == Char"r" | math.min(width, i + 5) | width
+      def end:
+        recur extend (j = i + 1):
+          if j < limit && pat[j] == c | extend(j + 1) | j
+      loop(end, out.add([c, width - end, end - i]))
+
+fun register(rnd :: Random) :: Int:
+  match rnd.random(8)
+  | 0: 0
+  | 1: 30
+  | 2 || 3: 31
+  | ~else: rnd.random(32)
+
+fun immediate(rnd :: Random, n :: Int) :: Int:
+  def max = (1 bits.(<<) n) - 1
+  match rnd.random(8)
+  | 0: 0
+  | 1: max
+  | 2: max bits.(>>) 1        // the greatest signed number
+  | 3: (max bits.(>>) 1) + 1  // and the least
+  | ~else: rnd.random(max + 1)
+
+// A word with `v` spread over the `*`s, from the first one up.
+fun fill(rnd :: Random, parts :: List, v :: Int) :: Int:
+  def values(w, _):
+    for values(w = 0, v = v) ([c, lo :: Int, width :: Int] in parts):
+      def value:
+        match c
+        | Char"0": 0
+        | Char"1": (1 bits.(<<) width) - 1
+        | Char"*": v mod (1 bits.(<<) width)
+        | Char"r": register(rnd)
+        | Char".": rnd.random(1 bits.(<<) width)
+        | ~else: immediate(rnd, width)
+      values(w bits.or (value bits.(<<) lo), if c == Char"*" | v bits.(>>) width | v)
+  w
+
+fun class_words(rnd :: Random) :: List.of(Int):
+  for List:
+    each [pat :: String, fills :: Int]: classes
+    def parts = fields(pat)
+    def variants:
+      for values(n = 0) ([c, _, width :: Int] in parts):
+        if c == Char"*" | n + width | n
+    each v: 0 .. (1 bits.(<<) variants)
+    each _: 0 .. fills
+    fill(rnd, parts, v)
+
+// Words for each row of the SVE and SME tables, with every element size
+// (bits 23-22) where a row has a choice: random ones, and one with ones in
+// every field.
+fun table_words(rnd :: Random) :: List.of(Int):
+  for List:
+    each row :: String: sve_rows ++ sme_rows
+    def values(ones, free):
+      for values(ones = 0, free = 0) (c in row.substring(0, 32)):
+        values(
+          ones * 2 + (if c == Char"1" | 1 | 0),
+          free * 2 + (if c == Char"0" || c == Char"1" | 0 | 1))
+    each size: 0 .. 4
+    def random = rnd.random(1 bits.(<<) 32) bits.and (bits.not 0x00C00000)
+    def fill = if size == 3 | 0xFFFFFFFF | random bits.or (size bits.(<<) 22)
+    ones bits.or (fill bits.and free)
+
+// Every `mrs`, `msr`, `sys`, and `sysl` whose operand has a name (or, for the
+// latter two, an alias), with and without a register.
+fun system_words() :: List.of(Int):
+  for List:
+    each op: 0 .. (1 bits.(<<) 17)
+    each t: [3, 31]
+    def w = 0xD5000000 bits.or (op bits.(<<) 5) bits.or t
+    skip_when !named(aarch64.decode(w))
+    w
+
+fun named(i :: aarch64.Instruction) :: Boolean:
+  match i.opcode
+  | #'mrs || #'msr:
+      for any (op in i.operands):
+        match op
+        | r :: aarch64.SysReg: r.name && #true
+        | ~else: #false
+  | #'sys || #'sysl: i.notation().mnemonic != to_string(i.opcode)
+  | ~else: #false
