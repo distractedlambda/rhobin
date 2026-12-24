@@ -302,13 +302,11 @@ fun plan(
       place_blocks(#'data)
       image_size := pos
       place_blocks(#'zero))
-  when image_size == 0
-  | image_size := pos
 
   Plan(
     graph.arch, graph, blocks, offsets, locations, stubs.snapshot(),
     got.snapshot(), exports, segments.snapshot(), round_up(pos, page_size),
-    math.min(image_size, pos))
+    image_size)
 
 //==============================================================================
 // Builds the contents of the region for the plan when it starts at `base`,

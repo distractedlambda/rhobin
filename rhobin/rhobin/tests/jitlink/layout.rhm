@@ -1,0 +1,98 @@
+#lang rhombus/static
+
+// How a batch's sections are laid out in its region: which are loaded, their
+// order and protection, and their alignment.
+
+import:
+  rhobin/elf
+  rhobin/jitlink/private/graph open
+  rhobin/jitlink/private/link open
+  "objects.rhm" open
+
+def base = 0x7F34_5678_0000
+
+fun protections(p :: Plan) :: List:
+  for List (s in p.segments): s.protection
+
+// Each kind of section gets the protection it needs, with each protection
+// starting on a fresh page, and zero-filled data taking up no space in the
+// region's initial contents. The sections are given out of order, and with
+// the strictest alignment that is supported.
+for (page_size in [4096, 16384]):
+  def obj:
+    elf_object(
+      #'x86_64,
+      [zeros(5, ~name: ".bss.1", ~alignment: 1),
+       data(#"data1", ~name: ".data.1"),
+       code(#"\xC3", ~name: ".text.1"),
+       rodata(#"ro1", ~name: ".rodata.1", ~alignment: 1),
+       elf.RawSection(~name: ".comment", ~content: #"not loaded"),
+       rodata(#"unwind", ~name: ".eh_frame"),
+       zeros(100000, ~name: ".bss.2", ~alignment: page_size),
+       code(#"\xC3", ~name: ".text.2", ~alignment: page_size),
+       data(#"data2", ~name: ".data.2", ~alignment: 64),
+       rodata(#"ro2", ~name: ".rodata.2", ~alignment: 256),
+       data(#"", ~name: ".data.empty", ~alignment: 0)],
+      [local("comment", 4),
+       global("bss1", 0),
+       global("data1", 1),
+       global("text1", 2),
+       global("ro1", 3),
+       global("bss2", 6),
+       global("text2", 7),
+       global("data2", 8, 1),
+       global("ro2", 9)])
+  def (p, image, exports) = link([obj], ~base: base, ~page_size: page_size)
+  check protections(p) ~is [#'read_execute, #'read, #'read_write]
+  for (s in p.segments):
+    check s.offset mod page_size ~is 0
+  // Whether the symbols' definitions are all within the `i`th segment.
+  fun all_in_segment(names :: List.of(Bytes), i :: Nat) :: Boolean:
+    def s = p.segments[i]
+    for all (name in names):
+      def offset = exports[name] - base
+      s.offset <= offset && offset < s.offset + s.size
+  check all_in_segment([#"text1", #"text2"], 0) ~is #true
+  check all_in_segment([#"ro1", #"ro2"], 1) ~is #true
+  check all_in_segment([#"data1", #"data2", #"bss1", #"bss2"], 2) ~is #true
+  fun contents(name :: Bytes, size :: Nat) :: Bytes:
+    def offset = exports[name] - base
+    image.subbytes(offset, offset + size).snapshot()
+  check contents(#"text1", 1) ~is #"\xC3"
+  check contents(#"text2", 1) ~is #"\xC3"
+  check contents(#"ro1", 3) ~is #"ro1"
+  check contents(#"ro2", 3) ~is #"ro2"
+  check contents(#"data1", 5) ~is #"data1"
+  check contents(#"data2", 4) ~is #"ata2"
+  check exports[#"text2"] mod page_size ~is 0
+  check exports[#"ro2"] mod 256 ~is 0
+  check (exports[#"data2"] - 1) mod 64 ~is 0
+  check exports[#"bss2"] mod page_size ~is 0
+  // Zero-filled data follows the region's initial contents.
+  check exports[#"bss1"] - base >= image.length() ~is #true
+  check exports[#"bss2"] - base >= image.length() ~is #true
+  check p.size mod page_size ~is 0
+  check exports[#"bss2"] - base + 100000 <= p.size ~is #true
+
+// An object with nothing but zero-filled data has no initial contents, and
+// one with nothing at all has no region.
+block:
+  def (p, image, _) = link([elf_object(#'x86_64, [zeros(2 ** 40)], [global("a", 0)])])
+  check image.length() ~is 0
+  check p.size ~is 2 ** 40
+  check protections(p) ~is [#'read_write]
+block:
+  def (p, image, exports) = link(
+    [elf_object(
+       #'x86_64, [],
+       [elf.Symbol(~name: "a", ~section: #'absolute, ~value: 0x1234, ~binding: #'global)])])
+  check [image.length(), p.size, p.segments] ~is [0, 0, []]
+  check exports ~is {#"a": 0x1234}
+
+// A section can't be aligned more strictly than a page.
+check:
+  link([elf_object(#'x86_64, [data(#"x", ~name: ".big", ~alignment: 8192)], [])])
+  ~throws values("section alignment is larger than the page size", "\".big\"", "8192")
+check:
+  link([elf_object(#'x86_64, [data(#"x", ~alignment: 8192)], [])], ~page_size: 16384)
+  ~completes
