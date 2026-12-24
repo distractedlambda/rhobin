@@ -130,35 +130,6 @@ particular, a compiler can add to several sections'
 relocations, or add symbols, as it goes.
 
 @//=============================================================================
-@section(~tag: "macho-editing"){Editing an Object}
-
-To change an object, decode it with a subclass of
-@rhombus(ObjectBuilder, ~class) that overrides the methods
-for whatever should change, and that passes everything on to
-the overridden methods of the builder. A method that returns
-without doing so leaves something out, which is possible as
-long as nothing that remains refers to that. For example,
-this gives every external symbol another name:
-
-@examples(
-  ~eval: macho_eval
-  ~defn:
-    class Prefixer():
-      extends ObjectBuilder
-      override method symbol(
-        name, ~external: external = #false, ~& options,
-      ):
-        super.symbol(
-          if external | #"_my" ++ name | name,
-          ~external: external,
-          ~& options)
-  ~repl:
-    def out = Port.Output.open_bytes()
-    decode(call_bytes, Prefixer(out))
-    decode(out.get_bytes(), ReferenceFinder())
-)
-
-@//=============================================================================
 @section(~tag: "macho-names"){Names and Other Values}
 
 Names (of symbols, sections, and segments) and linker
@@ -182,47 +153,3 @@ symbols, but that is also satisfied by any number which fits
 the field. Decoding produces a symbol whenever one is
 defined, and a number otherwise; the builder treats a number
 that has a symbol just like that symbol.
-
-@//=============================================================================
-@section(~tag: "macho-unsupported"){What Is Not Preserved or Supported}
-
-Decoding an object with an @rhombus(ObjectBuilder, ~class)
-preserves everything that a visitor is told, which includes
-all section contents, but @italic{not} necessarily the
-original file layout: offsets and padding may change, as may
-the order of strings within the string table. (For objects
-produced by LLVM, however, the result is typically identical
-to the original file.) Building an object is deterministic,
-and decoding what a builder wrote with another builder
-always gives the same file.
-
-Fields that follow from other information (such as file
-offsets, sizes, counts, the extent of each segment, the
-ranges of the dynamic symbol table, and each section's index
-into the indirect symbol table) are not visited, and are
-computed by the builder. Neither is the string table, which
-the builder makes from the names of symbols.
-
-The following are not currently supported:
-@itemlist(
-  @item{Files other than relocatable objects (such as
-  executables, dynamic libraries, and universal binaries).},
-
-  @item{The dynamic symbol table's table of contents, module
-  table, external reference table, and external and local
-  relocation tables, all of which are empty in relocatable
-  objects; decoding an object in which any of them is
-  nonempty fails with an error.},
-
-  @item{A segment's address, size, and file range, which the
-  builder computes, and the @tt{reserved1} field of sections
-  whose type does not use the indirect symbol table, as well
-  as the @tt{reserved2} field of zero-fill sections and the
-  @tt{reserved3} field of 64-bit sections; decoding drops
-  these.},
-
-  @item{Load commands, other than those interpreted by this
-  library, that refer to other parts of the file (such as
-  @tt{LC_NOTE}); since their contents are kept as raw bytes,
-  their offsets are not adjusted when the file's layout
-  changes.})

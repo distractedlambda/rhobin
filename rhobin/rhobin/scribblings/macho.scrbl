@@ -117,3 +117,30 @@ that uses several of them can import the modules without
 @include_section("macho/command.scrbl")
 @include_section("macho/section.scrbl")
 @include_section("macho/symbol.scrbl")
+
+@//=============================================================================
+@section(~tag: "macho-unsupported"){Unsupported Features}
+
+The following are not currently supported:
+@itemlist(
+  @item{Files other than relocatable objects (such as
+  executables, dynamic libraries, and universal binaries).},
+
+  @item{The dynamic symbol table's table of contents, module
+  table, external reference table, and external and local
+  relocation tables, all of which are empty in relocatable
+  objects; decoding an object in which any of them is
+  nonempty fails with an error.},
+
+  @item{A segment's address, size, and file range, which the
+  builder computes, and the @tt{reserved1} field of sections
+  whose type does not use the indirect symbol table, as well
+  as the @tt{reserved2} field of zero-fill sections and the
+  @tt{reserved3} field of 64-bit sections; decoding drops
+  these.},
+
+  @item{Load commands, other than those interpreted by this
+  library, that refer to other parts of the file (such as
+  @tt{LC_NOTE}); since their contents are kept as raw bytes,
+  their offsets are not adjusted when the file's layout
+  changes.})

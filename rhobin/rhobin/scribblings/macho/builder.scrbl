@@ -107,8 +107,20 @@
   indirect symbol table, the symbol table, and the string
   table.
 
-  A subclass can override methods to change an object while
-  copying it; see @secref("macho-editing").
+  Fields that follow from other information (such as file
+  offsets, sizes, counts, the extent of each segment, the
+  ranges of the dynamic symbol table, and each section's
+  index into the indirect symbol table) are computed, and
+  the string table is made from the names of symbols.
+
+  Copying an object by decoding it with a builder preserves
+  everything that a visitor visits, which includes all
+  section contents, but @italic{not} necessarily the
+  original file layout: offsets and padding may change, as
+  may the order of strings within the string table. (For
+  objects produced by LLVM, however, the result is typically
+  identical to the original file.) The result is
+  deterministic, and copying a copy reproduces it exactly.
 }
 
 @doc(
@@ -123,3 +135,43 @@
   already has. Its @rhombus(RelocationVisitor.finish) method
   does nothing, and need not be called.
 }
+
+@//=============================================================================
+@section(~tag: "macho-editing"){Editing Objects}
+
+To change an object, decode it with a subclass of
+@rhombus(ObjectBuilder, ~class) that overrides the methods
+for whatever should change, and that calls the overridden
+methods with other arguments. For example, the following
+builder gives every external symbol another name:
+
+@examples(
+  ~eval: macho_eval
+  ~defn:
+    class Prefixer():
+      extends ObjectBuilder
+      override method symbol(
+        name, ~external: external = #false, ~& options,
+      ):
+        super.symbol(
+          if external | #"_my" ++ name | name,
+          ~external: external,
+          ~& options)
+    // Shows the names of symbols.
+    class SymbolPrinter():
+      extends ObjectVisitor
+      override method symbol(name, ~& options):
+        println(name)
+  ~repl:
+    def original = out.get_bytes()
+    decode(original, SymbolPrinter())
+    def edited = Port.Output.open_bytes()
+    decode(original, Prefixer(edited))
+    decode(edited.get_bytes(), SymbolPrinter())
+)
+
+Things can be added in the same way, such as a section at
+the end of @rhombus(ObjectVisitor.finish), before calling
+the overridden method. Leaving something out is a matter of
+not calling the overridden method, but then nothing else can
+refer to it, or the builder fails with an error.
