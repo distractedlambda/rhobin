@@ -169,8 +169,8 @@ fun mk(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List) :~ Instruction:
 fun mk_nc(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List, ok :~ Any) :~ Instruction:
   Instruction(a, w, opcode, operands, if ok | #false | #'noncanonical)
 
-// An instruction that LLVM refuses to assemble (when `ok` is false), since
-// its behavior is CONSTRAINED UNPREDICTABLE.
+// An instruction whose behavior is CONSTRAINED UNPREDICTABLE (when `ok` is
+// false), which LLVM may refuse to assemble.
 fun mk_up(w :~ Int, a :~ Int, opcode :~ Symbol, operands :~ List, ok :~ Any) :~ Instruction:
   Instruction(a, w, opcode, operands, if ok | #false | #'unpredictable)
 

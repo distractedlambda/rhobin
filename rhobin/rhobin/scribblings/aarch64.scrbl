@@ -262,8 +262,9 @@ prints as an @tt{.inst} directive with the word itself.
     an @tt{ldp} that loads the same register twice, a load
     with writeback whose base is also the transfer register,
     or a store-exclusive whose status register is also its
-    source or base), and LLVM's assembler refuses to
-    assemble it. Such an instruction always prints as
+    source or base). LLVM's assembler refuses to assemble
+    many of these instructions, and its disassembler warns
+    about others. Such an instruction always prints as
     @tt{.inst}, but its operands are still decoded, for
     clients that want to inspect them.})
 
@@ -309,7 +310,13 @@ More specifically:
   @item{The aliases of @tt{sys} (@tt{dc}, @tt{ic}, @tt{at},
   and @tt{tlbi}) come from a curated table of common
   operations, so some operations that LLVM names print as
-  @tt{sys} instead.},
+  @tt{sys} instead. Likewise, some of the newest hints print
+  as @tt{hint}.},
+
+  @item{Some operands that LLVM leaves out when they have a
+  default value are printed, such as the @tt{xzr} of
+  @tt{ldff1b {z0.b}, p0/z, [x0, xzr]} and of @tt{irg x0, x1,
+  xzr}, and the @tt{#0x0} of @tt{dcps1 #0x0}.},
 
   @item{@tt{sshll} and @tt{ushll} by zero print as their
   preferred aliases, @tt{sxtl} and @tt{uxtl} (as in the Arm

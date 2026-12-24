@@ -18,7 +18,8 @@ export:
 //  - `#'noncanonical`: bits that should be zero (or one) aren't, so that
 //    assembling the instruction's text gives a different word;
 //  - `#'unpredictable`: the behavior is CONSTRAINED UNPREDICTABLE (such as
-//    an `ldp` that loads a register twice), and LLVM refuses to assemble it.
+//    an `ldp` that loads a register twice), so LLVM often refuses to
+//    assemble it.
 enum Quirk
 | noncanonical
 | unpredictable

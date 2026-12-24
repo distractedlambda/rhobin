@@ -259,6 +259,60 @@ check:
   [i.opcode, i.quirk, i.to_string()]
   ~is [#'ldp, #'unpredictable, ".inst 0xa9400020"]
 
+// Which combinations of registers are unpredictable: loading a register
+// twice, writing back to a register that's also transferred (unless it's
+// a different one, `sp` or an FP/SIMD register), and a status register that's
+// also a source or the base. (An unpredictable instruction prints as `.inst`,
+// so its text here is that of an instruction without the quirk.)
+def clashes :: List:
+  [
+    [0xa9400400, #false, "ldp x0, x1, [x0]"],
+    [0xa9400001, #false, "ldp x1, x0, [x0]"],
+    [0xa9400421, #'unpredictable, "ldp x1, x1, [x1]"],
+    [0xa9000020, #false, "stp x0, x0, [x1]"],
+    [0xa8c10440, #false, "ldp x0, x1, [x2], #0x10"],
+    [0xa8c10400, #'unpredictable, "ldp x0, x1, [x0], #0x10"],
+    [0xa8c10420, #'unpredictable, "ldp x0, x1, [x1], #0x10"],
+    [0xa9bf0440, #false, "stp x0, x1, [x2, #-0x10]!"],
+    [0xa9bf0420, #'unpredictable, "stp x0, x1, [x1, #-0x10]!"],
+    [0xa9bf7fff, #false, "stp xzr, xzr, [sp, #-0x10]!"],
+    [0xacc10400, #false, "ldp q0, q1, [x0], #0x20"],
+    [0xacc10000, #'unpredictable, "ldp q0, q0, [x0], #0x20"],
+    [0xa8400400, #false, "ldnp x0, x1, [x0]"],
+    [0xa8400000, #'unpredictable, "ldnp x0, x0, [x0]"],
+    [0xf9400000, #false, "ldr x0, [x0]"],
+    [0xf8408420, #false, "ldr x0, [x1], #0x8"],
+    [0xf8408400, #'unpredictable, "ldr x0, [x0], #0x8"],
+    [0x3cc10400, #false, "ldr q0, [x0], #0x10"],
+    [0xf81f0fff, #false, "str xzr, [sp, #-0x10]!"],
+    [0xf81f0c00, #'unpredictable, "str x0, [x0, #-0x10]!"],
+    [0xf8201400, #false, "ldraa x0, [x0, #0x8]"],
+    [0xf8201c20, #false, "ldraa x0, [x1, #0x8]!"],
+    [0xf8201c00, #'unpredictable, "ldraa x0, [x0, #0x8]!"],
+    [0xc8007c41, #false, "stxr w0, x1, [x2]"],
+    [0xc8017c41, #'unpredictable, "stxr w1, x1, [x2]"],
+    [0xc8027c41, #'unpredictable, "stxr w2, x1, [x2]"],
+    [0xc81f7fe1, #false, "stxr wzr, x1, [sp]"],
+    [0xc8200c41, #false, "stxp w0, x1, x3, [x2]"],
+    [0xc8210c41, #'unpredictable, "stxp w1, x1, x3, [x2]"],
+    [0xc8230c41, #'unpredictable, "stxp w3, x1, x3, [x2]"],
+    [0xc8220c41, #'unpredictable, "stxp w2, x1, x3, [x2]"],
+    [0xc87f0400, #false, "ldxp x0, x1, [x0]"],
+    [0xc87f0020, #'unpredictable, "ldxp x0, x0, [x1]"],
+  ]
+
+check:
+  for List ([w :: Int, _, _] in clashes):
+    def i = aarch64.decode(w)
+    [w, i.quirk, aarch64.Instruction(0, w, i.opcode, i.operands).to_string()]
+  ~is clashes
+
+check:
+  for all ([w :: Int, quirk, text] in clashes):
+    aarch64.decode(w).to_string()
+      == (if quirk | aarch64.Unknown(0, w).to_string() | text)
+  ~is #true
+
 // `ins` (element) ignores the bits of the source index below the element
 // size, and `dup` (general) the index bits.
 check:
