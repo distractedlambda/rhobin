@@ -184,8 +184,16 @@ fun object_graph(obj :: ObjectFile, ~who: who :: String) :: Graph:
 // needs no lock, but everything after does.
 fun load_objects(state :: State, objs :: List.of(ObjectFile), ~who: who :: String) :: Void:
   def graphs:
-    for List (obj in objs):
-      object_graph(obj, ~who: who)
+    match objs
+    | [obj]:
+        [object_graph(obj, ~who: who)]
+    | ~else:
+        // An error in one object doesn't say which one of the batch it is.
+        for List (obj in objs, i in 0 ..):
+          try:
+            object_graph(obj, ~who: who)
+            ~catch e :: Exn.Fail:
+              throw Exn.Fail(e.message ++ "\n  object: " +& i, e.marks)
   unless graphs == []
   | def graph = merge_graphs(graphs)
     locked state:
