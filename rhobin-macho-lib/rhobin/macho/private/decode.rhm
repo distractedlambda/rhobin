@@ -265,12 +265,12 @@ fun decode(bstr :: Bytes, make_object :: Function):
     | c :: Raw:
         def pos = c.pos
         check_size(c.size, 80, "LC_DYSYMTAB")
-        def [nlocal, nextdef, nundef]:
-          symbol_ranges(symbols)
-            || fail("symbols are not ordered as locals, defined externals, then undefined externals")
-        unless u32(pos + 8) == 0 && u32(pos + 12) == nlocal
-          && u32(pos + 16) == nlocal && u32(pos + 20) == nextdef
-          && u32(pos + 24) == nlocal + nextdef && u32(pos + 28) == nundef
+        unless symbol_ranges(symbols)
+        | fail("symbols are not ordered as locals, defined externals, then undefined externals")
+        def nlocal = u32(pos + 12)
+        def nextdef = u32(pos + 20)
+        unless u32(pos + 8) == 0 && u32(pos + 16) == nlocal && u32(pos + 24) == nlocal + nextdef
+          && are_symbol_ranges(symbols, [nlocal, nextdef, u32(pos + 28)])
         | fail(
             "LC_DYSYMTAB's symbol ranges do not match the symbol table",
             error.val(~label: "ilocalsym", u32(pos + 8)),

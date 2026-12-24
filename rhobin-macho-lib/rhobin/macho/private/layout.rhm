@@ -5,9 +5,11 @@
 import:
   "codes.rhm" open
   "model.rhm" open
+  rhobin/common/list open
 
 export:
   symbol_ranges
+  are_symbol_ranges
   is_zero_fill_type
   indirect_entry_size
   LinkEditDataType
@@ -18,21 +20,52 @@ export:
 
 // The sizes of the local, defined-external, and undefined-external ranges of a
 // symbol table, as recorded in LC_DYSYMTAB, or `#false` if the symbols are not
-// ordered that way. As in LLVM, aliases (N_INDR) count as undefined, since
-// they stand for symbols defined elsewhere.
+// ordered that way. An alias (N_INDR) can be in the undefined range, since it
+// stands for a symbol defined elsewhere, or in the range that its N_EXT bit
+// implies. The undefined range is as long as that allows, which gives the
+// ranges of LLVM's assembler: it puts all aliases, external or not, there.
 fun symbol_ranges(symbols :~ List.of(SymbolEntry)) :~ maybe(List.of(Nat)):
-  // Counts the symbols of each range, stopping at the first symbol that
-  // belongs to an earlier range than its predecessor.
-  def (nlocal, nextdef, nundef, ordered):
-    for values(nlocal = 0, nextdef = 0, nundef = 0, ordered = #true) (sym in symbols):
-      break_when !ordered
-      match sym
-      | s :: Symbol when s.external:
-          if s.section == #'undefined || s.section == #'prebound || s.section is_a Alias
-          | values(nlocal, nextdef, nundef + 1, #true)
-          | values(nlocal, nextdef + 1, nundef, nundef == 0)
-      | ~else: values(nlocal + 1, nextdef, nundef, nextdef == 0 && nundef == 0)
-  ordered && [nlocal, nextdef, nundef]
+  def arr = list_to_array(symbols)
+  def n = arr.length()
+  def undef_start:
+    recur loop(i :~ Int = n):
+      if i > 0 && can_be_undefined(arr[i - 1]) | loop(i - 1) | i
+  def extdef_start:
+    recur loop(i :~ Int = undef_start):
+      if i > 0 && is_external(arr[i - 1]) | loop(i - 1) | i
+  def ranges = [extdef_start, undef_start - extdef_start, n - undef_start]
+  are_symbol_ranges(symbols, ranges) && ranges
+
+// Whether LC_DYSYMTAB can record the given ranges for a symbol table. Tools
+// differ on aliases (llvm-objcopy, for one, moves them to the ranges that their
+// N_EXT bits imply), so these can differ from `symbol_ranges`.
+fun are_symbol_ranges(
+  symbols :~ List.of(SymbolEntry),
+  [nlocal, nextdef, nundef] :~ List.of(Nat),
+) :~ Boolean:
+  nlocal + nextdef + nundef == symbols.length()
+    && (for all (sym in symbols, i in 0 ..):
+          cond
+          | i < nlocal: !is_external(sym)
+          | i < nlocal + nextdef: is_external(sym) && (is_alias(sym) || !can_be_undefined(sym))
+          | ~else: can_be_undefined(sym))
+
+fun is_external(sym :~ SymbolEntry) :~ Boolean:
+  match sym
+  | s :: Symbol: s.external
+  | ~else: #false
+
+fun is_alias(sym :~ SymbolEntry) :~ Boolean:
+  match sym
+  | s :: Symbol: s.section is_a Alias
+  | ~else: #false
+
+fun can_be_undefined(sym :~ SymbolEntry) :~ Boolean:
+  match sym
+  | s :: Symbol:
+      s.section is_a Alias
+        || s.external && (s.section == #'undefined || s.section == #'prebound)
+  | ~else: #false
 
 fun is_zero_fill_type(type :: SectionType) :: Boolean:
   type == #'zerofill || type == #'gb_zerofill || type == #'thread_local_zerofill

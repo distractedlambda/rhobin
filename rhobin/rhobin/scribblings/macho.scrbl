@@ -109,8 +109,9 @@ The following are not currently supported:
   @item{A segment's address, size, and file range, which are
   computed during encoding, and the @tt{reserved1} field of
   sections whose type does not use the indirect symbol
-  table, as well as the @tt{reserved3} field of 64-bit
-  sections; these are dropped when decoding.},
+  table, as well as the @tt{reserved2} field of zero-fill
+  sections and the @tt{reserved3} field of 64-bit sections;
+  these are dropped when decoding.},
 
   @item{Load commands, other than those interpreted by this
   library, that refer to other parts of the file (such as
@@ -331,13 +332,19 @@ The following are not currently supported:
   @rhombus(macho.Stab, ~class) or if its
   @rhombus(macho.Symbol.external) is @rhombus(#false); it is
   @italic{undefined} if it is external and its
-  @rhombus(macho.Symbol.section) is
-  @rhombus(#'undefined), @rhombus(#'prebound), or a
-  @rhombus(macho.Alias, ~class) (as in LLVM, since an alias
-  stands for a symbol defined elsewhere); and it is
-  @italic{defined} otherwise. When an object has a dynamic
-  symbol table, all local symbols must precede all defined
-  symbols, which must precede all undefined symbols.
+  @rhombus(macho.Symbol.section) is @rhombus(#'undefined) or
+  @rhombus(#'prebound); and it is @italic{defined}
+  otherwise. When an object has a dynamic symbol table, all
+  local symbols must precede all defined symbols, which must
+  precede all undefined symbols.
+
+  A symbol whose @rhombus(macho.Symbol.section) is an
+  @rhombus(macho.Alias, ~class) can instead count as
+  undefined, whether or not it is external, since it stands
+  for a symbol defined elsewhere. Encoding counts such a
+  symbol as undefined if only undefined symbols and other
+  aliases follow it, as LLVM's assembler does; decoding
+  accepts either choice, since tools differ.
 }
 
 @doc(

@@ -209,6 +209,10 @@ block:
 
   check find_symbol(obj, "_alias") ~is:
     macho.Symbol(~name: "_alias", ~section: macho.Alias("_g"), ~external: #true)
+  // The assembler puts even a non-external alias after the defined externals.
+  check find_symbol(obj, "_local_alias") ~is:
+    macho.Symbol(~name: "_local_alias", ~section: macho.Alias("_g"))
+  check symbol_index(obj, "_local_alias") > symbol_index(obj, "_f") ~is #true
   check find_symbol(obj, "_abs").section ~is #'absolute
   check find_symbol(obj, "_abs").value ~is 0x1234
   block:

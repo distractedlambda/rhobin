@@ -241,6 +241,61 @@ block:
   check u32(bstr, dysymtab + 60) ~is 5
   check (for List (i in 0 .. 5): u32(bstr, indirectsymoff + 4 * i)) ~is [1, 0, 0, 0x80000000, 0x40000000]
 
+// The ranges of the dynamic symbol table. An alias belongs with the undefined
+// symbols, as far as the order allows, and otherwise in the range that its
+// `external` implies.
+block:
+  def l = macho.Symbol(~name: "l", ~section: #'absolute)
+  def d = macho.Symbol(~name: "d", ~section: #'absolute, ~external: #true)
+  def u = macho.Symbol(~name: "u", ~external: #true)
+  def local_alias = macho.Symbol(~name: "a", ~section: macho.Alias("u"))
+  def external_alias = macho.Symbol(~name: "x", ~section: macho.Alias("u"), ~external: #true)
+  fun make(symbols :: List) :: macho.Object:
+    macho.Object(
+      ~cpu_type: #'arm64,
+      ~commands: [macho.DynamicSymbolTableCommand(), macho.SymbolTableCommand(~symbols: symbols)])
+  // The position of each range's first index and count.
+  def range_positions = [32 + 8, 32 + 12, 32 + 16, 32 + 20, 32 + 24, 32 + 28]
+  fun ranges(& symbols):
+    def obj = make(symbols)
+    def bstr = obj.to_bytes()
+    round_trips(obj) && (for List (pos in range_positions): u32(bstr, pos))
+  check ranges() ~is [0, 0, 0, 0, 0, 0]
+  check ranges(l, l, d, u, u, u) ~is [0, 2, 2, 1, 3, 3]
+  // An undefined symbol that isn't external (which assemblers don't make) and
+  // a stab are local.
+  check:
+    ranges(macho.Symbol(~name: "n"), macho.Stab(~name: "s", ~type: #'so), u)
+    ~is [0, 2, 2, 0, 2, 1]
+  // In the order of LLVM's assembler:
+  check ranges(l, d, local_alias, external_alias, u) ~is [0, 1, 1, 1, 2, 3]
+  // In the order of `llvm-objcopy`, which gives the external alias to the
+  // defined symbols:
+  check ranges(l, local_alias, d, external_alias, u) ~is [0, 2, 2, 1, 3, 2]
+  check ranges(external_alias, d, u) ~is [0, 0, 0, 2, 2, 1]
+  check ranges(d, local_alias, d) ~throws "symbols are not ordered"
+  check ranges(external_alias, l) ~throws "symbols are not ordered"
+  check ranges(u, d) ~throws "symbols are not ordered"
+
+  // Decoding accepts any ranges that suit the symbols.
+  def obj = make([l, local_alias, d, external_alias, u])
+  fun with_ranges(& ns) :: Bytes:
+    for values(bstr :: Bytes = obj.to_bytes()) (pos in range_positions, n in ns):
+      patched(bstr, pos, n)
+  check macho.Object.from_bytes(with_ranges(0, 2, 2, 2, 4, 1)) ~is obj
+  for (ns in [
+         [0, 1, 1, 2, 3, 2], // an alias that isn't external, as a defined external
+         [0, 2, 2, 3, 5, 0], // an undefined symbol as a defined one
+         [0, 3, 3, 0, 3, 2], // an external symbol as a local
+         [0, 2, 2, 0, 2, 3], // a defined symbol as an undefined one
+         [0, 2, 2, 1, 3, 1], // too few symbols
+         [0, 2, 2, 1, 3, 3], // too many symbols
+         [1, 2, 2, 1, 3, 2], [0, 2, 1, 1, 3, 2], [0, 2, 2, 1, 2, 2], // gaps and overlaps
+       ]):
+    check:
+      macho.Object.from_bytes(with_ranges(& ns))
+      ~throws "LC_DYSYMTAB's symbol ranges do not match the symbol table"
+
 // An empty object is just a header.
 block:
   def obj = macho.Object(~cpu_type: #'arm64)

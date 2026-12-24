@@ -33,6 +33,7 @@ L_local_ptr:
 
   .globl _alias
   _alias = _g
+  _local_alias = _g
   _abs = 0x1234
   .globl _weak
   .weak_definition _weak

@@ -136,6 +136,7 @@ fun random_object(rnd :: Random) :: macho.Object:
 
   // Symbols, which must be ordered as locals (including stabs), defined
   // externals, and undefined externals when there is a dynamic symbol table.
+  // Aliases can also be defined externals, or be undefined when not external.
   fun random_symbol(group :: Symbol) :: macho.SymbolEntry:
     def description = random_uint(rnd, 16)
     def value = random_uint(rnd, word_bits)
@@ -151,13 +152,18 @@ fun random_object(rnd :: Random) :: macho.Object:
       def section:
         cond
         | group == #'undefined: not_in_section()
+        | group == #'defined && chance(rnd, 0.2): macho.Alias(fresh_name())
         | n > 0 && chance(rnd, 0.5): rnd.random(math.min(n, 255))
         | group == #'local && chance(rnd, 0.5): not_in_section()
         | ~else: #'absolute
       macho.Symbol(
         ~name: if chance(rnd, 0.9) | fresh_name() | "",
         ~section: section,
-        ~external: group != #'local,
+        ~external:
+          match group
+          | #'local: #false
+          | #'defined: #true
+          | #'undefined: section !is_a macho.Alias || chance(rnd, 0.7),
         ~private_external: chance(rnd, 0.3),
         ~description: description,
         ~value: if section is_a macho.Alias | 0 | value)
