@@ -24,7 +24,7 @@ The code is organized into subdirectories that are each Racket packages:
   - `rhobin-disasm-lib`: Disassembling ELF and Mach-O objects, like `objdump`, with custom demangling and reassemblable output (`rhobin/disasm`). It also has a command-line program.
     - `rhobin-disasm-common-lib`: The visitor interface, and the data that it uses (`rhobin/disasm/visitor` and others).
     - `rhobin-disasm-decode-lib`: Disassembling objects and raw machine code (`rhobin/disasm/decode`).
-    - `rhobin-disasm-text-lib`: Printing listings (`rhobin/disasm/text`).
+    - `rhobin-disasm-text-lib`: Printing listings (`rhobin/disasm/text`), and demangling names with a filter program (`rhobin/disasm/demangle`).
     - `rhobin-disasm-assembly-lib`: Printing assembly that can be assembled again (`rhobin/disasm/assembly`).
   - `rhobin-elf-lib`: Reading and writing ELF relocatable object files (`rhobin/elf`).
     - `rhobin-elf-common-lib`: The visitor interface, and enumerations (`rhobin/elf/visitor`, `rhobin/elf/section`, and others).
