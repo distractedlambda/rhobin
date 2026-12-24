@@ -87,17 +87,23 @@ fun result_type(
     match t
     | v :: VectorType: VectorType(v.length, i1, ~scalable: v.scalable)
     | ~else: i1
+  // The type that two operands share, from the second one if the first is the
+  // result itself, as it can be in unreachable code.
+  fun shared_type(a :: Value, b :: Value) :: Type:
+    match a
+    | l :: LocalRef when l.name == inst.name: type_of(b)
+    | ~else: type_of(a)
   match inst
   | _ :: (Ret || Br || CondBr || Switch || IndirectBr || Resume || Unreachable || Store || Fence):
       #'void
   | i :: Call: i.type.ret
   | i :: Invoke: i.type.ret
-  | i :: Binary: type_of(i.lhs)
+  | i :: Binary: shared_type(i.lhs, i.rhs)
   | i :: FNeg: type_of(i.value)
   | i :: Cast: i.type
-  | i :: ICmp: cmp_type(type_of(i.lhs))
-  | i :: FCmp: cmp_type(type_of(i.lhs))
-  | i :: Select: type_of(i.then)
+  | i :: ICmp: cmp_type(shared_type(i.lhs, i.rhs))
+  | i :: FCmp: cmp_type(shared_type(i.lhs, i.rhs))
+  | i :: Select: shared_type(i.then, i.else)
   | i :: Phi: i.type
   | i :: Alloca: PtrType(i.addrspace)
   | i :: Load: i.type

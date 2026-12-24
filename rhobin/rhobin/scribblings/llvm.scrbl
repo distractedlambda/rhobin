@@ -4221,10 +4221,12 @@ is invalid, as described for
   (as for an @rhombus(llvm.ExtractValue, ~class)) are those
   of that module builder, and there are none otherwise.
   Inference fails with an error if a local or global value
-  does not exist (yet), if an instruction's result depends
-  on itself, or if an operand has a type that its
-  instruction does not allow (e.g., a non-vector operand of
-  an @rhombus(llvm.ExtractElement, ~class)).
+  does not exist (yet), if an instruction's result type
+  depends on itself (as it can in unreachable code, unless
+  another operand has the same type), or if an operand has a
+  type that its instruction does not allow (e.g., a
+  non-vector operand of an
+  @rhombus(llvm.ExtractElement, ~class)).
 }
 
 @doc(

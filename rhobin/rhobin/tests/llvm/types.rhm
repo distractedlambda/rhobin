@@ -126,6 +126,16 @@ check:
    result(VaArg(i32, local("p"))), result(Freeze(local("fv")))]
   ~is [VectorType(4, i64), #'float, i64, ptr, i32, ptr, PtrType(5), #'double, i32,
        StructType([ptr, i32]), #'float, VectorType(4, i64), i32, VectorType(4, #'float)]
+// An operand that is the result itself, as in unreachable code, leaves the
+// type to the other one. (`self` is no local that `type_of` knows.)
+check:
+  def self = local("self")
+  [result(Binary(#'add, self, local("iv"), ~name: "self")),
+   result(Binary(#'add, local("iv"), self, ~name: "self")),
+   result(ICmp(#'eq, self, local("c"), ~name: "self")),
+   result(FCmp(#'oeq, self, local("fv"), ~name: "self")),
+   result(Select(local("c"), self, local("p"), ~name: "self"))]
+  ~is [VectorType(4, i64), VectorType(4, i64), i1, VectorType(4, i1), ptr]
 // Funclet-based exception handling and callbr: pads and catchswitch produce
 // tokens.
 check:
