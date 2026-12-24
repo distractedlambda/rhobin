@@ -41,10 +41,11 @@ class Plan(
   block_offsets :~ Array.now_of(Nat),
   // For each symbol, an `InBlock`, `External`, or `Unavailable`.
   locations :~ Array,
-  // Maps a symbol index to its stub's offset. Every branch to a symbol that
-  // is not in the region has a stub reserved, since the plan doesn't know
-  // where the region will be, but goes through it only when it can't reach
-  // the symbol directly.
+  // Maps a symbol index, or a symbol index and a nonzero offset from the
+  // symbol, to the offset of the stub that jumps there. Every branch to a
+  // symbol that is not in the region has a stub reserved, since the plan
+  // doesn't know where the region will be, but goes through it only when it
+  // can't reach its target directly.
   stubs :~ Map,
   // Maps a symbol index and an addend to the offset of its GOT entry.
   got :~ Map,
@@ -55,6 +56,17 @@ class Plan(
   size :~ Nat,
   // The size of the region's prefix that has nonzero contents.
   image_size :~ Nat)
+
+// How far past its symbol a branch goes. The addend of a `branch32` is
+// relative to the field, but the branch is relative to the end of the
+// instruction, 4 bytes later.
+fun branch_offset(f :~ Fixup) :~ Int:
+  if f.kind == #'branch32 | f.addend + 4 | f.addend
+
+// The key in `Plan.stubs` for a branch.
+fun stub_key(f :~ Fixup) :~ Int || List:
+  def offset = branch_offset(f)
+  if offset == 0 | f.target | [f.target, offset]
 
 fun round_up(n :: Nat, alignment :: PosInt) :: Nat:
   ((n + alignment - 1) div alignment) * alignment
@@ -208,7 +220,7 @@ fun plan(
       [sym.name, i, sym.scope == #'weak || sym.definition is_a Common]
 
   // The stubs and GOT entries that fixups need, in order of first use.
-  def stub_targets = MutableList()
+  def stub_keys = MutableList()
   def stub_set = MutableSet()
   def got_keys = MutableList()
   def got_set = MutableSet()
@@ -233,9 +245,11 @@ fun plan(
       | ~else: #void
     match f.kind
     | #'branch32 || #'branch26:
-        when locations[f.target] is_a External && !(f.target in stub_set)
-        | stub_set.add(f.target)
-          stub_targets.add(f.target)
+        when locations[f.target] is_a External
+        | def key = stub_key(f)
+          unless key in stub_set
+          | stub_set.add(key)
+            stub_keys.add(key)
     | #'got_delta32 || #'got_page21 || #'got_pageoff12:
         def key = [f.target, if f.kind == #'got_delta32 | 0 | f.addend]
         unless key in got_set
@@ -273,8 +287,8 @@ fun plan(
     #'read_execute,
     fun ():
       place_blocks(#'code)
-      for (t in stub_targets):
-        stubs[t] := place(stub_size, stub_alignment))
+      for (key in stub_keys):
+        stubs[key] := place(stub_size, stub_alignment))
   segment(
     #'read,
     fun ():
@@ -312,8 +326,12 @@ fun build(p :: Plan, base :: Int, ~who: who :: String) :: values(Bytes, List.of(
     match locations[i]
     | InBlock(block, offset): base + offsets[block] + offset
     | External(address): address
-  for ((t, offset) in p.stubs):
-    write_stub(p.arch, image, offset, address(t))
+  for ((key, offset) in p.stubs):
+    def target:
+      match key
+      | [t, target_offset]: address(t) + target_offset
+      | t: address(t)
+    write_stub(p.arch, image, offset, target)
   for (([t, addend], offset) in p.got):
     u64_set(image, offset, (address(t) + addend) mod (2 ** 64), #false)
   for (f in p.graph.fixups):
@@ -322,11 +340,12 @@ fun build(p :: Plan, base :: Int, ~who: who :: String) :: values(Bytes, List.of(
     def (kind, x):
       match f.kind
       | #'branch32 || #'branch26:
-          // Directly to the target when the branch reaches it, and through
-          // the stub (if there is one) otherwise.
+          // Directly to the target when the branch reaches it (or when there is
+          // no stub, since the target is in the region), and to the start of
+          // the stub otherwise.
           def direct = address(f.target) + f.addend - m
-          if f.target in p.stubs && !branch_reaches(f.kind, direct - (base + pos))
-          | values(f.kind, base + p.stubs[f.target] + f.addend - m)
+          if locations[f.target] is_a External && !branch_reaches(f.kind, direct - (base + pos))
+          | values(f.kind, base + p.stubs[stub_key(f)] + f.addend - branch_offset(f) - m)
           | values(f.kind, direct)
       | #'got_delta32:
           values(#'delta32, base + p.got[[f.target, 0]] + f.addend - m)

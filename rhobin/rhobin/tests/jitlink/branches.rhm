@@ -1,0 +1,115 @@
+#lang rhombus/static
+
+// Branches that leave their object: when they go through a stub, and where
+// they and their stubs lead.
+
+import:
+  ffi open
+  rhobin/common/binary open
+  rhobin/jitlink
+  "common.rhm" open
+  "objects.rhm" open
+
+def base = 0x7F34_5678_0000
+
+// An object with branches (R_AARCH64_CALL26 or R_X86_64_PLT32) to the given
+// offsets from `ext`, and the position in it of the `i`th branch's field.
+fun branches_to(arch :: Symbol, offsets :: List.of(Int)):
+  match arch
+  | #'aarch64:
+      elf_object(
+        #'aarch64,
+        [code(words(& (for List (_ in offsets): 0x94000000)))],
+        [global("f", 0), undefined("ext")],
+        {0: for List (a in offsets, i in 0 ..): [4 * i, 0x11B, "ext", a]})
+  | #'x86_64:
+      // The relocated field ends 4 bytes after it starts, which is where the
+      // displacement counts from.
+      elf_object(
+        #'x86_64,
+        [code(Bytes.append(& (for List (_ in offsets): #"\xE8\0\0\0\0")))],
+        [global("f", 0), undefined("ext")],
+        {0: for List (a in offsets, i in 0 ..): [5 * i + 1, 4, "ext", a - 4]})
+
+// The address that the `i`th branch of `branches_to` goes to, in an image
+// loaded at `base`.
+fun destination(arch :: Symbol, image :: Bytes, i :: Nat, base :: Int) :: Int:
+  match arch
+  | #'aarch64:
+      def insn = u32_ref(image, 4 * i, #false)
+      check insn bits.(>>) 26 ~is 0b100101
+      def imm = insn bits.and 0x3FFFFFF
+      base + 4 * i + 4 * (if imm >= 2 ** 25 | imm - 2 ** 26 | imm)
+  | #'x86_64:
+      base + 5 * i + 5 + s32_ref(image, 5 * i + 1, #false)
+
+// Where the stub at `address` jumps to, checking its code.
+fun stub_target(arch :: Symbol, image :: Bytes, address :: Int, base :: Int) :: Int:
+  def pos = address - base
+  match arch
+  | #'aarch64:
+      // ldr x16, #8; br x16
+      check image.subbytes(pos, pos + 8) ~is_now words(0x58000050, 0xD61F0200)
+  | #'x86_64:
+      // jmp *2(%rip), relative to the end of its 6 bytes
+      check image.subbytes(pos, pos + 6) ~is_now #"\xFF\x25\x02\0\0\0"
+  u64_ref(image, pos + 8, #false)
+
+for (arch in [#'aarch64, #'x86_64]):
+  def offsets = [0, 8, -12, 8, 0]
+  def obj = branches_to(arch, offsets)
+  // Out of range, each branch goes to the start of a stub, which goes to its
+  // destination; branches to the same place share a stub.
+  block:
+    def ext = 0x1000
+    def (p, image, _) = link([obj], ~base: base, ~libraries: {#"ext": ext})
+    def destinations:
+      for List (_ in offsets, i in 0 ..):
+        destination(arch, image, i, base)
+    for (d in destinations, offset in offsets):
+      check stub_target(arch, image, d, base) ~is ext + offset
+    check Set(& destinations).length() ~is 3
+    check p.stubs.length() ~is 3
+  // In range, each goes straight to its destination.
+  block:
+    def ext = base + 0x10_0000
+    def (_, image, _) = link([obj], ~base: base, ~libraries: {#"ext": ext})
+    for (offset in offsets, i in 0 ..):
+      check destination(arch, image, i, base) ~is ext + offset
+
+  // The farthest places that a branch reaches, and the nearest that need a
+  // stub.
+  def one_branch = branches_to(arch, [0])
+  fun goes_direct(ext :: Int) :: Boolean:
+    def (_, image, _) = link([one_branch], ~base: base, ~libraries: {#"ext": ext})
+    def d = destination(arch, image, 0, base)
+    d == ext || (block:
+                   check stub_target(arch, image, d, base) ~is ext
+                   #false)
+  def [lowest, highest, step]:
+    match arch
+    | #'aarch64: [base - 2 ** 27, base + 2 ** 27 - 4, 4]
+    | #'x86_64: [base + 5 - 2 ** 31, base + 5 + 2 ** 31 - 1, 1]
+  check goes_direct(lowest) ~is #true
+  check goes_direct(lowest - step) ~is #false
+  check goes_direct(highest) ~is #true
+  check goes_direct(highest + step) ~is #false
+
+// Loaded code branching past the first instruction of a function that is out
+// of the branch's range, with 256 MiB between the two.
+when host_arch == #'aarch64
+| def linker = jitlink.Linker()
+  // add w0, w0, #1; add w0, w0, #10; ret
+  linker.add_object(
+    elf_object(
+      #'aarch64, [code(words(0x11000400, 0x11002800, 0xD65F03C0))], [global("callee", 0)]))
+  linker.add_object(elf_object(#'aarch64, [zeros(2 ** 28)], [global("gap", 0)]))
+  // b callee; b callee + 4
+  linker.add_object(
+    elf_object(
+      #'aarch64,
+      [code(words(0x14000000, 0x14000000))],
+      [global("whole", 0), global("tail", 0, 4), undefined("callee")],
+      {0: [[0, 0x11A, "callee", 0], [4, 0x11A, "callee", 4]]}))
+  check int_int_fun(linker, "whole")(1) ~is 12
+  check int_int_fun(linker, "tail")(1) ~is 11
