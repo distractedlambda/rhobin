@@ -58,10 +58,7 @@ block:
     block:
       Closeable.let out = Port.Output.open_file(path)
       m.write(out)
-    def written :: Bytes:
-      Closeable.let in = Port.Input.open_file(path)
-      in.read_bytes(1 bits.(<<) 30) || #""
-    check written.snapshot() ~is encode(m)
+    check file_bytes(path).snapshot() ~is encode(m)
     check:
       Closeable.let in = Port.Input.open_file(path)
       llvm.Module.read(in)

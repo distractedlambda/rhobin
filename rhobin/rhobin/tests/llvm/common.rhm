@@ -10,6 +10,7 @@ import:
 export:
   fixture_bytes
   fixture_path
+  file_bytes
   find_tool
   run_tool
   verifies
@@ -22,12 +23,14 @@ runtime_path.def fixtures: "fixtures"
 fun fixture_path(name :: String) :: Path:
   Path.add(fixtures, name)
 
-fun fixture_bytes(name :: String) :: Bytes:
-  def in = Port.Input.open_file(fixture_path(name))
+fun file_bytes(path :: Path) :: Bytes:
+  Closeable.let in = Port.Input.open_file(path)
   def out = Port.Output.open_bytes()
   in.copy_to(out)
-  in.close()
   out.get_bytes()
+
+fun fixture_bytes(name :: String) :: Bytes:
+  file_bytes(fixture_path(name))
 
 // The path of an executable on PATH, such as an LLVM tool, or `#false` if
 // there is none, so that tests that use it can be skipped.
