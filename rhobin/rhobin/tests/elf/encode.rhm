@@ -3,9 +3,9 @@
 // Encoding objects built from scratch.
 
 import:
+  "common.rhm" open
   lib("racket/base.rkt") as rkt
   rhobin/elf
-  "common.rhm" open
 
 fun u16(bstr :: Bytes, pos :: Nat, ~big: big = #false) :: Nat:
   rkt.#{integer-bytes->integer}(bstr, #false, big, pos, pos + 2)
@@ -208,3 +208,62 @@ block:
     def sections = filler ++ [elf.StringTableSection(~name: ".strtab"), make_symtab(count - 1)]
     (without_index with (sections = sections)).to_bytes()
     ~throws "symbol table needs a SymbolIndexSection"
+
+// The section count and section-name table index move out of the ELF header
+// exactly when they reach SHN_LORESERVE (0xFF00), independently, and only then
+// does a symbol need an extended section index.
+block:
+  fun make_object(filler_count :: Nat) :: elf.Object:
+    def filler = elf.RawSection(~name: ".s")
+    elf.Object(
+      ~machine: #'x86_64,
+      ~section_names: filler_count,
+      ~sections:
+        (for List (i in 0 .. filler_count): filler) ++ [
+          elf.StringTableSection(~name: ".strtab"),
+          elf.SymbolTableSection(
+            ~name: ".symtab",
+            ~string_table: filler_count,
+            ~symbols: [elf.Symbol(~name: "last", ~section: filler_count - 1)])])
+  // e_shnum, the null section's sh_size, e_shstrndx, and the null section's
+  // sh_link.
+  fun numbering(filler_count :: Nat) :: List:
+    def obj = make_object(filler_count)
+    def bstr = obj.to_bytes()
+    unless same_object(elf.Object.from_bytes(bstr), obj)
+    | error(~who: "numbering", "round trip changed the object")
+    fun uint(pos, size):
+      rkt.#{integer-bytes->integer}(bstr, #false, #false, pos, pos + size)
+    def shoff = uint(40, 8)
+    [uint(60, 2), uint(shoff + 32, 8), uint(62, 2), uint(shoff + 40, 4)]
+  check numbering(0xFEFC) ~is [0xFEFF, 0, 0xFEFD, 0]
+  check numbering(0xFEFD) ~is [0, 0xFF00, 0xFEFE, 0]
+  check numbering(0xFEFF) ~is [0, 0xFF02, 0xFFFF, 0xFF00]
+  check make_object(0xFF00).to_bytes() ~throws "symbol table needs a SymbolIndexSection"
+
+// Contents are aligned within the file as specified, whatever precedes them.
+block:
+  def alignments = [0, 1, 2, 4, 16, 4096, 1, 8]
+  def obj:
+    elf.Object(
+      ~machine: #'x86_64,
+      ~sections:
+        for List (a in alignments): elf.RawSection(~alignment: a, ~content: #"abc"))
+  def bstr = obj.to_bytes()
+  def shoff = rkt.#{integer-bytes->integer}(bstr, #false, #false, 40, 48)
+  check shoff mod 8 ~is 0
+  check:
+    for all (a in alignments, i in 1 ..):
+      def pos = shoff + 64 * i + 24
+      def offset = rkt.#{integer-bytes->integer}(bstr, #false, #false, pos, pos + 8)
+      offset mod math.max(a, 1) == 0 && bstr.subbytes(offset, offset + 3) is_now #"abc"
+    ~is #true
+
+// `read` and `write` use the current ports by default.
+check:
+  def out = Port.Output.open_bytes()
+  parameterize { Port.Output.current: out }:
+    answer_object.write()
+  parameterize { Port.Input.current: Port.Input.open_bytes(out.get_bytes()) }:
+    elf.Object.read()
+  ~is answer_object

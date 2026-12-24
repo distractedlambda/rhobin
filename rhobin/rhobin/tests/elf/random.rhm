@@ -1,268 +1,18 @@
 #lang rhombus/static
 
-// Randomized round trips: objects generated at random must survive encoding
-// and decoding unchanged, and re-encoding must reproduce the same bytes.
-//
-// Each trial has its own seed, derived from a base seed that is chosen afresh
-// on every run. A failure reports the failing trial's seed; replay it with
-//   RHOBIN_TEST_SEED=<seed> RHOBIN_TEST_TRIALS=1 raco test <this file>
-// RHOBIN_TEST_TRIALS also sets the number of trials for a longer run.
+// Randomized tests; see generate.rhm for how to replay a failure.
 
 import:
-  lib("racket/base.rkt") as rkt
-  rhombus/envvar
-  rhombus/random open
-  rhobin/elf
-  // Decoding random numbers gives each enumerated field its canonical form:
-  // a symbol for a named value, or the number itself.
-  rhobin/elf/private/codes
   "common.rhm" open
-
-def seed_limit = 1 bits.(<<) 31
-
-fun env_nat(name :: String, default :: Nat) :: Nat:
-  match envvar.getenv(name)
-  | s :: String:
-      match String.to_int(s)
-      | n :: Nat: n
-      | ~else: error(~who: "random.rhm", "expected a natural number", error.val(~label: name, s))
-  | ~else: default
-
-def base_seed = env_nat("RHOBIN_TEST_SEED", Random().random(seed_limit))
-def trials = env_nat("RHOBIN_TEST_TRIALS", 1000)
-
-fun seeded(seed :: Nat) :: Random:
-  def rnd = Random()
-  parameterize { Random.current: rnd }:
-    rkt.#{random-seed}(seed)
-  rnd
+  "generate.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/elf
+  rhombus/random open
 
 //==============================================================================
-fun pick(rnd :: Random, items :: List):
-  items[rnd.random(items.length())]
+// Round trips: objects generated at random must survive encoding and decoding
+// unchanged, and re-encoding must reproduce the same bytes.
 
-fun chance(rnd :: Random, p :: Real) :: Boolean:
-  rnd.random() < p
-
-// An unsigned integer of the given width, favoring small and boundary values.
-fun random_uint(rnd :: Random, width :: Nat) :: Nat:
-  def limit = 1 bits.(<<) width
-  match rnd.random(4)
-  | 0: pick(rnd, [0, 1, limit - 1])
-  | 1: rnd.random(math.min(256, limit))
-  | ~else: rnd.random(limit)
-
-fun random_sint(rnd :: Random, width :: Nat) :: Int:
-  def half = 1 bits.(<<) (width - 1)
-  match rnd.random(4)
-  | 0: pick(rnd, [0, -1, -half, half - 1])
-  | 1: rnd.random(-256, 256)
-  | ~else: rnd.random(-half, half)
-
-fun random_list(rnd :: Random, max :: Nat, make :: Function) :: List:
-  for List (i in 0 .. rnd.random(max + 1)): make()
-
-fun random_bytes(rnd :: Random, max :: Nat) :: ImmutableBytes:
-  def bstr = Bytes.make(rnd.random(max + 1))
-  for (i in 0 .. bstr.length()): bstr[i] := rnd.random(256)
-  bstr.snapshot()
-
-// Pieces of names: UTF-8 encodings of characters (some multibyte), and bytes
-// that aren't valid UTF-8, but not NUL, which names can't contain.
-def name_chars :: List:
-  def utf8:
-    for List (s in ["a", "b", "x", "_", ".", "$", "0", "9", " ", "é", "λ", "→", "😀"]):
-      s.utf8_bytes().snapshot()
-  utf8 ++ [#"\x80", #"\xCE", #"\xFF"]
-
-// Kinds of sections to generate, repeated according to their weight.
-def kinds = [
-  #'raw, #'raw, #'raw, #'nobits, #'strtab, #'strtab, #'symtab, #'symtab,
-  #'symindex, #'reloc, #'reloc, #'group]
-
-//==============================================================================
-fun random_object(rnd :: Random) :: elf.Object:
-  def cls = pick(rnd, [#'elf32, #'elf64])
-  def wide = cls == #'elf64
-  def word_bits = if wide | 64 | 32
-  def machine = codes.decode_machine(if chance(rnd, 0.5) | rnd.random(300) | rnd.random(0x10000))
-  def n = rnd.random(13)
-
-  // Names, which are often suffixes of earlier ones, to exercise string tables'
-  // sharing of storage.
-  def mutable names :: List = []
-  fun fresh_name() :: ImmutableBytes:
-    def str :: ImmutableBytes:
-      if !names.is_empty() && chance(rnd, 0.3)
-      | def s :: Bytes = pick(rnd, names)
-        s.subbytes(rnd.random(s.length() + 1), s.length()).snapshot()
-      | def s :: Bytes:
-          for values(s :: Bytes = #"") (i in 0 .. rnd.random(12)):
-            s ++ pick(rnd, name_chars)
-        s.snapshot()
-    names := names.add(str)
-    str
-
-  //----------------------------------------------------------------------------
-  // Choose each section's kind, then demote to raw sections those whose
-  // references can't be satisfied, or that wouldn't decode as the same kind.
-  def section_kinds = Array.make(n, #'raw)
-  for (i in 0 .. n): section_kinds[i] := pick(rnd, kinds)
-  fun indices_of(kind) :: List.of(Nat):
-    for List (i in 0 .. n):
-      skip_when section_kinds[i] != kind
-      i
-  fun demote(kind) :: Void:
-    for (i in indices_of(kind)): section_kinds[i] := #'raw
-
-  def strtabs = indices_of(#'strtab)
-  when strtabs.is_empty()
-  | demote(#'symtab)
-  // MIPS64 relocations use a nonstandard format, so they decode as raw sections.
-  when wide && machine == #'mips
-  | demote(#'reloc)
-  def symtabs = indices_of(#'symtab)
-  def symtab_strings :: Map:
-    for Map (i in symtabs): values(i, pick(rnd, strtabs))
-  def section_names :: maybe(Nat):
-    !strtabs.is_empty() && chance(rnd, 0.8) && pick(rnd, strtabs)
-  // A string table that nothing refers to decodes as a raw section.
-  for (i in strtabs):
-    unless i == section_names || (for any ((_, j) in symtab_strings): j == i)
-    | section_kinds[i] := #'raw
-
-  fun random_section_ref() :: elf.SymbolSection:
-    match rnd.random(5)
-    | 0: #'undefined
-    | 1: #'absolute
-    | 2: #'common
-    | 3: elf.ReservedSection(pick(rnd, [0xFF00, 0xFF01, 0xFF1F, 0xFF20, 0xFFFE, rnd.random(0xFF00, 0xFFF1)]))
-    | ~else: (n > 0 && rnd.random(n)) || #'undefined
-
-  fun random_symbols() :: List.of(elf.Symbol):
-    def count = rnd.random(9)
-    def locals = rnd.random(count + 1)
-    for List (k in 0 .. count):
-      elf.Symbol(
-        ~name: if chance(rnd, 0.9) | fresh_name() | "",
-        ~value: random_uint(rnd, word_bits),
-        ~size: random_uint(rnd, word_bits),
-        ~type: codes.decode_symbol_type(rnd.random(16)),
-        ~binding: if k < locals | #'local | codes.decode_symbol_binding(rnd.random(1, 16)),
-        ~visibility: pick(rnd, [#'default, #'internal, #'hidden, #'protected]),
-        ~other: rnd.random(256) bits.and 0xFC,
-        ~section: random_section_ref())
-
-  def symbols :: Map:
-    for Map (i in symtabs): values(i, random_symbols())
-  fun symbol_count(i :: Nat) :: Nat:
-    (symbols[i] :~ List).length()
-
-  // At most one extended-index section per symbol table.
-  def index_tables :: MutableMap = MutableMap{}
-  block:
-    def mutable free = shuffle(symtabs, rnd)
-    for (i in indices_of(#'symindex)):
-      match free
-      | [j, & rest]:
-          index_tables[i] := j
-          free := rest
-      | []:
-          section_kinds[i] := #'raw
-
-  when symtabs.is_empty()
-  | demote(#'reloc)
-  // A group's signature is one of its symbol table's symbols.
-  def group_tables = for List (i in symtabs): skip_when symbol_count(i) == 0; i
-  when group_tables.is_empty()
-  | demote(#'group)
-
-  //----------------------------------------------------------------------------
-  fun is_symtab(link :: maybe(Nat)) :: Boolean:
-    link && section_kinds[link] == #'symtab
-
-  // A raw section's type, excluding those that would decode as another kind.
-  fun raw_type(link :: maybe(Nat)) :: elf.SectionType:
-    def type:
-      match rnd.random(3)
-      | 0: rnd.random(20)
-      | 1: pick(rnd, [0x40000014, 0x60000001, 0x6FFF4C00, 0x6FFF4C0F, 0x6FFFFFF5, 0x6FFFFFFF])
-      | ~else: random_uint(rnd, 32)
-    if type == 2 || type == 8 || (is_symtab(link) && (type == 4 || type == 9 || type == 17 || type == 18))
-    | #'progbits
-    | codes.decode_section_type(type)
-
-  def sections :: List.of(elf.Section):
-    for List (i in 0 .. n):
-      def name = if section_names | fresh_name() | ""
-      def flags:
-        codes.decode_section_flags(
-          if chance(rnd, 0.5) | rnd.random(0x1000) | random_uint(rnd, word_bits))
-      def address = random_uint(rnd, word_bits)
-      // Large alignments would make huge files.
-      def alignment = pick(rnd, [0, 1, 1, 2, 4, 8, 16, 64, 4096])
-      match section_kinds[i]
-      | #'strtab:
-          elf.StringTableSection(~name: name, ~flags: flags, ~address: address, ~alignment: alignment)
-      | #'symtab:
-          elf.SymbolTableSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~string_table: symtab_strings[i],
-            ~symbols: symbols[i])
-      | #'symindex:
-          elf.SymbolIndexSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~symbol_table: index_tables[i])
-      | #'reloc:
-          def table = pick(rnd, symtabs)
-          def count = symbol_count(table)
-          def rela = chance(rnd, 0.5)
-          elf.RelocationSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~symbol_table: table,
-            ~target: rnd.random(n),
-            ~rela: rela,
-            ~relocations: random_list(
-              rnd, 6,
-              fun ():
-                elf.Relocation(
-                  ~offset: random_uint(rnd, word_bits),
-                  ~type: random_uint(rnd, if wide | 32 | 8),
-                  ~symbol: count > 0 && chance(rnd, 0.8) && rnd.random(count),
-                  ~addend: if rela | random_sint(rnd, word_bits) | 0)))
-      | #'group:
-          def table = pick(rnd, group_tables)
-          elf.GroupSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~symbol_table: table,
-            ~signature: rnd.random(symbol_count(table)),
-            ~comdat: chance(rnd, 0.5),
-            ~members: random_list(rnd, 4, fun (): rnd.random(n)))
-      | #'nobits:
-          elf.NoBitsSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~size: random_uint(rnd, word_bits))
-      | #'raw:
-          def link = chance(rnd, 0.5) && rnd.random(n)
-          elf.RawSection(
-            ~name: name, ~flags: flags, ~address: address, ~alignment: alignment,
-            ~type: raw_type(link),
-            ~content: random_bytes(rnd, 32),
-            ~link: link,
-            ~info: random_uint(rnd, 32),
-            ~entry_size: random_uint(rnd, word_bits))
-
-  elf.Object(
-    ~cls: cls,
-    ~byte_order: pick(rnd, [#'little, #'big]),
-    ~os_abi: codes.decode_os_abi(rnd.random(256)),
-    ~abi_version: rnd.random(256),
-    ~machine: machine,
-    ~flags: random_uint(rnd, 32),
-    ~sections: sections,
-    ~section_names: section_names)
-
-//==============================================================================
 class Failure(seed :: Nat, problem :: String, object :: maybe(elf.Object))
 
 // Returns `#false` if the trial passes, and otherwise a failure that leads
@@ -278,6 +28,77 @@ fun trial(seed :: Nat) :: maybe(Failure):
       Failure(seed, e.message, obj)
 
 check:
-  for any (i in 0 .. trials):
-    trial((base_seed + i) mod seed_limit)
+  for any (i in 0 .. trial_count(1000)):
+    trial(trial_seed(i))
+  ~is #false
+
+//==============================================================================
+// Damaged objects: however the bytes of an object change, decoding either
+// succeeds or raises one of its own errors, and so does encoding what it
+// decoded. Encoding can fail because decoding tolerates some things that
+// encoding doesn't, such as an alignment that isn't a power of two.
+
+def fixtures :: Array:
+  for Array (
+    name in [
+      "hello-x86_64.o", "hello-aarch64-gcc.o", "hello-i386.o", "hello-ppc64.o", "hello-mips.o",
+      "inline-x86_64.o"]):
+    fixture_bytes(name)
+
+// Changes a few bytes or 32-bit words, mostly in the section headers, which
+// come last, and in the ELF header.
+fun damaged(rnd :: Random, original :: Bytes) :: Bytes:
+  def bstr = original.copy()
+  def len = bstr.length()
+  def big = bstr[5] == 2
+  for (i in 0 .. rnd.random(1, 5)):
+    def pos:
+      match rnd.random(6)
+      | 0: rnd.random(4, 64)
+      | 1: rnd.random(len)
+      | ~else: rnd.random(len - math.min(len, 800), len)
+    def word = pos div 4 * 4
+    match rnd.random(3)
+    | 0: bstr[pos] := rnd.random(256)
+    | 1: put_u32(bstr, word, rnd.random(32), big)
+    | ~else: put_u32(bstr, word, [0x7FFFFFFF, 0x80000000, 0xFFFFFFFF][rnd.random(3)], big)
+  if rnd.random(20) == 0
+  | bstr.subbytes(0, rnd.random(len + 1))
+  | bstr
+
+fun put_u32(bstr :: MutableBytes, pos :: Nat, n :: Nat, big :: Boolean) :: Void:
+  when pos + 4 <= bstr.length()
+  | rkt.#{integer->integer-bytes}(n, 4, #false, big, bstr, pos)
+    #void
+
+// Calls `thunk`, returning `#false` if it raises an error from `who`.
+fun permit_error(who :: String, thunk :: Function.of_arity(0)):
+  try:
+    thunk()
+    ~catch e :: Exn:
+      if is_raised_by(e, who) | #false | throw e
+
+fun damage_trial(seed :: Nat) :: maybe(Failure):
+  def rnd = seeded(seed)
+  def bstr = damaged(rnd, fixtures[rnd.random(fixtures.length())])
+  def mutable obj :: maybe(elf.Object) = #false
+  // Whether encoding `o` works or fails as it should.
+  fun encodes(o :: elf.Object) :: Boolean:
+    match permit_error("elf.Object.to_bytes", fun (): o.to_bytes())
+    | encoded :: Bytes: same_object(elf.Object.from_bytes(encoded), o)
+    | ~else: #true
+  try:
+    obj := permit_error("elf.Object.from_bytes", fun (): elf.Object.from_bytes(bstr))
+    match obj
+    | o :: elf.Object:
+        // Encoding with a huge alignment would make a huge file.
+        def small = for all (s in o.sections): s.alignment < 0x10000
+        small && !encodes(o) && Failure(seed, "round trip changed the object", o)
+    | ~else: #false
+    ~catch e :: Exn:
+      Failure(seed, e.message, obj)
+
+check:
+  for any (i in 0 .. trial_count(5000)):
+    damage_trial(trial_seed(i))
   ~is #false

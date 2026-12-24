@@ -1,0 +1,271 @@
+#lang rhombus/static
+
+// Checks against `llvm-readelf`, if it's on PATH: that it reads from an object
+// file what the decoder does, and what an object that was encoded holds.
+
+import:
+  "common.rhm" open
+  "generate.rhm" open
+  lib("json/main.rkt") as json
+  lib("racket/base.rkt") as rkt
+  lib("racket/system.rkt") as system
+  rhobin/elf
+  rhobin/elf/private/codes
+
+def readelf :: maybe(Path):
+  rkt.#{find-executable-path}("llvm-readelf")
+
+// What `llvm-readelf` shows of each object file, as parsed JSON.
+fun run_readelf(files :: List.of(Bytes)) :: List.of(Map):
+  Closeable.let tmp = filesystem.make_temporary(~as: #'directory)
+  def paths:
+    for List (bstr in files, i in 0 ..):
+      def path = Path.add(tmp.path, i +& ".o")
+      Closeable.let out = Port.Output.open_file(path)
+      out.write_bytes(bstr)
+      path
+  def out = Port.Output.open_bytes()
+  def ok:
+    parameterize {
+      Port.Output.current: out,
+      // Random objects draw warnings about sections that the library doesn't
+      // interpret.
+      Port.Output.current_error: Port.Output.open_bytes(),
+    }:
+      system.#{system*}(
+        readelf, "--elf-output-style=JSON", "--file-header", "--sections", "--symbols",
+        "--relocations", & paths)
+  unless ok | error(~who: "run_readelf", "llvm-readelf failed")
+  json_list(json.#{read-json}(Port.Input.open_bytes(out.get_bytes())))
+
+//==============================================================================
+// Fields of the JSON.
+
+fun json_list(v :: PairList) :: List:
+  for List (x in v): x
+
+// The entries of a table, which is empty if it's missing from the file, after
+// the null entry.
+fun without_null(v :: PairList) :: List:
+  match json_list(v)
+  | [_, & entries]: entries
+  | []: []
+
+// The number in a field that may also have a name, or that may be shown as a
+// string.
+fun number(v) :: Int:
+  match v
+  | n :: Int: n
+  | m :: Map: number(m[#'Value])
+  | s :: ReadableString: String.to_int(s) :~ Int
+
+// The name in a field, in the form of `normal_name`.
+fun name(v :: Map) :: String:
+  normal_name(v[#'Name])
+
+// A name as a string where U+FFFD stands for each run of bytes that aren't
+// UTF-8, since JSON can't hold them.
+fun normal_name(name :: ReadableString || Bytes) :: String:
+  def str:
+    match name
+    | b :: Bytes: rkt.#{bytes->string/utf-8}(b, Char"\uFFFD")
+    | ~else: name
+  rkt.#{string->immutable-string}(rkt.#{regexp-replace*}(rkt.regexp("\uFFFD+"), str, "\uFFFD"))
+
+//==============================================================================
+// Both sides are reduced to lists of numbers and names, for comparison.
+
+fun shown_header(o :: Map) :: List:
+  def header :: Map = o[#'ElfHeader]
+  def ident :: Map = header[#'Ident]
+  [number(ident[#'Class]), number(ident[#'DataEncoding]), number(ident[#'#{OS/ABI}]),
+   number(ident[#'ABIVersion]), number(header[#'Machine]), number(header[#'Flags]),
+   number(header[#'StringTableSectionIndex])]
+
+fun expected_header(obj :: elf.Object) :: List:
+  [codes.encode_class(obj.cls), codes.encode_byte_order(obj.byte_order),
+   codes.encode_os_abi(obj.os_abi), obj.abi_version, codes.encode_machine(obj.machine),
+   obj.flags, elf_index(obj.section_names)]
+
+// An optional reference as an ELF index, which counts the null section or
+// symbol.
+fun elf_index(ref :: maybe(Nat)) :: Nat:
+  match ref
+  | i :: Nat: i + 1
+  | ~else: 0
+
+fun shown_sections(o :: Map) :: List.of(Map):
+  for List (v :~ Map in without_null(o[#'Sections])): v[#'Section]
+
+fun shown_section(s :: Map) :: List:
+  [name(s[#'Name]), number(s[#'Type]), number(s[#'Flags]), number(s[#'Address]),
+   number(s[#'AddressAlignment]), number(s[#'Link]), number(s[#'Info]),
+   number(s[#'EntrySize]), number(s[#'Size])]
+
+fun expected_section(obj :: elf.Object, s :: elf.Section, shown_size :: Nat) :: List:
+  def wide = obj.cls == #'elf64
+  def word = if wide | 8 | 4
+  def (link, info, entsize, size):
+    match s
+    | r :: elf.RawSection: values(elf_index(r.link), r.info, r.entry_size, r.content.length())
+    | n :: elf.NoBitsSection: values(0, 0, 0, n.size)
+    // A string table's size depends on how much storage its strings share.
+    | _ :: elf.StringTableSection: values(0, 0, 0, shown_size)
+    | t :: elf.SymbolTableSection:
+        def entsize = if wide | 24 | 16
+        // The index of the first symbol that isn't local.
+        def locals:
+          for values(n = 0) (sym in t.symbols):
+            if sym.binding == #'local | n + 1 | n
+        values(t.string_table + 1, locals + 1, entsize, (t.symbols.length() + 1) * entsize)
+    | x :: elf.SymbolIndexSection:
+        def table = obj.sections[x.symbol_table] :~ elf.SymbolTableSection
+        values(x.symbol_table + 1, 0, 4, (table.symbols.length() + 1) * 4)
+    | r :: elf.RelocationSection:
+        def entsize = word * (if r.rela | 3 | 2)
+        values(r.symbol_table + 1, r.target + 1, entsize, r.relocations.length() * entsize)
+    | g :: elf.GroupSection:
+        values(g.symbol_table + 1, g.signature + 1, 4, (g.members.length() + 1) * 4)
+  [normal_name(s.name), codes.encode_section_type(s.section_type),
+   codes.encode_section_flags(s.flags), s.address, s.alignment, link, info, entsize, size]
+
+// The names shown for a section's type and flags, and those that ours stand
+// for. Ours have no names for processor-specific values.
+fun shown_codes(s :: Map) :: Set.of(String):
+  def flags :: Map = s[#'Flags]
+  for Set (v :~ Map in [s[#'Type], & json_list(flags[#'Flags])]):
+    name(v)
+
+fun expected_codes(obj :: elf.Object, s :: elf.Section) :: Set.of(String):
+  fun constant(prefix :: String, sym :: Symbol) :: String:
+    (prefix +& sym).upcase()
+  def type :: Set = (
+    match s.section_type
+    | t :: Symbol: {constant("SHT_", t)}
+    | ~else: Set{})
+  type ++ (
+    for Set (f in s.flags):
+      skip_when f !is_a Symbol
+      // Solaris uses the same bit for something else.
+      skip_when f == #'gnu_retain && obj.os_abi == #'solaris
+      constant("SHF_", f))
+
+fun shown_symbol(v :: Map) :: List:
+  def s :: Map = v[#'Symbol]
+  def type = number(s[#'Type])
+  // The name shown for a section symbol (3) is the section's.
+  [if type == 3 | "" | name(s[#'Name]),
+   number(s[#'Value]), number(s[#'Size]), number(s[#'Binding]), type, number(s[#'Other]),
+   number(s[#'Section])]
+
+fun expected_symbol(s :: elf.Symbol) :: List:
+  [
+    if s.type == #'section | "" | normal_name(s.name),
+    s.value, s.size, codes.encode_symbol_binding(s.binding), codes.encode_symbol_type(s.type),
+    s.other + codes.encode_symbol_visibility(s.visibility),
+    match s.section
+    | #'undefined: 0
+    | #'absolute: 0xFFF1
+    | #'common: 0xFFF2
+    | r :: elf.ReservedSection: r.index
+    | i :: Nat: i + 1]
+
+fun shown_relocation(v :: Map, word_limit :: Nat) :: List:
+  def r :: Map = v[#'Relocation]
+  [number(r[#'Offset]), number(r[#'Type]), number(r[#'Symbol]),
+   number(r.get(#'Addend, 0)) mod word_limit]
+
+fun expected_relocation(r :: elf.Relocation, word_limit :: Nat) :: List:
+  [r.offset, r.type, elf_index(r.symbol), r.addend mod word_limit]
+
+//==============================================================================
+// The first difference between what `llvm-readelf` shows of a file and `obj`,
+// or `#false` if there is none.
+fun difference(o :: Map, bstr :: Bytes, obj :: elf.Object):
+  fun compare(what, shown, expected):
+    shown != expected && [what, #'shown, shown, #'expected, expected]
+  def sections = shown_sections(o)
+  // Only the first symbol table's symbols are shown.
+  def symbol_table :: maybe(elf.SymbolTableSection):
+    for any (s in obj.sections): s is_a elf.SymbolTableSection && s
+  def shown_symbols = without_null(o[#'Symbols])
+  def word_limit = 1 bits.(<<) (if obj.cls == #'elf64 | 64 | 32)
+  any(
+    compare("header", shown_header(o), expected_header(obj)),
+    compare("section count", sections.length(), obj.sections.length()),
+    for any (shown in sections, s in obj.sections):
+      any(
+        compare(s, shown_section(shown), expected_section(obj, s, number(shown[#'Size]))),
+        compare([s, "names not shown"], expected_codes(obj, s).subtract(shown_codes(shown)), Set{}),
+        // Contents are at the offset shown.
+        match s
+        | r :: elf.RawSection:
+            def offset = number(shown[#'Offset])
+            compare(s, bstr.subbytes(offset, offset + r.content.length()).snapshot(), r.content)
+        | ~else: #false),
+    match symbol_table
+    | t :: elf.SymbolTableSection:
+        any(
+          compare("symbol count", shown_symbols.length(), t.symbols.length()),
+          for any (shown in shown_symbols, s in t.symbols):
+            compare(s, shown_symbol(shown), expected_symbol(s)))
+    | ~else: #false,
+    for any (v :~ Map in json_list(o[#'Relocations])):
+      def i = number(v[#'SectionIndex]) - 1
+      match obj.sections[i]
+      | s :: elf.RelocationSection:
+          def relocs = json_list(v[#'Relocs])
+          any(
+            compare([i, "relocation count"], relocs.length(), s.relocations.length()),
+            for any (shown in relocs, r in s.relocations):
+              compare([i, r], shown_relocation(shown, word_limit), expected_relocation(r, word_limit)))
+      | ~else: #false)
+
+// Checks each pair of a file and an object, returning the first difference,
+// along with the file's label.
+fun first_difference(files :: List.of([Any, Bytes, elf.Object])):
+  def shown = run_readelf(for List ([_, bstr, _] in files): bstr)
+  for any ([label, bstr, obj] in files, o in shown):
+    match difference(o, bstr, obj)
+    | #false: #false
+    | d: [label, d]
+
+// Types of sections whose contents `llvm-readelf` interprets, and trusts so
+// much that random contents can crash it.
+def interpreted_types = [
+  #'rela, #'hash, #'dynamic, #'rel, #'dynsym, #'relr, #'crel, #'android_rel, #'android_rela,
+  #'android_relr, #'gnu_hash, #'gnu_verdef, #'gnu_verneed, #'gnu_versym]
+
+// A random object that `llvm-readelf` can show.
+fun random_readable_object(seed :: Nat) :: elf.Object:
+  def obj = random_object(seeded(seed))
+  obj with (
+    // It writes broken JSON for a machine that it has no name for.
+    machine = #'x86_64,
+    sections = (
+      for List (s in obj.sections):
+        match s
+        | r :: elf.RawSection when r.type in interpreted_types: r with (type = #'progbits)
+        | ~else: s))
+
+when readelf
+| // Files from real toolchains, as decoded, and as encoded again.
+  check:
+    first_difference(
+      for List:
+        each name in [
+          "hello-x86_64.o", "hello-aarch64.o", "hello-aarch64-gcc.o", "hello-i386.o",
+          "hello-ppc64.o", "hello-mips.o", "inline-x86_64.o"]
+        each encoded in [#false, #true]
+        def bstr = fixture_bytes(name)
+        def obj = elf.Object.from_bytes(bstr)
+        [[name, encoded], if encoded | obj.to_bytes() | bstr, obj])
+    ~is #false
+
+  check:
+    first_difference(
+      for List (i in 0 .. trial_count(100)):
+        def seed = trial_seed(i)
+        def obj = random_readable_object(seed)
+        [[#'seed, seed], obj.to_bytes(), obj])
+    ~is #false
