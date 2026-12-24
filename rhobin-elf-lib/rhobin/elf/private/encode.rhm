@@ -245,7 +245,12 @@ fun encode(
       2, section_ref(s.string_table, "symbol table"), locals + 1, entsize,
       buf.length(), buf)
 
+  // MIPS64 uses a nonstandard relocation format.
+  def standard_relocations = !(wide && encode_machine(machine) .= 8)
+
   fun encode_relocations(s :: RelocationSection) :: Encoded:
+    unless standard_relocations
+    | fail("RelocationSection is not supported for MIPS64", error.val(~label: "name", s.name))
     def symbols = symbol_table_ref(s.symbol_table, "relocation section's symbol_table").symbols.length()
     def rela = s.rela
     def entsize = (if rela | 3 | 2) * word_size

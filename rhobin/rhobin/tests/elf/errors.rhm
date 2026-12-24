@@ -3,8 +3,8 @@
 // Malformed input and objects that can't be encoded.
 
 import:
-  rhobin/elf
   "common.rhm" open
+  rhobin/elf
 
 def hello = fixture_bytes("hello-x86_64.o")
 
@@ -107,5 +107,103 @@ block:
     (base with (sections = [elf.RelocationSection(~symbol_table: 0, ~target: 0)])).to_bytes()
     ~throws "symbol_table does not refer to a symbol table"
 
+  check:
+    def obj = with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~addend: -(1 bits.(<<) 31) - 1)])
+    (obj with (cls = #'elf32)).to_bytes()
+    ~throws "relocation addend does not fit in 32 signed bits"
+  check:
+    with_relocations([elf.Relocation(~offset: 0, ~type: 1, ~addend: 1 bits.(<<) 63)]).to_bytes()
+    ~throws "relocation addend does not fit in 64 signed bits"
+  check:
+    with_relocations([elf.Relocation(~offset: 1 bits.(<<) 64, ~type: 1)]).to_bytes()
+    ~throws "relocation offset does not fit in 64 unsigned bits"
+  check:
+    with_relocations([elf.Relocation(~offset: 0, ~type: 1 bits.(<<) 32)]).to_bytes()
+    ~throws "relocation type does not fit in 32 unsigned bits"
+  // Relocations in MIPS64 objects have a format of their own, unlike those in
+  // 32-bit MIPS objects.
+  check:
+    (with_relocations([]) with (machine = #'mips)).to_bytes()
+    ~throws "RelocationSection is not supported for MIPS64"
+  check:
+    (with_relocations([]) with (machine = 8, byte_order = #'big)).to_bytes()
+    ~throws "RelocationSection is not supported for MIPS64"
+  check round_trips(with_relocations([]) with (machine = #'mips, cls = #'elf32)) ~is #true
+
+// Each kind of reference to a section, out of range or to the wrong kind of
+// section.
+block:
+  fun with_section(s :: elf.Section) :: elf.Object:
+    base with (
+      sections = [
+        elf.StringTableSection(),
+        elf.SymbolTableSection(~string_table: 0, ~symbols: [elf.Symbol()]),
+        s])
+  check with_section(elf.RawSection(~link: 2)).to_bytes() is_a Bytes ~is #true
+  check:
+    with_section(elf.SymbolTableSection(~string_table: 3)).to_bytes()
+    ~throws "symbol table's string_table refers to a nonexistent section"
+  check:
+    with_section(elf.RelocationSection(~symbol_table: 3, ~target: 0)).to_bytes()
+    ~throws "relocation section's symbol_table refers to a nonexistent section"
+  check:
+    with_section(elf.RelocationSection(~symbol_table: 1, ~target: 3)).to_bytes()
+    ~throws "relocation section's target refers to a nonexistent section"
+  check:
+    with_section(elf.SymbolIndexSection(~symbol_table: 3)).to_bytes()
+    ~throws "SymbolIndexSection refers to a nonexistent section"
+  check:
+    with_section(elf.SymbolIndexSection(~symbol_table: 0)).to_bytes()
+    ~throws "SymbolIndexSection does not refer to a symbol table"
+  check:
+    with_section(elf.GroupSection(~symbol_table: 3, ~signature: 0)).to_bytes()
+    ~throws "section group's symbol_table refers to a nonexistent section"
+  check:
+    with_section(elf.GroupSection(~symbol_table: 0, ~signature: 0)).to_bytes()
+    ~throws "section group's symbol_table does not refer to a symbol table"
+  check:
+    with_section(elf.GroupSection(~symbol_table: 1, ~signature: 1)).to_bytes()
+    ~throws "section group's signature refers to a nonexistent symbol"
+  check:
+    with_section(elf.GroupSection(~symbol_table: 1, ~signature: 0, ~members: [0, 3])).to_bytes()
+    ~throws "section group member refers to a nonexistent section"
+  check:
+    def index = elf.SymbolIndexSection(~symbol_table: 1)
+    def obj = with_section(index)
+    (obj with (sections = obj.sections.add(index))).to_bytes()
+    ~throws "symbol table has more than one SymbolIndexSection"
+
+// Fields of section headers that don't fit, where 32-bit objects have less
+// room. The largest values that fit are fine.
+block:
+  def words = [[#'elf32, 32], [#'elf64, 64]]
+  for ([cls, width] :~ [elf.Class, Nat] in words):
+    def limit = 1 bits.(<<) width
+    fun with_section(s :: elf.Section) :: elf.Object:
+      base with (cls = cls, sections = [s])
+    check:
+      for all (
+        s in [
+          elf.RawSection(~address: limit - 1, ~entry_size: limit - 1),
+          elf.RawSection(~flags: {limit div 4}, ~info: 0xFFFFFFFF),
+          elf.NoBitsSection(~size: limit - 1)]):
+        round_trips(with_section(s))
+      ~is #true
+    check with_section(elf.RawSection(~address: limit)).to_bytes() ~throws "section address does not fit"
+    check with_section(elf.RawSection(~entry_size: limit)).to_bytes() ~throws "section entry size does not fit"
+    check with_section(elf.RawSection(~flags: {limit})).to_bytes() ~throws "section flags does not fit"
+    check with_section(elf.NoBitsSection(~size: limit)).to_bytes() ~throws "section size does not fit"
+    // The alignment would put the contents out of reach.
+    check with_section(elf.RawSection(~alignment: limit)).to_bytes() ~throws "object file size does not fit"
+    check:
+      (with_symbols([elf.Symbol(~size: limit)]) with (cls = cls)).to_bytes()
+      ~throws "symbol size does not fit"
+
+check:
+  (with_symbols([]) with (sections = [elf.StringTableSection(~name: #"a\0")])).to_bytes()
+  ~throws "section name contains a NUL character"
+
+check elf.ReservedSection(0xFFF2) ~throws "use #'absolute or #'common instead"
+check elf.ReservedSection(0xFEFF) ~throws "ReservedSection"
 check elf.ReservedSection(0xFFF1) ~throws "use #'absolute or #'common instead"
 check elf.ReservedSection(0xFFFF) ~throws "ReservedSection"

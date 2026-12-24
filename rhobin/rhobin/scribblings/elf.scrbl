@@ -93,7 +93,9 @@ The following are not currently supported:
 
   @item{MIPS64 relocations, which use a nonstandard layout;
   MIPS64 relocation sections are decoded as
-  @rhombus(elf.RawSection, ~class)s.},
+  @rhombus(elf.RawSection, ~class)s, and a MIPS64 object with
+  an @rhombus(elf.RelocationSection, ~class) can't be
+  encoded.},
 
   @item{Section-group flags other than @tt{GRP_COMDAT}, and
   nonzero link, info, and entry-size fields of
