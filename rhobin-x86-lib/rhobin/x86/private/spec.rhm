@@ -250,7 +250,7 @@ fun vector_reg_size(size :~ Int) :~ Int:
 // Flags
 
 // Operand size: default 64 bits in 64-bit mode (but 16 with 0x66), or
-// always 64 bits (the 0x66 prefix is ignored).
+// always 64 bits in 64-bit mode (the 0x66 prefix is ignored).
 def flag_d64 = 1 bits.(<<) 0
 def flag_f64 = 1 bits.(<<) 1
 // Invalid in 64-bit mode, or valid only in 64-bit mode.

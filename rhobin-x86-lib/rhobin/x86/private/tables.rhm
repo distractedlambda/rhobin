@@ -172,7 +172,7 @@ def one_byte_map :~ Array:
   put(m, 0x6E, "outs~/outs~ DX,Xb rep")
   put(m, 0x6F, "outs~/outs~ DX,Xz rep")
   for (c in conditions, i in 0 ..):
-    put(m, 0x70 + i, "j" +& c +& " Jb f64 symwide")
+    put(m, 0x70 + i, "j" +& c +& " Jb d64 symwide")
   put(m, 0x80, grp(& for List (name in alu): name +& "~ Eb,Ibs accalt"))
   put(m, 0x81, grp(& for List (name in alu): name +& "~ Ev,Iz imm8alt accalt"))
   // (An alias of 0x80, which LLVM assembles instead.)
@@ -236,8 +236,8 @@ def one_byte_map :~ Array:
     grp(& for List (name in shifts, i in 0 ..): i != 6 && name ++ "~ " ++ ops ++ extra)
   put(m, 0xC0, shift_grp("Eb,Ib", " imm1alt"))
   put(m, 0xC1, shift_grp("Ev,Ib", " imm1alt"))
-  put(m, 0xC2, "ret~ Iw f64")
-  put(m, 0xC3, "ret~ f64")
+  put(m, 0xC2, "ret~ Iw d64")
+  put(m, 0xC3, "ret~ d64")
   // In 64-bit mode, 0xC4 and 0xC5 are VEX prefixes.
   put(m, 0xC4, modes(#false, "les~ Gz,Mp i64"))
   put(m, 0xC5, modes(#false, "lds~ Gz,Mp i64"))
@@ -271,18 +271,18 @@ def one_byte_map :~ Array:
   put(m, 0xD5, modes(#false, "aad Ib i64"))
   put(m, 0xD6, modes(#false, "salc i64"))
   put(m, 0xD7, "xlatb")
-  put(m, 0xE0, "loopne Jb f64")
-  put(m, 0xE1, "loope Jb f64")
-  put(m, 0xE2, "loop Jb f64")
-  put(m, 0xE3, asz("jcxz Jb f64", "jecxz Jb f64", "jrcxz Jb f64"))
+  put(m, 0xE0, "loopne Jb d64")
+  put(m, 0xE1, "loope Jb d64")
+  put(m, 0xE2, "loop Jb d64")
+  put(m, 0xE3, asz("jcxz Jb d64", "jecxz Jb d64", "jrcxz Jb d64"))
   put(m, 0xE4, "in~ AL,Ib")
   put(m, 0xE5, "in~ eAXz,Ib")
   put(m, 0xE6, "out~ Ib,AL")
   put(m, 0xE7, "out~ Ib,eAXz")
   put(m, 0xE8, "call~ Jz f64")
-  put(m, 0xE9, "jmp Jz f64 shortalt")
+  put(m, 0xE9, "jmp Jz d64 shortalt")
   put(m, 0xEA, modes(#false, "ljmp~ Ap i64"))
-  put(m, 0xEB, "jmp Jb f64 symwide")
+  put(m, 0xEB, "jmp Jb d64 symwide")
   put(m, 0xEC, "in~ AL,DX")
   put(m, 0xED, "in~ eAXz,DX")
   put(m, 0xEE, "out~ DX,AL")
@@ -351,9 +351,10 @@ fun shift_imm(names :~ List) :~ ModSplit:
         | [name]: pfx(~p66: name +& " Ux,Ib")
         | ~else: #false))
 
-// The descriptor-table instructions, whose AT&T suffix depends on the mode.
+// The descriptor-table instructions, whose AT&T suffix depends on the mode,
+// and outside 64-bit mode, on the operand size.
 fun descriptor(name :~ String) :~ ModeSplit:
-  modes(name ++ "/" ++ name ++ "q M", name ++ "/" ++ name ++ "l M")
+  modes(name ++ "/" ++ name ++ "q M", name ++ "/" ++ name ++ "~ M")
 
 // An entry with an operand (`kind`, and then `rest`) of the address size.
 fun by_asize(name :~ String, kind :~ String, rest :~ String = "") :~ AszSplit:
@@ -514,7 +515,7 @@ def two_byte_map :~ Array:
   put(m, 0x37, "getsec")
   for (c in conditions, i in 0 ..):
     put(m, 0x40 + i, "cmov" +& c +& "~ Gv,Ev")
-    put(m, 0x80 + i, "j" +& c +& " Jz f64 shortalt")
+    put(m, 0x80 + i, "j" +& c +& " Jz d64 shortalt")
     // LLVM assembles `set<cc>` only with ModRM.reg = 0.
     def set = "set" +& c +& " Eb"
     put(m, 0x90 + i, grp(set, & for List (j in 1 .. 8): set ++ " noexact"))
@@ -694,7 +695,7 @@ def two_byte_map :~ Array:
   // (The 16-bit form is undefined, and LLVM decodes it but doesn't
   // assemble it.)
   for (r in 0 .. 8):
-    put(m, 0xC8 + r, "bswap~ Zy")
+    put(m, 0xC8 + r, osz("bswap~ Zv noexact", "bswap~ Zv", "bswap~ Zv"))
   put(m, 0xD0, pfx(~p66: "addsubpd Vx,Wx", ~f2: "addsubps Vx,Wx"))
   put(m, 0xD1, mmx("psrlw"))
   put(m, 0xD2, mmx("psrld"))

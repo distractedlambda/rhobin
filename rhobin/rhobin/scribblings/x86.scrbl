@@ -152,9 +152,10 @@ decoder deliberately differs from LLVM, are as follows:
   instruction, or a form that is invalid with the
   instruction's ModRM byte, the form without the prefix is
   selected, and @tt{0x66} is then an operand-size prefix.
-  Like LLVM (and AMD's processors, but not Intel's), near
-  branches in 64-bit mode take @tt{0x66} as an operand-size
-  prefix.},
+  Like LLVM, relative jumps and near returns in 64-bit mode
+  take @tt{0x66} as an operand-size prefix (as on AMD's
+  processors, but not Intel's), but near calls and indirect
+  jumps ignore it (as on Intel's, but not AMD's).},
 
   @item{Like LLVM, the decoder accepts @tt{0x66}, @tt{0xF2},
   @tt{0xF3}, and REX prefixes before a VEX or EVEX prefix,

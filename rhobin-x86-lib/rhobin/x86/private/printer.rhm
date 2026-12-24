@@ -405,8 +405,6 @@ fun exact_notation(
     !(e.has(flag_no_exact)
         || (e.has(flag_rr_alt) && mod3)
         || (e.has(flag_imm8_alt) && imm_value && -128 <= imm_value && imm_value <= 127)
-        // Nor 16-bit indirect branches.
-        || (enc.mode == 64 && enc.operand_size == 16 && e.has(flag_indirect))
         // (LLVM uses the accumulator form of an ALU operation only for a
         // number, and the general form for an expression.)
         || (e.has(flag_acc_alt) && rm_acc && !(symbolic_imm && e.has(flag_imm8_alt)))

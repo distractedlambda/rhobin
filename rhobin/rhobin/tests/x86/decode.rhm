@@ -153,6 +153,24 @@ check exact("f30fa7c8") ~is "xcryptecb"
 check exact("0fa7c8") ~is ".byte 0x0f, 0xa7, 0xc8"
 check exact("0fa7c0") ~is "xstorerng"
 
+// A 0x66 prefix makes a relative jump or a return 16 bits, but not a call or
+// an indirect jump, except outside 64-bit mode.
+check att("66e90000") ~is "jmp 0x4"
+check att("660f840000") ~is "je 0x5"
+check att("66c3") ~is "retw"
+check att("66e800000000") ~is "callq 0x6"
+check att("66ffd0") ~is "callq *%rax"
+check att("66ff10") ~is "callq *(%rax)"
+check att("66ff20") ~is "jmpq *(%rax)"
+check att("66e80000", ~mode: 32) ~is "callw 0x4"
+check att("66ffd0", ~mode: 32) ~is "callw *%ax"
+check exact("66ffd0") ~is "data16 callq *%rax"
+// Nor does it make `bswap` 32 bits.
+check att("0fc9") ~is "bswapl %ecx"
+check att("660fc9") ~is "bswapw %cx"
+check att("66480fc9") ~is "bswapq %rcx"
+check dec("660fc9").operands ~is [reg("cx")]
+
 // x87, with AT&T's reversed `fsub`/`fdiv` when the result is in st(i).
 check att("d9e8") ~is "fld1"
 check att("dbe9") ~is "fucomi %st(1), %st"
@@ -317,6 +335,13 @@ check att("e800000000", ~address: 0x1000, ~mode: 32) ~is "calll 0x1005"
 check att("ebfe", ~mode: 32) ~is "jmp 0x0"
 check exact("678b4500", ~mode: 32) ~is ".byte 0x67, 0x8b, 0x45, 0x00"
 check exact("8b4600", ~mode: 32) ~is "{disp8} movl (%esi), %eax"
+// The descriptor tables' pointers have a 24-bit base with 0x66 (but in 64-bit
+// mode, always a 64-bit one).
+check att("0f0100", ~mode: 32) ~is "sgdtl (%eax)"
+check att("660f0100", ~mode: 32) ~is "sgdtw (%eax)"
+check intel("660f0118", ~mode: 32) ~is "data16 lidt [eax]"
+check att("660f0100") ~is "sgdtq (%rax)"
+
 
 //==============================================================================
 // Exact printing

@@ -584,12 +584,13 @@ fun decode_operands(
   def vlen = if vex | 128 bits.(<<) (vex :~ VexInfo).l | 128
   def osize :~ Int:
     cond
-    // Like LLVM (and AMD's processors, but not Intel's), near branches
-    // take 0x66 as an operand-size prefix, as `d64` instructions do.
-    | long_mode && (e.has(flag_d64) || e.has(flag_f64)):
+    // Like LLVM (and AMD's processors, but not Intel's), relative jumps
+    // and near returns take 0x66 as an operand-size prefix. (Near calls
+    // and indirect jumps don't: they're `f64`.)
+    | long_mode && e.has(flag_d64 bits.or flag_f64):
         cond
         | rex_w: 64
-        | opsize_prefix: 16
+        | opsize_prefix && !e.has(flag_f64): 16
         | ~else: 64
     // (Outside 64-bit mode, only VEX has a W bit, which can select an
     // instruction but not a 64-bit operand size.)
