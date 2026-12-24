@@ -124,7 +124,7 @@ fun macho_section(
   ~address: address :: Nat = 0,
   ~alignment: alignment :: PosInt = 8,
   ~type: type :: macho.SectionType = #'regular,
-  ~attributes: attributes :: Set = {},
+  ~attributes: attributes :: Set = Set{},
   ~relocations: relocations :: List = [],
 ):
   macho.ContentSection(

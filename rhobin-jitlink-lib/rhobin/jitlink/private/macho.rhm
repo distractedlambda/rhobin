@@ -49,6 +49,19 @@ fun link_name(name :: ImmutableBytes) :: ImmutableBytes:
   | name.subbytes(1, name.length()).snapshot()
   | name
 
+// The alignment of a common symbol. One that doesn't state its alignment is
+// aligned to its size, rounded up to a power of 2, as by static linkers, but
+// no more strictly than the smallest page size, which is all that `plan` is
+// sure to support.
+fun common_alignment(sym :: macho.Symbol) :: PosInt:
+  match (sym.description bits.(>>) 8) bits.and 0xF
+  | 0:
+      recur loop (alignment = 1):
+        if alignment >= sym.value || alignment == 4096
+        | alignment
+        | loop(2 * alignment)
+  | log2: 2 ** log2
+
 fun macho_graph(obj :: macho.Object, ~who: who :: String) :: Graph:
   fun fail(msg, detail, ...):
     error(~who: who, msg, detail, ...)
@@ -110,7 +123,7 @@ fun macho_graph(obj :: macho.Object, ~who: who :: String) :: Graph:
           match sym.section
           | #'undefined:
               if sym.external && sym.value > 0
-              | Common(sym.value, 2 ** ((sym.description bits.(>>) 8) bits.and 0xF))
+              | Common(sym.value, common_alignment(sym))
               | #'undefined
           | #'absolute: Absolute(sym.value)
           | i :: Nat:
@@ -258,24 +271,19 @@ fun macho_graph(obj :: macho.Object, ~who: who :: String) :: Graph:
       check(r, #true, 2)
       def value = stored(r)
       match r.type
-      | 2: add(r, #'branch32, extern_symbol(r), value - 4)
       | 3 || 4: add(r, #'got_delta32, extern_symbol(r), value - 4)
-      // SIGNED, SIGNED_1, SIGNED_2, and SIGNED_4, where SIGNED_n has n bytes
-      // of the instruction after the field, so that a section-relative
-      // target is n bytes further away.
-      | 1 || 6 || 7 || 8:
+      // BRANCH, SIGNED, SIGNED_1, SIGNED_2, and SIGNED_4, where SIGNED_n has n
+      // bytes of the instruction after the field. For a section-relative
+      // target, the contents are already the displacement that is right for
+      // the original layout, whatever n is, so all that matters is how much
+      // farther apart the field and the target's section are now.
+      | 1 || 2 || 6 || 7 || 8:
+          def kind = if r.type == 2 | #'branch32 | #'delta32
           if r.extern
-          | add(r, #'delta32, symbol_index(r), value - 4)
-          | def n:
-              match r.type
-              | 1: 0
-              | 6: 1
-              | 7: 2
-              | 8: 4
-            def target = section_symbol(r.symbol_number)
-            def target_address = s.address + r.offset + 4 + n + value
+          | add(r, kind, symbol_index(r), value - 4)
+          | def target = section_symbol(r.symbol_number)
             def target_section_address = sections[r.symbol_number - 1].address
-            add(r, #'delta32, target, target_address - target_section_address - 4 - n)
+            add(r, kind, target, s.address + r.offset + value - target_section_address)
       | 9:
           reloc_fail("thread-local storage is not supported", r)
       | _:

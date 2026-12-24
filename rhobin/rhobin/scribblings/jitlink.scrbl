@@ -307,8 +307,9 @@ The supported ELF relocations are:
 )
 
 All Mach-O relocation types for x86-64 and arm64 are
-supported, except for those of thread-local variables and
-(on arm64) authenticated pointers.
+supported, in the forms that compilers produce, except for
+those of thread-local variables and (on arm64) authenticated
+pointers.
 
 The following are not supported:
 @itemlist(

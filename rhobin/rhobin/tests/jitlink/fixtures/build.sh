@@ -27,3 +27,6 @@ done
 clang --target=aarch64-linux-gnu -c src/branches-aarch64.s -o branches-elf-aarch64.o
 clang --target=x86_64-linux-gnu $CFLAGS -fPIC -c src/tls.c -o tls-elf-x86_64.o
 clang --target=arm64-apple-macos11 $CFLAGS -c src/tls.c -o tls-macho-arm64.o
+for arch in arm64 x86_64; do
+  clang --target=$arch-apple-macos11 -c src/relocs-macho-$arch.s -o relocs-macho-$arch.o
+done
