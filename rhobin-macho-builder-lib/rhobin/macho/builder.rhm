@@ -499,7 +499,7 @@ class ObjectBuilder(out :: Port.Output):
     s.indirect_symbols := symbols
 
   // The relocations are added after any that the section already has.
-  override method relocations(section :: Section) :: RelocationBuilder:
+  override method relocations(section :: Section) :: RelocationVisitor:
     def who = "macho.ObjectBuilder.relocations"
     def d = open_data(who)
     def s = as_section(who, d, section)

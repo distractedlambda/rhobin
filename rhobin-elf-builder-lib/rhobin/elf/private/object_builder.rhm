@@ -368,7 +368,7 @@ class ObjectBuilder(out :: Port.Output):
     relocation_section :: Section,
     symbol_table :: Section,
     target :: Section,
-  ) :: RelocationBuilder:
+  ) :: RelocationVisitor:
     def who = "elf.ObjectBuilder.relocations"
     match relocation_section
     | r :: RelocationSec when r.owner === this:

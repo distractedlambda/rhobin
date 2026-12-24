@@ -119,17 +119,9 @@ fun relocation_types(machine :: Machine) :: List.of(Int):
                        (name :~ String).contains(s)))
     type
 
-// Overrides methods to call those of the builder `out`.
-class_clause.macro 'forwarding [$(name :: Identifier), ...]':
-  '«
-    override method $name (& args, ~& options):
-      this.out . $name(& args, ~& options)
-    ...
-  »'
-
-// Copies an object with the builder `out`, changing some of its relocations.
-class Mutator(out :: ObjectBuilder):
-  extends ObjectVisitor
+// Changes some of an object's relocations.
+class Mutator():
+  extends ObjectBuilder
   field types :: List: []
   // The symbols that relocations can be changed to refer to.
   field symbols :: MutableList: MutableList()
@@ -137,33 +129,29 @@ class Mutator(out :: ObjectBuilder):
   field sizes :: MutableMap: MutableMap.by(===){}
   field has_addends :: MutableMap: MutableMap.by(===){}
 
-  forwarding [
-    nobits_section, string_table, symbol_table, symbol_index_table, group_section,
-    set_section_names, set_link, set_string_table, set_symbol_table, set_group, finish]
-
   override method set_header(machine :: Machine, ~& options):
     types := relocation_types(machine)
-    out.set_header(machine, ~& options)
+    super.set_header(machine, ~& options)
 
   override method section(name, ~content: content :: Bytes, ~& options):
-    def s = out.section(name, ~content: content, ~& options)
+    def s = super.section(name, ~content: content, ~& options)
     sizes[s] := content.length()
     s
 
   override method relocation_section(name, ~rela: rela, ~& options):
-    def s = out.relocation_section(name, ~rela: rela, ~& options)
+    def s = super.relocation_section(name, ~rela: rela, ~& options)
     has_addends[s] := rela
     s
 
   override method symbol(table, name :: Bytes, ~type: type, ~& options):
-    def sym = out.symbol(table, name, ~type: type, ~& options)
+    def sym = super.symbol(table, name, ~type: type, ~& options)
     unless type == #'file || (type != #'section && (name == #"" || is_mapping_name(name)))
     | symbols.add(sym)
     sym
 
   override method relocations(section, symbol_table, target):
     RelocationMutator(
-      this, out.relocations(section, symbol_table, target), sizes.get(target, 0),
+      this, super.relocations(section, symbol_table, target), sizes.get(target, 0),
       has_addends[section])
 
 class RelocationMutator(
@@ -184,7 +172,7 @@ fun is_mapping_name(name :: Bytes) :: Boolean:
 
 fun mutate(bstr :: Bytes) :: Bytes:
   def out = Port.Output.open_bytes()
-  decode(bstr, Mutator(ObjectBuilder(out)))
+  decode(bstr, Mutator(out))
   out.get_bytes()
 
 fun mutation_problem(name :: String) :: maybe(List):

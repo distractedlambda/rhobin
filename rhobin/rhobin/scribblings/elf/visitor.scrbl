@@ -328,7 +328,7 @@
   method (rv :: RelocationVisitor).relocation(
     offset :: Nat,
     type :: Nat,
-    symbol :: maybe(Symbol),
+    symbol :: maybe(Symbol) = #false,
     addend :: Int = 0
   )
 ){

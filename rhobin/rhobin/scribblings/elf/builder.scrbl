@@ -164,3 +164,8 @@ the end of @rhombus(ObjectVisitor.finish), before calling
 the overridden method. Leaving something out is a matter of
 not calling the overridden method, but then nothing else can
 refer to it, or the builder fails with an error.
+
+To change relocations, override
+@rhombus(ObjectVisitor.relocations) to return a
+@rhombus(RelocationVisitor, ~class) that calls the methods
+of the one that the overridden method returns.

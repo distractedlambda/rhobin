@@ -450,6 +450,13 @@ block:
 // Editing an object, by overriding methods of the builder
 
 block:
+  // Moves relocations' targets.
+  class RelocationEditor(rv :: RelocationVisitor):
+    extends RelocationVisitor
+    override method relocation(offset, type, symbol, addend :: Int):
+      rv.relocation(offset, type, symbol, addend + 1)
+    override method finish():
+      rv.finish()
   class Editor():
     extends ObjectBuilder
     // Renames `.data`, and drops `.comment`.
@@ -460,6 +467,8 @@ block:
       | ~else: super.section(name, ~& kws)
     override method symbol(table, name, ~& kws):
       super.symbol(table, if name == #"answer" | #"question" | name, ~& kws)
+    override method relocations(section, table, target):
+      RelocationEditor(super.relocations(section, table, target))
   def out = Port.Output.open_bytes()
   decode(fixture_bytes("hello-x86_64.o"), Editor(out))
   def before = contents(record(fixture_bytes("hello-x86_64.o")))
@@ -473,3 +482,10 @@ block:
     for List (c in after.only_symbols): c.args[1]
     ~is (for List (c in before.only_symbols):
            if c.args[1] == #"answer" | #"question" | c.args[1])
+  fun addends(c :: Contents) :: List:
+    for List:
+      each i in 1 .. c.sections.length() + 1
+      keep_when c.relocations.has_key(i)
+      each call in c.relocations[i].rest
+      call.args[3]
+  check addends(after) ~is (for List (a :: Int in addends(before)): a + 1)

@@ -308,9 +308,15 @@ block:
     for List (c in select(calls, #'section_relocation)): [c.args[0], c.args[3]]
     ~is [[1, Ref(#'section, 1)], [0, Ref(#'section, 1)], [2, Ref(#'section, 0)]]
 
-// Editing an object, by overriding methods of a builder: this removes the
-// sections of a segment, and renames symbols.
+// Editing an object, by overriding methods of a builder: this moves the sections
+// of a segment to another, renames symbols, and changes relocations' types.
 block:
+  class RelocationEditor(rv :: RelocationVisitor):
+    extends RelocationVisitor
+    override method symbol_relocation(offset, type :: Int, length, symbol, pc_relative):
+      rv.symbol_relocation(offset, type + 1, length, symbol, pc_relative)
+    override method finish():
+      rv.finish()
   class Editor():
     extends ObjectBuilder
     override method section(segment, segment_name, name, ~& options):
@@ -319,6 +325,8 @@ block:
       | super.section(segment, segment_name, name, ~& options)
     override method symbol(name, ~& options):
       super.symbol(#"_x" ++ (name :: Bytes), ~& options)
+    override method relocations(section):
+      RelocationEditor(super.relocations(section))
   def bstr = build(answer_object())
   def out = Port.Output.open_bytes()
   decode(bstr, Editor(out))
@@ -326,7 +334,10 @@ block:
   check (for List (c in select(calls, #'section)): c.args[1]) ~is [#"__TEXT", #"__OTHER"]
   check (for List (c in select(calls, #'symbol)): c.args[0]) ~is:
     [#"_xltmp0", #"_x_answer", #"_x_answer_ptr"]
-  check select(calls, #'symbol_relocation) ~is select(record_bytes(bstr), #'symbol_relocation)
+  check:
+    for List (c in select(calls, #'symbol_relocation)): c.args
+    ~is (for List (c in select(record_bytes(bstr), #'symbol_relocation)):
+           c.args.set(1, (c.args[1] :: Int) + 1))
 
 //==============================================================================
 // A number that has a symbol means the same as the symbol.

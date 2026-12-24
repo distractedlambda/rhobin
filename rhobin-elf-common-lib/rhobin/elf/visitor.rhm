@@ -19,7 +19,7 @@ class RelocationVisitor():
 
   // A relocation, whose `type` is a number specific to the machine, and whose
   // `symbol` is `#false` if it has none.
-  method relocation(offset, type, symbol, addend = 0): #false
+  method relocation(offset, type, symbol = #false, addend = 0): #false
 
   // Called after the relocations of a section.
   method finish(): #void
