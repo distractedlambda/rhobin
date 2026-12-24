@@ -34,12 +34,14 @@ class StringTableBuilder(
   // the string contains a NUL byte. The string is kept, not copied, so it
   // must not change before `finish`.
   method add(bstr :~ Bytes) :~ maybe(Nat):
-    cond
-    | bstr.length() .= 0: push(#false)
-    | has_nul(bstr): #false
-    | ~else:
-        nonempty := nonempty + 1
-        push(bstr)
+    !has_nul(bstr) && add_checked(bstr)
+
+  // The same, for a string that is known not to contain a NUL byte.
+  method add_checked(bstr :~ Bytes) :~ Nat:
+    if bstr.length() == 0
+    | push(#false)
+    | nonempty := nonempty + 1
+      push(bstr)
 
   private method push(bstr :~ maybe(Bytes)) :~ Nat:
     def id = count

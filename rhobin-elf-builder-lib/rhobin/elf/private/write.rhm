@@ -79,12 +79,12 @@ fun write_object(
     if wide | u64_set(buf, pos, x, big) | u32_set(buf, pos, x, big)
 
   //----------------------------------------------------------------------------
-  // Names: the IDs of section names in their table, by section, and those of
-  // symbols that aren't in their table yet.
+  // Names, which have been checked: the IDs of section names in their table, by
+  // section, and those of symbols that aren't in their table yet.
   def section_name_ids :~ Array:
     match section_names
     | table :: StringTableSec:
-        for Array.of_length(n) (s :~ Sec in sections): table.strings.add(s.nm)
+        for Array.of_length(n) (s :~ Sec in sections): table.strings.add_checked(s.nm)
     | ~else: Array.make(n, 0)
 
   // The symbols of each symbol table, in the order in which they are written, by
@@ -98,7 +98,7 @@ fun write_object(
         symbol_arrays[i] := symbols
         for (sym :~ Sym in symbols):
           when sym.name_id < 0
-          | sym.name_id := strings.add(sym.nm)
+          | sym.name_id := strings.add_checked(sym.nm)
     | ~else: #void
 
   for (s in sections):
