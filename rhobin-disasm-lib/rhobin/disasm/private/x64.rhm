@@ -165,7 +165,8 @@ fun x64_macho_ref(
 // sections. Their expressions name a symbol at an address where LLVM's
 // assembler would make the same relocation from it (`symbol_at`, given an
 // address and `#'external`, `#'local`, or `#'any`), and otherwise its
-// location (`locate`).
+// location (`locate`); both also take the section that the address is
+// known to be in, or `#false`.
 
 // The expression for a relocation of a field at the address `here`, where
 // a PC-relative value is relative to `end` (the end of its instruction),
@@ -174,12 +175,16 @@ fun i386_macho_expr(
   r :: Relocation,
   here :: Int,
   end :: Int,
-  symbol_at :: Function.of_arity(2),
-  locate :: Function.of_arity(1),
+  symbol_at :: Function.of_arity(3),
+  locate :: Function.of_arity(2),
 ) :: maybe(Expr):
   def v = r.addend
-  fun place(a :: Int, kind) :: maybe(ImmutableBytes || Location):
-    symbol_at(a, kind) || locate(a)
+  fun place(
+    a :: Int,
+    kind,
+    ~section: section :: maybe(Nat) = #false,
+  ) :: maybe(ImmutableBytes || Location):
+    symbol_at(a, kind, section) || locate(a, section)
   match r.type
   | 0: // GENERIC_RELOC_VANILLA
       def target = if r.pc_relative | end + v | v
@@ -191,7 +196,7 @@ fun i386_macho_expr(
           | sym :: (ImmutableBytes || Location): Expr(~symbol: sym, ~addend: target - a)
           | ~else: #false
       | r.section:
-          match place(target, #'any)
+          match place(target, #'any, ~section: r.section)
           | sym :: (ImmutableBytes || Location): Expr(~symbol: sym)
           | ~else: #false
       | r.symbol:
@@ -223,8 +228,8 @@ fun i386_macho_ref(
   r :: Relocation,
   i :: x86.Instruction,
   off :: Int,
-  symbol_at :: Function.of_arity(2),
-  locate :: Function.of_arity(1),
+  symbol_at :: Function.of_arity(3),
+  locate :: Function.of_arity(2),
 ) :: maybe(Ref):
   def k = r.offset - off
   match x64_field(i, k)

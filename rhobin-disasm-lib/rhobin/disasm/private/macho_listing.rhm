@@ -43,8 +43,10 @@ fun macho_symbol_location(secs :: Array, sym :: macho.Symbol) :: maybe(Location)
 // LLVM's assembler would make the same relocation from, which isn't one
 // that the assembler makes itself, nor a weak definition (which needs an
 // external relocation), of a kind (`#'external`, `#'local`, or `#'any`,
-// preferring an external one).
-fun macho_symbol_finder(secs :: Array, syms :: List) :: Function.of_arity(2):
+// preferring an external one), and in a section (by index), if one is given
+// (since an address can be both the end of a section and the start of the
+// next).
+fun macho_symbol_finder(secs :: Array, syms :: List) :: Function.of_arity(3):
   def by_address :: Map:
     for values(m :: Map = {}) (s in syms):
       match s
@@ -53,8 +55,11 @@ fun macho_symbol_finder(secs :: Array, syms :: List) :: Function.of_arity(2):
                                     && (sym.description bits.and 0x80) == 0):
           m ++ {sym.value: (m.get(sym.value, []) :~ List).add(sym)}
       | ~else: m
-  fun (a :: Int, kind) :: maybe(ImmutableBytes):
-    def candidates :: List = by_address.get(a, [])
+  fun (a :: Int, kind, section :: maybe(Nat)) :: maybe(ImmutableBytes):
+    def candidates:
+      for List (sym :: macho.Symbol in (by_address.get(a, []) :~ List)):
+        skip_when section && sym.section != section
+        sym
     fun find(external :: Boolean) :: maybe(ImmutableBytes):
       for values(found = #false) (sym :: macho.Symbol in candidates):
         final_when sym.external == external
@@ -109,8 +114,12 @@ fun macho_listing(
         | c :: macho.ContentSection:
             sort_relocations(convert_relocations(obj, arch, big, secs, syms, c))
         | ~else: []
-      fun locate(a :: Int) :: maybe(Location):
-        section_location(secs, a)
+      // A target without a relocation is in the instruction's own section,
+      // if it can be (it may be its end, where another section starts).
+      fun locate_target(a :: Int) :: maybe(Location):
+        if s.address <= a && a <= s.address + size
+        | Location(i, a - s.address)
+        | section_location(secs, a, #false)
       Section(
         ~index: i,
         ~name: s.name,
@@ -141,25 +150,34 @@ fun macho_listing(
                         off,
                         fun (sec :: Nat, target :: Int):
                           Location(sec, target - (secs[sec] :~ macho.Section).address))
-                  | #'x86: i386_macho_ref(r, inst, off, symbol_at, locate),
-          ~locate: locate))
+                  | #'x86:
+                      i386_macho_ref(
+                        r,
+                        inst,
+                        off,
+                        symbol_at,
+                        fun (a, section): section_location(secs, a, section)),
+          ~locate: locate_target))
   ListingData(~format: #'macho, ~arch: arch, ~sections: sections, ~object: obj, ~demangle: demangle)
 
-// The location of an address, in the section that holds it (or that it
-// ends).
-fun section_location(secs :: Array, a :: Int) :: maybe(Location):
+// The location of an address, in the given section (by index), or without
+// one, in the section that holds it (or that it ends).
+fun section_location(secs :: Array, a :: Int, section :: maybe(Nat)) :: maybe(Location):
   def n = secs.length()
-  def inside:
+  fun inside() :: maybe(Location):
     for values(found = #false) (i in 0 .. n):
       def s :~ macho.Section = secs[i]
       break_when found
       def size = section_size(s)
       s.address <= a && a < s.address + size && Location(i, a - s.address)
-  inside
-    || (for values(found = #false) (i in 0 .. n):
-          def s :~ macho.Section = secs[i]
-          break_when found
-          s.address + section_size(s) == a && Location(i, a - s.address))
+  fun at_end() :: maybe(Location):
+    for values(found = #false) (i in 0 .. n):
+      def s :~ macho.Section = secs[i]
+      break_when found
+      s.address + section_size(s) == a && Location(i, a - s.address)
+  match section
+  | i :: Nat: Location(i, a - (secs[i] :~ macho.Section).address)
+  | ~else: inside() || at_end()
 
 fun section_size(s :: macho.Section) :: Nat:
   match s
@@ -295,7 +313,7 @@ fun convert_relocations(
       | r :: macho.ScatteredRelocation:
           def size = 1 bits.(<<) r.length
           def (name, section):
-            match section_location(secs, r.value)
+            match section_location(secs, r.value, #false)
             | loc :: Location: values((secs[loc.section] :~ macho.Section).name, loc.section)
             | ~else: values(#false, #false)
           values(

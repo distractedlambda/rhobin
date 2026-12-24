@@ -20,12 +20,14 @@ export:
   vector_fixture_names
   reloc_fixture_names
   locals_fixture_names
+  attribute_fixture_names
   llvm_mc
   find_tool
   run
   assemble
   code_sections
   content_sections
+  attributes
 
 runtime_path.def fixtures: "fixtures"
 
@@ -71,6 +73,14 @@ def reloc_fixture_names :: List.of(String):
 def locals_fixture_names :: List.of(String):
   for List (target in ["x86_64-linux-gnu", "i386-linux-gnu", "aarch64-linux-gnu"]):
     "locals-" ++ target ++ ".o"
+
+// The fixtures assembled from other `.s` files: sections and symbols with
+// all kinds of attributes, branches between atoms, and sections of stubs with
+// indirect symbols, for Mach-O.
+def attribute_fixture_names :: List.of(String):
+  ["attrs-x86_64-apple-macos11.o", "attrs-arm64-apple-macos11.o", "attrs-i386-apple-macos10.7.o",
+   "atoms-x86_64-apple-macos11.o",
+   "stubs-arm64-apple-macos11.o", "stubs-i386-apple-macos10.7.o"]
 
 //==============================================================================
 // Tools
@@ -188,3 +198,89 @@ fun macho_code_sections(obj :: macho.Object, code_only :: Boolean) :: List:
         | ~else: i
     [(sec.segment ++ #"," ++ sec.name).snapshot(), sec.content,
      relocs.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0]) ++ indirect]
+
+//==============================================================================
+// Attributes
+
+// The attributes of an object's sections (with contents, or zero-fill), in
+// order, and those of its symbols, sorted, as lists that compare with `==`;
+// and for Mach-O, its flags and minimum versions. Sections are identified by
+// name, and the mapping symbols of AArch64 ELF are left out.
+fun attributes(obj :: elf.Object || macho.Object) :: List:
+  match obj
+  | e :: elf.Object: elf_attributes(e)
+  | m :: macho.Object: macho_attributes(m)
+
+fun sort_by_text(l :: List) :: List:
+  l.sort(fun (a, b): to_string(a) < to_string(b))
+
+fun elf_attributes(obj :: elf.Object) :: List:
+  def secs = obj.sections
+  fun section_name(i :: Nat) :: Bytes:
+    (secs[i] :~ elf.Section).name
+  def symbol_tables:
+    for List (s in secs):
+      skip_when !(s is_a elf.SymbolTableSection)
+      s
+  def groups:
+    for Map:
+      each s: secs
+      skip_when !(s is_a elf.GroupSection)
+      def g :~ elf.GroupSection = s
+      def table :~ elf.SymbolTableSection = secs[g.symbol_table]
+      def signature :~ elf.Symbol = table.symbols[g.signature]
+      each m: g.members
+      values(m, [signature.name, g.comdat])
+  def sections:
+    for List (s :: elf.Section in secs, i in 0 ..):
+      skip_when !(s is_a elf.RawSection || s is_a elf.NoBitsSection)
+      def specific:
+        match s
+        | r :: elf.RawSection when r.type == #'llvm_addrsig: [r.type]
+        | r :: elf.RawSection:
+            [r.type, r.entry_size, if r.link is_a PosInt | section_name(r.link) | r.link]
+        | n :: elf.NoBitsSection: [#'nobits, n.size]
+      [s.name, s.flags, math.max(1, s.alignment), groups.get(i, #false), & specific]
+  def symbols:
+    for List:
+      each table :: elf.SymbolTableSection: symbol_tables
+      each sym :: elf.Symbol: table.symbols
+      skip_when sym.type == #'section || is_mapping_symbol(sym.name)
+      def place:
+        match sym.section
+        | i :: Nat: section_name(i)
+        | ~else: sym.section
+      [sym.name, place, sym.value, sym.size, sym.type, sym.binding, sym.other]
+  sections ++ sort_by_text(symbols)
+
+fun is_mapping_symbol(name :: Bytes) :: Boolean:
+  name.length() >= 2 && name[0] == 0x24 && (name[1] == 0x64 || name[1] == 0x78) // $d or $x
+
+fun macho_attributes(obj :: macho.Object) :: List:
+  def secs = obj.sections
+  def sections:
+    for List (s :: macho.Section in secs):
+      def specific:
+        match s
+        | c :: macho.ContentSection: c.reserved2
+        | z :: macho.ZeroFillSection: z.size
+      [s.segment, s.name, s.section_type, s.attributes, s.alignment, specific]
+  def symbols:
+    for List (e in obj.symbols):
+      def sym :~ macho.Symbol = e
+      def place:
+        match sym.section
+        | i :: Nat: (secs[i] :~ macho.Section).name
+        | ~else: sym.section
+      [sym.name, place, sym.value, sym.external, sym.private_external, sym.description]
+  def versions:
+    for List:
+      each c: obj.commands
+      def v:
+        match c
+        | b :: macho.BuildVersionCommand: [b.platform, b.min_os, b.sdk]
+        | m :: macho.VersionMinCommand: [m.platform, m.min_os, m.sdk]
+        | ~else: #false
+      skip_when !v
+      v
+  sections ++ sort_by_text(symbols) ++ [obj.flags] ++ versions

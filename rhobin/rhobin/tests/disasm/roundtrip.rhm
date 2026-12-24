@@ -4,8 +4,9 @@
 // assembling the listing's assembly with `llvm-mc` gives an object with the
 // same code sections, byte for byte, and the same relocations (by offset,
 // type, symbol name, and addend), with aliases on and off (and for x86, in
-// both AT&T and Intel syntax); and likewise for its other sections with
-// contents. Skipped without `llvm-mc`.
+// both AT&T and Intel syntax); likewise for its other sections with
+// contents; and with the same attributes of sections and symbols. Skipped
+// without `llvm-mc`.
 
 import:
   rhobin/disasm
@@ -50,6 +51,7 @@ fun differences(
 
 def fixtures :: List.of(String):
   fixture_names ++ vector_fixture_names ++ reloc_fixture_names ++ locals_fixture_names
+    ++ attribute_fixture_names
 
 fun is_x86(name :: String) :: Boolean:
   name.contains("x86_64") || name.contains("i386")
@@ -70,6 +72,24 @@ when llvm_mc
       each name: fixtures
       each syntax: if is_x86(name) | [#'att, #'intel] | [#'att]
       each d: differences(name, #true, syntax, content_sections)
+      d
+    ~is []
+
+// The attributes that a round trip loses or adds.
+when llvm_mc
+| check:
+    for List:
+      each name: fixtures
+      def l = disasm.disassemble(load(name))
+      def before = attributes(load(name))
+      def after = attributes(assemble(l.to_assembly(), l.triple))
+      each d:
+        (for List (a in before):
+           skip_when after.contains(a)
+           [name, "lost", a])
+          ++ (for List (a in after):
+                skip_when before.contains(a)
+                [name, "added", a])
       d
     ~is []
 

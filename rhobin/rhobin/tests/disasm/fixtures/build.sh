@@ -4,9 +4,9 @@
 # i386 (for macOS 10.7, the first with thread-local variables),
 # at -O2 (ELF: position-independent) and -O0 (ELF: not
 # position-independent); vector.c compiled at -O2 with AVX2 and AVX-512
-# for x86 and with SVE2 for AArch64; and the relocs-*.s and locals-*.s
-# assembled by llvm-mc (the latter keeping relocations against local
-# symbols, as GNU's assembler does). The tests check properties that
+# for x86 and with SVE2 for AArch64; and the .s files assembled by llvm-mc
+# for the targets in their names (the locals-*.s keeping relocations against
+# local symbols, as GNU's assembler does). The tests check properties that
 # survive regeneration, not exact bytes.
 set -e
 cd "$(dirname "$0")"
@@ -21,7 +21,10 @@ for target in x86_64-linux-gnu aarch64-linux-gnu i386-linux-gnu x86_64-apple-mac
   $CC -O0 $o0 prog.c -o "c-O0-$target.o"
   $CC -O2 $o2 -std=c++17 prog.cc -o "cc-O2-$target.o"
   $CC -O0 $o0 -std=c++17 prog.cc -o "cc-O0-$target.o"
-  llvm-mc -triple=$target -filetype=obj "relocs-$target.s" -o "relocs-$target.o"
+done
+for source in relocs-*.s attrs-*.s atoms-*.s stubs-*.s; do
+  name=${source%.s}
+  llvm-mc -triple="${name#*-}" -filetype=obj "$source" -o "$name.o"
 done
 V="clang -ffreestanding -c -O2 vector.c"
 $V --target=x86_64-linux-gnu -fPIC -march=x86-64-v3 -o vec-avx2-x86_64-linux-gnu.o

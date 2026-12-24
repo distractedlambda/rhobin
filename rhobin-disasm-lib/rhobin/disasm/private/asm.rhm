@@ -20,6 +20,7 @@ import:
   "x64.rhm" open
   "names.rhm" open
   "macho_listing.rhm".macho_symbol_finder
+  "macho_listing.rhm".macho_symbol_location
   "macho_listing.rhm".section_location
 
 export:
@@ -47,20 +48,41 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         for Set (line in s.lines):
           (line :~ Line).offset
       values(s.index, set ++ {s.size})
-  // Local ELF symbols and the symbols of raw code, by `[section, offset]`
-  // (the first at each place), which branches to the same section can name
-  // without making a relocation.
+  // Whether LLVM's assembler resolves a reference to an address in the same
+  // section only if it's also in the same atom (the part of a section from
+  // one symbol to the next), and otherwise makes a relocation.
+  field has_atoms :: Boolean = l.format == #'macho && l.arch == #'x86_64
+  // Local ELF symbols, symbols of x86-64 Mach-O, and the symbols of raw
+  // code, by `[section, offset]` (the first at each place), which branches
+  // to the same section (or for Mach-O, to the same atom) can name without
+  // making a relocation.
   field local_symbols :: Map:
     for values(m :: Map = {}):
       each s :: Section: l.sections
       each line: s.lines
       skip_when !(line is_a Label)
       def lab :~ Label = line
-      skip_when !(l.format == #'raw
-                    || (lab.symbol is_a elf.Symbol
-                          && (lab.symbol :~ elf.Symbol).binding == #'local))
+      skip_when !(match lab.symbol
+                  | sym :: elf.Symbol: sym.binding == #'local
+                  | sym :: macho.Symbol: has_atoms && !is_generated_symbol(lab.name, sym)
+                  | ~else: l.format == #'raw)
       skip_when m.has_key([s.index, lab.offset])
       m ++ {[s.index, lab.offset]: lab.name}
+  // For each code section, if `has_atoms`, the number of the atom that holds
+  // each line (or the section's end).
+  field atoms :: Map:
+    for Map (s :: Section in l.sections):
+      skip_when !(has_atoms && s.code)
+      def numbers = MutableMap()
+      def last:
+        for values(n = 0) (line in s.lines):
+          match line
+          | lab :: Label when starts_atom(lab): n + 1
+          | ~else:
+              numbers[(line :~ Line).offset] := n
+              n
+      numbers[s.size] := last
+      values(s.index, numbers)
   // The symbols of raw code outside it that targets refer to, as the
   // addresses that their names are set to.
   field outside_symbols :: MutableMap = MutableMap()
@@ -237,6 +259,17 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         emit(label_name(Location(s.index, off)) ++ ":")
     def cached :: MutableList = code_cache.get(s.index, MutableList())
     def mutable next_code = 0
+    // The indirect symbols of a section of stubs that is code, each before
+    // the first instruction in its stub (or after it).
+    def mutable next_entry :: Nat = 0
+    fun stubs_to(off :: Int):
+      match s.code && indirect_entries(s)
+      | [size :: Int, entries :: Array]:
+          when next_entry < entries.length() && next_entry * size <= off
+          | indirect_symbol(s, [], next_entry, entries[next_entry])
+            next_entry := next_entry + 1
+            stubs_to(off)
+      | ~else: #void
     for (line in s.lines):
       match line
       | lab :: Label:
@@ -244,6 +277,7 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
           symbol_label(s, lab)
       | c :: Code:
           labels_at(c.offset)
+          stubs_to(c.offset)
           def lines :~ List:
             if next_code < cached.length()
             | cached[next_code]
@@ -258,7 +292,8 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
               match item
               | off :: Int: labels_at(off)
               | t :: String: directive(t)
-          match indirect_entries(s)
+          stubs_to(d.offset)
+          match !s.code && indirect_entries(s)
           | [size :: Int, entries :: Array]:
               // Each entry of a Mach-O section of symbol pointers or stubs,
               // after its indirect symbol.
@@ -267,7 +302,11 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
                 def end = math.min(d.offset + d.size, (e + 1) * size)
                 labels_at(start)
                 when start == e * size
-                | indirect_symbol(s, d, e, if e < entries.length() | entries[e] | #false)
+                | indirect_symbol(
+                    s,
+                    d.relocations,
+                    e,
+                    if e < entries.length() | entries[e] | #false)
                 data(
                   Data(
                     ~offset: start,
@@ -468,19 +507,22 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
             ~separator: "\t")
 
   // A target without a relocation: a symbol there, a label, if one can be
-  // placed there, or, in raw code, an offset from the nearest symbol before
-  // it (which is set to its address, if it's outside the code); otherwise,
-  // an offset from the instruction (or from a symbol there).
+  // placed there (in the same section and atom, since the assembler would
+  // make a relocation for one in another), or, in raw code, an offset from
+  // the nearest symbol before it (which is set to its address, if it's
+  // outside the code); otherwise, an offset from the instruction (or from a
+  // symbol there).
   // (Not `.` plus an offset, since exact x86 text may start with prefixes
   // as separate statements, which move `.`.)
   method local_target(loc :: Location, s :: Section, c :: Code) :: String:
     def target_sec :~ Section = sections[loc.section]
     def address = target_sec.address + loc.offset
-    match local_symbols.get([loc.section, loc.offset], #false)
+    def near = !has_atoms || same_atom(loc, s, c)
+    match near && local_symbols.get([loc.section, loc.offset], #false)
     | n :: Bytes: name(n)
     | ~else:
         cond
-        | placeable(loc):
+        | near && placeable(loc) && loc.section == s.index:
             want(loc)
             label_name(loc)
         | raw_symbol_before(address) is_a List:
@@ -497,6 +539,10 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
                   want(here)
                   label_name(here)
             here_name ++ hex_signed(address - c.address)
+
+  method same_atom(loc :: Location, s :: Section, c :: Code) :: Boolean:
+    def numbers :~ MutableMap = atoms[s.index]
+    loc.section == s.index && numbers.get(loc.offset, #false) == numbers[c.offset]
 
   // The symbol of raw code (as `[address, name]`) nearest before an
   // address, or `#false` if there is none or the listing isn't of raw code.
@@ -660,30 +706,47 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     | got_pcrel && size == 4 && !rel.section:
         if l.arch == #'aarch64
         | // The value in place is the addend less the offset in the
-          // section.
+          // section, plus the symbol's offset in its section if it's
+          // defined.
           dir ++ expr(
             Expr(
               ~symbol: rel.symbol || #"",
-              ~addend: content + off,
+              ~addend: content + off - macho_symbol_offset(rel.symbol),
               ~specifier: "GOT",
               ~minus: #'here),
             ~style: #'after_symbol)
         | dir ++ expr(Expr(~symbol: rel.symbol || #"", ~addend: content, ~specifier: "GOTPCREL"))
     | ~else: raw_with_reloc(s, d, rel, off, size)
 
-  // For 32-bit x86, the symbol for an address in a relocation's expression
-  // (see `i386_macho_expr`), and the location of an address.
-  field i386_symbol_at :: Function.of_arity(2):
-    match l.object
-    | obj :: macho.Object when l.arch == #'x86:
-        macho_symbol_finder(list_to_array(obj.sections), obj.symbols)
-    | ~else: fun (a, kind): #false
-  field i386_locate :: Function.of_arity(1):
+  // The offset of a defined Mach-O symbol in its section, by name, and 0
+  // for other names.
+  method macho_symbol_offset(n) :: Int:
+    macho_symbol_offsets.get(n, 0)
+
+  field macho_symbol_offsets :: Map:
     match l.object
     | obj :: macho.Object:
         def secs = list_to_array(obj.sections)
-        fun (a :: Int): section_location(secs, a)
-    | ~else: fun (a): #false
+        for Map (s in obj.symbols):
+          skip_when !(s is_a macho.Symbol)
+          def loc = macho_symbol_location(secs, s :~ macho.Symbol)
+          skip_when !loc
+          values((s :~ macho.Symbol).name, (loc :~ Location).offset)
+    | ~else: {}
+
+  // For 32-bit x86, the symbol for an address in a relocation's expression
+  // (see `i386_macho_expr`), and the location of an address.
+  field i386_symbol_at :: Function.of_arity(3):
+    match l.object
+    | obj :: macho.Object when l.arch == #'x86:
+        macho_symbol_finder(list_to_array(obj.sections), obj.symbols)
+    | ~else: fun (a, kind, section): #false
+  field i386_locate :: Function.of_arity(2):
+    match l.object
+    | obj :: macho.Object:
+        def secs = list_to_array(obj.sections)
+        fun (a :: Int, section): section_location(secs, a, section)
+    | ~else: fun (a, section): #false
 
   // The entry size and indirect symbols of a Mach-O section of symbol
   // pointers or stubs, if it is one.
@@ -704,10 +767,15 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
         | ~else: #false
     | ~else: #false
 
-  // The `.indirect_symbol` directive for an entry of a section (in the
-  // data line `d`): the symbol's name, or for a local entry, the name of a
-  // local symbol at the address that the entry's relocation gives.
-  method indirect_symbol(s :: Section, d :: Data, e :: Int, entry) :: Void:
+  // The `.indirect_symbol` directive for an entry of a section: the
+  // symbol's name, or for a local entry, the name of a local symbol at the
+  // address that the entry's relocation (among `relocations`) gives.
+  method indirect_symbol(
+    s :: Section,
+    relocations :: List.of(Relocation),
+    e :: Int,
+    entry,
+  ) :: Void:
     def obj = macho_object()
     match entry
     | i :: Nat when i < obj.symbols.length():
@@ -715,10 +783,10 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     | #'local:
         def size = (indirect_entries(s) :~ List)[0]
         def target:
-          for values(t = #false) (r :: Relocation in d.relocations):
+          for values(t = #false) (r :: Relocation in relocations):
             final_when r.offset == e * size
             r.offset == e * size && r.type == 0 && r.section && !r.address && r.addend
-        match target && i386_symbol_at(target, #'local)
+        match target && i386_symbol_at(target, #'local, #false)
         | n :: Bytes: directive(".indirect_symbol " ++ name(n))
         | ~else: directive("// indirect symbol: local")
     | ~else: directive("// indirect symbol: " ++ to_string(entry))
@@ -898,24 +966,28 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     l.object
 
   method macho_prologue() :: Void:
+    // A version's `major, minor[, patch]`.
+    fun version(v :: macho.Version) :: String:
+      to_string(v.major) ++ ", " ++ to_string(v.minor)
+        ++ (if v.patch > 0 | ", " ++ to_string(v.patch) | "")
+    fun versions(min_os :: macho.Version, sdk :: macho.Version) :: String:
+      version(min_os) ++ (if sdk == macho.Version(0) | "" | " sdk_version " ++ version(sdk))
     for (c in macho_object().commands):
       match c
       | v :: macho.VersionMinCommand:
           directive(
             "." ++ (if v.platform == #'macos | "macosx" | to_string(v.platform))
-              ++ "_version_min " ++ to_string(v.min_os.major) ++ ", "
-              ++ to_string(v.min_os.minor)
-              ++ (if v.min_os.patch > 0 | ", " ++ to_string(v.min_os.patch) | ""))
+              ++ "_version_min " ++ versions(v.min_os, v.sdk))
       | b :: macho.BuildVersionCommand:
           def platform:
             match b.platform
             | #'macos || #'ios || #'tvos || #'watchos || #'driverkit: to_string(b.platform)
+            | #'maccatalyst: "macCatalyst"
+            | #'visionos: "xros"
             | ~else: #false
           when platform
           | directive(
-              ".build_version " ++ platform ++ ", " ++ to_string(b.min_os.major) ++ ", "
-                ++ to_string(b.min_os.minor)
-                ++ (if b.min_os.patch > 0 | ", " ++ to_string(b.min_os.patch) | ""))
+              ".build_version " ++ platform ++ ", " ++ versions(b.min_os, b.sdk))
       | ~else: #void
 
   method macho_section(s :: Section) :: Void:
@@ -934,9 +1006,11 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     directive(
       ".section " ++ name_string(sec.segment) ++ "," ++ name_string(sec.name)
         ++ (if type != "regular" || attrs != [] | "," ++ type | "")
-        ++ (if attrs != []
-            | "," ++ String.append(& for List (a in attrs, i in 0 ..): (if i > 0 | "+" | "") ++ a)
-            | "")
+        ++ (cond
+            | attrs != []:
+                "," ++ String.append(& for List (a in attrs, i in 0 ..): (if i > 0 | "+" | "") ++ a)
+            | stub != "": ",none"
+            | ~else: "")
         ++ stub)
     when sec.alignment > 1
     | directive(".p2align " ++ to_string(log2(sec.alignment)))
@@ -950,6 +1024,13 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     | directive(".globl " ++ nm)
     when sym.private_external
     | directive(".private_extern " ++ nm)
+    // The bits without a directive that sets only them (the kind of
+    // reference, which `.globl` clears, and REFERENCED_DYNAMICALLY), before
+    // the others, since this replaces them (including the N_NO_DEAD_STRIP
+    // that `.set` gives an absolute symbol).
+    def low = desc bits.and 0x1F
+    when low != 0 || (sym.section == #'absolute && (desc bits.and 0x20) == 0)
+    | directive(".desc " ++ nm ++ ", " ++ hex(low))
     cond
     | defined && (desc bits.and 0xC0) == 0xC0: directive(".weak_def_can_be_hidden " ++ nm)
     | defined && (desc bits.and 0x80) != 0: directive(".weak_definition " ++ nm)
@@ -961,6 +1042,8 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
     | directive(".alt_entry " ++ nm)
     when (desc bits.and 0x100) != 0
     | directive(".symbol_resolver " ++ nm)
+    when defined && (desc bits.and 0x400) != 0
+    | directive(".cold " ++ nm)
 
   method macho_epilogue() :: Void:
     def obj = macho_object()
@@ -975,11 +1058,9 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
                   ++ to_string((sym.description bits.(>>) 8) bits.and 0xF))
           | #'undefined:
               macho_symbol_attributes(sym.name, sym)
-              when (sym.description bits.and 0x7) == 1
-              | directive(".lazy_reference " ++ nm)
           | #'absolute:
-              macho_symbol_attributes(sym.name, sym)
               directive(".set " ++ nm ++ ", " ++ hex(sym.value))
+              macho_symbol_attributes(sym.name, sym)
           | ~else: #void
       | ~else: #void
     when obj.flags.contains(#'subsections_via_symbols)
@@ -987,6 +1068,13 @@ class Writer(l :: ListingData, aliases :: Boolean, syntax):
 
 //==============================================================================
 // Helpers
+
+// Whether a label starts an atom of a Mach-O section: a symbol other than
+// an alternative entry point (N_ALT_ENTRY).
+fun starts_atom(lab :: Label) :: Boolean:
+  match lab.symbol
+  | sym :: macho.Symbol: (sym.description bits.and 0x200) == 0
+  | ~else: #false
 
 // Whether LLVM's ELF writer for an architecture always makes a relocation
 // with a specifier against the symbol that it names.

@@ -565,7 +565,8 @@ More specifically, the assembly reproduces:
   @tt{.variant_pcs} for ELF, and @tt{.globl},
   @tt{.private_extern}, @tt{.weak_definition},
   @tt{.weak_reference}, @tt{.no_dead_strip},
-  @tt{.alt_entry}, and so on for Mach-O;},
+  @tt{.alt_entry}, @tt{.cold}, and so on for Mach-O (with
+  @tt{.desc} for any other bits of its description);},
 
   @item{every instruction, printed exactly (i.e., with
   @rhombus(~exact: #true)), so that it assembles to the same
@@ -586,8 +587,9 @@ More specifically, the assembly reproduces:
 
   @item{the object's @tt{.llvm_addrsig} section (as
   @tt{.addrsig_sym} directives), its source file name (as
-  @tt{.file}), and, for Mach-O, its build version and its
-  @tt{MH_SUBSECTIONS_VIA_SYMBOLS} flag.})
+  @tt{.file}), and, for Mach-O, its build version (with the
+  SDK's, if the platform is one that LLVM's assembler
+  accepts) and its @tt{MH_SUBSECTIONS_VIA_SYMBOLS} flag.})
 
 A relocation that has no symbolic form in LLVM's syntax,
 because its type has none (such as
@@ -677,8 +679,9 @@ that is external for @tt{GENERIC_RELOC_SECTDIFF} and not
 external for @tt{GENERIC_RELOC_LOCAL_SECTDIFF}), and
 otherwise with a label, as in @tt{movl
 _counter-Ldis0_b(%ecx), %eax}. The entries of a section of
-symbol pointers (such as @tt{__IMPORT,__pointers}) are each
-preceded by their @tt{.indirect_symbol} directive.
+symbol pointers (such as @tt{__IMPORT,__pointers}) or of
+stubs, for any architecture, are each preceded by their
+@tt{.indirect_symbol} directive.
 
 @margin_note{An x86 instruction that can be printed exactly
 only as bytes loses its symbolic operand, even though LLVM's
