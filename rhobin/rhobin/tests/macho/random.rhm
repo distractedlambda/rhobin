@@ -2,6 +2,8 @@
 
 // Randomized round trips: objects generated at random must survive encoding
 // and decoding unchanged, and re-encoding must reproduce the same bytes.
+// Corrupting those bytes must never lead to anything but an object or the
+// decoder's own errors.
 //
 // Each trial has its own seed, derived from a base seed that is chosen afresh
 // on every run. A failure reports the failing trial's seed; replay it with
@@ -291,14 +293,43 @@ fun random_object(rnd :: Random) :: macho.Object:
 //==============================================================================
 class Failure(seed :: Nat, problem :: String, object :: maybe(macho.Object))
 
+// Decodes `bstr` with a few bytes changed, or cut short. Returns `#false` if
+// that fails with one of the decoder's errors, or gives an object that round
+// trips, and otherwise a description of the problem.
+fun corruption_problem(rnd :: Random, bstr :: Bytes) :: maybe(String):
+  // Half of the changes are to the header and the load commands.
+  def commands_end = math.min(bstr.length(), 32 + 256)
+  def corrupted = bstr.copy()
+  for (i in 0 .. 1 + rnd.random(4)):
+    def pos = rnd.random(if chance(rnd, 0.5) | commands_end | bstr.length())
+    corrupted[pos] := random_uint(rnd, 8)
+  def input:
+    if chance(rnd, 0.1)
+    | corrupted.subbytes(0, rnd.random(bstr.length()))
+    | corrupted
+  fun attempt(who :: String, thunk :: Function.of_arity(0)):
+    try:
+      thunk()
+      ~catch e :: Exn when e.message.starts_with(who +& ": "): e
+  match attempt("macho.Object.from_bytes", fun (): macho.Object.from_bytes(input))
+  | _ :: Exn: #false
+  | obj :: macho.Object:
+      match attempt("macho.Object.to_bytes", fun (): round_trips(obj))
+      // A section can extend past the end of the address space.
+      | e :: Exn: !e.message.contains("segment size does not fit") && e.message
+      | ok: !ok && "corrupted object doesn't round trip"
+
 // Returns `#false` if the trial passes, and otherwise a failure that leads
 // with the seed to replay it.
 fun trial(seed :: Nat) :: maybe(Failure):
   def mutable obj = #false
   try:
-    obj := random_object(seeded(seed))
-    if round_trips(obj)
-    | #false
+    def rnd = seeded(seed)
+    def made = random_object(rnd)
+    obj := made
+    if round_trips(made)
+    | def problem = corruption_problem(rnd, made.to_bytes())
+      problem && Failure(seed, problem, obj)
     | Failure(seed, "round trip changed the object or its bytes", obj)
     ~catch e :: Exn:
       Failure(seed, e.message, obj)

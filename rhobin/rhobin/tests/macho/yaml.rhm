@@ -1,0 +1,397 @@
+#lang rhombus/static
+
+// Comparing objects, field by field, with what LLVM's `obj2yaml` reports about
+// the same files, when it's on PATH. Round trips can't notice a field that is
+// encoded and decoded in the same wrong way, but this can.
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/system.rkt") as system
+  rhobin/macho
+  rhobin/macho/private/codes
+  "common.rhm" open
+
+def obj2yaml = rkt.#{find-executable-path}("obj2yaml")
+
+//==============================================================================
+// Reading the YAML that `obj2yaml` prints.
+
+// The YAML for an object file, or `#false` if `obj2yaml` rejects the file.
+fun yaml_of(bstr :: Bytes) :: maybe(String):
+  def out = Port.Output.open_bytes()
+  def ok:
+    parameterize {
+      Port.Input.current: Port.Input.open_bytes(bstr),
+      Port.Output.current: out,
+      Port.Output.current_error: Port.Output.open_bytes(),
+    }:
+      system.#{system*}(obj2yaml, "-")
+  ok && out.get_bytes().utf8_string()
+
+// The groups of a regular expression's match, or `#false` if there is none.
+fun groups(rx :: String, text :: ReadableString) :: maybe(List.of(maybe(String))):
+  match rkt.#{regexp-match}(rkt.pregexp(rx), text)
+  | PairList[_, group, ...]: [group && String.snapshot(group), ...]
+  | ~else: #false
+
+fun parse_int(text :: ReadableString) :: Int:
+  match groups("^0x(.*)$", text)
+  | [hex]: rkt.#{string->number}(hex, 16)
+  | ~else: rkt.#{string->number}(text)
+
+fun parse_scalar(text :: String) :: Any:
+  match groups("^\\[(.*)\\]$", text)
+  | [items]:
+      def PairList[item, ...] = rkt.#{regexp-match*}(rkt.pregexp("[^ ,]+"), items)
+      [parse_int(item), ...]
+  | ~else:
+      cond
+      | text == "true": #true
+      | text == "false": #false
+      | groups("^(-?[0-9]+|0x[0-9A-F]+)$", text): parse_int(text)
+      | ~else:
+          match groups("^'(.*)'$", text)
+          | [str]: str
+          | ~else: text
+
+// The mappings of a document, in order and without their nesting: every item
+// of a sequence starts a new one, which the keys on the lines that follow
+// belong to.
+fun parse_yaml(yaml :: String) :: List.of(Map):
+  // Puts each flow sequence on one line.
+  def text:
+    rkt.#{regexp-replace*}(
+      rkt.pregexp("\\[[^]]*\\]"), yaml,
+      fun (seq): rkt.#{regexp-replace*}(rkt.pregexp("\\s+"), seq, " "))
+  def PairList[line, ...] = rkt.#{regexp-split}("\n", text)
+  def (records, last):
+    for values(records :: List = [], last :: Map = {}) (line in [line, ...]):
+      match groups("^ *(- )?(?:(\\w+): *)?(.*)$", line)
+      | [dash, key, value]:
+          def (done, current) = if dash | values(records.add(last), {}) | values(records, last)
+          values(done, if key | current ++ { key: parse_scalar(value) } | current)
+  records.add(last)
+
+// The values of some keys in each of the mappings that has the first of them.
+fun select(records :: List.of(Map), key :: String, & keys :: List.of(String)) :: List.of(List):
+  for List (r in records):
+    skip_when !r.has_key(key)
+    for List (k in [key] ++ keys): r.get(k, #false)
+
+//==============================================================================
+// What the YAML should say about an object.
+
+fun text(name :: Bytes) :: String:
+  name.utf8_string()
+
+fun hex(bstr :: Bytes) :: String:
+  def digits = "0123456789ABCDEF"
+  def strs:
+    for List:
+      each b in bstr
+      each d in [b div 16, b mod 16]
+      digits.substring(d, d + 1)
+  String.append(& strs)
+
+fun packed(v :: macho.Version) :: Int:
+  v.major * 0x10000 + v.minor * 0x100 + v.patch
+
+fun section_fields(s :: macho.Section) :: List:
+  def (size, nreloc, reserved2, content):
+    match s
+    | cs :: macho.ContentSection:
+        values(cs.content.length(), cs.relocations.length(), cs.reserved2, hex(cs.content))
+    | z :: macho.ZeroFillSection: values(z.size, 0, 0, #false)
+  [text(s.name), text(s.segment), s.address, size, bits.length(s.alignment) - 1, nreloc,
+   codes.encode_section_attributes(s.attributes) + codes.encode_section_type(s.section_type),
+   reserved2, content]
+
+fun relocation_fields(r :: macho.RelocationEntry) :: List:
+  def (scattered, extern, symbol_number, value):
+    match r
+    | p :: macho.Relocation: values(#false, p.extern, p.symbol_number, 0)
+    | s :: macho.ScatteredRelocation: values(#true, #false, 0, s.value)
+  [r.offset, r.type, r.length, r.pc_relative, scattered, extern, symbol_number, value]
+
+// The range of the symbol table that a symbol belongs to.
+fun symbol_range(sym :: macho.SymbolEntry) :: Symbol:
+  match sym
+  | s :: macho.Symbol:
+      cond
+      | s.section is_a macho.Alias: #'undefined
+      | !s.external: #'local
+      | s.section == #'undefined || s.section == #'prebound: #'undefined
+      | ~else: #'defined
+  | ~else: #'local
+
+fun symbol_fields(sym :: macho.SymbolEntry) :: List:
+  match sym
+  | s :: macho.Symbol:
+      def (kind, n_sect, value):
+        match s.section
+        | #'undefined: values(0x0, 0, s.value)
+        | #'absolute: values(0x2, 0, s.value)
+        | #'prebound: values(0xC, 0, s.value)
+        | i :: Int: values(0xE, i + 1, s.value)
+        | a :: macho.Alias: values(0xA, 0, text(a.name))
+      def n_type = kind + (if s.external | 0x01 | 0) + (if s.private_external | 0x10 | 0)
+      [text(s.name), n_type, n_sect, s.description, value]
+  | st :: macho.Stab:
+      [text(st.name), codes.encode_stab_type(st.type), st.section_number, st.description, st.value]
+
+// The fields of a load command, other than those that describe the layout of
+// the file.
+fun command_fields(c :: macho.Command, obj :: macho.Object) :: Map:
+  def pointer_size = if obj.cls == #'macho64 | 8 | 4
+  match c
+  | s :: macho.SegmentCommand:
+      def end:
+        for values(end = 0) (sec in s.sections):
+          math.max(end, sec.address + section_fields(sec)[3])
+      {
+        "cmd": if pointer_size == 8 | "LC_SEGMENT_64" | "LC_SEGMENT",
+        "segname": text(s.name), "vmaddr": 0, "vmsize": end, "maxprot": s.max_protection,
+        "initprot": s.initial_protection, "nsects": s.sections.length(), "flags": s.flags,
+      }
+  | s :: macho.SymbolTableCommand: { "cmd": "LC_SYMTAB", "nsyms": s.symbols.length() }
+  | _ :: macho.DynamicSymbolTableCommand:
+      fun count(range):
+        for values(n = 0) (sym in obj.symbols): if symbol_range(sym) == range | n + 1 | n
+      def nlocal = count(#'local)
+      def nextdef = count(#'defined)
+      {
+        "cmd": "LC_DYSYMTAB", "ilocalsym": 0, "nlocalsym": nlocal, "iextdefsym": nlocal,
+        "nextdefsym": nextdef, "iundefsym": nlocal + nextdef, "nundefsym": count(#'undefined),
+      }
+  | b :: macho.BuildVersionCommand:
+      {
+        "cmd": "LC_BUILD_VERSION", "platform": codes.encode_platform(b.platform),
+        "minos": packed(b.min_os), "sdk": packed(b.sdk), "ntools": b.tools.length(),
+      }
+  | v :: macho.VersionMinCommand:
+      def cmd:
+        match v.platform
+        | #'macos: "LC_VERSION_MIN_MACOSX"
+        | #'ios: "LC_VERSION_MIN_IPHONEOS"
+        | #'tvos: "LC_VERSION_MIN_TVOS"
+        | #'watchos: "LC_VERSION_MIN_WATCHOS"
+      { "cmd": cmd, "version": packed(v.min_os), "sdk": packed(v.sdk) }
+  | lo :: macho.LinkerOptionCommand:
+      def payload:
+        for List:
+          each opt in lo.options
+          each b in opt ++ #"\0"
+          b
+      def padding = -(12 + payload.length()) mod pointer_size
+      {
+        "cmd": "LC_LINKER_OPTION", "count": lo.options.length(),
+        "PayloadBytes": payload ++ (for List (_ in 0 .. padding): 0),
+      }
+  | le :: macho.LinkEditDataCommand:
+      { "cmd": command_name(le.type), "datasize": le.content.length() }
+  | r :: macho.RawCommand: { "cmd": command_name(r.type), "cmdsize": 8 + r.content.length() }
+
+fun command_name(type :: Symbol) :: String:
+  "LC_" ++ to_string(type).upcase()
+
+//==============================================================================
+// Checks that `obj2yaml` accepts `bstr`, and that it agrees that the file
+// represents `obj`, whose names must be ASCII.
+fun check_yaml(obj :: macho.Object, bstr :: Bytes):
+  def yaml = yaml_of(bstr)
+  check yaml is_a String ~is #true
+  when yaml
+  | def records = parse_yaml(yaml)
+    def header = records[0]
+    check header.get("IsLittleEndian", #true) ~is obj.byte_order == #'little
+    check select([header], "magic", "cputype", "cpusubtype", "ncmds", "flags") ~is [[
+      if obj.cls == #'macho64 | 0xFEEDFACF | 0xFEEDFACE,
+      codes.encode_cpu_type(obj.cpu_type), obj.cpu_subtype, obj.commands.length(),
+      codes.encode_header_flags(obj.flags)]]
+
+    def commands :: List.of(Map):
+      for List (r in records):
+        skip_when !r.has_key("cmd")
+        r
+    check commands.length() ~is obj.commands.length()
+    for (r in commands, c in obj.commands):
+      def expected = command_fields(c, obj)
+      check (for Map (k in expected.keys()): values(k, r.get(k, #false))) ~is expected
+      match c
+      | le :: macho.LinkEditDataCommand:
+          def start :~ Int = r["dataoff"]
+          check bstr.subbytes(start, start + le.content.length()) ~is_now le.content
+      | ~else: #void
+
+    check:
+      select(records, "tool", "version")
+      ~is:
+        for List:
+          each c in obj.commands
+          skip_when !(c is_a macho.BuildVersionCommand)
+          each t in (c :~ macho.BuildVersionCommand).tools
+          [codes.encode_tool(t.tool), packed(t.version)]
+
+    check:
+      select(
+        records, "sectname", "segname", "addr", "size", "align", "nreloc", "flags", "reserved2",
+        "content")
+      ~is for List (s in obj.sections): section_fields(s)
+
+    def relocations:
+      select(
+        records, "address", "type", "length", "pcrel", "scattered", "extern", "symbolnum", "value")
+    check:
+      // Values are printed as signed numbers.
+      for List (r in relocations): r.set(7, (r[7] :~ Int) mod 0x100000000)
+      ~is:
+        for List:
+          each s in obj.sections
+          skip_when !(s is_a macho.ContentSection)
+          each r in (s :~ macho.ContentSection).relocations
+          relocation_fields(r)
+
+    // Names, given by their offsets in the string table.
+    def stroff :: Int = (for any (r in commands): r.get("stroff", #false)) || 0
+    fun name_at(strx :: Int) :: String:
+      def start = stroff + strx
+      def mutable end = start
+      while bstr[end] != 0: end := end + 1
+      text(bstr.subbytes(start, end))
+    check:
+      for List (r in select(records, "n_strx", "n_type", "n_sect", "n_desc", "n_value")):
+        def [strx, n_type :: Int, n_sect, n_desc, n_value] = r
+        def is_alias = n_type < 0x20 && (n_type bits.and 0x0E) == 0x0A
+        [name_at(strx), n_type, n_sect, n_desc, if is_alias | name_at(n_value) | n_value]
+      ~is for List (sym in obj.symbols): symbol_fields(sym)
+
+    check:
+      match select(records, "IndirectSymbols")
+      | [[table]]: table
+      | []: []
+      ~is:
+        for List:
+          each s in obj.sections
+          skip_when !(s is_a macho.ContentSection)
+          each i in (s :~ macho.ContentSection).indirect_symbols
+          match i
+          | #'local: 0x80000000
+          | #'absolute: 0x40000000
+          | #'local_absolute: 0xC0000000
+          | ~else: i
+
+//==============================================================================
+// Decoding files made by LLVM, and encoding them again.
+when obj2yaml
+| for (name in ["hello-arm64.o", "hello-x86_64.o", "hello-i386.o", "hello-armv7.o",
+                "hello-arm64_32.o", "extras-i386.o"]):
+    def bstr = fixture_bytes(name)
+    def obj = macho.Object.from_bytes(bstr)
+    check_yaml(obj, bstr)
+    check_yaml(obj, obj.to_bytes())
+
+//==============================================================================
+// Encoding objects built from scratch, for every combination of word size and
+// byte order.
+
+fun make_object(cls :: macho.Class, byte_order :: macho.ByteOrder) :: macho.Object:
+  def wide = cls == #'macho64
+  def pointer_size = if wide | 8 | 4
+  macho.Object(
+    ~cls: cls,
+    ~byte_order: byte_order,
+    ~cpu_type:
+      match [wide, byte_order]
+      | [#true, #'little]: #'arm64
+      | [#true, #'big]: #'powerpc64
+      | [#false, #'little]: #'arm
+      | [#false, #'big]: #'powerpc,
+    ~cpu_subtype: 0x80000002,
+    ~flags: {#'subsections_via_symbols, #'pie},
+    ~commands: [
+      macho.SegmentCommand(
+        ~name: "0123456789abcdef",
+        ~max_protection: 5,
+        ~initial_protection: 1,
+        ~flags: 4,
+        ~sections: [
+          macho.ContentSection(
+            ~segment: "__TEXT", ~name: "0123456789ABCDEF",
+            ~type: #'symbol_stubs,
+            ~content: #"stub1stub2",
+            ~reserved2: 5,
+            ~indirect_symbols: [5, 1]),
+          macho.ContentSection(
+            ~segment: "__TEXT", ~name: "__text",
+            ~attributes: {#'pure_instructions, #'some_instructions},
+            ~address: 16,
+            ~alignment: 16,
+            ~content: #"abcdefghi",
+            ~relocations: [
+              macho.Relocation(
+                ~offset: 0, ~type: 1, ~length: 2, ~pc_relative: #true, ~symbol_number: 3),
+              macho.Relocation(
+                ~offset: 4, ~type: 14, ~length: 1, ~extern: #true, ~symbol_number: 5),
+              macho.Relocation(
+                ~offset: 0x7FFFFFFF, ~type: 15, ~length: 3, ~symbol_number: 0xABCDEF),
+              macho.ScatteredRelocation(
+                ~offset: 0x123456, ~type: 9, ~length: 2, ~pc_relative: #true,
+                ~value: 0x89ABCDEF),
+              macho.ScatteredRelocation(~offset: 1, ~type: 2, ~length: 1, ~value: 7)]),
+          macho.ZeroFillSection(
+            ~segment: "__DATA", ~name: "__bss",
+            ~address: 0x100, ~alignment: 32,
+            ~size: 0x1234)]),
+      macho.SegmentCommand(
+        ~name: "second",
+        ~sections: [
+          // As of LLVM 23, `obj2yaml` prints the relocations of the section at
+          // the same index in the first segment (here, one that has none).
+          macho.ContentSection(
+            ~segment: "__DATA", ~name: "__got",
+            ~type: #'non_lazy_symbol_pointers,
+            ~attributes: {#'no_dead_strip},
+            ~address: 0x2000,
+            ~alignment: pointer_size,
+            ~content: Bytes.make(4 * pointer_size, 0xA5),
+            ~indirect_symbols: [#'local, #'absolute, #'local_absolute, 5])]),
+      macho.BuildVersionCommand(
+        ~platform: #'visionos,
+        ~min_os: macho.Version(1, 2, 3),
+        ~sdk: macho.Version(0x405, 6, 7),
+        ~tools: [
+          macho.BuildTool(~tool: #'ld, ~version: macho.Version(1115, 7, 3)),
+          macho.BuildTool(~tool: #'metal, ~version: macho.Version(8))]),
+      macho.LinkerOptionCommand(~options: ["-framework", "Foundation"]),
+      macho.LinkerOptionCommand(~options: ["-lz"]),
+      macho.LinkEditDataCommand(~type: #'data_in_code, ~content: #"\x01\0\0\0\x02\0\x03\0"),
+      macho.LinkEditDataCommand(~type: #'linker_optimization_hint, ~content: #"\x07\x02\x04\x08"),
+      macho.RawCommand(~type: #'uuid, ~content: #"0123456789abcdef"),
+      macho.RawCommand(~type: #'source_version, ~content: #"01234567"),
+      macho.SymbolTableCommand(
+        ~symbols: [
+          macho.Stab(~name: "a.c", ~type: #'so, ~section_number: 1, ~description: 7, ~value: 9),
+          macho.Symbol(~name: "_local", ~section: 1, ~private_external: #true, ~value: 21),
+          macho.Symbol(~name: "_abs", ~section: #'absolute, ~external: #true, ~value: 0xFFFFFFFF),
+          macho.Symbol(
+            ~name: "_data", ~section: 3, ~external: #true,
+            ~description: 0x1234,
+            ~value: if wide | 0x123456789ABCDEF | 0x2000),
+          macho.Symbol(~name: "_alias", ~section: macho.Alias("printf"), ~external: #true),
+          macho.Symbol(~name: "_printf", ~external: #true, ~private_external: #true),
+          macho.Symbol(~name: "_common", ~external: #true, ~description: 0x300, ~value: 24)]),
+      macho.DynamicSymbolTableCommand()])
+
+for (cls in [#'macho32, #'macho32, #'macho64, #'macho64],
+     byte_order in [#'little, #'big, #'little, #'big],
+     // LLVM allows only one version-min command in an object.
+     platform in [#'macos, #'ios, #'tvos, #'watchos]):
+  def obj = make_object(cls, byte_order)
+  check round_trips(obj) ~is #true
+  when obj2yaml
+  | check_yaml(obj, obj.to_bytes())
+    def version:
+      macho.VersionMinCommand(
+        ~platform: platform, ~min_os: macho.Version(10, 11, 12), ~sdk: macho.Version(13, 14))
+    def obj2 = obj with (commands = [version])
+    check_yaml(obj2, obj2.to_bytes())
