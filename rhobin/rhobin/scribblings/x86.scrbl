@@ -187,7 +187,13 @@ decoder deliberately differs from LLVM, are as follows:
   @tt{%eiz}) where the other fields would not otherwise
   imply the SIB byte, as LLVM shows it, and the @tt{%ds}
   segment of a string instruction's source is left out, as
-  LLVM's assembler leaves it out.})
+  LLVM's assembler leaves it out.},
+
+  @item{A 16-bit absolute address (outside 64-bit mode, with
+  @tt{0x67}) is zero-extended, as on the processor, and does
+  not show the prefix, whereas LLVM sign-extends the address
+  and shows an @tt{addr16} that its assembler takes for part
+  of a different instruction.})
 
 @doc(
   fun x86.decode(
@@ -1244,9 +1250,10 @@ without a SIB byte.
     @item{The @rhombus(disp) is the displacement,
     sign-extended (except for a memory offset of fewer than
     64 bits, as of a @tt{mov} with @tt{0xA1} in 32-bit mode,
-    which is unsigned), or an @rhombus(x86.Symbolic, ~class)
-    from @rhombus(x86.Instruction.symbolize); with EVEX, it
-    is the displacement after scaling.},
+    and a 16-bit absolute address, which are unsigned), or
+    an @rhombus(x86.Symbolic, ~class) from
+    @rhombus(x86.Instruction.symbolize); with EVEX, it is
+    the displacement after scaling.},
 
     @item{The @rhombus(size) is the size of the access in
     bits, which Intel syntax shows (as @tt{byte ptr} through

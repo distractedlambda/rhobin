@@ -347,6 +347,17 @@ check att("660f0100", ~mode: 32) ~is "sgdtw (%eax)"
 check intel("660f0118", ~mode: 32) ~is "data16 lidt [eax]"
 check att("660f0100") ~is "sgdtq (%rax)"
 
+// 16-bit addressing: an absolute address is zero-extended, and
+// displacements from registers are sign-extended.
+check (for List (rm in 0 .. 8): att("678b4" +& rm +& "80", ~mode: 32)) ~is [
+  "movl -0x80(%bx,%si), %eax", "movl -0x80(%bx,%di), %eax", "movl -0x80(%bp,%si), %eax",
+  "movl -0x80(%bp,%di), %eax", "movl -0x80(%si), %eax", "movl -0x80(%di), %eax",
+  "movl -0x80(%bp), %eax", "movl -0x80(%bx), %eax"]
+check att("678b860080", ~mode: 32) ~is "movl -0x8000(%bp), %eax"
+check att("678b060080", ~mode: 32) ~is "movl 0x8000, %eax"
+check dec("678b060080", ~mode: 32).operands[1] ~is x86.Memory(~disp: 0x8000, ~size: 32)
+check att("67a10080", ~mode: 32) ~is "movl 0x8000, %eax"
+
 // VEX.W and EVEX.W don't make a general-purpose register or an integer in
 // memory 64 bits.
 check att("c4e1f96ec0", ~mode: 32) ~is "vmovd %eax, %xmm0"

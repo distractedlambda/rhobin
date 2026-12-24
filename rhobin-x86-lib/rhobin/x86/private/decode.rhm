@@ -913,6 +913,8 @@ fun modrm_memory(
       st.uses_asize := #true
       if mod == 0 && rm == 6
       | read_disp(st, bstr, end, 2)
+        // (An address, which the processor zero-extends.)
+        st.mem_disp := st.mem_disp bits.and 0xFFFF
       | st.mem_base := gpr(16, b)
         st.mem_index := i && gpr(16, i)
         when mod > 0 | read_disp(st, bstr, end, if mod == 1 | 1 | 2)
