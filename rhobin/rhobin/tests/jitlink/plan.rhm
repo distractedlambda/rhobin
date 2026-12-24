@@ -149,6 +149,6 @@ for (format in formats):
           keep_when b.name == #"shared_common"
           [b.kind, b.size, b.alignment >= 8]
         ~is [[#'zero, 16, #true]]
-      // The blocks of a batch know their objects.
-      check (p.blocks[0] :~ Block).object ~is 0
-      check (p.blocks[p.graph.blocks.length() - 1] :~ Block).object ~is 1
+      // The blocks of a batch know their graphs.
+      check (p.blocks[0] :~ Block).graph ~is 0
+      check (p.blocks[p.graph.blocks.length() - 1] :~ Block).graph ~is 1

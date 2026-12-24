@@ -12,6 +12,7 @@ export:
   host_fixture
   other_arch
   formats
+  fixture_graph
   arch_name
   new_linker
   int_fun
@@ -40,6 +41,16 @@ fun arch_name(format :: String, arch :: Symbol) :: String:
 
 fun host_fixture(source :: String, format :: String) :: String:
   source +& "-" +& format +& "-" +& arch_name(format, host_arch) +& ".o"
+
+// The graph of a fixture in the given format, for the host's architecture by
+// default.
+fun fixture_graph(
+  source :: String, format :: String, ~arch: arch :: Symbol = host_arch,
+) :: jitlink.LinkGraph:
+  def bstr = fixture_bytes(source +& "-" +& format +& "-" +& arch_name(format, arch) +& ".o")
+  match format
+  | "elf": jitlink.elf_graph(bstr)
+  | "macho": jitlink.macho_graph(bstr)
 
 // A linker with the C library, and with `callback` defined to add 1, as the
 // fixtures expect.

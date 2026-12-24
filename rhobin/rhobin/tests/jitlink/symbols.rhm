@@ -6,7 +6,7 @@
 import:
   lib("racket/base.rkt") as rkt
   rhobin/common/binary open
-  rhobin/elf
+  rhobin/elf/header.Machine
   rhobin/jitlink
   rhobin/jitlink/private/graph open
   rhobin/jitlink/private/link open
@@ -15,11 +15,11 @@ import:
 def base = 0x7F34_5678_0000
 
 fun common(name, size :: Nat, alignment :: Nat):
-  elf.Symbol(
+  ElfSymbol(
     ~name: name, ~section: #'common, ~size: size, ~value: alignment, ~binding: #'global)
 
 fun unique(name, section, value :: Nat = 0):
-  elf.Symbol(
+  ElfSymbol(
     ~name: name, ~section: section, ~value: value, ~binding: #'gnu_unique, ~type: #'object)
 
 // An object with a pointer to each of `names` in its data (R_X86_64_64),
@@ -27,7 +27,7 @@ fun unique(name, section, value :: Nat = 0):
 // `pointers`.
 fun pointers_to(
   names :: List.of(String),
-  symbols :: List.of(elf.Symbol),
+  symbols :: List.of(ElfSymbol),
   ~pointers: pointers :: String = "pointers",
   ~marker: marker :: ImmutableBytes = #"--------",
 ):
@@ -138,7 +138,7 @@ block:
     [pointers_to(["x"], [undefined("x")]),
      pointers_to(
        [],
-       [elf.Symbol(~name: "x", ~section: 0, ~binding: #'global, ~visibility: #'hidden)],
+       [ElfSymbol(~name: "x", ~section: 0, ~binding: #'global, ~visibility: #'hidden)],
        ~pointers: "p2",
        ~marker: #"hidden  ")],
     ~base: base)
@@ -185,17 +185,18 @@ block:
     check (for List (i in 1 .. 7): target(i)) ~is [1, 2, 3, 4, 0x2005, 5]
     check Set(& exports.keys()) ~is {#"strong", #"pointers"}
 
-// The same object, using a unique symbol, can be added again.
+// The same graph, defining a unique symbol, can be added again, even within a
+// batch.
 block:
-  def machine :: elf.Machine:
+  def machine :: Machine:
     match system.arch()
     | #'aarch64: #'aarch64
     | #'x86_64: #'x86_64
-  def obj = elf_object(machine, [data(#"12345678")], [unique("u", 0)])
+  def graph = elf_object(machine, [data(#"12345678")], [unique("u", 0)]).graph()
   def linker = jitlink.Linker()
-  linker.add_objects([obj, obj])
+  linker.add_graphs([graph, graph])
   def u = linker.resolve("u")
-  linker.add_object(obj)
+  linker.add_graph(graph)
   check linker.resolve("u") == u ~is #true
   // It is still an error to redefine it otherwise.
   check linker.define("u", u) ~throws "symbol is already defined"
@@ -232,7 +233,7 @@ block:
   def obj = elf_object(
     #'x86_64,
     [code(#"\xC3"), rodata(Bytes.make(8), ~name: ".eh_frame"),
-     elf.RawSection(~name: ".debug_info", ~content: #"12345678")],
+     ElfSection(~name: ".debug_info", ~content: #"12345678")],
     [global("f", 0), undefined("__gxx_personality_v0"), undefined("debug"), undefined("unused")],
     {1: [[0, 1, "__gxx_personality_v0", 0]], 2: [[0, 1, "debug", 0]]})
   def (_, image, exports) = link([obj], ~base: base)
@@ -240,12 +241,12 @@ block:
 
 // A definition in a section that isn't loaded can't be used, or global.
 block:
-  fun with_symbol(sym :: elf.Symbol):
+  fun with_symbol(sym :: ElfSymbol):
     elf_object(
       #'x86_64,
-      [data(Bytes.make(16)), elf.RawSection(~name: ".comment", ~content: #"12345678")],
+      [data(Bytes.make(16)), ElfSection(~name: ".comment", ~content: #"12345678")],
       [local("ok", 0), sym],
-      {0: [[8, 1, sym.name.utf8_string(), 0]]})
+      {0: [[8, 1, sym.name, 0]]})
   def other = elf_object(#'x86_64, [code(#"\xC3")], [])
   check:
     link([other, with_symbol(local("note", 1))])
@@ -254,7 +255,7 @@ block:
       "symbol: #\"note\"",
       "symbol section: #\".comment\"",
       "section: #\".data\"",
-      "object: 1",
+      "graph: 1",
       "offset: 8")
   check:
     link([with_symbol(global("note", 1))])

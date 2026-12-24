@@ -5,9 +5,7 @@
 
 import:
   ffi open
-  rhobin/elf
   rhobin/jitlink
-  rhobin/macho
   "common.rhm" open
 
 fun address(p) :: Int:
@@ -15,7 +13,7 @@ fun address(p) :: Int:
 
 for (format in formats):
   def linker = new_linker()
-  linker.add_object(fixture_bytes(host_fixture("basic", format)))
+  linker.add_graph(fixture_graph("basic", format))
   check int_fun(linker, "selftest")() ~is 0
 
   // Writable data, read-only data, and functions.
@@ -47,40 +45,44 @@ for (format in formats):
 
   // A second object, which refers to data and code in the first, and whose
   // weak definition gives way to the first object's.
-  linker.add_object(fixture_bytes(host_fixture("other", format)))
+  linker.add_graph(fixture_graph("other", format))
   check int_fun(linker, "other_sum")() ~is 51
   check int_int_fun(linker, "other_bump")(0) ~is bump(0)
   check address((cast (() -> ptr_t) linker.resolve("other_table"))()) ~is address(table)
   check int_fun(linker, "other_weak")() ~is 7
   check int_fun(linker, "read_weak")() ~is 7
 
-// A decoded object works as well as its bytes.
-block:
-  def linker = new_linker()
-  linker.add_object(elf.Object.from_bytes(fixture_bytes(host_fixture("basic", "elf"))))
-  check int_fun(linker, "selftest")() ~is 0
-  def linker2 = new_linker()
-  linker2.add_object(macho.Object.from_bytes(fixture_bytes(host_fixture("basic", "macho"))))
-  check int_fun(linker2, "selftest")() ~is 0
+// An object file can also be read from a port, and a graph can be added to any
+// number of linkers.
+for (format in formats):
+  def read = if format == "elf" | jitlink.elf_graph | jitlink.macho_graph
+  def graph = read(Port.Input.open_bytes(fixture_bytes(host_fixture("basic", format))))
+  def linkers = [new_linker(), new_linker()]
+  for (linker in linkers):
+    linker.add_graph(graph)
+  // Each has data of its own.
+  check int_int_fun(linkers[0], "bump")(5) - int_int_fun(linkers[1], "bump")(0) ~is 5
+  for (linker in linkers):
+    check int_fun(linker, "selftest")() ~is 0
 
 // A definition takes precedence over a library's export of the same name,
 // whether the library was added before or after it, and satisfies a weak
 // reference, but only for objects added after the definition.
 for (format in formats):
   def linker = new_linker()
-  def bytes = fixture_bytes(host_fixture("basic", format))
+  def graph = fixture_graph("basic", format)
   def libc_strlen = address(linker.resolve("strlen"))
   def strlen = cast ~from ((ptr_t) -> size_t) ~to (ptr_t) (fun (_): 1234)
   linker.define("strlen", strlen)
   linker.define("missing", strlen)
   linker.add_library(Lib.load(#false))
   check linker.resolve("strlen") ~is strlen
-  linker.add_object(bytes)
+  linker.add_graph(graph)
   check (cast (() -> size_t) linker.resolve("greeting_length"))() ~is 1234
   check int_fun(linker, "has_missing")() ~is 1
 
   def linker2 = new_linker()
-  linker2.add_object(bytes)
+  linker2.add_graph(graph)
   linker2.define("strlen", strlen)
   linker2.define("missing", strlen)
   check (cast (() -> size_t) linker2.resolve("greeting_length"))() ~is 5
@@ -90,14 +92,14 @@ for (format in formats):
 // The large code model, with absolute addresses in code.
 block:
   def linker = new_linker()
-  linker.add_object(fixture_bytes(host_fixture("large", "elf")))
+  linker.add_graph(fixture_graph("large", "elf"))
   check int_fun(linker, "selftest")() ~is 0
 
 // Assembly with references between sections that C seldom produces.
 when host_arch == #'aarch64
 | def linker = new_linker()
-  linker.add_object(fixture_bytes(host_fixture("basic", "elf")))
-  linker.add_object(fixture_bytes("branches-elf-aarch64.o"))
+  linker.add_graph(fixture_graph("basic", "elf"))
+  linker.add_graph(jitlink.elf_graph(fixture_bytes("branches-elf-aarch64.o")))
   def table = address(linker.resolve("table"))
   check int_fun(linker, "asm_load")() ~is 42
   check int_int_fun(linker, "asm_cond")(5) ~is 1005

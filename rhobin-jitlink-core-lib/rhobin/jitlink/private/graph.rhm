@@ -1,13 +1,17 @@
 #lang rhombus/static
 
-// A link graph: the parts of an object file that matter for loading it, in a
-// form independent of the object's format. The ELF and Mach-O front ends
-// produce graphs, and `link.rhm` lays them out and applies their fixups.
+// A link graph: the parts of an object that matter for loading it, in a form
+// independent of the object's format. The visitors for ELF and Mach-O produce
+// graphs, and `link.rhm` lays them out and applies their fixups.
 //
-// Graphs are internal, and the front ends construct their parts only from
-// valid values, so the annotations on fields are static only (`:~`); they are
-// constructed once per section, symbol, or relocation, which makes checking
-// noticeably costly.
+// What a graph consists of is internal (the public class, `LinkGraph`, is
+// opaque), and the visitors construct its parts only from valid values, so the
+// annotations on fields are static only (`:~`); they are constructed once per
+// section, symbol, or relocation, which makes checking noticeably costly.
+
+import:
+  rhobin/common/binary open
+  rhobin/common/list open
 
 export:
   Arch
@@ -23,8 +27,11 @@ export:
   FixupKind
   Fixup
   Graph
+  LinkGraph
+  GraphParts
+  check_symbol
+  check_alignment
   merge_graphs
-  list_to_array
 
 enum Arch
 | aarch64
@@ -43,14 +50,14 @@ enum BlockKind
 
 // A loaded section. A `#'zero` block has no content, only a size; any other
 // block's size is that of its content. A block of a merged graph has the
-// index of the object it came from, for error messages.
+// index of the graph it came from, for error messages.
 class Block(
   name :~ ImmutableBytes,
   kind :~ BlockKind,
-  content :~ maybe(Bytes),
+  content :~ maybe(ImmutableBytes),
   size :~ Nat,
   alignment :~ PosInt,
-  object :~ maybe(Nat) = #false)
+  graph :~ maybe(Nat) = #false)
 
 //==============================================================================
 // Symbols
@@ -163,31 +170,34 @@ class Fixup(
 
 //==============================================================================
 // The blocks and symbols are in arrays, since fixups refer to them by index;
-// neither is mutated once the graph is made.
-class Graph(
-  arch :~ Arch,
-  blocks :~ Array.now_of(Block),
-  symbols :~ Array.now_of(LinkSymbol),
-  fixups :~ PairList.of(Fixup))
+// neither is mutated once the graph is made, so that a graph can be linked any
+// number of times. `Graph` is the class for modules that make and link graphs.
+class LinkGraph(
+  private arch :~ Arch,
+  private blocks :~ Array.now_of(Block),
+  private symbols :~ Array.now_of(LinkSymbol),
+  private fixups :~ PairList.of(Fixup),
+):
+  internal Graph
+  constructor ~error
 
-// Combines the graphs of several objects for the same architecture into one,
-// as if they were a single object: their blocks and symbols are
-// concatenated, and the indices in symbols and fixups adjusted to match.
-// Symbols are not combined, even when they share a name; `plan` resolves
-// names across the whole graph.
+// Combines several graphs for the same architecture into one, as if they were
+// of a single object: their blocks and symbols are concatenated, and the
+// indices in symbols and fixups adjusted to match. Symbols are not combined,
+// even when they share a name; `plan` resolves names across the whole graph.
 fun merge_graphs(graphs :~ List.of(Graph)) :~ Graph:
   match graphs
   | [graph]: graph
   | ~else:
       def blocks = MutableList()
       def symbols = MutableList()
-      // Accumulated in reverse, as by the front ends.
+      // In reverse.
       def mutable fixups :~ PairList = PairList[]
-      for (g :~ Graph in graphs, object in 0 ..):
+      for (g :~ Graph in graphs, i in 0 ..):
         def block_base = blocks.length()
         def symbol_base = symbols.length()
         for (b :~ Block in g.blocks):
-          blocks.add(Block(b.name, b.kind, b.content, b.size, b.alignment, object))
+          blocks.add(Block(b.name, b.kind, b.content, b.size, b.alignment, i))
         for (sym :~ LinkSymbol in g.symbols):
           symbols.add(
             match sym.definition
@@ -205,8 +215,79 @@ fun merge_graphs(graphs :~ List.of(Graph)) :~ Graph:
         (graphs[0] :~ Graph).arch, list_to_array(blocks.snapshot()),
         list_to_array(symbols.snapshot()), fixups.reverse())
 
-fun list_to_array(lst :~ List) :~ Array:
-  def arr = Array.make(lst.length(), #false)
+//==============================================================================
+// A graph in the making, as shared by the methods of a visitor (and by its
+// handles, to tell whose they are).
+class GraphParts():
+  // `#false` until the object's header is visited.
+  field arch :~ maybe(Arch): #false
+  private field is_finished :~ Boolean: #false
+  // All in reverse.
+  private field blocks :~ PairList: PairList[]
+  private field block_count :~ Int: 0
+  private field symbols :~ PairList: PairList[]
+  private field symbol_count :~ Int: 0
+  private field fixups :~ PairList: PairList[]
+
+  method set_arch(who :~ String, arch :~ Arch) :~ Void:
+    when this.arch
+    | error(~who: who, "header is already set")
+    this.arch := arch
+
+  // Checks that parts can be added.
+  method check_open(who :~ String) :~ Void:
+    unless arch
+    | error(~who: who, "header is not set")
+    when is_finished
+    | error(~who: who, "graph is already finished")
+
+  // These return the index of what they add.
+
+  method add_block(b :~ Block) :~ Int:
+    def i = block_count
+    blocks := PairList.cons(b, blocks)
+    block_count := i + 1
+    i
+
+  method add_symbol(sym :~ LinkSymbol) :~ Int:
+    def i = symbol_count
+    symbols := PairList.cons(sym, symbols)
+    symbol_count := i + 1
+    i
+
+  method add_fixup(f :~ Fixup) :~ Void:
+    fixups := PairList.cons(f, fixups)
+
+  method finish() :~ Graph:
+    is_finished := #true
+    Graph(
+      arch, reversed_to_array(blocks, block_count), reversed_to_array(symbols, symbol_count),
+      fixups.reverse())
+
+// The `count` elements of a list, which is in reverse, in order.
+fun reversed_to_array(lst :~ PairList, count :~ Int) :~ Array:
+  def arr = Array.make(count, #false)
   for (v in lst, i in 0 ..):
-    arr[i] := v
+    arr[count - 1 - i] := v
   arr
+
+// Checks of what a decoder guarantees, but a compiler might get wrong.
+
+fun check_symbol(who :~ String, name :~ Bytes, value :~ Nat) :~ Void:
+  when find_byte(name, 0, 0, name.length())
+  | error(
+      ~who: who, "symbol name contains a NUL character", error.val(~label: "name", name))
+  unless value < 0x1_0000_0000_0000_0000
+  | error(
+      ~who: who,
+      "symbol value does not fit in 64 unsigned bits",
+      error.val(~label: "symbol", name),
+      error.val(~label: "value", value))
+
+fun check_alignment(who :~ String, section_name :~ Bytes, alignment :~ PosInt) :~ Void:
+  unless (alignment bits.and (alignment - 1)) == 0
+  | error(
+      ~who: who,
+      "section alignment is not a power of two",
+      error.val(~label: "section", section_name),
+      error.val(~label: "alignment", alignment))

@@ -5,7 +5,6 @@
 
 import:
   ffi open
-  rhobin/elf
   rhobin/jitlink
   "common.rhm" open
   "objects.rhm" open
@@ -22,8 +21,8 @@ when system.os() == #'linux
       host_arch,
       [code(words(0, 0)), rodata(#"constant"), data(#"variable"), zeros(100000)],
       for List (name in ["code", "rodata", "data", "bss"], i in 0 ..):
-        global(name ++ suffix, i))
-  linker.add_objects([object("1"), object("2")])
+        global(name ++ suffix, i)).graph()
+  linker.add_graphs([object("1"), object("2")])
   for (suffix in ["1", "2"]):
     check permissions(address(linker, "code" ++ suffix)) ~is "r-xp"
     check permissions(address(linker, "rodata" ++ suffix)) ~is "r--p"
@@ -35,9 +34,9 @@ when system.os() == #'linux
 // precedes it.
 block:
   def linker = jitlink.Linker()
-  linker.add_object(
+  linker.add_graph(
     elf_object(host_arch, [data(#"\xFF\xFF\xFF", ~alignment: 1), zeros(100001, ~alignment: 1)],
-               [global("ones", 0), global("zeros", 1)]))
+               [global("ones", 0), global("zeros", 1)]).graph())
   def zeros_ptr = cast (uint8_t*) linker.resolve("zeros")
   check (for all (i in 0 .. 100001): mem zeros_ptr[i] == 0) ~is #true
   for (i in 0 .. 100001):
@@ -61,26 +60,26 @@ when system.os() == #'linux
   def linker = jitlink.Linker()
   linker.define("taken", uintptr_to_ptr(0x1000))
   def [conflicting, overflowing]:
-    [elf_object(host_arch, [zeros(gigabyte)], [global("taken", 0)]),
+    [elf_object(host_arch, [zeros(gigabyte)], [global("taken", 0)]).graph(),
      // R_AARCH64_ABS16 or R_X86_64_32S of the address of the data itself
      elf_object(
        host_arch, [data(Bytes.make(8)), zeros(gigabyte)], [global("d", 0)],
-       {0: [[0, if host_arch == #'aarch64 | 0x103 | 11, "d", 0]]})]
+       {0: [[0, if host_arch == #'aarch64 | 0x103 | 11, "d", 0]]}).graph()]
   def before = virtual_memory()
   for (_ in 0 .. 10):
-    check linker.add_object(conflicting) ~throws "symbol is already defined"
-    check linker.add_object(overflowing) ~throws "relocation value is out of range"
-  check virtual_memory() - before < gigabyte ~is #true
-  // The measure works.
-  linker.add_object(elf_object(host_arch, [zeros(gigabyte)], [global("big", 0)]))
-  check virtual_memory() - before >= gigabyte ~is #true
+    check linker.add_graph(conflicting) ~throws "symbol is already defined"
+    check linker.add_graph(overflowing) ~throws "relocation value is out of range"
+  check virtual_memory() - before < gigabyte div 2 ~is #true
+  // The measure works, give or take the memory that a collection releases.
+  linker.add_graph(elf_object(host_arch, [zeros(gigabyte)], [global("big", 0)]).graph())
+  check virtual_memory() - before >= gigabyte div 2 ~is #true
 
 // Absolute symbols aren't relocated, and an object that has nothing else
 // needs no memory.
 block:
   def linker = jitlink.Linker()
-  linker.add_object(
+  linker.add_graph(
     elf_object(
       host_arch, [],
-      [elf.Symbol(~name: "absolute", ~section: #'absolute, ~value: 0x12340, ~binding: #'global)]))
+      [ElfSymbol(~name: "absolute", ~section: #'absolute, ~value: 0x12340, ~binding: #'global)]).graph())
   check address(linker, "absolute") ~is 0x12340

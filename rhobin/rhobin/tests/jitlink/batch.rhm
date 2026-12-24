@@ -1,11 +1,10 @@
 #lang rhombus/static
 
-// Adding objects as a batch: objects that refer to each other, and how
+// Adding objects' graphs as a batch: objects that refer to each other, and how
 // definitions within a batch resolve against each other and the namespace.
 
 import:
   ffi open
-  rhobin/elf
   rhobin/jitlink
   "common.rhm" open
 
@@ -19,14 +18,14 @@ fun set_shared(linker :: jitlink.Linker, x :: Int) :: Void:
   (cast ((int_t) -> void_t) linker.resolve("set_shared"))(x)
 
 for (format in formats):
-  def a = fixture_bytes(host_fixture("mutual_a", format))
-  def b = fixture_bytes(host_fixture("mutual_b", format))
+  def a = fixture_graph("mutual_a", format)
+  def b = fixture_graph("mutual_b", format)
 
   // Neither object links without the other.
   block:
     def linker = new_linker()
-    check linker.add_object(a) ~throws values("undefined symbols", "is_odd", "b_value")
-    check linker.add_object(b) ~throws values("undefined symbols", "is_even", "a_value")
+    check linker.add_graph(a) ~throws values("undefined symbols", "is_odd", "b_value")
+    check linker.add_graph(b) ~throws values("undefined symbols", "is_even", "a_value")
     check linker.resolve("is_even", ~fail: fun (): #false) ~is #false
 
   // Together, they call each other and read each other's data. The non-weak
@@ -35,7 +34,7 @@ for (format in formats):
   // (whose size `plan.rhm` checks).
   block:
     def linker = new_linker()
-    linker.add_objects([a, b])
+    linker.add_graphs([a, b])
     check int_int_fun(linker, "is_even")(10) ~is 1
     check int_int_fun(linker, "is_odd")(10) ~is 0
     check int_int_fun(linker, "is_odd")(7) ~is 1
@@ -53,7 +52,7 @@ for (format in formats):
   // In the other order, the other weak definition wins.
   block:
     def linker = new_linker()
-    linker.add_objects([b, a])
+    linker.add_graphs([b, a])
     check int_fun(linker, "call_first_weak")() ~is 2
     check int_fun(linker, "call_chosen")() ~is 2
     check int_int_fun(linker, "is_even")(9) ~is 0
@@ -64,12 +63,12 @@ for (format in formats):
   // conflict.
   block:
     def linker = new_linker()
-    linker.add_object(fixture_bytes(host_fixture("basic", format)))
+    linker.add_graph(fixture_graph("basic", format))
     def nine = cast ~from (() -> int_t) ~to (ptr_t) (fun (): 9)
     linker.define("first_weak", nine)
     def shared = cast (ptr_t) linker.resolve("table")
     linker.define("shared_common", shared)
-    linker.add_objects([fixture_bytes(host_fixture("other", format)), a, b])
+    linker.add_graphs([fixture_graph("other", format), a, b])
     check int_fun(linker, "other_sum")() ~is 50
     check int_fun(linker, "other_weak")() ~is 7
     check int_fun(linker, "call_first_weak")() ~is 9
@@ -81,53 +80,49 @@ for (format in formats):
 
     def linker2 = new_linker()
     linker2.define("chosen", nine)
-    check linker2.add_objects([a, b]) ~throws values("symbol is already defined", "chosen")
+    check linker2.add_graphs([a, b]) ~throws values("symbol is already defined", "chosen")
     check linker2.resolve("is_even", ~fail: fun (): #false) ~is #false
 
   // Within a batch, the first of two weak definitions wins, even across
   // objects that would otherwise be added separately.
   block:
     def linker = new_linker()
-    linker.add_objects(
-      [fixture_bytes(host_fixture("other", format)),
-       fixture_bytes(host_fixture("basic", format))])
+    linker.add_graphs([fixture_graph("other", format), fixture_graph("basic", format)])
     check int_fun(linker, "read_weak")() ~is 8
     check int_fun(linker, "other_weak")() ~is 8
     check int_fun(linker, "other_sum")() ~is 50
 
   // Non-weak definitions can't be duplicated within a batch.
   check:
-    new_linker().add_objects([a, b, a])
+    new_linker().add_graphs([a, b, a])
     ~throws values("symbols are defined more than once", "is_even", "a_value")
 
   // A batch that fails adds nothing, even when only its last object is at
   // fault.
   block:
     def linker = new_linker()
-    def bad = "basic-" +& format +& "-" +& arch_name(format, other_arch) +& ".o"
+    def bad = fixture_graph("basic", format, ~arch: other_arch)
     check:
-      linker.add_objects([a, b, fixture_bytes(bad)])
-      ~throws "object is for a different architecture"
+      linker.add_graphs([a, b, bad])
+      ~throws values("graph is for a different architecture", "graph: 2")
     check linker.resolve("is_even", ~fail: fun (): #false) ~is #false
-    linker.add_objects([a, b])
+    linker.add_graphs([a, b])
     check int_int_fun(linker, "is_even")(2) ~is 1
 
-// Objects can be given decoded, and an empty batch does nothing.
+// Objects in a batch can have different formats, and an empty batch does
+// nothing.
 block:
   def linker = new_linker()
-  linker.add_objects([])
-  linker.add_objects(
-    [elf.Object.from_bytes(fixture_bytes(host_fixture("mutual_a", "elf"))),
-     fixture_bytes(host_fixture("mutual_b", "macho"))])
+  linker.add_graphs([])
+  linker.add_graphs([fixture_graph("mutual_a", "elf"), fixture_graph("mutual_b", "macho")])
   check int_int_fun(linker, "is_odd")(3) ~is 1
 
 // Code compiled without PIC reaches data in the rest of its batch, wherever
 // the batch is loaded.
 block:
   def linker = new_linker()
-  linker.add_objects(
-    [fixture_bytes(host_fixture("nopic_mutual_a", "elf")),
-     fixture_bytes(host_fixture("nopic_mutual_b", "elf"))])
+  linker.add_graphs(
+    [fixture_graph("nopic_mutual_a", "elf"), fixture_graph("nopic_mutual_b", "elf")])
   check int_int_fun(linker, "is_even")(6) ~is 1
   check int_fun(linker, "read_a")() ~is 3
   check int_fun(linker, "read_b")() ~is 4

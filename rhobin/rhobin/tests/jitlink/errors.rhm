@@ -2,12 +2,12 @@
 
 import:
   ffi open
-  rhobin/elf
+  rhobin/elf/symbol.ReservedSection
   rhobin/jitlink
   "common.rhm" open
   "objects.rhm" open
 
-def basic = fixture_bytes(host_fixture("basic", "elf"))
+def basic = fixture_graph("basic", "elf")
 
 // R_AARCH64_ABS64 or R_X86_64_64
 def abs64 = if host_arch == #'aarch64 | 0x101 | 1
@@ -15,20 +15,20 @@ def abs64 = if host_arch == #'aarch64 | 0x101 | 1
 // An object whose references can't all be resolved adds nothing.
 block:
   def linker = jitlink.Linker()
-  check linker.add_object(basic) ~throws values("undefined symbol", "callback")
+  check linker.add_graph(basic) ~throws values("undefined symbol", "callback")
   check linker.resolve("bump", ~fail: fun (): #false) ~is #false
   linker.add_library(Lib.load(#false))
-  check linker.add_object(basic) ~throws "undefined symbol"
+  check linker.add_graph(basic) ~throws "undefined symbol"
   linker.define("callback", cast ~from ((int_t) -> int_t) ~to (ptr_t) (fun (x): x + 1))
-  linker.add_object(basic)
+  linker.add_graph(basic)
   check int_fun(linker, "selftest")() ~is 0
 
 // Definitions can't conflict, except that weak ones give way.
 for (format in formats):
   def linker = new_linker()
-  def bytes = fixture_bytes(host_fixture("basic", format))
-  linker.add_object(bytes)
-  check linker.add_object(bytes) ~throws "symbols are already defined"
+  def graph = fixture_graph("basic", format)
+  linker.add_graph(graph)
+  check linker.add_graph(graph) ~throws "symbols are already defined"
   check linker.define("bump", linker.resolve("strlen")) ~throws "symbol is already defined"
   check int_fun(linker, "selftest")() ~is 0
 
@@ -36,7 +36,7 @@ block:
   def linker = new_linker()
   def p = linker.resolve("strlen")
   linker.define("weak_value", p)
-  linker.add_object(basic)
+  linker.add_graph(basic)
   check linker.resolve("weak_value") ~is p
   check linker.resolve("common_value") is_a ptr_t ~is #true
 
@@ -57,63 +57,66 @@ block:
   check new_linker().resolve("nonesuch", ~fail: fun (): p) ~is p
 
 // Objects that can't be loaded.
-check new_linker().add_object(#"not an object") ~throws "not an ELF or Mach-O object file"
+check jitlink.elf_graph(#"not an object") ~throws "not an ELF file"
+check jitlink.macho_graph(#"not an object") ~throws "not a Mach-O file"
+check jitlink.elf_graph(fixture_bytes(host_fixture("basic", "macho"))) ~throws "not an ELF file"
+check jitlink.macho_graph(fixture_bytes(host_fixture("basic", "elf"))) ~throws "not a Mach-O file"
+check jitlink.elf_graph(fixture_bytes(host_fixture("basic", "elf")).subbytes(0, 100)) ~throws "elf"
 for (format in formats):
-  def name = "basic-" +& format +& "-" +& arch_name(format, other_arch) +& ".o"
-  check new_linker().add_object(fixture_bytes(name)) ~throws "object is for a different architecture"
-check new_linker().add_object(fixture_bytes("tls-elf-x86_64.o")) ~throws "thread-local storage is not supported"
-check new_linker().add_object(fixture_bytes("tls-macho-arm64.o")) ~throws "thread-local storage is not supported"
+  def message:
+    link_error(
+      fun (): new_linker().add_graph(fixture_graph("basic", format, ~arch: other_arch)))
+  check message!!.contains("graph is for a different architecture") ~is #true
+  check message!!.contains("\n  graph: ") ~is #false
+check jitlink.elf_graph(fixture_bytes("tls-elf-x86_64.o")) ~throws "thread-local storage is not supported"
+check jitlink.macho_graph(fixture_bytes("tls-macho-arm64.o")) ~throws "thread-local storage is not supported"
 
-// Every error says which object of a batch it is about, if there are
-// several, including the errors for objects that can't be decoded.
+// Every error says which graph of a batch it is about, if there are several.
 block:
-  def ok = elf_object(host_arch, [data(#"12345678")], [])
-  def unsupported = elf_object(host_arch, [data(#"12345678")], [], {0: [[0, 9999, #false, 0]]})
-  def outside = elf_object(host_arch, [data(#"1234")], [], {0: [[0, abs64, #false, 0]]})
-  def truncated = basic.subbytes(0, 100)
-  for ([bad, message] in [[#"not an object", "not an ELF or Mach-O object file"],
-                          [truncated, "elf"],
-                          [unsupported, "unsupported relocation type"],
+  def ok = elf_object(host_arch, [data(#"12345678")], []).graph()
+  def outside = elf_object(host_arch, [data(#"1234")], [], {0: [[0, abs64, #false, 0]]}).graph()
+  for ([bad, message] in [[fixture_graph("basic", "elf", ~arch: other_arch),
+                           "graph is for a different architecture"],
                           [outside, "relocation is outside its section"]]):
-    check jitlink.Linker().add_objects([ok, bad, ok]) ~throws values(message, "object: 1")
-    def alone = link_error(fun (): jitlink.Linker().add_objects([bad]))
+    check jitlink.Linker().add_graphs([ok, bad, ok]) ~throws values(message, "graph: 1")
+    def alone = link_error(fun (): jitlink.Linker().add_graphs([bad]))
     check alone!!.contains(message) ~is #true
-    check alone!!.contains("object: ") ~is #false
+    check alone!!.contains("\n  graph: ") ~is #false
 
 //==============================================================================
 // ELF objects that aren't supported
 
 fun data_object(~machine: machine = #'aarch64, & relocs):
   elf_object(
-    machine, [data(Bytes.make(16)), elf.RawSection(~name: ".comment", ~content: #"12345678")],
+    machine, [data(Bytes.make(16)), ElfSection(~name: ".comment", ~content: #"12345678")],
     [local("d", 0)], {0: relocs})
 
-check:
-  graph_of(data_object(~machine: #'riscv))
-  ~throws values("unsupported ELF machine", "riscv")
-check:
-  graph_of(elf.Object(~cls: #'elf32, ~machine: #'arm))
-  ~throws "ELF object is not 64-bit and little-endian"
-check:
-  graph_of(elf.Object(~byte_order: #'big, ~machine: #'aarch64))
-  ~throws "ELF object is not 64-bit and little-endian"
+check_unsupported(
+  data_object(~machine: #'riscv),
+  "unsupported ELF machine", "riscv")
+check_unsupported(
+  elf_object(#'arm, [], [], ~cls: #'elf32),
+  "ELF object is not 64-bit and little-endian")
+check_unsupported(
+  elf_object(#'aarch64, [], [], ~byte_order: #'big),
+  "ELF object is not 64-bit and little-endian")
 
 // R_AARCH64_NONE does nothing, and other types without support are errors,
 // but not in sections that aren't loaded.
 check graph_of(data_object([0, 0, "d", 0])).fixups.length() ~is 0
-check:
-  graph_of(data_object([0, 0x101, "d", 0], [8, 0x13B, "d", 0]))
-  ~throws values("unsupported relocation type", "type: 315", "section: #\".data\"", "offset: 8")
+check_unsupported(
+  data_object([0, 0x101, "d", 0], [8, 0x13B, "d", 0]),
+  "unsupported relocation type", "type: 315", "section: #\".data\"", "offset: 8")
 check:
   graph_of(
     elf_object(
-      #'aarch64, [elf.RawSection(~name: ".comment", ~content: #"12345678")], [], {0: [[0, 9999, #false, 0]]}))
+      #'aarch64, [ElfSection(~name: ".comment", ~content: #"12345678")], [], {0: [[0, 9999, #false, 0]]}))
   ~completes
 
 // Relocations whose addends are in the contents (SHT_REL).
-check:
-  graph_of(elf_object(#'aarch64, [data(#"12345678")], [], {0: [[0, 0x101, #false, 0]]}, ~rela: #false))
-  ~throws values("relocations without addends are not supported", ".rel.data")
+check_unsupported(
+  elf_object(#'aarch64, [data(#"12345678")], [], {0: [[0, 0x101, #false, 0]]}, ~rela: #false),
+  "relocations without addends are not supported", ".rel.data")
 
 // Relocations that don't fit in their sections, which includes any in
 // zero-filled data.
@@ -129,25 +132,24 @@ check:
 // Symbols of kinds that need more than an address.
 block:
   fun with_symbol(sym): elf_object(#'aarch64, [data(#"12345678")], [sym])
-  check:
-    graph_of(with_symbol(elf.Symbol(~name: "x", ~type: #'gnu_ifunc, ~section: 0, ~binding: #'global)))
-    ~throws values("indirect functions are not supported", "#\"x\"")
-  check:
-    graph_of(with_symbol(elf.Symbol(~name: "x", ~type: #'tls, ~binding: #'global)))
-    ~throws values("thread-local storage is not supported", "#\"x\"")
-  check:
-    graph_of(with_symbol(elf.Symbol(~name: "x", ~section: 0, ~binding: 13)))
-    ~throws values("unsupported symbol binding", "#\"x\"", "13")
-  check:
-    graph_of(with_symbol(elf.Symbol(~name: "x", ~section: elf.ReservedSection(0xFF02))))
-    ~throws values("unsupported symbol section", "#\"x\"")
-  check:
-    graph_of(
-      elf_object(
-        #'aarch64,
-        [elf.RawSection(~name: ".tdata", ~flags: {#'alloc, #'write, #'tls}, ~content: #"12345678")],
-        []))
-    ~throws values("thread-local storage is not supported", ".tdata")
+  check_unsupported(
+    with_symbol(ElfSymbol(~name: "x", ~type: #'gnu_ifunc, ~section: 0, ~binding: #'global)),
+    "indirect functions are not supported", "#\"x\"")
+  check_unsupported(
+    with_symbol(ElfSymbol(~name: "x", ~type: #'tls, ~binding: #'global)),
+    "thread-local storage is not supported", "#\"x\"")
+  check_unsupported(
+    with_symbol(ElfSymbol(~name: "x", ~section: 0, ~binding: 13)),
+    "unsupported symbol binding", "#\"x\"", "13")
+  check_unsupported(
+    with_symbol(ElfSymbol(~name: "x", ~section: ReservedSection(0xFF02))),
+    "unsupported symbol section", "#\"x\"")
+  check_unsupported(
+    elf_object(
+      #'aarch64,
+      [ElfSection(~name: ".tdata", ~flags: {#'alloc, #'write, #'tls}, ~content: #"12345678")],
+      []),
+    "thread-local storage is not supported", ".tdata")
 
 // A relocated value that doesn't fit is described in full, with advice when
 // the symbol is outside of the batch.

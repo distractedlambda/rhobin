@@ -1,6 +1,6 @@
 #lang rhombus/static
 
-// Converting Mach-O objects to link graphs: what each relocation leads to,
+// Making link graphs of Mach-O objects: what each relocation leads to,
 // given the assembly that it comes from; how symbols and sections are
 // classified; and the errors for what isn't supported.
 
@@ -8,7 +8,7 @@ import:
   rhobin/common/binary open
   rhobin/jitlink/private/graph open
   rhobin/jitlink/private/link open
-  rhobin/macho
+  rhobin/macho/symbol.Alias
   "common.rhm" open
   "objects.rhm" open
 
@@ -128,13 +128,13 @@ fun text(content :: Bytes, relocations :: List = [], ~address: address :: Nat = 
 fun datas(content :: Bytes, relocations :: List = [], ~address: address :: Nat = 0):
   macho_section("__DATA", "__data", content, ~address: address, ~relocations: relocations)
 
-fun reloc(offset, type, length, symbol_number, ~pc: pc = #false, ~extern: extern = #true):
-  macho.Relocation(
-    ~offset: offset, ~type: type, ~length: length, ~symbol_number: symbol_number,
+fun reloc(offset, type, length, number, ~pc: pc = #false, ~extern: extern = #true):
+  MachORelocation(
+    ~offset: offset, ~type: type, ~length: length, ~number: number,
     ~pc_relative: pc, ~extern: extern)
 
 fun symbol(name, section, value :: Nat = 0, ~description: description = 0, ~external: external = #true):
-  macho.Symbol(
+  MachOSymbol(
     ~name: name, ~section: section, ~value: value, ~description: description, ~external: external)
 
 // A negative ADDEND, of a branch and of an ADRP and ADD.
@@ -180,7 +180,7 @@ block:
 block:
   def N_WEAK_REF = 0x40
   def N_WEAK_DEF = 0x80
-  def g = graph_of(
+  def obj:
     macho_object(
       #'x86_64,
       [text(#"\xC3", ~address: 0x40),
@@ -194,28 +194,33 @@ block:
        symbol("_absolute", #'absolute, 0x1234),
        symbol("_", 0, 0x40),
        symbol("_debug", 1, 0x50, ~external: #false),
-       macho.Stab(~name: "file.c", ~type: #'so)]))
-  check:
-    for List (sym :~ LinkSymbol in g.symbols):
-      [sym.name, sym.scope,
-       match sym.definition
-       | Defined(b, o): [b, o]
-       | Absolute(v): v
-       | Common(s, a): [#'common, s, a]
-       | Unloaded(s): s
-       | #'undefined: #'undefined]
-    ~is [[#"_local", #'local, [0, 0]],
-         [#"global", #'global, [0, 1]],
-         [#"_weak", #'weak, [0, 0]],
-         [#"nounderscore", #'global, #'undefined],
-         [#"weak_ref", #'weak, #'undefined],
-         [#"common", #'global, [#'common, 24, 16]],
-         [#"absolute", #'global, 0x1234],
-         [#"", #'global, [0, 0]],
-         [#"_debug", #'local, #"__DWARF,__debug_info"],
-         [#"file.c", #'local, #"(stab)"],
-         // The start of the only section that is loaded.
-         [#"__TEXT,__text", #'local, [0, 0]]]
+       MachOStab(~name: "file.c", ~type: #'so)])
+  // Decoding an object file can visit the symbols in another order.
+  for (g :~ Graph in [obj.graph(), obj.decoded_graph()]):
+    check g.symbols.length() ~is 11
+    check:
+      for Map (sym :~ LinkSymbol in g.symbols):
+        values(
+          sym.name,
+          [sym.scope,
+           match sym.definition
+           | Defined(b, o): [b, o]
+           | Absolute(v): v
+           | Common(s, a): [#'common, s, a]
+           | Unloaded(s): s
+           | #'undefined: #'undefined])
+      ~is {#"_local": [#'local, [0, 0]],
+           #"global": [#'global, [0, 1]],
+           #"_weak": [#'weak, [0, 0]],
+           #"nounderscore": [#'global, #'undefined],
+           #"weak_ref": [#'weak, #'undefined],
+           #"common": [#'global, [#'common, 24, 16]],
+           #"absolute": [#'global, 0x1234],
+           #"": [#'global, [0, 0]],
+           #"_debug": [#'local, #"__DWARF,__debug_info"],
+           #"file.c": [#'local, #"(stab)"],
+           // The start of the only section that is loaded.
+           #"__TEXT,__text": [#'local, [0, 0]]}
 
 // Which sections are loaded, and how.
 block:
@@ -262,7 +267,7 @@ block:
        macho_section("__DWARF", "__debug_info", #"12345678", ~address: 16)],
       [symbol("_f", 0), symbol("_ext", #'undefined)])
   fun check_error(cpu_type, relocs :: List, message :: String):
-    check graph_of(with_relocs(cpu_type, relocs)) ~throws message
+    check_unsupported(with_relocs(cpu_type, relocs), message)
 
   // On arm64:
   for ([relocs, message] in [
@@ -283,13 +288,12 @@ block:
          [[reloc(0, 11, 3, 1)], "unsupported relocation type"],
          [[reloc(0, 0, 1, 1)], "unsupported relocation length"],
          [[reloc(0, 0, 3, 1, ~pc: #true)], "unsupported PC-relative relocation"],
-         [[reloc(0, 0, 3, 2)], "relocation symbol index is out of range"],
          [[reloc(0, 0, 3, 2, ~extern: #false)], "relocation refers to a section that is not loaded"],
          [[reloc(0, 0, 3, 9, ~extern: #false)], "relocation refers to a section that is not loaded"],
          [[reloc(0, 0, 3, 0, ~extern: #false)], "relocation refers to a section that is not loaded"],
          [[reloc(12, 0, 3, 1)], "relocation is outside its section"],
          [[reloc(14, 2, 2, 1, ~pc: #true)], "relocation is outside its section"],
-         [[macho.ScatteredRelocation(~offset: 0, ~type: 0, ~length: 2)],
+         [[MachOScattered(~offset: 0, ~type: 0, ~length: 2)],
           "scattered relocations are not supported"]]):
     check_error(#'arm64, relocs, message)
   // On x86-64:
@@ -305,30 +309,25 @@ block:
     check_error(#'x86_64, relocs, message)
 
   // A relocation error says where the relocation is.
-  check:
-    graph_of(with_relocs(#'x86_64, [reloc(4, 10, 2, 1, ~pc: #true)]))
-    ~throws values("section: #\"__TEXT,__text\"", "offset: 4", "type: 10")
+  check_unsupported(
+    with_relocs(#'x86_64, [reloc(4, 10, 2, 1, ~pc: #true)]),
+    "section: #\"__TEXT,__text\"", "offset: 4", "type: 10")
 
 block:
   fun with_symbol(sym): macho_object(#'x86_64, [text(#"\xC3")], [sym])
-  check:
-    graph_of(with_symbol(symbol("_x", macho.Alias("_y"))))
-    ~throws values("unsupported kind of symbol", "_x")
-  check:
-    graph_of(with_symbol(symbol("_x", 5)))
-    ~throws values("symbol section is out of range", "_x")
+  check_unsupported(with_symbol(symbol("_x", Alias("_y"))), "unsupported kind of symbol", "_x")
+  check_unsupported(with_symbol(symbol("_x", #'prebound)), "unsupported kind of symbol", "_x")
   fun with_section(type):
     macho_object(#'x86_64, [macho_section("__DATA", "__s", #"12345678", ~type: type)], [])
   for (type in [#'non_lazy_symbol_pointers, #'lazy_symbol_pointers, #'symbol_stubs, #'interposing]):
-    check graph_of(with_section(type)) ~throws values("unsupported section type", "__DATA,__s")
+    check_unsupported(with_section(type), "unsupported section type", "__DATA,__s")
   for (type in [#'thread_local_regular, #'thread_local_variables, #'thread_local_variable_pointers]):
-    check graph_of(with_section(type)) ~throws "thread-local storage is not supported"
-  check:
-    graph_of(
-      macho_object(
-        #'x86_64, [macho.ZeroFillSection(~name: "__s", ~type: #'thread_local_zerofill, ~size: 8)], []))
-    ~throws "thread-local storage is not supported"
+    check_unsupported(with_section(type), "thread-local storage is not supported")
+  check_unsupported(
+    macho_object(#'x86_64, [macho_zeros("__DATA", "__s", 8, ~type: #'thread_local_zerofill)], []),
+    "thread-local storage is not supported")
 
-check graph_of(macho.Object(~cpu_type: #'powerpc64)) ~throws values("unsupported Mach-O CPU type", "powerpc64")
-check graph_of(macho.Object(~cls: #'macho32, ~cpu_type: #'x86)) ~throws "not 64-bit and little-endian"
-check graph_of(macho.Object(~byte_order: #'big, ~cpu_type: #'arm64)) ~throws "not 64-bit and little-endian"
+check_unsupported(macho_object(#'powerpc64, [], []), "unsupported Mach-O CPU type", "powerpc64")
+check_unsupported(macho_object(#'x86, [], [], ~cls: #'macho32), "not 64-bit and little-endian")
+check_unsupported(
+  macho_object(#'arm64, [], [], ~byte_order: #'big), "not 64-bit and little-endian")

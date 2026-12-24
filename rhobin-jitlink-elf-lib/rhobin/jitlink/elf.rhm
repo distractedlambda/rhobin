@@ -1,0 +1,350 @@
+#lang rhombus/static
+
+// Making link graphs of ELF relocatable objects.
+
+import:
+  rhobin/common/bytes_like open
+  rhobin/elf/decode open
+  rhobin/elf/handle open
+  rhobin/elf/private/codes open
+  rhobin/elf/symbol.ReservedSection
+  rhobin/elf/visitor open
+  rhobin/jitlink/private/graph open
+
+export:
+  ElfGraphBuilder
+  elf_graph
+
+// An array of the values of a map from small integers.
+fun kind_table(kinds :: Map) :: Array:
+  def table = Array.make(math.max(& kinds.keys()) + 1, #false)
+  for ((type, kind) in kinds):
+    table[type] := kind
+  table
+
+// The fixup kind for each supported relocation type, or #'none for one that
+// does nothing, indexed by type, with `#false` for other types.
+def x86_64_kinds :: Array:
+  kind_table(
+    {0: #'none,
+     1: #'abs64,           // R_X86_64_64
+     2: #'delta32,         // R_X86_64_PC32
+     4: #'branch32,        // R_X86_64_PLT32
+     9: #'got_delta32,     // R_X86_64_GOTPCREL
+     10: #'abs32u,         // R_X86_64_32
+     11: #'abs32s,         // R_X86_64_32S
+     24: #'delta64,        // R_X86_64_PC64
+     41: #'got_delta32,    // R_X86_64_GOTPCRELX
+     42: #'got_delta32,    // R_X86_64_REX_GOTPCRELX
+     43: #'got_delta32})   // R_X86_64_CODE_4_GOTPCRELX
+
+def aarch64_kinds :: Array:
+  kind_table(
+    {0: #'none,
+     0x101: #'abs64,         // R_AARCH64_ABS64
+     0x102: #'abs32,         // R_AARCH64_ABS32
+     0x103: #'abs16,         // R_AARCH64_ABS16
+     0x104: #'delta64,       // R_AARCH64_PREL64
+     0x105: #'delta32,       // R_AARCH64_PREL32
+     0x106: #'delta16,       // R_AARCH64_PREL16
+     0x107: #'movw_g0,       // R_AARCH64_MOVW_UABS_G0
+     0x108: #'movw_g0_nc,    // R_AARCH64_MOVW_UABS_G0_NC
+     0x109: #'movw_g1,       // R_AARCH64_MOVW_UABS_G1
+     0x10A: #'movw_g1_nc,    // R_AARCH64_MOVW_UABS_G1_NC
+     0x10B: #'movw_g2,       // R_AARCH64_MOVW_UABS_G2
+     0x10C: #'movw_g2_nc,    // R_AARCH64_MOVW_UABS_G2_NC
+     0x10D: #'movw_g3,       // R_AARCH64_MOVW_UABS_G3
+     0x111: #'ldlit19,       // R_AARCH64_LD_PREL_LO19
+     0x112: #'adr21,         // R_AARCH64_ADR_PREL_LO21
+     0x113: #'page21,        // R_AARCH64_ADR_PREL_PG_HI21
+     0x115: #'pageoff12,     // R_AARCH64_ADD_ABS_LO12_NC
+     0x116: #'pageoff12,     // R_AARCH64_LDST8_ABS_LO12_NC
+     0x117: #'tstbr14,       // R_AARCH64_TSTBR14
+     0x118: #'condbr19,      // R_AARCH64_CONDBR19
+     0x11A: #'branch26,      // R_AARCH64_JUMP26
+     0x11B: #'branch26,      // R_AARCH64_CALL26
+     0x11C: #'pageoff12,     // R_AARCH64_LDST16_ABS_LO12_NC
+     0x11D: #'pageoff12,     // R_AARCH64_LDST32_ABS_LO12_NC
+     0x11E: #'pageoff12,     // R_AARCH64_LDST64_ABS_LO12_NC
+     0x12B: #'pageoff12,     // R_AARCH64_LDST128_ABS_LO12_NC
+     0x137: #'got_page21,    // R_AARCH64_ADR_GOT_PAGE
+     0x138: #'got_pageoff12}) // R_AARCH64_LD64_GOT_LO12_NC
+
+// Allocated sections that are not loaded: unwind information, which would be
+// useful only if it were registered with an unwinder.
+def skipped_sections = {#".eh_frame"}
+
+// Section flag bits.
+def SHF_WRITE = 0x1
+def SHF_ALLOC = 0x2
+def SHF_EXECINSTR = 0x4
+def SHF_TLS = 0x400
+
+//==============================================================================
+// What the builder's methods return
+
+// A section, with the index of its block if it's loaded.
+class SectionHandle(parts :~ GraphParts, nm :~ ImmutableBytes, block :~ maybe(Nat)):
+  nonfinal
+  opaque
+  implements Section
+  override property name: nm
+
+class RelocationSectionHandle(rela :~ Boolean):
+  opaque
+  extends SectionHandle
+
+// A symbol, with its index in the graph.
+class SymbolHandle(parts :~ GraphParts, nm :~ ImmutableBytes, index :~ Nat):
+  opaque
+  implements Symbol
+  override property name: nm
+
+//==============================================================================
+// Adds the relocations of `section`, which is loaded, as fixups.
+class RelocationBuilder(
+  parts :~ GraphParts,
+  section :~ SectionHandle,
+  kinds :~ Array,
+  // The index of a symbol at address 0, which a relocation without a symbol
+  // refers to.
+  no_symbol :~ Nat,
+):
+  extends RelocationVisitor
+
+  override method relocation(
+    offset :: Nat,
+    type :: Nat,
+    symbol = #false,
+    addend :: Int = 0,
+  ) :: Void:
+    def who = "jitlink.ElfGraphBuilder.relocations"
+    parts.check_open(who)
+    def target:
+      match symbol
+      | s :: SymbolHandle when s.parts === parts: s.index
+      | #false: no_symbol
+      | ~else:
+          error(~who: who, "not a symbol of the object", error.val(~label: "symbol", symbol))
+    match type < kinds.length() && kinds[type]
+    | #false:
+        error(
+          ~who: who,
+          "unsupported relocation type",
+          error.val(~label: "type", type),
+          error.val(~label: "section", section.nm),
+          error.val(~label: "offset", offset))
+    | #'none: #void
+    | kind: parts.add_fixup(Fixup(section.block, offset, kind, target, addend))
+
+//==============================================================================
+// Makes a graph of the object that it visits, which `finish` returns.
+class ElfGraphBuilder():
+  extends ObjectVisitor
+  nonfinal
+
+  private field parts :~ GraphParts: GraphParts()
+  private field symtab :~ maybe(SectionHandle): #false
+  private field no_symbol :~ Nat: parts.add_symbol(LinkSymbol(#"", #'local, Absolute(0)))
+
+  override method set_header(
+    given_machine :: Machine,
+    ~cls: cls :: Class = #'elf64,
+    ~byte_order: byte_order :: ByteOrder = #'little,
+    ~os_abi: os_abi = #'none,
+    ~abi_version: abi_version = 0,
+    ~flags: flags = 0,
+  ) :: Void:
+    def who = "jitlink.ElfGraphBuilder.set_header"
+    unless cls == #'elf64 && byte_order == #'little
+    | error(~who: who, "ELF object is not 64-bit and little-endian")
+    // A number that has a symbol means the same as the symbol, so an enumerated
+    // value is compared with symbols only in the form that decoding gives it.
+    def machine = if given_machine is_a Int | decode_machine(given_machine) | given_machine
+    parts.set_arch(
+      who,
+      match machine
+      | #'x86_64: #'x86_64
+      | #'aarch64: #'aarch64
+      | ~else: error(~who: who, "unsupported ELF machine", error.val(~label: "machine", machine)))
+
+  //----------------------------------------------------------------------------
+  // Sections, each of which becomes a block if it's loaded
+
+  private method add_loadable(
+    who :~ String, name :~ ImmutableBytes, flags :~ Set, alignment :~ Nat, size :~ Nat,
+    content :~ maybe(ImmutableBytes),
+  ) :~ SectionHandle:
+    parts.check_open(who)
+    def flag_bits = encode_section_flags(flags)
+    fun has(flag :~ Int) :~ Boolean:
+      (flag_bits bits.and flag) != 0
+    if !has(SHF_ALLOC) || name in skipped_sections
+    | SectionHandle(parts, name, #false)
+    | when has(SHF_TLS)
+      | error(
+          ~who: who, "thread-local storage is not supported", error.val(~label: "section", name))
+      def block_alignment = math.max(alignment, 1)
+      check_alignment(who, name, block_alignment)
+      def kind:
+        cond
+        | !content: #'zero
+        | has(SHF_EXECINSTR): #'code
+        | has(SHF_WRITE): #'data
+        | ~else: #'rodata
+      SectionHandle(parts, name, parts.add_block(Block(name, kind, content, size, block_alignment)))
+
+  // Adds a section that is never loaded.
+  private method add_table(who :~ String, name :~ ImmutableBytes) :~ SectionHandle:
+    parts.check_open(who)
+    SectionHandle(parts, name, #false)
+
+  override method section(
+    name :: bytes_like,
+    ~type: type = #'progbits,
+    ~flags: flags :: Set.of(SectionFlag) = Set{},
+    ~address: address = 0,
+    ~alignment: alignment :: Nat = 1,
+    ~entry_size: entry_size = 0,
+    ~info: info = 0,
+    ~content: content :: bytes_snapshot = #"",
+  ) :: Section:
+    add_loadable(
+      "jitlink.ElfGraphBuilder.section", name, flags, alignment, content.length(), content)
+
+  override method nobits_section(
+    name :: bytes_like,
+    size :: Nat,
+    ~flags: flags :: Set.of(SectionFlag) = Set{},
+    ~address: address = 0,
+    ~alignment: alignment :: Nat = 1,
+  ) :: Section:
+    add_loadable(
+      "jitlink.ElfGraphBuilder.nobits_section", name, flags, alignment, size, #false)
+
+  override method string_table(name :: bytes_like, ~& _) :: Section:
+    add_table("jitlink.ElfGraphBuilder.string_table", name)
+
+  override method symbol_table(name :: bytes_like, ~& _) :: Section:
+    def who = "jitlink.ElfGraphBuilder.symbol_table"
+    when symtab
+    | error(~who: who, "object has more than one symbol table", error.val(~label: "name", name))
+    def table = add_table(who, name)
+    symtab := table
+    table
+
+  override method symbol_index_table(name :: bytes_like, ~& _) :: Section:
+    add_table("jitlink.ElfGraphBuilder.symbol_index_table", name)
+
+  override method relocation_section(
+    name :: bytes_like,
+    ~rela: rela :: Boolean = #true,
+    ~flags: flags = Set{},
+    ~address: address = 0,
+    ~alignment: alignment = 1,
+  ) :: Section:
+    parts.check_open("jitlink.ElfGraphBuilder.relocation_section")
+    RelocationSectionHandle(parts, name, #false, rela)
+
+  override method group_section(name :: bytes_like, ~& _) :: Section:
+    add_table("jitlink.ElfGraphBuilder.group_section", name)
+
+  //----------------------------------------------------------------------------
+  // Symbols and relocations
+
+  private method as_section(who :~ String, section) :~ SectionHandle:
+    match section
+    | s :: SectionHandle when s.parts === parts: s
+    | ~else: error(~who: who, "not a section of the object", error.val(~label: "section", section))
+
+  private method check_symbol_table(who :~ String, section) :~ Void:
+    unless symtab && section === symtab
+    | error(
+        ~who: who, "not the symbol table of the object", error.val(~label: "section", section))
+
+  override method symbol(
+    symbol_table :: Section,
+    name :: bytes_like,
+    ~section: section :: (Section || Any.of(#'undefined, #'absolute, #'common)
+                            || ReservedSection) = #'undefined,
+    ~value: value :: Nat = 0,
+    ~size: size :: Nat = 0,
+    ~type: given_type :: SymbolType = #'notype,
+    ~binding: given_binding :: SymbolBinding = #'local,
+    ~visibility: visibility = #'default,
+    ~other: other = 0,
+  ) :: Symbol:
+    def who = "jitlink.ElfGraphBuilder.symbol"
+    parts.check_open(who)
+    check_symbol_table(who, symbol_table)
+    check_symbol(who, name, value)
+    fun fail(msg, detail, ...):
+      error(~who: who, msg, error.val(~label: "symbol", name), detail, ...)
+    def type = if given_type is_a Int | decode_symbol_type(given_type) | given_type
+    match type
+    | #'tls: fail("thread-local storage is not supported")
+    | #'gnu_ifunc: fail("indirect functions are not supported")
+    | ~else: #void
+    def binding = if given_binding is_a Int | decode_symbol_binding(given_binding) | given_binding
+    def scope:
+      match binding
+      | #'local: #'local
+      | #'global: #'global
+      | #'weak: #'weak
+      // A unique symbol is defined by each object that uses it (in a COMDAT
+      // group), like a weak one, but referred to like any other.
+      | #'gnu_unique: (if section == #'undefined | #'global | #'weak)
+      | b: fail("unsupported symbol binding", error.val(~label: "binding", b))
+    // A section symbol has an empty name, but its section's name is more useful
+    // in errors.
+    def (definition, link_name):
+      match section
+      | #'undefined: values(#'undefined, name)
+      | #'absolute: values(Absolute(value), name)
+      | #'common: values(Common(size, math.max(value, 1)), name)
+      | _ :: ReservedSection: fail("unsupported symbol section")
+      | ~else:
+          def s = as_section(who, section)
+          values(
+            match s.block
+            | b :: Nat: Defined(b, value)
+            | ~else: Unloaded(s.nm),
+            if type == #'section | s.nm | name)
+    SymbolHandle(parts, name, parts.add_symbol(LinkSymbol(link_name, scope, definition)))
+
+  override method relocations(
+    relocation_section :: Section,
+    symbol_table :: Section,
+    target :: Section,
+  ) :: RelocationVisitor:
+    def who = "jitlink.ElfGraphBuilder.relocations"
+    parts.check_open(who)
+    def rela:
+      match relocation_section
+      | r :: RelocationSectionHandle when r.parts === parts: r.rela
+      | ~else:
+          error(
+            ~who: who,
+            "not a relocation section of the object",
+            error.val(~label: "section", relocation_section))
+    check_symbol_table(who, symbol_table)
+    def section = as_section(who, target)
+    if section.block
+    | unless rela
+      | error(
+          ~who: who,
+          "relocations without addends are not supported",
+          error.val(~label: "section", relocation_section.name))
+      RelocationBuilder(
+        parts, section, if parts.arch == #'x86_64 | x86_64_kinds | aarch64_kinds, no_symbol)
+    | // Does nothing.
+      RelocationVisitor()
+
+  override method finish() :: LinkGraph:
+    parts.check_open("jitlink.ElfGraphBuilder.finish")
+    parts.finish()
+
+//==============================================================================
+// A link graph of the object in an object file.
+fun elf_graph(source :: Bytes || Port.Input) :: LinkGraph:
+  decode(source, ElfGraphBuilder())

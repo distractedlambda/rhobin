@@ -13,7 +13,7 @@ import:
   lib("racket/file.rkt") as file
   lib("racket/system.rkt") as system
   rhobin/common/binary open
-  rhobin/elf
+  rhobin/elf/header.Machine
   rhobin/jitlink/private/graph open
   rhombus/envvar
   rhombus/random open
@@ -166,12 +166,12 @@ fun split_value(t :: Type, value :: Int, place :: Int, addend :: Int) :: values(
 
 // Relocates the content of `t` at `place`, returning the result or an error
 // message.
-fun relocate(machine :: elf.Machine, t :: Type, s :: Nat, a :: Int, place :: Int) :: Bytes || String:
+fun relocate(machine :: Machine, t :: Type, s :: Nat, a :: Int, place :: Int) :: Bytes || String:
   def obj:
     elf_object(
       machine,
       [code(t.content)],
-      [elf.Symbol(~name: "s", ~section: #'absolute, ~value: s)],
+      [ElfSymbol(~name: "s", ~section: #'absolute, ~value: s)],
       {0: [[0, t.number, "s", a]]})
   def mutable result :: Bytes || String = ""
   def message:
@@ -261,7 +261,7 @@ block:
 // The global offset table
 
 // Where a relocated reference to a GOT entry leads, as an offset in the image.
-fun got_offset(image :: Bytes, base :: Int, machine :: elf.Machine, i :: Nat) :: Int:
+fun got_offset(image :: Bytes, base :: Int, machine :: Machine, i :: Nat) :: Int:
   match machine
   | #'aarch64:
       def adrp = AdrField(4096).ref(image.subbytes(8 * i, 8 * i + 4))
@@ -361,7 +361,7 @@ fun random_value(t :: Type) :: Int:
   n - n mod t.step
 
 // Links one object with every value, each stored in 8 bytes of their own.
-fun compare_with_lld(lld :: Path, machine :: elf.Machine, types :: List.of(Type)):
+fun compare_with_lld(lld :: Path, machine :: Machine, types :: List.of(Type)):
   def sites:
     for List:
       each t in types
@@ -373,7 +373,7 @@ fun compare_with_lld(lld :: Path, machine :: elf.Machine, types :: List.of(Type)
       content.copy_from(8 * i, t.content)
       def (s, a) = split_value(t, value, text + 8 * i, addend)
       values(
-        symbols.add(elf.Symbol(~name: "s" +& i, ~section: #'absolute, ~value: s)),
+        symbols.add(ElfSymbol(~name: "s" +& i, ~section: #'absolute, ~value: s)),
         relocs.add([8 * i, t.number, "s" +& i, a]))
   def obj = elf_object(machine, [code(content, ~alignment: 8)], symbols, {0: relocs})
   def dir = file.#{make-temporary-directory}()
@@ -381,7 +381,7 @@ fun compare_with_lld(lld :: Path, machine :: elf.Machine, types :: List.of(Type)
     def input = Path.add(dir, "in.o")
     def output = Path.add(dir, "out.bin")
     Port.Output.using ~file input:
-      obj.write()
+      Port.Output.current().write_bytes(obj.bytes())
     def err = Port.Output.open_bytes()
     // Values that don't fit are only warnings with --noinhibit-exec.
     parameterize { Port.Output.current_error: err }:
@@ -397,7 +397,7 @@ fun compare_with_lld(lld :: Path, machine :: elf.Machine, types :: List.of(Type)
     def mutable failures = 0
     for ([t :: Type, value, _] in sites, i in 0 ..):
       def [offset, _, _, a] = relocs[i]
-      def s = (symbols[i] :~ elf.Symbol).value
+      def s = (symbols[i] :~ ElfSymbol).value
       def ours = relocate(machine, t, s, a, text + offset)
       def theirs:
         if offset in rejected

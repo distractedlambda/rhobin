@@ -75,11 +75,11 @@ for (parallel in [#false, #true]):
           linker.add_library(libc))
     check linker.resolve("strlen") ~is libc.find("strlen")
 
-  // Of several threads adding the same object, exactly one succeeds, and the
+  // Of several threads adding the same graph, exactly one succeeds, and the
   // object works afterward.
   for (format in formats):
     def linker = new_linker()
-    def bytes = fixture_bytes(host_fixture("basic", format))
+    def graph = fixture_graph("basic", format)
     def successes = Box(0)
     def failures = Box(0)
     run_threads(
@@ -87,7 +87,7 @@ for (parallel in [#false, #true]):
       fun (t):
         for (i in 0 .. 20):
           try:
-            linker.add_object(bytes)
+            linker.add_graph(graph)
             atomic_inc(successes)
             ~catch _ :: Exn.Fail:
               atomic_inc(failures))
@@ -99,9 +99,9 @@ for (parallel in [#false, #true]):
   // namespace agree on which is used.
   for (format in formats):
     def source = new_linker()
-    source.add_object(fixture_bytes(host_fixture("basic", format)))
+    source.add_graph(fixture_graph("basic", format))
     def table = source.resolve("table") // holds 10, where weak_value holds 7
-    def bytes = fixture_bytes(host_fixture("basic", format))
+    def graph = fixture_graph("basic", format)
     for (i in 0 .. 200):
       def linker = new_linker()
       run_threads(
@@ -114,7 +114,7 @@ for (parallel in [#false, #true]):
                 ~catch _ :: Exn.Fail:
                   #void
           | 1:
-              linker.add_object(bytes)
+              linker.add_graph(graph)
           | ~else:
               #void)
       def used = int_fun(linker, "read_weak")()

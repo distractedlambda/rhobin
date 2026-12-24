@@ -100,16 +100,16 @@ for (arch in [#'aarch64, #'x86_64]):
 when host_arch == #'aarch64
 | def linker = jitlink.Linker()
   // add w0, w0, #1; add w0, w0, #10; ret
-  linker.add_object(
+  linker.add_graph(
     elf_object(
-      #'aarch64, [code(words(0x11000400, 0x11002800, 0xD65F03C0))], [global("callee", 0)]))
-  linker.add_object(elf_object(#'aarch64, [zeros(2 ** 28)], [global("gap", 0)]))
+      #'aarch64, [code(words(0x11000400, 0x11002800, 0xD65F03C0))], [global("callee", 0)]).graph())
+  linker.add_graph(elf_object(#'aarch64, [zeros(2 ** 28)], [global("gap", 0)]).graph())
   // b callee; b callee + 4
-  linker.add_object(
+  linker.add_graph(
     elf_object(
       #'aarch64,
       [code(words(0x14000000, 0x14000000))],
       [global("whole", 0), global("tail", 0, 4), undefined("callee")],
-      {0: [[0, 0x11A, "callee", 0], [4, 0x11A, "callee", 4]]}))
+      {0: [[0, 0x11A, "callee", 0], [4, 0x11A, "callee", 4]]}).graph())
   check int_int_fun(linker, "whole")(1) ~is 12
   check int_int_fun(linker, "tail")(1) ~is 11

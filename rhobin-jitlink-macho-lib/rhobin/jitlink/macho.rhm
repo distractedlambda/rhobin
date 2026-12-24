@@ -1,0 +1,502 @@
+#lang rhombus/static
+
+// Making link graphs of Mach-O relocatable objects.
+//
+// Mach-O stores most addends in the contents being fixed up, and refers to a
+// target either by symbol (an "extern" relocation) or by section, in which
+// case the contents hold the target's address within the object's original
+// layout. A section reference becomes a reference to an extra symbol at the
+// start of the section, with the target's offset in the addend.
+
+import:
+  rhobin/common/binary open
+  rhobin/common/bytes_like open
+  rhobin/jitlink/private/graph open
+  rhobin/macho/decode open
+  rhobin/macho/handle open
+  rhobin/macho/private/codes open
+  rhobin/macho/symbol.Alias
+  rhobin/macho/visitor open
+
+export:
+  MachOGraphBuilder
+  macho_graph
+
+// Sections that are not loaded, by segment and by name: data that only a
+// static linker consumes, and unwind information, which would be useful only
+// if it were registered with an unwinder.
+def skipped_segments = {#"__LD", #"__LLVM", #"__DWARF"}
+def skipped_sections = {#"__eh_frame"}
+
+def unsupported_section_types = {
+  #'non_lazy_symbol_pointers,
+  #'lazy_symbol_pointers,
+  #'symbol_stubs,
+  #'lazy_dylib_symbol_pointers,
+  #'interposing,
+  #'init_func_offsets,
+  #'dtrace_dof}
+
+def thread_local_section_types = {
+  #'thread_local_regular,
+  #'thread_local_zerofill,
+  #'thread_local_variables,
+  #'thread_local_variable_pointers,
+  #'thread_local_init_function_pointers}
+
+// Section attribute bits.
+def S_ATTR_SOME_INSTRUCTIONS = 0x400
+def S_ATTR_DEBUG = 0x02000000
+def S_ATTR_PURE_INSTRUCTIONS = 0x80000000
+
+// Symbol description bits.
+def N_WEAK_REF = 0x40
+def N_WEAK_DEF = 0x80
+
+// The name of an external symbol for the linker, without the leading
+// underscore of C names.
+fun external_name(name :~ ImmutableBytes) :~ ImmutableBytes:
+  if name.length() > 0 && name[0] == Char"_".to_int()
+  | immutable_subbytes(name, 1, name.length())
+  | name
+
+// The alignment of a common symbol. One that doesn't state its alignment is
+// aligned to its size, rounded up to a power of 2, as by static linkers, but
+// no more strictly than the smallest page size, which is all that `plan` is
+// sure to support.
+fun common_alignment(size :~ Nat, description :~ Nat) :~ PosInt:
+  match (description bits.(>>) 8) bits.and 0xF
+  | 0:
+      recur loop (alignment = 1):
+        if alignment >= size || alignment == 4096
+        | alignment
+        | loop(2 * alignment)
+  | log2: 2 ** log2
+
+//==============================================================================
+// What the builder's methods return
+
+class SegmentHandle(parts :~ GraphParts, nm :~ ImmutableBytes):
+  opaque
+  implements Segment
+  override property name: nm
+
+// A relocation that is the first of a pair: a SUBTRACTOR, with the index of the
+// symbol to subtract, or an ADDEND, with the addend.
+class Pending(
+  kind :~ Any.of(#'subtractor, #'addend),
+  value :~ Int,
+  offset :~ Nat,
+  type :~ Nat,
+  length :~ Nat)
+
+// A section, and for one that's loaded, the index of its block and that of a
+// symbol at its start.
+class SectionHandle(
+  parts :~ GraphParts,
+  seg_name :~ ImmutableBytes,
+  nm :~ ImmutableBytes,
+  address :~ Nat,
+  // `#false` if it's zero-filled.
+  content :~ maybe(ImmutableBytes),
+  block :~ maybe(Nat),
+  start :~ maybe(Nat),
+):
+  opaque
+  implements Section
+  override property segment_name: seg_name
+  override property name: nm
+  // Kept here rather than in the visitor of the section's relocations, since
+  // there can be several, which add to the same sequence.
+  field pending :~ maybe(Pending): #false
+  property full_name :~ ImmutableBytes: join_names(seg_name, nm)
+
+fun join_names(segment_name :~ Bytes, name :~ Bytes) :~ ImmutableBytes:
+  (segment_name ++ #"," ++ name).snapshot()
+
+// A symbol, with its index in the graph.
+class SymbolHandle(parts :~ GraphParts, nm :~ ImmutableBytes, index :~ Nat):
+  opaque
+  implements Symbol
+  override property name: nm
+
+//==============================================================================
+def relocations_who = "jitlink.MachOGraphBuilder.relocations"
+
+fun relocation_error(section :~ SectionHandle, offset :~ Nat, type :~ Nat, msg :~ String):
+  error(
+    ~who: relocations_who,
+    msg,
+    error.val(~label: "section", section.full_name),
+    error.val(~label: "offset", offset),
+    error.val(~label: "type", type))
+
+fun unpaired_error(section :~ SectionHandle, p :~ Pending):
+  relocation_error(
+    section, p.offset, p.type,
+    match p.kind
+    | #'subtractor: "SUBTRACTOR relocation is not followed by a matching UNSIGNED"
+    | #'addend: "ADDEND relocation is not followed by a matching relocation")
+
+// Adds the relocations of `section`, which is loaded and has contents, as
+// fixups.
+class RelocationBuilder(parts :~ GraphParts, section :~ SectionHandle):
+  extends RelocationVisitor
+
+  override method symbol_relocation(
+    offset :: Nat,
+    type :: Int.in(0, 15),
+    length :: Int.in(0, 3),
+    symbol :: Symbol,
+    pc_relative :: Boolean = #false,
+  ) :: Void:
+    match symbol
+    | s :: SymbolHandle when s.parts === parts: add(offset, type, length, s, pc_relative)
+    | ~else:
+        error(
+          ~who: relocations_who, "not a symbol of the object", error.val(~label: "symbol", symbol))
+
+  override method section_relocation(
+    offset :: Nat,
+    type :: Int.in(0, 15),
+    length :: Int.in(0, 3),
+    target :: Section,
+    pc_relative :: Boolean = #false,
+  ) :: Void:
+    match target
+    | s :: SectionHandle when s.parts === parts: add(offset, type, length, s, pc_relative)
+    | ~else:
+        error(
+          ~who: relocations_who,
+          "not a section of the object",
+          error.val(~label: "section", target))
+
+  override method number_relocation(
+    offset :: Nat,
+    type :: Int.in(0, 15),
+    length :: Int.in(0, 3),
+    number :: Int.in(0, 0xFFFFFF),
+    pc_relative :: Boolean = #false,
+  ) :: Void:
+    add(offset, type, length, number, pc_relative)
+
+  override method scattered_relocation(
+    offset :: Nat, type :: Nat, length, address, pc_relative = #false,
+  ):
+    relocation_error(section, offset, type, "scattered relocations are not supported")
+
+  // Adds a relocation whose target is a `SymbolHandle`, a `SectionHandle`, or a
+  // number, or keeps it if it's the first of a pair.
+  private method add(
+    offset :~ Nat, type :~ Nat, length :~ Nat, target, pc_relative :~ Boolean,
+  ) :~ Void:
+    parts.check_open(relocations_who)
+    def content :~ ImmutableBytes = section.content
+    fun fail(msg :~ String):
+      relocation_error(section, offset, type, msg)
+    fun check_span() :~ Void:
+      unless offset + (1 bits.(<<) length) <= content.length()
+      | fail("relocation is outside its section")
+    fun check_form(expected_pc_relative :~ Boolean) :~ Void:
+      unless pc_relative == expected_pc_relative && length == 2
+      | fail("unsupported relocation form")
+    // The contents at the relocation, as a signed integer of its length.
+    fun stored() :~ Int:
+      check_span()
+      match length
+      | 3: s64_ref(content, offset, #false)
+      | 2: s32_ref(content, offset, #false)
+      | ~else: fail("unsupported relocation length")
+    fun symbol_index() :~ Nat:
+      match target
+      | s :: SymbolHandle: s.index
+      | ~else: fail("relocation must refer to a symbol")
+    fun fixup(kind :~ FixupKind, i :~ Nat, addend :~ Int, minus :~ maybe(Nat) = #false) :~ Void:
+      parts.add_fixup(Fixup(section.block, offset, kind, i, addend, minus))
+    // A fixup of the target, given its addend if it's a symbol, or if it's a
+    // section, the address that it stands for in the object's original layout.
+    fun target_fixup(
+      kind :~ FixupKind, addend :~ Int, address :~ Int, minus :~ maybe(Nat) = #false,
+    ) :~ Void:
+      match target
+      | s :: SymbolHandle: fixup(kind, s.index, addend, minus)
+      | s :: SectionHandle when s.start: fixup(kind, s.start, address - s.address, minus)
+      | ~else: fail("relocation refers to a section that is not loaded")
+    // An absolute pointer to the target, with an addend in the contents.
+    fun pointer(minus :~ maybe(Nat)) :~ Void:
+      def kind:
+        match length
+        | 3: #'abs64
+        | 2: #'abs32
+        | ~else: fail("unsupported relocation length")
+      when pc_relative
+      | fail("unsupported PC-relative relocation")
+      def value = stored()
+      target_fixup(kind, value, value, minus)
+    // An AArch64 instruction that refers to a symbol.
+    fun instruction(kind :~ FixupKind, is_pc_relative :~ Boolean, addend :~ Int = 0) :~ Void:
+      check_span()
+      check_form(is_pc_relative)
+      fixup(kind, symbol_index(), addend)
+    fun paired_instruction(addend :~ Int) :~ maybe(Void):
+      match type
+      | 2: instruction(#'branch26, #true, addend)
+      | 3: instruction(#'page21, #true, addend)
+      | 4: instruction(#'pageoff12, #false, addend)
+      | ~else: #false
+    fun begin_pair(kind, value :~ Int) :~ Void:
+      section.pending := Pending(kind, value, offset, type, length)
+
+    fun aarch64_relocation() :~ Void:
+      match type
+      | 0: pointer(#false)
+      | 1: begin_pair(#'subtractor, symbol_index())
+      | 5: instruction(#'got_page21, #true)
+      | 6: instruction(#'got_pageoff12, #false)
+      | 7: instruction(#'got_delta32, #true)
+      | 8 || 9: fail("thread-local storage is not supported")
+      | 10:
+          match target
+          | n :: Nat: begin_pair(#'addend, if n >= 2 ** 23 | n - 2 ** 24 | n)
+          | ~else: fail("ADDEND relocation must have a number")
+      | ~else: paired_instruction(0) || fail("unsupported relocation type")
+
+    // Other than UNSIGNED and SUBTRACTOR, each is PC-relative and 32 bits; the
+    // contents hold an addend, which (in the form of `FixupKind`) is relative to
+    // the end of the 32-bit field.
+    fun x86_64_relocation() :~ Void:
+      match type
+      | 0: pointer(#false)
+      | 5: begin_pair(#'subtractor, symbol_index())
+      | ~else:
+          check_form(#true)
+          def value = stored()
+          match type
+          | 3 || 4: fixup(#'got_delta32, symbol_index(), value - 4)
+          // BRANCH, SIGNED, SIGNED_1, SIGNED_2, and SIGNED_4, where SIGNED_n has n
+          // bytes of the instruction after the field. For a section-relative
+          // target, the contents are already the displacement that is right for
+          // the original layout, whatever n is, so all that matters is how much
+          // farther apart the field and the target's section are now.
+          | 1 || 2 || 6 || 7 || 8:
+              target_fixup(
+                if type == 2 | #'branch32 | #'delta32,
+                value - 4,
+                section.address + offset + value)
+          | 9: fail("thread-local storage is not supported")
+          | ~else: fail("unsupported relocation type")
+
+    match section.pending
+    | p :: Pending:
+        match p.kind
+        | #'subtractor:
+            unless type == 0 && offset == p.offset && length == p.length
+            | unpaired_error(section, p)
+            pointer(p.value)
+        | #'addend:
+            unless offset == p.offset && paired_instruction(p.value)
+            | unpaired_error(section, p)
+        section.pending := #false
+    | ~else:
+        if parts.arch == #'aarch64 | aarch64_relocation() | x86_64_relocation()
+    #void
+
+//==============================================================================
+// Makes a graph of the object that it visits, which `finish` returns.
+class MachOGraphBuilder():
+  extends ObjectVisitor
+  nonfinal
+
+  private field parts :~ GraphParts: GraphParts()
+  // The sections whose relocations have been visited.
+  private field relocated :~ PairList: PairList[]
+
+  override method set_header(
+    given_cpu_type :: CpuType,
+    ~cls: cls :: Class = #'macho64,
+    ~byte_order: byte_order :: ByteOrder = #'little,
+    ~cpu_subtype: cpu_subtype = 0,
+    ~flags: flags = Set{},
+  ) :: Void:
+    def who = "jitlink.MachOGraphBuilder.set_header"
+    unless cls == #'macho64 && byte_order == #'little
+    | error(~who: who, "Mach-O object is not 64-bit and little-endian")
+    // A number that has a symbol means the same as the symbol, so an enumerated
+    // value is compared with symbols only in the form that decoding gives it.
+    def cpu_type = if given_cpu_type is_a Int | decode_cpu_type(given_cpu_type) | given_cpu_type
+    parts.set_arch(
+      who,
+      match cpu_type
+      | #'x86_64: #'x86_64
+      | #'arm64: #'aarch64
+      | ~else:
+          error(~who: who, "unsupported Mach-O CPU type", error.val(~label: "CPU type", cpu_type)))
+
+  //----------------------------------------------------------------------------
+  // Sections, each of which becomes a block if it's loaded
+
+  override method segment(
+    name :: bytes_like = #"",
+    ~max_protection: max_protection = 7,
+    ~initial_protection: initial_protection = 7,
+    ~flags: flags = 0,
+  ) :: Segment:
+    parts.check_open("jitlink.MachOGraphBuilder.segment")
+    SegmentHandle(parts, name)
+
+  private method add_section(
+    who :~ String,
+    segment,
+    segment_name :~ ImmutableBytes,
+    name :~ ImmutableBytes,
+    given_type :~ SectionType,
+    attributes :~ Set,
+    address :~ Nat,
+    alignment :~ PosInt,
+    size :~ Nat,
+    content :~ maybe(ImmutableBytes),
+  ) :~ SectionHandle:
+    parts.check_open(who)
+    match segment
+    | s :: SegmentHandle when s.parts === parts: #void
+    | ~else:
+        error(~who: who, "not a segment of the object", error.val(~label: "segment", segment))
+    def attribute_bits = encode_section_attributes(attributes)
+    fun has(attribute :~ Int) :~ Boolean:
+      (attribute_bits bits.and attribute) != 0
+    if segment_name in skipped_segments || name in skipped_sections || has(S_ATTR_DEBUG)
+    | SectionHandle(parts, segment_name, name, address, content, #false, #false)
+    | def full_name = join_names(segment_name, name)
+      def type = if given_type is_a Int | decode_section_type(given_type) | given_type
+      when type in thread_local_section_types
+      | error(
+          ~who: who,
+          "thread-local storage is not supported",
+          error.val(~label: "section", full_name))
+      when type in unsupported_section_types
+      | error(
+          ~who: who,
+          "unsupported section type",
+          error.val(~label: "section", full_name),
+          error.val(~label: "type", type))
+      check_alignment(who, full_name, alignment)
+      def kind:
+        cond
+        | !content: #'zero
+        | has(S_ATTR_PURE_INSTRUCTIONS) || has(S_ATTR_SOME_INSTRUCTIONS): #'code
+        | segment_name == #"__TEXT" || segment_name == #"__DATA_CONST": #'rodata
+        | ~else: #'data
+      def block = parts.add_block(Block(full_name, kind, content, size, alignment))
+      def start = parts.add_symbol(LinkSymbol(full_name, #'local, Defined(block, 0)))
+      SectionHandle(parts, segment_name, name, address, content, block, start)
+
+  override method section(
+    segment :: Segment,
+    segment_name :: bytes_like,
+    name :: bytes_like,
+    ~type: type :: SectionType = #'regular,
+    ~attributes: attributes :: Set.of(SectionAttribute) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: PosInt = 1,
+    ~reserved2: reserved2 = 0,
+    ~content: content :: bytes_snapshot = #"",
+  ) :: Section:
+    add_section(
+      "jitlink.MachOGraphBuilder.section", segment, segment_name, name, type, attributes, address,
+      alignment, content.length(), content)
+
+  override method zerofill_section(
+    segment :: Segment,
+    segment_name :: bytes_like,
+    name :: bytes_like,
+    size :: Nat,
+    ~type: type :: SectionType = #'zerofill,
+    ~attributes: attributes :: Set.of(SectionAttribute) = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: PosInt = 1,
+  ) :: Section:
+    add_section(
+      "jitlink.MachOGraphBuilder.zerofill_section", segment, segment_name, name, type, attributes,
+      address, alignment, size, #false)
+
+  //----------------------------------------------------------------------------
+  // Symbols and relocations
+
+  private method as_section(who :~ String, section) :~ SectionHandle:
+    match section
+    | s :: SectionHandle when s.parts === parts: s
+    | ~else: error(~who: who, "not a section of the object", error.val(~label: "section", section))
+
+  override method symbol(
+    name :: bytes_like,
+    ~section: section :: (Section || Any.of(#'undefined, #'absolute, #'prebound)
+                            || Alias) = #'undefined,
+    ~value: value :: Nat = 0,
+    ~external: external :: Boolean = #false,
+    ~private_external: private_external = #false,
+    ~description: description :: Int.in(0, 0xFFFF) = 0,
+  ) :: Symbol:
+    def who = "jitlink.MachOGraphBuilder.symbol"
+    parts.check_open(who)
+    check_symbol(who, name, value)
+    def scope:
+      cond
+      | !external: #'local
+      | section == #'undefined:
+          if (description bits.and N_WEAK_REF) != 0 | #'weak | #'global
+      | (description bits.and N_WEAK_DEF) != 0: #'weak
+      | ~else: #'global
+    fun unsupported():
+      error(
+        ~who: who,
+        "unsupported kind of symbol",
+        error.val(~label: "symbol", name),
+        error.val(~label: "section", section))
+    def definition:
+      match section
+      | #'undefined:
+          if external && value > 0
+          | Common(value, common_alignment(value, description))
+          | #'undefined
+      | #'absolute: Absolute(value)
+      | #'prebound || (_ :: Alias): unsupported()
+      | ~else:
+          def s = as_section(who, section)
+          match s.block
+          | b :: Nat: Defined(b, value - s.address)
+          | ~else: Unloaded(s.full_name)
+    def link_name = if external | external_name(name) | name
+    SymbolHandle(parts, name, parts.add_symbol(LinkSymbol(link_name, scope, definition)))
+
+  // A debugging symbol, which relocations don't refer to.
+  override method stab(name :: bytes_like, type, ~& _) :: Symbol:
+    parts.check_open("jitlink.MachOGraphBuilder.stab")
+    SymbolHandle(
+      parts, name, parts.add_symbol(LinkSymbol(name, #'local, Unloaded(#"(stab)"))))
+
+  override method relocations(section :: Section) :: RelocationVisitor:
+    parts.check_open(relocations_who)
+    def s = as_section(relocations_who, section)
+    unless s.content
+    | error(
+        ~who: relocations_who,
+        "section without contents cannot have relocations",
+        error.val(~label: "section", s.full_name))
+    if s.block
+    | relocated := PairList.cons(s, relocated)
+      RelocationBuilder(parts, s)
+    | // Does nothing.
+      RelocationVisitor()
+
+  override method finish() :: LinkGraph:
+    parts.check_open("jitlink.MachOGraphBuilder.finish")
+    for (s :~ SectionHandle in relocated):
+      match s.pending
+      | p :: Pending: unpaired_error(s, p)
+      | ~else: #void
+    parts.finish()
+
+//==============================================================================
+// A link graph of the object in an object file.
+fun macho_graph(source :: Bytes || Port.Input) :: LinkGraph:
+  decode(source, MachOGraphBuilder())

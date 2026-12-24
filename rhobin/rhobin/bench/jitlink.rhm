@@ -1,20 +1,21 @@
 #lang rhombus/static
 
 // Benchmarks for `rhobin/jitlink`: adding the tests' fixtures to a linker,
-// linking (without loading) a synthetic object large enough that per-symbol
-// and per-relocation costs dominate, and resolving symbols.
+// decoding and linking (without loading) a synthetic object large enough that
+// per-symbol and per-relocation costs dominate, and resolving symbols.
 //
 //   racket rhobin/rhobin/bench/jitlink.rhm --help
 
 import:
-  ffi open
-  rhobin/elf
-  rhobin/jitlink
-  rhobin/common/binary open
-  rhobin/jitlink/private/elf open
-  rhobin/jitlink/private/link open
-  "harness.rhm" open
   "../tests/jitlink/common.rhm" open
+  "harness.rhm" open
+  ffi open
+  rhobin/common/binary open
+  rhobin/common/bytes_like open
+  rhobin/elf/builder as elf_builder
+  rhobin/elf/visitor as elf_visitor
+  rhobin/jitlink
+  rhobin/jitlink/private/link open
 
 export:
   benchmarks
@@ -38,10 +39,11 @@ def external_count = 100
 fun external_name(i :: Nat) :: String:
   "external_" +& i
 
-// An object with `count` functions, each of which takes the address of its
-// own variable and then jumps to one of the external functions, along with a
-// table of pointers to the functions.
-fun synthetic_object(arch :: Symbol, count :: Nat) :: elf.Object:
+// Visits an object with `count` functions, each of which takes the address of
+// its own variable and then jumps to one of the external functions, along with
+// a table of pointers to the functions, and returns what the visitor's `finish`
+// does.
+fun synthetic_object(arch :: Symbol, count :: Nat) :: Function.of_arity(1):
   def aarch64 = arch == #'aarch64
   // On AArch64, `adrp x0, var; add x0, x0, :lo12:var; b external`; on x86-64,
   // `lea var(%rip), %rax; jmp external`.
@@ -54,59 +56,63 @@ fun synthetic_object(arch :: Symbol, count :: Nat) :: elf.Object:
       u32_set(code, pos + 4, 0x91000000, #false)
       u32_set(code, pos + 8, 0x14000000, #false)
     | code.copy_from(pos, #"\x48\x8D\x05\0\0\0\0\xE9\0\0\0\0")
-  // Symbols: the sections, then the functions and variables (local), then
-  // the functions again (global), then the externals.
-  def text = 3
-  def data = 4
-  def table = 5
-  def symbols :: List.of(elf.Symbol):
-    [elf.Symbol(~type: #'section, ~section: text),
-     elf.Symbol(~type: #'section, ~section: data)]
-      ++ (for List (i in 0 .. count):
-            elf.Symbol(~name: "var_" +& i, ~value: 8 * i, ~size: 8, ~type: #'object, ~section: data))
-      ++ (for List (i in 0 .. count):
-            elf.Symbol(
-              ~name: "function_" +& i, ~value: i * code_size, ~size: code_size,
-              ~type: #'func, ~binding: #'global, ~section: text))
-      ++ (for List (i in 0 .. external_count):
-            elf.Symbol(~name: external_name(i), ~binding: #'global))
-  def var_symbol = 2
-  def function_symbol = 2 + count
-  def external_symbol = 2 + 2 * count
-  def text_relocations :: List.of(elf.Relocation):
-    for values(acc :: List = []) (i in 0 .. count):
-      def pos = i * code_size
-      def var = var_symbol + i
-      def ext = external_symbol + i mod external_count
-      acc
-        ++ (if aarch64
-            | [elf.Relocation(~offset: pos, ~type: 0x113, ~symbol: var),
-               elf.Relocation(~offset: pos + 4, ~type: 0x115, ~symbol: var),
-               elf.Relocation(~offset: pos + 8, ~type: 0x11A, ~symbol: ext)]
-            | [elf.Relocation(~offset: pos + 3, ~type: 2, ~symbol: var, ~addend: -4),
-               elf.Relocation(~offset: pos + 8, ~type: 4, ~symbol: ext, ~addend: -4)])
-  def table_relocations :: List.of(elf.Relocation):
+  def names:
     for List (i in 0 .. count):
-      elf.Relocation(
-        ~offset: 8 * i, ~type: if aarch64 | 0x101 | 1, ~symbol: function_symbol + i)
-  elf.Object(
-    ~machine: arch,
-    ~section_names: 0,
-    ~sections: [
-      elf.StringTableSection(~name: ".strtab"),
-      elf.SymbolTableSection(~name: ".symtab", ~string_table: 0, ~symbols: symbols),
-      elf.RelocationSection(
-        ~name: ".rela.text", ~symbol_table: 1, ~target: text, ~relocations: text_relocations),
-      elf.RawSection(
-        ~name: ".text", ~flags: {#'alloc, #'execinstr}, ~alignment: 4,
-        ~content: code.snapshot()),
-      elf.NoBitsSection(~name: ".bss", ~flags: {#'alloc, #'write}, ~alignment: 8, ~size: 8 * count),
-      elf.RawSection(
-        ~name: ".data.rel.ro", ~flags: {#'alloc, #'write}, ~alignment: 8,
-        ~content: Bytes.make(8 * count, 0).snapshot()),
-      elf.RelocationSection(
-        ~name: ".rela.data.rel.ro", ~symbol_table: 1, ~target: table,
-        ~relocations: table_relocations)])
+      [to_bytes_like("var_" +& i), to_bytes_like("function_" +& i)]
+  def external_names = for List (i in 0 .. external_count): to_bytes_like(external_name(i))
+  def content = code.snapshot()
+  def table_content = Bytes.make(8 * count, 0).snapshot()
+  fun (v :: elf_visitor.ObjectVisitor):
+    v.set_header(arch)
+    def strtab = v.string_table(".strtab")
+    def symtab = v.symbol_table(".symtab")
+    def rela_text = v.relocation_section(".rela.text")
+    def text = v.section(".text", ~flags: {#'alloc, #'execinstr}, ~alignment: 4, ~content: content)
+    def bss = v.nobits_section(".bss", 8 * count, ~flags: {#'alloc, #'write}, ~alignment: 8)
+    def table:
+      v.section(
+        ".data.rel.ro", ~flags: {#'alloc, #'write}, ~alignment: 8, ~content: table_content)
+    def rela_table = v.relocation_section(".rela.data.rel.ro")
+    v.set_section_names(strtab)
+    v.set_string_table(symtab, strtab)
+    def vars = Array.make(count, #false)
+    def functions = Array.make(count, #false)
+    def externals = Array.make(external_count, #false)
+    v.symbol(symtab, #"", ~type: #'section, ~section: text)
+    v.symbol(symtab, #"", ~type: #'section, ~section: bss)
+    for ([name, _] in names, i in 0 ..):
+      vars[i] := v.symbol(symtab, name, ~value: 8 * i, ~size: 8, ~type: #'object, ~section: bss)
+    for ([_, name] in names, i in 0 ..):
+      functions[i] := v.symbol(
+        symtab, name, ~value: i * code_size, ~size: code_size, ~type: #'func, ~binding: #'global,
+        ~section: text)
+    for (name in external_names, i in 0 ..):
+      externals[i] := v.symbol(symtab, name, ~binding: #'global)
+    block:
+      def r :: elf_visitor.RelocationVisitor = v.relocations(rela_text, symtab, text)
+      for (i in 0 .. count):
+        def pos = i * code_size
+        def var = vars[i]
+        def ext = externals[i mod external_count]
+        if aarch64
+        | r.relocation(pos, 0x113, var)
+          r.relocation(pos + 4, 0x115, var)
+          r.relocation(pos + 8, 0x11A, ext)
+        | r.relocation(pos + 3, 2, var, -4)
+          r.relocation(pos + 8, 4, ext, -4)
+      r.finish()
+    block:
+      def r :: elf_visitor.RelocationVisitor = v.relocations(rela_table, symtab, table)
+      def type = if aarch64 | 0x101 | 1
+      for (i in 0 .. count):
+        r.relocation(8 * i, type, functions[i])
+      r.finish()
+    v.finish()
+
+fun object_file(visit :: Function.of_arity(1)) :: Bytes:
+  def out = Port.Output.open_bytes()
+  visit(elf_builder.ObjectBuilder(out))
+  out.get_bytes()
 
 fun external_address(name :: Bytes) :: Int:
   0x7F12_0000_0000 + 16 * name.length()
@@ -119,43 +125,49 @@ fun fixture_benchmarks() :: List.of(Benchmark):
       "jitlink/add/" ++ name,
       fun ():
         def bstr = fixture_bytes(name)
+        def read = if format == "elf" | jitlink.elf_graph | jitlink.macho_graph
         def strlen = Lib.load(#false).find("strlen")
         Workload(
           fun ():
             def linker = jitlink.Linker()
             linker.define("callback", strlen)
             linker.define("strlen", strlen)
-            linker.add_object(bstr),
+            linker.add_graph(read(bstr)),
           ~bytes: bstr.length()))
 
 fun synthetic_benchmarks(count :: Nat) :: List.of(Benchmark):
   def label = "synthetic-" +& (count div 1000) +& "k"
-  def link_benchmarks:
-    for List (arch in [#'aarch64, #'x86_64]):
-      def object = memo(fun (): synthetic_object(arch, count))
-      Benchmark(
-        "jitlink/link/" ++ label ++ "-" +& arch,
-        fun ():
-          def obj :: elf.Object = object()
-          Workload(
-            fun ():
-              def graph = elf_graph(obj, ~who: "bench")
-              def p = plan(
-                graph, ~defined: fun (_): #false, ~lookup: external_address, ~page_size: 4096,
-                ~who: "bench")
-              build(p, 0x7F34_5678_0000, ~who: "bench")))
-  link_benchmarks.add(
-    Benchmark(
-      "jitlink/add/" ++ label,
-      fun ():
-        def obj :: elf.Object = synthetic_object(host_arch, count)
-        def strlen = Lib.load(#false).find("strlen")
-        Workload(
+  fun arch_benchmarks(arch :: Symbol) :: List.of(Benchmark):
+    def object = memo(fun (): synthetic_object(arch, count))
+    [Benchmark(
+       "jitlink/decode/" ++ label ++ "-" +& arch,
+       fun ():
+         def bstr = object_file(object())
+         Workload(fun (): jitlink.elf_graph(bstr), ~bytes: bstr.length())),
+     // Making a graph without an object file, and linking it.
+     Benchmark(
+       "jitlink/link/" ++ label ++ "-" +& arch,
+       fun ():
+         def visit :: Function = object()
+         Workload(
+           fun ():
+             def graph = visit(jitlink.ElfGraphBuilder())
+             def p = plan(
+               graph, ~defined: fun (_): #false, ~lookup: external_address, ~page_size: 4096,
+               ~who: "bench")
+             build(p, 0x7F34_5678_0000, ~who: "bench")))]
+  arch_benchmarks(#'aarch64) ++ arch_benchmarks(#'x86_64)
+    ++ [Benchmark(
+          "jitlink/add/" ++ label,
           fun ():
-            def linker = jitlink.Linker()
-            for (i in 0 .. external_count):
-              linker.define(external_name(i), strlen)
-            linker.add_object(obj))))
+            def visit = synthetic_object(host_arch, count)
+            def strlen = Lib.load(#false).find("strlen")
+            Workload(
+              fun ():
+                def linker = jitlink.Linker()
+                for (i in 0 .. external_count):
+                  linker.define(external_name(i), strlen)
+                linker.add_graph(visit(jitlink.ElfGraphBuilder()))))]
 
 fun resolve_benchmarks() :: List.of(Benchmark):
   [Benchmark(

@@ -1,0 +1,262 @@
+#lang rhombus/static
+
+// Making link graphs without object files, by calling a graph builder's methods
+// as a compiler would: in other orders than the decoder's, with arguments that
+// can't come from an object file, and with subclasses.
+
+import:
+  "common.rhm" open
+  "objects.rhm" open
+  ffi open
+  rhobin/common/binary open
+  rhobin/elf/builder as elf_builder
+  rhobin/elf/decode as elf_decode
+  rhobin/elf/visitor as elf_visitor
+  rhobin/jitlink
+  rhobin/jitlink/private/graph open
+  rhobin/macho/builder as macho_builder
+  rhobin/macho/decode as macho_decode
+  rhobin/macho/visitor as macho_visitor
+
+def base = 0x7F34_5678_0000
+
+fun elf_builder_with_header(machine = #'x86_64) :: jitlink.ElfGraphBuilder:
+  def b = jitlink.ElfGraphBuilder()
+  b.set_header(machine)
+  b
+
+fun macho_builder_with_header(cpu_type = #'arm64) :: jitlink.MachOGraphBuilder:
+  def b = jitlink.MachOGraphBuilder()
+  b.set_header(cpu_type)
+  b
+
+//==============================================================================
+// Order
+
+// Sections, symbols, and relocations can be interleaved, as long as each is
+// visited before what refers to it, and gives what an `ObjectBuilder` does for
+// the same calls. (The values are all in the contents, rather than in stubs or
+// GOT entries, which are laid out in the order in which they're first needed.)
+block:
+  fun visit(v :: elf_visitor.ObjectVisitor):
+    v.set_header(#'x86_64)
+    def symtab = v.symbol_table(".symtab", ~alignment: 8)
+    def ext = v.symbol(symtab, "ext", ~binding: #'global)
+    def a = v.section(".data.a", ~flags: {#'alloc, #'write}, ~alignment: 8, ~content: Bytes.make(24))
+    def in_a = v.symbol(symtab, "in_a", ~section: a, ~value: 8, ~binding: #'global)
+    def rela_a = v.relocation_section(".rela.data.a", ~alignment: 8)
+    def ra :: elf_visitor.RelocationVisitor = v.relocations(rela_a, symtab, a)
+    ra.relocation(0, 1, in_a, 1)
+    def b = v.section(".data.b", ~flags: {#'alloc, #'write}, ~alignment: 8, ~content: Bytes.make(16))
+    def rela_b = v.relocation_section(".rela.data.b", ~alignment: 8)
+    def rb :: elf_visitor.RelocationVisitor = v.relocations(rela_b, symtab, b)
+    def in_b = v.symbol(symtab, "in_b", ~section: b, ~value: 4)
+    rb.relocation(0, 1, in_a)
+    ra.relocation(8, 1, in_b, 2)
+    rb.relocation(8, 1, ext, 3)
+    ra.relocation(16, 24, in_b)
+    v.finish()
+  def obj = Object(visit, jitlink.ElfGraphBuilder, elf_builder.ObjectBuilder, jitlink.elf_graph)
+  def (_, image, exports) = link([obj], ~base: base, ~libraries: {#"ext": 0x1000})
+  check exports ~is {#"in_a": base + 8}
+  check image ~is_now le_bytes([base + 9, base + 30, 12, base + 8, 0x1003], 8)
+
+// The two relocations of a pair can even be added by different visitors.
+block:
+  fun visit(v :: macho_visitor.ObjectVisitor):
+    v.set_header(#'arm64)
+    def segment = v.segment()
+    def ext = v.symbol("_ext", ~external: #true)
+    def a = v.section(segment, "__DATA", "__a", ~alignment: 8, ~content: le_bytes([1, 2], 8))
+    def in_a = v.symbol("_in_a", ~section: a, ~value: 8, ~external: #true)
+    def r1 :: macho_visitor.RelocationVisitor = v.relocations(a)
+    def r2 :: macho_visitor.RelocationVisitor = v.relocations(a)
+    r1.symbol_relocation(0, 1, 3, in_a)
+    def b = v.section(segment, "__DATA", "__b", ~address: 16, ~alignment: 8, ~content: le_bytes([20], 8))
+    def rb :: macho_visitor.RelocationVisitor = v.relocations(b)
+    rb.section_relocation(0, 0, 3, b)
+    r2.symbol_relocation(0, 0, 3, ext)
+    r2.symbol_relocation(8, 0, 3, in_a)
+    v.finish()
+  def obj = Object(
+    visit, jitlink.MachOGraphBuilder, macho_builder.ObjectBuilder, jitlink.macho_graph)
+  def (_, image, _) = link([obj], ~base: base, ~libraries: {#"ext": base + 0x100})
+  check image ~is_now le_bytes([1 + 0x100 - 8, base + 10, base + 20], 8)
+
+// Linking and running code that was never in an object file.
+block:
+  def aarch64 = host_arch == #'aarch64
+  def content:
+    if aarch64
+    | words(0x11000400, 0xD65F03C0) // add w0, w0, #1; ret
+    | #"\x8D\x47\x01\xC3"           // lea 1(%rdi), %eax; ret
+  def linker = jitlink.Linker()
+  block:
+    def b = elf_builder_with_header(host_arch)
+    def text = b.section(".text", ~flags: {#'alloc, #'execinstr}, ~alignment: 4, ~content: content)
+    b.symbol(b.symbol_table(".symtab"), "elf_inc", ~section: text, ~binding: #'global)
+    linker.add_graph(b.finish())
+  block:
+    def b = macho_builder_with_header(if aarch64 | #'arm64 | #'x86_64)
+    def text:
+      b.section(
+        b.segment(), "__TEXT", "__text", ~attributes: {#'pure_instructions}, ~alignment: 4,
+        ~content: content)
+    b.symbol("_macho_inc", ~section: text, ~external: #true)
+    linker.add_graph(b.finish())
+  check int_int_fun(linker, "elf_inc")(4) ~is 5
+  check int_int_fun(linker, "macho_inc")(5) ~is 6
+
+// Mutable contents and names are copied.
+block:
+  def b = elf_builder_with_header()
+  def content = Bytes.copy(#"content!")
+  def name = Bytes.copy(#"name")
+  def s = b.section(".data", ~flags: {#'alloc, #'write}, ~content: content)
+  def sym = b.symbol(b.symbol_table(".symtab"), name, ~section: s, ~binding: #'global)
+  content[0] := 0
+  name[0] := 0
+  check [s.name, sym.name] ~is [#".data", #"name"]
+  def g :~ Graph = b.finish()
+  check (g.blocks[0] :~ Block).content ~is #"content!"
+  check (g.symbols[1] :~ LinkSymbol).name ~is #"name"
+
+// Enumerated values can be given as numbers.
+block:
+  def b = jitlink.ElfGraphBuilder()
+  b.set_header(183)
+  def s = b.section(".text", ~flags: {2, 4}, ~content: #"text")
+  b.symbol(b.symbol_table(".symtab"), "f", ~section: s, ~binding: 2)
+  def g :~ Graph = b.finish()
+  check g.arch ~is #'aarch64
+  check (g.blocks[0] :~ Block).kind ~is #'code
+  check (g.symbols[1] :~ LinkSymbol).scope ~is #'weak
+block:
+  def b = jitlink.MachOGraphBuilder()
+  b.set_header(0x01000007)
+  b.section(b.segment(), "__DATA", "__s", ~type: 0, ~attributes: {0x400}, ~content: #"text")
+  def g :~ Graph = b.finish()
+  check g.arch ~is #'x86_64
+  check (g.blocks[0] :~ Block).kind ~is #'code
+
+//==============================================================================
+// Subclasses
+
+// A graph builder can be extended to change what an object file is linked as.
+block:
+  class ElfRenamer():
+    extends jitlink.ElfGraphBuilder
+    override method symbol(table, name, ~& options):
+      super.symbol(table, if name == #"selftest" | #"renamed" | name, ~& options)
+  class MachORenamer():
+    extends jitlink.MachOGraphBuilder
+    override method symbol(name, ~& options):
+      super.symbol(if name == #"_selftest" | #"_renamed" | name, ~& options)
+  for ([format, make] in [["elf", fun (bstr): elf_decode.decode(bstr, ElfRenamer())],
+                          ["macho", fun (bstr): macho_decode.decode(bstr, MachORenamer())]]):
+    def linker = new_linker()
+    linker.add_graph(make(fixture_bytes(host_fixture("basic", format))))
+    check int_fun(linker, "renamed")() ~is 0
+    check linker.resolve("selftest", ~fail: fun (): #false) ~is #false
+
+//==============================================================================
+// Errors that an object file can't lead to
+
+check jitlink.Linker().add_graph(#"\x7FELF") ~throws "LinkGraph"
+
+// ELF
+block:
+  check jitlink.ElfGraphBuilder().symbol_table(".symtab") ~throws "header is not set"
+  check jitlink.ElfGraphBuilder().finish() ~throws "header is not set"
+  check elf_builder_with_header().set_header(#'x86_64) ~throws "header is already set"
+
+  def b = elf_builder_with_header()
+  def other = elf_builder_with_header()
+  def flags = {#'alloc, #'write}
+  def s = b.section(".data", ~flags: flags, ~content: #"12345678")
+  def symtab = b.symbol_table(".symtab")
+  def sym = b.symbol(symtab, "x", ~section: s)
+  def rela = b.relocation_section(".rela.data")
+  def other_s = other.section(".data", ~flags: flags, ~content: #"12345678")
+  def other_symtab = other.symbol_table(".symtab")
+  def other_sym = other.symbol(other_symtab, "x")
+  def other_rela = other.relocation_section(".rela.data")
+
+  check b.symbol_table(".symtab2") ~throws values("more than one symbol table", ".symtab2")
+  check:
+    b.section(".s", ~flags: flags, ~alignment: 3)
+    ~throws values("section alignment is not a power of two", ".s", "3")
+  check b.symbol(other_symtab, "y") ~throws "not the symbol table of the object"
+  check b.symbol(s, "y") ~throws "not the symbol table of the object"
+  check b.symbol(symtab, "y", ~section: other_s) ~throws "not a section of the object"
+  check b.symbol(symtab, "y\0z") ~throws "symbol name contains a NUL character"
+  check:
+    b.symbol(symtab, "y", ~section: #'absolute, ~value: 2 ** 64)
+    ~throws "symbol value does not fit in 64 unsigned bits"
+  check b.relocations(other_rela, symtab, s) ~throws "not a relocation section of the object"
+  check b.relocations(s, symtab, s) ~throws "not a relocation section of the object"
+  check b.relocations(rela, s, s) ~throws "not the symbol table of the object"
+  check b.relocations(rela, symtab, other_s) ~throws "not a section of the object"
+  def r = b.relocations(rela, symtab, s)
+  check r.relocation(0, 1, other_sym) ~throws "not a symbol of the object"
+  r.relocation(0, 1, sym)
+
+  // The calls that failed added nothing, and later ones aren't lost silently.
+  def g :~ Graph = b.finish()
+  check [g.blocks.length(), g.symbols.length(), g.fixups.length()] ~is [1, 2, 1]
+  check b.finish() ~throws "graph is already finished"
+  check b.section(".late") ~throws "graph is already finished"
+  check b.symbol(symtab, "late") ~throws "graph is already finished"
+  check r.relocation(0, 1, sym) ~throws "graph is already finished"
+
+// Mach-O
+block:
+  check jitlink.MachOGraphBuilder().segment() ~throws "header is not set"
+  check jitlink.MachOGraphBuilder().finish() ~throws "header is not set"
+  check macho_builder_with_header().set_header(#'arm64) ~throws "header is already set"
+
+  def b = macho_builder_with_header()
+  def other = macho_builder_with_header()
+  def segment = b.segment()
+  def other_segment = other.segment()
+  def s = b.section(segment, "__DATA", "__s", ~content: #"12345678")
+  def zeros = b.zerofill_section(segment, "__DATA", "__z", 8)
+  def debug = b.section(segment, "__DWARF", "__d", ~content: #"12345678")
+  def sym = b.symbol("_x", ~section: s)
+  def other_s = other.section(other_segment, "__DATA", "__s", ~content: #"12345678")
+  def other_sym = other.symbol("_x")
+
+  check b.section(other_segment, "__DATA", "__t") ~throws "not a segment of the object"
+  check:
+    b.section(segment, "__DATA", "__t", ~alignment: 3)
+    ~throws values("section alignment is not a power of two", "__DATA,__t", "3")
+  check b.symbol("_y", ~section: other_s) ~throws "not a section of the object"
+  check b.symbol("_y\0z") ~throws "symbol name contains a NUL character"
+  check:
+    b.symbol("_y", ~section: #'absolute, ~value: 2 ** 64)
+    ~throws "symbol value does not fit in 64 unsigned bits"
+  check b.relocations(other_s) ~throws "not a section of the object"
+  check b.relocations(zeros) ~throws values("without contents cannot have relocations", "__DATA,__z")
+  // Those of a section that isn't loaded are ignored.
+  b.relocations(debug).number_relocation(100, 15, 0, 0)
+  def r = b.relocations(s)
+  check r.symbol_relocation(0, 0, 3, other_sym) ~throws "not a symbol of the object"
+  check r.section_relocation(0, 0, 3, other_s) ~throws "not a section of the object"
+  check r.section_relocation(0, 0, 3, debug) ~throws "a section that is not loaded"
+  check r.symbol_relocation(0, 10, 2, sym) ~throws "ADDEND relocation must have a number"
+  r.symbol_relocation(0, 0, 3, sym)
+  r.finish()
+
+  def g :~ Graph = b.finish()
+  // There's also a symbol at the start of each section that is loaded.
+  check [g.blocks.length(), g.symbols.length(), g.fixups.length()] ~is [2, 3, 1]
+  check b.finish() ~throws "graph is already finished"
+  check b.symbol("_late") ~throws "graph is already finished"
+  check r.symbol_relocation(0, 0, 3, sym) ~throws "graph is already finished"
+
+// Half of a pair is an error even if its visitor is never finished.
+block:
+  def b = macho_builder_with_header()
+  def s = b.section(b.segment(), "__DATA", "__s", ~content: #"12345678")
+  b.relocations(s).symbol_relocation(0, 1, 3, b.symbol("_x", ~section: s))
+  check b.finish() ~throws "SUBTRACTOR relocation is not followed by a matching UNSIGNED"

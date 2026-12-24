@@ -4,7 +4,6 @@
 // order and protection, and their alignment.
 
 import:
-  rhobin/elf
   rhobin/jitlink/private/graph open
   rhobin/jitlink/private/link open
   "objects.rhm" open
@@ -26,7 +25,7 @@ for (page_size in [4096, 16384]):
        data(#"data1", ~name: ".data.1"),
        code(#"\xC3", ~name: ".text.1"),
        rodata(#"ro1", ~name: ".rodata.1", ~alignment: 1),
-       elf.RawSection(~name: ".comment", ~content: #"not loaded"),
+       ElfSection(~name: ".comment", ~content: #"not loaded"),
        rodata(#"unwind", ~name: ".eh_frame"),
        zeros(100000, ~name: ".bss.2", ~alignment: page_size),
        code(#"\xC3", ~name: ".text.2", ~alignment: page_size),
@@ -85,7 +84,7 @@ block:
   def (p, image, exports) = link(
     [elf_object(
        #'x86_64, [],
-       [elf.Symbol(~name: "a", ~section: #'absolute, ~value: 0x1234, ~binding: #'global)])])
+       [ElfSymbol(~name: "a", ~section: #'absolute, ~value: 0x1234, ~binding: #'global)])])
   check [image.length(), p.size, p.segments] ~is [0, 0, []]
   check exports ~is {#"a": 0x1234}
 

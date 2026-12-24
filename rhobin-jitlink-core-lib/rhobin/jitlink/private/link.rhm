@@ -8,9 +8,10 @@
 // architecture at any address; `Linker` does the mapping and copying.
 
 import:
-  "graph.rhm" open
   "fixup.rhm" open
+  "graph.rhm" open
   rhobin/common/binary open
+  rhobin/common/list open
 
 export:
   Segment
@@ -22,7 +23,7 @@ export:
 // A page-aligned span of a region, at an offset from its base.
 class Segment(offset :: Nat, size :: Nat, protection :: Symbol)
 
-// A global or weak symbol that a linked object defines.
+// A global or weak symbol that a linked graph defines.
 class Export(name :: ImmutableBytes, address :: Int, weak :: Boolean)
 
 // Where a symbol ends up: within a block of the region, at an address outside
@@ -80,20 +81,19 @@ fun symbol_detail(sym :: LinkSymbol):
   | error.text(~label: "symbol", "(unnamed)")
   | error.val(~label: "symbol", sym.name)
 
-// Error details naming a block's section, and the object it came from when
-// the graph merges several.
+// Error details naming a block's section, and the graph it came from when
+// several are merged.
 fun section_details(b :: Block) :: List:
   [error.val(~label: "section", b.name),
-   & (if b.object | [error.val(~label: "object", b.object)] | [])]
+   & (if b.graph | [error.val(~label: "graph", b.graph)] | [])]
 
 //==============================================================================
 // Resolves the symbols of `graph` and lays it out. The graph can be several
-// objects merged into one, so a name can have several global and weak
-// definitions; one of them wins (as described below), and every reference to
-// the name, whether a definition or not, resolves as the winner does. A weak
-// or common winner gives way to a definition that `defined` finds, and an
-// undefined name is resolved by `lookup`; both take a name and return an
-// address or `#false`.
+// merged into one, so a name can have several global and weak definitions; one
+// of them wins (as described below), and every reference to the name, whether
+// a definition or not, resolves as the winner does. A weak or common winner
+// gives way to a definition that `defined` finds, and an undefined name is
+// resolved by `lookup`; both take a name and return an address or `#false`.
 fun plan(
   graph :: Graph,
   ~defined: defined :: Function.of_arity(1),
@@ -376,9 +376,8 @@ fun build(p :: Plan, base :: Int, ~who: who :: String) :: values(Bytes, List.of(
         & (if external
            | [error.text(
                 ~label: "note",
-                "the symbol is not in the same batch of objects; code that refers "
-                  +& "to data in another batch should be compiled as "
-                  +& "position-independent")]
+                "the symbol is not in the same batch; code that refers to data in "
+                  +& "another batch should be compiled as position-independent")]
            | []))
     apply_fixup(image, pos, kind, x, base + pos, fail)
   def exports:

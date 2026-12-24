@@ -1,21 +1,31 @@
 #lang rhombus/static
 
-// Helpers for building small objects from scratch, as opposed to the
-// fixtures' compiled ones, and for linking objects of any architecture at
-// made-up addresses without running the result.
+// Helpers for making small objects from scratch, as opposed to the fixtures'
+// compiled ones, and for linking objects of any architecture at made-up
+// addresses without running the result.
 
 import:
   rhobin/common/binary open
-  rhobin/elf
-  rhobin/jitlink/private/elf open
+  rhobin/elf/builder as elf_builder
+  rhobin/elf/header as elf_header
+  rhobin/elf/section as elf_sections
+  rhobin/elf/symbol as elf_symbols
+  rhobin/elf/visitor as elf_visitor
+  rhobin/jitlink
   rhobin/jitlink/private/graph open
   rhobin/jitlink/private/link open
-  rhobin/jitlink/private/macho open
-  rhobin/macho
+  rhobin/macho/builder as macho_builder
+  rhobin/macho/header as macho_header
+  rhobin/macho/section as macho_sections
+  rhobin/macho/symbol as macho_symbols
+  rhobin/macho/visitor as macho_visitor
 
 export:
   words
   le_bytes
+  Object
+  ElfSection
+  ElfSymbol
   code
   data
   rodata
@@ -25,12 +35,18 @@ export:
   weak
   undefined
   elf_object
+  MachOSection
+  MachOSymbol
+  MachOStab
+  MachORelocation
+  MachOScattered
   macho_section
   macho_zeros
   macho_object
   graph_of
   link
   link_error
+  check_unsupported
 
 // The bytes of 32-bit instructions.
 fun words(word :: Int, ...) :: ImmutableBytes:
@@ -46,76 +62,154 @@ fun le_bytes(ns :: List.of(Int), size :: PosInt) :: ImmutableBytes:
   out.snapshot()
 
 //==============================================================================
+// An object, as a function that visits it and returns what the visitor's
+// `finish` does. That makes a graph of it either directly, as a compiler would,
+// or by way of an object file.
+class Object(
+  visit :: Function.of_arity(1),
+  graph_builder :: Function.of_arity(0),
+  object_builder :: Function.of_arity(1),
+  decode :: Function.of_arity(1),
+):
+  method bytes() :: Bytes:
+    def out = Port.Output.open_bytes()
+    visit(object_builder(out))
+    out.get_bytes()
+  method graph() :: jitlink.LinkGraph:
+    visit(graph_builder())
+  method decoded_graph() :: jitlink.LinkGraph:
+    decode(bytes())
+
+//==============================================================================
 // ELF
 
+// A section, which is zero-filled if it has a size instead of contents.
+class ElfSection(
+  ~name: name,
+  ~flags: flags :: Set.of(elf_sections.SectionFlag) = Set{},
+  ~alignment: alignment :: Nat = 1,
+  ~content: content :: maybe(Bytes) = #false,
+  ~size: size :: Nat = 0)
+
+// A symbol, whose section can be an index in the object's list of sections.
+class ElfSymbol(
+  ~name: name = "",
+  ~section: section :: (Nat || Any.of(#'undefined, #'absolute, #'common)
+                          || elf_symbols.ReservedSection) = #'undefined,
+  ~value: value :: Nat = 0,
+  ~size: size :: Nat = 0,
+  ~type: type :: elf_symbols.SymbolType = #'notype,
+  ~binding: binding :: elf_symbols.SymbolBinding = #'local,
+  ~visibility: visibility :: elf_symbols.SymbolVisibility = #'default)
+
 fun code(content :: Bytes, ~name: name = ".text", ~alignment: alignment :: Nat = 4):
-  elf.RawSection(
+  ElfSection(
     ~name: name, ~flags: {#'alloc, #'execinstr}, ~alignment: alignment, ~content: content)
 
 fun data(content :: Bytes, ~name: name = ".data", ~alignment: alignment :: Nat = 8):
-  elf.RawSection(
+  ElfSection(
     ~name: name, ~flags: {#'alloc, #'write}, ~alignment: alignment, ~content: content)
 
 fun rodata(content :: Bytes, ~name: name = ".rodata", ~alignment: alignment :: Nat = 8):
-  elf.RawSection(~name: name, ~flags: {#'alloc}, ~alignment: alignment, ~content: content)
+  ElfSection(~name: name, ~flags: {#'alloc}, ~alignment: alignment, ~content: content)
 
 fun zeros(size :: Nat, ~name: name = ".bss", ~alignment: alignment :: Nat = 8):
-  elf.NoBitsSection(
-    ~name: name, ~flags: {#'alloc, #'write}, ~alignment: alignment, ~size: size)
+  ElfSection(~name: name, ~flags: {#'alloc, #'write}, ~alignment: alignment, ~size: size)
 
 fun local(name, section, value :: Nat = 0):
-  elf.Symbol(~name: name, ~section: section, ~value: value)
+  ElfSymbol(~name: name, ~section: section, ~value: value)
 
 fun global(name, section, value :: Nat = 0):
-  elf.Symbol(~name: name, ~section: section, ~value: value, ~binding: #'global)
+  ElfSymbol(~name: name, ~section: section, ~value: value, ~binding: #'global)
 
 fun weak(name, section, value :: Nat = 0):
-  elf.Symbol(~name: name, ~section: section, ~value: value, ~binding: #'weak)
+  ElfSymbol(~name: name, ~section: section, ~value: value, ~binding: #'weak)
 
 fun undefined(name):
-  elf.Symbol(~name: name, ~binding: #'global)
+  ElfSymbol(~name: name, ~binding: #'global)
 
-// An ELF object with the given sections, which its symbols refer to by index
-// in the list. `relocations` maps a section's index to a list of
-// [offset, type, symbol name (or #false), addend].
+// An ELF object with the given sections. `relocations` maps a section's index
+// to a list of [offset, type, symbol name (or #false), addend].
 fun elf_object(
-  machine :: elf.Machine,
-  sections :: List.of(elf.Section),
-  symbols :: List.of(elf.Symbol),
+  machine :: elf_header.Machine,
+  sections :: List.of(ElfSection),
+  symbols :: List.of(ElfSymbol),
   relocations :: Map = {},
   ~rela: rela :: Boolean = #true,
-) :: elf.Object:
-  def symbol_index:
-    for Map (sym in symbols, i in 0 ..):
-      values(sym.name, i)
-  def strtab = sections.length()
-  def symtab = strtab + 1
-  elf.Object(
-    ~machine: machine,
-    ~section_names: strtab,
-    ~sections:
-      sections
-        ++ [elf.StringTableSection(~name: ".strtab"),
-            elf.SymbolTableSection(
-              ~name: ".symtab", ~alignment: 8, ~string_table: strtab, ~symbols: symbols)]
-        ++ (for List ((target, relocs) in relocations):
-              elf.RelocationSection(
-                ~name: (if rela | #".rela" | #".rel") ++ sections[target].name,
-                ~flags: {#'info_link},
-                ~alignment: 8,
-                ~symbol_table: symtab,
-                ~target: target,
-                ~rela: rela,
-                ~relocations:
-                  for List ([offset, type, name, addend] in relocs :~ List):
-                    elf.Relocation(
-                      ~offset: offset,
-                      ~type: type,
-                      ~symbol: name && symbol_index[(name :~ String).utf8_bytes().snapshot()],
-                      ~addend: addend))))
+  ~cls: cls :: elf_header.Class = #'elf64,
+  ~byte_order: byte_order :: elf_header.ByteOrder = #'little,
+) :: Object:
+  fun visit(v :: elf_visitor.ObjectVisitor):
+    v.set_header(machine, ~cls: cls, ~byte_order: byte_order)
+    def visited:
+      for List (s in sections):
+        match s.content
+        | content :: Bytes:
+            v.section(s.name, ~flags: s.flags, ~alignment: s.alignment, ~content: content)
+        | ~else:
+            v.nobits_section(s.name, s.size, ~flags: s.flags, ~alignment: s.alignment)
+    def strtab = v.string_table(".strtab")
+    def symtab = v.symbol_table(".symtab", ~alignment: 8)
+    def relocation_sections:
+      for List (target in relocations.keys()):
+        v.relocation_section(
+          (if rela | ".rela" | ".rel") ++ sections[target].name,
+          ~rela: rela, ~flags: {#'info_link}, ~alignment: 8)
+    v.set_section_names(strtab)
+    v.set_string_table(symtab, strtab)
+    def by_name:
+      for Map (sym in symbols):
+        def section = if sym.section is_a Nat | visited[sym.section] | sym.section
+        values(
+          sym.name,
+          v.symbol(
+            symtab, sym.name, ~section: section, ~value: sym.value, ~size: sym.size,
+            ~type: sym.type, ~binding: sym.binding, ~visibility: sym.visibility))
+    for ((target, relocs) in relocations, s in relocation_sections):
+      def rv :: elf_visitor.RelocationVisitor = v.relocations(s, symtab, visited[target])
+      for ([offset, type, name, addend] in relocs :~ List):
+        rv.relocation(offset, type, name && by_name[name], addend)
+      rv.finish()
+    v.finish()
+  Object(visit, jitlink.ElfGraphBuilder, elf_builder.ObjectBuilder, jitlink.elf_graph)
 
 //==============================================================================
 // Mach-O
+
+// A relocation with the index of a symbol if it's `extern`, and otherwise with
+// the ordinal of a section, or a number that isn't one.
+class MachORelocation(
+  ~offset: offset :: Nat,
+  ~type: type :: Nat,
+  ~length: length :: Nat,
+  ~number: number :: Nat,
+  ~pc_relative: pc_relative :: Boolean = #false,
+  ~extern: extern :: Boolean = #true)
+
+class MachOScattered(~offset: offset :: Nat, ~type: type :: Nat, ~length: length :: Nat)
+
+// A section, which is zero-filled if it has a size instead of contents.
+class MachOSection(
+  ~segment: segment = "__DATA",
+  ~name: name,
+  ~address: address :: Nat = 0,
+  ~alignment: alignment :: PosInt = 8,
+  ~type: type :: macho_sections.SectionType = #'regular,
+  ~attributes: attributes :: Set.of(macho_sections.SectionAttribute) = Set{},
+  ~content: content :: maybe(Bytes) = #false,
+  ~size: size :: Nat = 0,
+  ~relocations: relocations :: List.of(MachORelocation || MachOScattered) = [])
+
+// A symbol, whose section can be an index in the object's list of sections.
+class MachOSymbol(
+  ~name: name,
+  ~section: section :: (Nat || Any.of(#'undefined, #'absolute, #'prebound)
+                          || macho_symbols.Alias) = #'undefined,
+  ~value: value :: Nat = 0,
+  ~external: external :: Boolean = #true,
+  ~description: description :: Nat = 0)
+
+class MachOStab(~name: name, ~type: type :: macho_symbols.StabType)
 
 fun macho_section(
   segment :: String,
@@ -123,11 +217,11 @@ fun macho_section(
   content :: Bytes,
   ~address: address :: Nat = 0,
   ~alignment: alignment :: PosInt = 8,
-  ~type: type :: macho.SectionType = #'regular,
+  ~type: type = #'regular,
   ~attributes: attributes :: Set = Set{},
   ~relocations: relocations :: List = [],
 ):
-  macho.ContentSection(
+  MachOSection(
     ~segment: segment,
     ~name: name,
     ~address: address,
@@ -141,60 +235,129 @@ fun macho_zeros(
   segment :: String,
   name :: String,
   size :: Nat,
+  ~type: type = #'zerofill,
   ~address: address :: Nat = 0,
   ~alignment: alignment :: PosInt = 8,
 ):
-  macho.ZeroFillSection(
-    ~segment: segment, ~name: name, ~address: address, ~alignment: alignment, ~size: size)
+  MachOSection(
+    ~segment: segment, ~name: name, ~address: address, ~alignment: alignment, ~type: type,
+    ~size: size)
+
+// The types of sections that need an indirect symbol for each entry.
+def indirect_section_types = {
+  #'non_lazy_symbol_pointers,
+  #'lazy_symbol_pointers,
+  #'symbol_stubs,
+  #'thread_local_variable_pointers}
 
 fun macho_object(
-  cpu_type :: macho.CpuType,
-  sections :: List.of(macho.Section),
-  symbols :: List.of(macho.SymbolEntry),
-) :: macho.Object:
-  macho.Object(
-    ~cpu_type: cpu_type,
-    ~commands: [
-      macho.SegmentCommand(~sections: sections),
-      macho.SymbolTableCommand(~symbols: symbols)])
+  cpu_type :: macho_header.CpuType,
+  sections :: List.of(MachOSection),
+  symbols :: List.of(MachOSymbol || MachOStab),
+  ~cls: cls :: macho_header.Class = #'macho64,
+  ~byte_order: byte_order :: macho_header.ByteOrder = #'little,
+) :: Object:
+  fun visit(v :: macho_visitor.ObjectVisitor):
+    v.set_header(cpu_type, ~cls: cls, ~byte_order: byte_order)
+    def segment = v.segment()
+    def visited:
+      for List (s in sections):
+        match s.content
+        | content :: Bytes:
+            v.section(
+              segment, s.segment, s.name, ~type: s.type, ~attributes: s.attributes,
+              ~address: s.address, ~alignment: s.alignment,
+              ~reserved2: if s.type == #'symbol_stubs | content.length() | 0, ~content: content)
+        | ~else:
+            v.zerofill_section(
+              segment, s.segment, s.name, s.size, ~type: s.type, ~attributes: s.attributes,
+              ~address: s.address, ~alignment: s.alignment)
+    def visited_symbols:
+      for List (sym in symbols):
+        match sym
+        | sym :: MachOStab: v.stab(sym.name, sym.type)
+        | sym :: MachOSymbol:
+            def section = if sym.section is_a Nat | visited[sym.section] | sym.section
+            v.symbol(
+              sym.name, ~section: section, ~value: sym.value, ~external: sym.external,
+              ~description: sym.description)
+    for (s in sections, section in visited):
+      when s.type in indirect_section_types
+      | v.set_indirect_symbols(section, [#'local])
+      skip_when s.relocations == []
+      def rv :: macho_visitor.RelocationVisitor = v.relocations(section)
+      for (r in s.relocations):
+        match r
+        | r :: MachOScattered:
+            rv.scattered_relocation(r.offset, r.type, r.length, 0)
+        | r :: MachORelocation:
+            cond
+            | r.extern:
+                rv.symbol_relocation(
+                  r.offset, r.type, r.length, visited_symbols[r.number], r.pc_relative)
+            // The number of an ARM64_RELOC_ADDEND is never an ordinal.
+            | 1 <= r.number && r.number <= sections.length()
+                && !(cpu_type == #'arm64 && r.type == 10):
+                rv.section_relocation(
+                  r.offset, r.type, r.length, visited[r.number - 1], r.pc_relative)
+            | ~else:
+                rv.number_relocation(r.offset, r.type, r.length, r.number, r.pc_relative)
+      rv.finish()
+    v.finish()
+  Object(visit, jitlink.MachOGraphBuilder, macho_builder.ObjectBuilder, jitlink.macho_graph)
 
 //==============================================================================
 // Linking
 
 def who = "test"
 
-fun graph_of(obj :: Bytes || elf.Object || macho.Object) :: Graph:
+// The graph of an object, or of an object file in either format.
+fun graph_of(obj :: Bytes || Object) :: Graph:
   match obj
-  | o :: elf.Object: elf_graph(o, ~who: who)
-  | o :: macho.Object: macho_graph(o, ~who: who)
+  | o :: Object: o.graph()
   | b :: Bytes:
       if b.subbytes(0, 4).snapshot() == #"\x7FELF"
-      | elf_graph(elf.Object.from_bytes(b), ~who: who)
-      | macho_graph(macho.Object.from_bytes(b), ~who: who)
+      | jitlink.elf_graph(b)
+      | jitlink.macho_graph(b)
 
 // Links objects as a batch at `base`, given the addresses of the names that
-// the namespace defines, and of those that only libraries do.
+// the namespace defines, and of those that only libraries do. For an `Object`,
+// also checks that linking its object file gives the same result as linking the
+// object that it visits.
 fun link(
-  objs :: List,
+  objs :: List.of(Bytes || Object),
   ~base: base :: Int = 0x7F34_5678_0000,
   ~defined: defined :: Map = {},
   ~libraries: libraries :: Map = {},
   ~page_size: page_size :: PosInt = 4096,
 ) :: values(Plan, Bytes, Map):
   fun in_namespace(name): defined.get(name, #false)
-  def p:
-    plan(
-      merge_graphs(for List (obj in objs): graph_of(obj)),
-      ~defined: in_namespace,
-      ~lookup: fun (name): in_namespace(name) || libraries.get(name, #false),
-      ~page_size: page_size,
-      ~who: who)
-  def (image, exports) = build(p, base, ~who: who)
-  values(
-    p,
-    image,
-    for Map (e in exports):
-      values(e.name, e.address))
+  fun link_graphs(graphs :: List) :: values(Plan, Bytes, Map):
+    def p:
+      plan(
+        merge_graphs(graphs),
+        ~defined: in_namespace,
+        ~lookup: fun (name): in_namespace(name) || libraries.get(name, #false),
+        ~page_size: page_size,
+        ~who: who)
+    def (image, exports) = build(p, base, ~who: who)
+    values(
+      p,
+      image,
+      for Map (e in exports):
+        values(e.name, e.address))
+  def (p, image, exports) = link_graphs(for List (obj in objs): graph_of(obj))
+  when (for any (obj in objs): obj is_a Object)
+  | def (p2, image2, exports2):
+      link_graphs(
+        for List (obj in objs):
+          match obj
+          | o :: Object: o.decoded_graph()
+          | b :: Bytes: graph_of(b))
+    check image2 ~is_now image
+    check exports2 ~is exports
+    check p2.segments ~is p.segments
+  values(p, image, exports)
 
 // The message of the error that `thunk` fails with, or `#false` if it
 // doesn't fail.
@@ -204,3 +367,12 @@ fun link_error(thunk :: Function.of_arity(0)) :: maybe(String):
     #false
     ~catch e :: Exn.Fail:
       e.message
+
+// Checks that making a graph of an object fails with an error that has the
+// given parts, both directly and by way of an object file.
+fun check_unsupported(obj :: Object, part :: String, ...):
+  for (make in [fun (): obj.graph(), fun (): obj.decoded_graph()]):
+    def message = link_error(make) || "(no error)"
+    for (p in [part, ...]):
+      unless message.contains(p)
+      | check message ~is p
