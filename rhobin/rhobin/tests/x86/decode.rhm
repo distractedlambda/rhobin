@@ -31,6 +31,9 @@ fun intel_exact(s :: String, ~mode: mode :: Int = 64) :: String:
 fun reg(name :: String) :: x86.Register:
   x86.register_by_name(name)
 
+fun flags(s :: String) :: List:
+  (dec(s).encoding :: x86.Encoding).flags
+
 // The text of an instruction with a field symbolized, or `#false` if
 // `symbolize` refuses.
 fun sym(
@@ -432,6 +435,61 @@ check dec("8b").size ~is 1
 check x86.decode(hex_bytes("90488b05"), ~start: 1).bytes ~is hex_bytes("488b05").snapshot()
 check dec("66666666666666666666666666666690").size ~is 1
 check dec("666666666666666666666666666690").size ~is 15
+// The limit counts the fields after the opcode, too.
+check att("6464646464c7800000000000000000") ~is "movl $0x0, %fs:(%rax)"
+check dec("646464646464c7800000000000000000").size ~is 1
+check dec("64646464646464646464c5fc58c1").size ~is 14
+check dec("6464646464646464646464c5fc5800").size ~is 15
+check dec("646464646464646464646464c5fc5800").size ~is 1
+// (No more than the limit is read, so an instruction can be too long before
+// it's cut short.)
+check dec("666666666666666666666666666666").size ~is 15
+
+// The range to decode, and what an `Unknown` covers.
+check x86.decode(#"") ~throws "no bytes to decode"
+check x86.decode(#"\x90", ~start: 1) ~throws "no bytes to decode"
+check x86.decode(#"\x90", ~end: 2) ~throws "no bytes to decode"
+check x86.decode(#"\x90\x90", ~start: 1, ~end: 0) ~throws "no bytes to decode"
+check x86.decode(hex_bytes("e800000000"), ~end: 4) ~is (
+  x86.Unknown(0, hex_bytes("e8000000").snapshot()))
+check x86.decode_all(#"") ~is []
+check x86.decode_all(#"\x90", ~start: 1) ~is []
+check x86.decode_all(#"\x90", ~start: 2) ~throws "bad range"
+check x86.decode_all(#"\x90", ~end: 2) ~throws "bad range"
+check x86.decode_all(#"\x90\x90", ~start: 1, ~end: 0) ~throws "bad range"
+check to_string(x86.decode_all(#"\x90\xC3\x90", ~start: 1, ~end: 2, ~address: 0x10)) ~is (
+  "[#<x86.Instruction 0x10: retq>]")
+check x86.decode(#"\x90", ~mode: 16) ~throws "does not satisfy annotation"
+
+// An undecodable instruction in the middle takes one byte.
+check (for List (i :: x86.Instruction in x86.decode_all(hex_bytes("90060f0490"))):
+         i.to_string()) ~is ["nop", ".byte 0x06", ".byte 0x0f", "addb $-0x70, %al"]
+
+// A REX prefix applies only right before the opcode; of several segment
+// prefixes, or of 0xF2 and 0xF3, the last does.
+check att("486689c0") ~is "movw %ax, %ax"
+check att("664889c0") ~is "movq %rax, %rax"
+check att("414889c0") ~is "movq %rax, %rax"
+check att("64658b00") ~is "movl %gs:(%rax), %eax"
+check att("f2f30f10c1") ~is "movss %xmm1, %xmm0"
+check att("f3f20f10c1") ~is "movsd %xmm1, %xmm0"
+check (dec("486689c0").encoding :: x86.Encoding).rex ~is 0
+check (dec("486689c0").encoding :: x86.Encoding).prefix_end ~is 2
+check (dec("64658b00").encoding :: x86.Encoding).segment ~is 0x65
+
+// EVEX: L'L = 3 is 512 bits, zeroing without a mask isn't shown (nor can it
+// be assembled), and some instructions need a mask, or can't have one, and
+// `vvvv` must be 15 if it's unused. A `lock` prefix is invalid.
+check att("62f17c6858c2") ~is "vaddps %zmm2, %zmm0, %zmm0"
+check att("62f17cc858c2") ~is "vaddps %zmm2, %zmm0, %zmm0"
+check dec("62f17cc858c2").operands[0] ~is x86.Masked(reg("zmm0"), reg("k0"), #true)
+check exact("62f17cc858c2") ~is ".byte 0x62, 0xf1, 0x7c, 0xc8, 0x58, 0xc2"
+check dec("62f27d48904cc801") ~is_a x86.Unknown
+check dec("62f174481000") ~is_a x86.Unknown
+check dec("62f17c4958c2").operands[0] ~is x86.Masked(reg("zmm0"), reg("k1"), #false)
+check att("62f17c49110a") ~is "vmovups %zmm1, (%rdx) {%k1}"
+check dec("62f17cc9110a") ~is_a x86.Unknown
+check dec("f0c5fc58c1").to_string() ~is ".byte 0xf0"
 
 // Addresses are 64 bits, or 32 in 32-bit mode, and wrap around.
 check x86.decode(hex_bytes("90"), ~address: 1 bits.(<<) 64) ~throws "does not satisfy annotation"
@@ -446,6 +504,72 @@ block:
   check (for List (i :: x86.Instruction in all): i.address) ~is [0x400, 0x401, 0x404, 0x409]
   check (for List (i :: x86.Instruction in all): i.to_string()) ~is [
     "pushq %rbp", "movq %rsp, %rbp", "callq 0x409", "retq"]
+
+// Values made by hand.
+block:
+  def nop = dec("90")
+  def made = x86.Instruction(0x10, hex_bytes("90").snapshot(), #'nop, [], nop.encoding)
+  check made.to_string() ~is "nop"
+  check to_string(made) ~is "#<x86.Instruction 0x10: nop>"
+  // Without an encoding, only the bytes can be printed.
+  def bare = x86.Instruction(0, hex_bytes("90").snapshot(), #'nop, [], #false)
+  check bare.to_string() ~is ".byte 0x90"
+  check bare.fields() ~is []
+  check bare.symbolize(0, x86.Symbolic("x")) ~throws "no such field"
+  def unknown = x86.Unknown(0x20, hex_bytes("0f04").snapshot())
+  check unknown.mnemonic ~is #'unknown
+  check unknown.operands ~is []
+  check unknown.encoding ~is #false
+  check unknown.rip_target ~is #false
+  check unknown.to_string(~syntax: #'intel, ~exact: #true) ~is ".byte 0x0f, 0x04"
+check x86.Instruction(-1, #"".snapshot(), #'nop, [], #false) ~throws "does not satisfy annotation"
+check x86.Instruction(0, #"\x90".copy(), #'nop, [], #false) ~throws "does not satisfy annotation"
+check x86.Instruction(0, #"\x90".snapshot(), #'nop, ["rax"], #false) ~throws (
+  "does not satisfy annotation")
+check x86.Relative(-1) ~throws "does not satisfy annotation"
+check x86.Memory(~scale: 9) ~throws "does not satisfy annotation"
+
+block:
+  def m = dec("62f17c185842ff").operands[2]
+  check m ~is x86.Memory(~base: reg("rdx"), ~disp: -4, ~size: 32, ~broadcast: 4)
+  check (m :: x86.Memory).with_segment(reg("fs")) ~is x86.Memory(
+    ~segment: reg("fs"), ~base: reg("rdx"), ~disp: -4, ~size: 32, ~broadcast: 4)
+  check (m :: x86.Memory).with_disp(8) ~is x86.Memory(
+    ~base: reg("rdx"), ~disp: 8, ~size: 32, ~broadcast: 4)
+  check (m :: x86.Memory).with_size(#false) ~is x86.Memory(
+    ~base: reg("rdx"), ~disp: -4, ~broadcast: 4)
+
+// The encoding of each kind of prefix.
+block:
+  def enc :: x86.Encoding = dec("f0480fb10a").encoding
+  check [enc.mode, enc.prefix_end, enc.opcode_offset, enc.map, enc.opcode] ~is [64, 1, 3, 1, 0xB1]
+  check [enc.modrm, enc.sib, enc.mod, enc.vex, enc.evex] ~is [0x0A, -1, 0, #false, 0]
+  check [enc.rex, enc.rex_used, enc.operand_size, enc.address_size] ~is [0x48, 8 + 4 + 1, 64, 64]
+block:
+  def enc :: x86.Encoding = dec("66410f3a0fc208").encoding
+  check [enc.mandatory, enc.map, enc.opcode, enc.opcode_offset] ~is [0x66, 3, 0x0F, 4]
+  check [enc.imm_offset, enc.imm_size, enc.disp_size, enc.imm2_size] ~is [6, 1, 0, 0]
+block:
+  def enc :: x86.Encoding = dec("90").encoding
+  check [enc.modrm, enc.sib, enc.mod] ~is [-1, -1, -1]
+block:
+  def enc :: x86.Encoding = dec("c5fc58c1").encoding
+  check [enc.vex, enc.vector_length, enc.opcode_offset, enc.mandatory] ~is [#'vex2, 1, 2, 0]
+block:
+  def enc :: x86.Encoding = dec("c4e27918c1").encoding
+  check [enc.vex, enc.map, enc.vector_length] ~is [#'vex3, 2, 0]
+  check [enc.opcode_offset, enc.mandatory] ~is [3, 0x66]
+
+check flags("6689c0") ~is [#'operand_size_prefix]
+check flags("678b00") ~is [#'address_size_prefix]
+check flags("6789c0") ~is []
+check flags("648b00") ~is [#'segment_override]
+check flags("6489c0") ~is []
+check flags("4088f0") ~is [#'low_byte_register]
+check flags("3effe0") ~is [#'notrack]
+check flags("c5fc58c1") ~is [#'vector_length]
+check flags("c4e3714ac231") ~is [#'vector_length, #'ignored_bits]
+check flags("66678b00") ~is [#'operand_size_prefix, #'address_size_prefix]
 
 //==============================================================================
 // Fields and symbolization
@@ -491,6 +615,16 @@ check sym("e900000000", #'relative, "x", ~relocated: #true, ~exact: #true) ~is "
 // An `is4` register is no field.
 check dec("c4e3714ac230").fields() ~is []
 check dec("4889e5").symbolize(#'immediate, x86.Symbolic("x")) ~throws "no such field"
+check dec("b800000000").symbolize(2, x86.Symbolic("x")) ~throws "no such field"
+// Two immediates, and a masked memory operand.
+check dec("660f78c00102").fields() ~is [x86.Field(#'immediate, 4, 1), x86.Field(#'immediate2, 5, 1)]
+check sym("660f78c00102", #'immediate, "x") ~is "extrq $0x2, $x, %xmm0"
+check sym("660f78c00102", #'immediate2, "x") ~is "extrq $x, $0x1, %xmm0"
+check sym("f20f78c10102", 5, "x") ~is "insertq $x, $0x1, %xmm1, %xmm0"
+check sym("62f17c49118a00010000", #'displacement, "x") ~is "vmovups %zmm1, x(%rdx) {%k1}"
+check sym("ff2500000000", #'displacement, "x@GOTPCREL") ~is "jmpq *x@GOTPCREL(%rip)"
+// A `movabs`'s offset, which is as wide as an address.
+check sym("48a11122334455667788", #'displacement, "x", ~exact: #true) ~is "movabsq x, %rax"
 
 //==============================================================================
 // Notation
@@ -510,5 +644,28 @@ check x86.register_by_name("st(3)") ~is reg("st(3)")
 check (reg("r13d") :: x86.Register).number ~is 13
 check (reg("ah") :: x86.Register).kind ~is #'gpr_high
 check x86.register_by_name("nope") ~is #false
+check x86.register_by_name("%rax") ~is #false
+check (reg("spl") :: x86.Register).number ~is (reg("ah") :: x86.Register).number
+check reg("r8d") ~is x86.Register("r8d", #'gpr, 8, 32)
+check (reg("zmm31") :: x86.Register).to_string() ~is "zmm31"
+check to_string(reg("riz")) ~is "%riz"
+
+// A notation made by hand, with every kind of operand.
+block:
+  def operands = [
+    x86.Immediate(-1, 1), x86.Immediate(x86.Symbolic("s"), 4), x86.Relative(x86.Symbolic("t")),
+    x86.Memory(~segment: reg("fs"), ~index: reg("rcx"), ~disp: x86.Symbolic("d"), ~size: 80),
+    x86.Memory(~base: reg("rax"), ~index: reg("rcx"), ~scale: 8, ~disp: -1),
+    x86.Memory(), x86.Masked(reg("xmm1"), reg("k2"), #true), x86.Rounding(#'rz_sae),
+    x86.Indirect(reg("rax")), x86.Literal("lit"), 7]
+  check x86.Notation(~prefixes: ["a", "b;"], ~mnemonic: "op", ~operands: operands).to_string() ~is (
+    "a b; op $-0x1, $s, t, %fs:d(,%rcx), -0x1(%rax,%rcx,8), 0x0, %xmm1 {%k2} {z}, "
+      ++ "{rz-sae}, *%rax, lit, 0x07")
+  def intel = x86.Notation(~style: #'intel, ~mnemonic: "op", ~operands: operands)
+  check intel.to_string(~separator: "\t") ~is (
+    "op\t-0x1, offset s, t, tbyte ptr fs:[1*rcx + d], [rax + 8*rcx - 0x1], [0x0], xmm1 {k2} {z}, "
+      ++ "{rz-sae}, rax, lit, 0x07")
+  check x86.Notation(~mnemonic: "op").to_string(~separator: "\t") ~is "op"
+check dec("0f04").notation().operands ~is [0x0F]
 
 check dec("c4e27918c1").notation(~syntax: #'intel).style ~is #'intel
