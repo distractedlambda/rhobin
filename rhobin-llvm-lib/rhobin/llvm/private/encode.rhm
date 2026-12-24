@@ -1165,30 +1165,31 @@ fun kind_id(en :~ En, name :~ String) :~ Int:
       en.kinds.add(Pair(id, name))
       id
 
-// An attachment map's fields, `(kind, node)*`, in order of kind; checks the
-// nodes and registers the kinds.
+// The fields of the attachments of an instruction (a map from each kind to a
+// node) or of a global value (from each kind to a list of nodes),
+// `(kind, node)*`, in order of kind; checks the nodes and registers the
+// kinds.
 fun attachment_fields(en :~ En, f :~ Fields, md :~ Map) :~ Void:
+  fun add(kind :~ Int, nodes) :~ Void:
+    match nodes
+    | ns :: List:
+        for (n in ns): add(kind, n)
+    | n :: Nat:
+        check_node(en, n)
+        f.add(kind)
+        f.add(md_id(en, n))
   match md.length()
   | 0: #void
   | 1:
       // The usual case, without sorting.
       def name :~ String = md.keys()[0]
-      def n = md[name]
-      check_node(en, n)
-      f.add(kind_id(en, name))
-      f.add(md_id(en, n))
-  | ~else: sorted_attachment_fields(en, f, md)
-
-fun sorted_attachment_fields(en :~ En, f :~ Fields, md :~ Map) :~ Void:
-  def names :~ List = md.keys().sort(fun (a :~ String, b :~ String): a < b)
-  def pairs :~ List:
-    for List (name :~ String in names):
-      def n = md[name]
-      check_node(en, n)
-      Pair(kind_id(en, name), n)
-  for (p :~ Pair in pairs.sort(fun (a :~ Pair, b :~ Pair): (a.first :~ Int) < (b.first :~ Int))):
-    f.add(p.first)
-    f.add(md_id(en, p.rest))
+      add(kind_id(en, name), md[name])
+  | ~else:
+      def names :~ List = md.keys().sort(fun (a :~ String, b :~ String): a < b)
+      def pairs :~ List = for List (name :~ String in names): Pair(kind_id(en, name), md[name])
+      fun less(a :~ Pair, b :~ Pair): (a.first :~ Int) < (b.first :~ Int)
+      for (p :~ Pair in pairs.sort(less)):
+        add(p.first, p.rest)
 
 fun write_metadata_kinds(w :~ bs.BitWriter, en :~ En) :~ Void:
   when en.kinds.count > 0

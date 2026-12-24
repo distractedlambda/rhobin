@@ -52,7 +52,7 @@ block:
   for (name in ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc",
                 "program.bc", "exceptions.bc", "extras.bc", "types.bc", "ifunc.bc",
                 "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc",
-                "debug-info.bc", "debug.bc", "debug-O0.bc"]):
+                "debug-info.bc", "debug.bc", "debug-O0.bc", "vtables-cfi.bc"]):
     def bstr = fixture_bytes(name)
     def path = Path.add(tmp.path, name)
     // `read` from a file gives what `from_bytes` gives.
@@ -497,6 +497,30 @@ block:
                 local("sie"), llvm.PoisonConstant(sv4), [0, 0, 0, 0], ~name: "sh4"),
               llvm.Alloca(llvm.NamedType("svpair"), ~name: "svp"),
               llvm.Ret(local("sh1"))])])]))
+
+// Several attachments of a kind (even of the same node) on each kind of
+// global value.
+check_round_trip(
+  llvm.Module(
+    ~triple: triple,
+    ~datalayout: datalayout,
+    ~globals: [
+      llvm.GlobalVariable(
+        "vtable", llvm.ArrayType(2, ptr),
+        ~initializer: llvm.NullConstant(llvm.ArrayType(2, ptr)),
+        ~metadata: {"type": [1, 0], "custom": 2, "other": [2, 1, 2]})],
+    ~functions: [
+      llvm.Function("declared", fn(#'void, []), ~metadata: {"custom": [2, 0]}),
+      define("resolver", fn(ptr, []), [], [bb("entry", [llvm.Ret(global("declared"))])]),
+      llvm.Function(
+        "defined", fn(#'void, []),
+        ~blocks: [bb("entry", [llvm.Ret(~metadata: {"custom": 2})])],
+        ~metadata: {"type": [1, 0], "custom": [2, 2]})],
+    ~ifuncs: [
+      llvm.IFunc("i", fn(#'void, []), global("resolver"), ~metadata: {"custom": [0, 2, 1]})],
+    ~metadata: [
+      llvm.MDNode([int(i64, 0), "a"]), llvm.MDNode([int(i64, 8), "b"]),
+      llvm.MDNode([], ~distinct: #true)]))
 
 // Calls: calling conventions, tail kinds, fast-math flags, attributes,
 // operand bundles, inline asm, metadata arguments, varargs, va_arg, and

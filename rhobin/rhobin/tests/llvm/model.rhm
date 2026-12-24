@@ -529,6 +529,24 @@ check llvm.GlobalVariable("g", i32, ~linkage: #'dllimport) ~throws "does not sat
 check llvm.Alias("a", i32, llvm.GlobalRef("g")).aliasee ~is llvm.GlobalRef("g")
 check llvm.Comdat("c").selection ~is #'any
 
+// The attachments of a global value are a list of nodes for each kind, where a
+// single node can stand for a list of it; an instruction has only one of a
+// kind.
+check:
+  for List (md :: Map in [
+              llvm.GlobalVariable("g", i32, ~metadata: {"type": [1, 0, 1], "dbg": 2}).metadata,
+              llvm.Function("f", fty, ~metadata: {"type": [1, 0, 1], "dbg": 2}).metadata,
+              llvm.IFunc("i", fty, llvm.GlobalRef("r"), ~metadata: {"type": [1, 0, 1], "dbg": 2})
+                .metadata]):
+    md
+  ~is for List (_ in 0 .. 3): {"type": [1, 0, 1], "dbg": [2]}
+check:
+  llvm.GlobalVariable("g", i32, ~metadata: {"x": 0})
+  ~is llvm.GlobalVariable("g", i32, ~metadata: {"x": [0]})
+check llvm.GlobalVariable("g", i32, ~metadata: {"x": []}) ~throws "does not satisfy annotation"
+check llvm.GlobalVariable("g", i32, ~metadata: {"x": ["y"]}) ~throws "does not satisfy annotation"
+check llvm.Unreachable(~metadata: {"x": [0]}) ~throws "does not satisfy annotation"
+
 // Ifuncs and the extras of global values.
 check:
   llvm.IFunc("i", fty, llvm.GlobalRef("r"))

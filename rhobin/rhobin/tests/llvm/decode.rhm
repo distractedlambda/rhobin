@@ -20,7 +20,7 @@ def good_fixtures:
   ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "metadata.bc", "program.bc",
    "exceptions.bc", "local-metadata.bc", "extras.bc", "types.bc", "ifunc.bc",
    "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc", "debug-info.bc",
-   "debug.bc", "debug-O0.bc", "struct-order.bc"]
+   "debug.bc", "debug-O0.bc", "struct-order.bc", "vtables-cfi.bc"]
 
 def modules :: Map:
   for Map (name in good_fixtures):
@@ -1064,18 +1064,18 @@ block:
   // Attachments to global variables and function declarations.
   def counter = global(m, "counter")
   check counter.metadata.keys().sort() ~is ["annotation", "custom"]
-  check node(counter.metadata["annotation"]) ~is llvm.MDNode(["annotation text"])
-  check node(counter.metadata["custom"]) ~is llvm.MDNode([], ~distinct: #true)
+  check node(counter.metadata["annotation"][0]) ~is llvm.MDNode(["annotation text"])
+  check node(counter.metadata["custom"][0]) ~is llvm.MDNode([], ~distinct: #true)
   check global(m, "other").metadata ~is { "custom": counter.metadata["custom"] }
   def external = function(m, "external")
   check:
-    node(external.metadata["custom"])
-    ~is llvm.MDNode(["declaration", #false, counter.metadata["custom"]])
+    node(external.metadata["custom"][0])
+    ~is llvm.MDNode(["declaration", #false, counter.metadata["custom"][0]])
   // Attachments to a function definition and its instructions.
   def attached = function(m, "attached")
   check attached.metadata["annotation"] ~is counter.metadata["annotation"]
   check:
-    node(attached.metadata["custom"])
+    node(attached.metadata["custom"][0])
     ~is llvm.MDNode(
       ["definition", int(i64, -1), llvm.FloatConstant(#'float, 0x3FC00000),
        llvm.GlobalRef("counter"), llvm.NullConstant(ptr)])
@@ -1230,7 +1230,7 @@ block:
     (md[i] :~ llvm.MDNode).elements
   // Global variables' attachments lead to their variables, and from there
   // to the compile unit and the file.
-  def counter_gve :: llvm.DIGlobalVariableExpression = md[global(m, "counter").metadata["dbg"]]
+  def counter_gve :: llvm.DIGlobalVariableExpression = md[global(m, "counter").metadata["dbg"][0]]
   check md[counter_gve.expr] ~is llvm.DIExpression()
   def counter :: llvm.DIGlobalVariable = md[counter_gve.var]
   def [cu_i, cu2_i] = named["llvm.dbg.cu"]
@@ -1346,7 +1346,7 @@ block:
   check (md[answer.declaration] :~ llvm.DIDerivedType).flags ~is {#'static_member}
   // Subprograms: definitions (from the attachments of their functions) and a
   // declaration.
-  def square_i = function(m, "square").metadata["dbg"]
+  def square_i = function(m, "square").metadata["dbg"][0]
   def square :: llvm.DISubprogram = md[square_i]
   check:
     square
@@ -1369,7 +1369,7 @@ block:
          llvm.DILabel(
            square_i, "done", file, 15,
            ~column: 3, ~is_artificial: #true, ~coro_suspend_idx: 7)]
-  def helper_i = function(m, "helper").metadata["dbg"]
+  def helper_i = function(m, "helper").metadata["dbg"][0]
   def helper :: llvm.DISubprogram = md[helper_i]
   check:
     [helper.sp_flags, helper.scope_line, helper.scope]
@@ -1377,7 +1377,7 @@ block:
   def helper_type :: llvm.DISubroutineType = md[helper.type]
   check helper_type ~is llvm.DISubroutineType(helper_type.types, ~flags: {#'no_return})
   check tuple(helper_type.types) ~is [#false]
-  def external :: llvm.DISubprogram = md[function(m, "external").metadata["dbg"]]
+  def external :: llvm.DISubprogram = md[function(m, "external").metadata["dbg"][0]]
   check:
     external
     ~is llvm.DISubprogram(
@@ -1437,7 +1437,7 @@ block:
       ~name: "small", ~scope: cu_i, ~file: file, ~line: 3, ~size: int(i64, 8), ~align: 8,
       ~flags: {#'artificial}, ~base_type: int_type, ~lower_bound: int(i64, -5),
       ~upper_bound: int(i64, 5), ~stride: expr, ~bias: int(i64, 1))
-  def point_var = (md[global(m, "point").metadata["dbg"]] :~ llvm.DIGlobalVariableExpression).var
+  def point_var = (md[global(m, "point").metadata["dbg"][0]] :~ llvm.DIGlobalVariableExpression).var
   check:
     md[common]
     ~is llvm.DICommonBlock(square_i, ~declaration: point_var, ~name: "block", ~file: file, ~line: 4)
@@ -1466,7 +1466,7 @@ block:
   check:
     md[imported]
     ~is llvm.DIImportedEntity(
-      #'imported_declaration, ns, ~entity: function(m, "external").metadata["dbg"])
+      #'imported_declaration, ns, ~entity: function(m, "external").metadata["dbg"][0])
   check:
     md[inheritance]
     ~is llvm.DIDerivedType(
@@ -1700,6 +1700,25 @@ block:
               && (g.base :~ llvm.GlobalRef).name is_a Bytes
               && ((g.base :~ llvm.GlobalRef).name :~ Bytes).subbytes(0, 4) is_now #"_ZTV")
     ~is #true
+
+// The same C++, with the types of its vtables: each has several `!type`
+// attachments, whose nodes are a type's offset in the vtable and its name.
+block:
+  def m :: llvm.Module = modules["vtables-cfi.bc"]
+  def vtables:
+    for List (g :: llvm.GlobalVariable in m.globals):
+      skip_when !("type" in g.metadata)
+      g
+  check vtables.length() > 1 ~is #true
+  for (g :: llvm.GlobalVariable in vtables):
+    def nodes :: List.of(Nat) = g.metadata["type"]
+    check nodes.length() > 1 ~is #true
+    check:
+      for all (n in nodes):
+        match m.metadata[n]
+        | llvm.MDNode([llvm.IntConstant(_, _), _]): #true
+        | ~else: #false
+      ~is #true
 
 //==============================================================================
 // Errors: malformed input
@@ -2028,8 +2047,8 @@ block:
                             if ids == fn_ids && r.code == 65 | bs.Record(65, [0, 5]) | r))
     ~throws "invalid metadata ID in a debug record's label"
 
-// Metadata attachments. LLVM allows several of a kind on a global value,
-// which the model doesn't.
+// Metadata attachments, several of which can be of a kind on a global value,
+// but not on an instruction.
 block:
   // Module (GLOBAL_DECL_ATTACHMENT) and function (METADATA_ATTACHMENT) records.
   def global_ids = [8, 15]
@@ -2059,15 +2078,22 @@ block:
   check:
     def m = attachments_rewrite(global_ids, fun (fs :: List): fs.set(0, 0))
     [global(m, "a").metadata, global(m, "b").metadata]
-    ~is [{"x": 0, "y": 1}, {}]
+    ~is [{"x": [0], "y": [1]}, {}]
+  // Those of a kind keep their order, within a record and across records.
   check:
-    attachments_rewrite(global_ids, fun (fs :: List): fs ++ fs.rest)
-    ~throws values(
-      "llvm.Module.from_bytes: unsupported global value with several metadata attachments of a kind",
-      "kind: \"x\"")
+    def mutable x = #false
+    def m:
+      attachments_rewrite(
+        global_ids,
+        fun ([_, kind, node] :: List):
+          x := x || kind
+          [0, x, 1 - node, x, node])
+    global(m, "a").metadata
+    ~is {"x": [1, 0, 0, 1]}
   check:
-    attachments_rewrite(fn_ids, fun (fs :: List): if fs.length() == 2 | fs ++ fs | fs)
-    ~throws "unsupported global value with several metadata attachments of a kind"
+    def m = attachments_rewrite(fn_ids, fun (fs :: List): if fs.length() == 2 | fs ++ fs | fs)
+    function(m, "f").metadata
+    ~is {"x": [0, 0]}
   check:
     attachments_rewrite(fn_ids, fun (fs :: List): if fs.length() == 3 | fs ++ fs.rest | fs)
     ~throws "llvm.Module.from_bytes: duplicate metadata attachment"
@@ -2393,7 +2419,7 @@ block:
     // LLVM moves the old `main_subprogram` bit of DIFlags into DISPFlags.
     def m = di_rewrite(
       21, fun (fs :: List): fs.set(11, (fs[11] :~ Int) bits.or (1 bits.(<<) 21)))
-    def square :: llvm.DISubprogram = m.metadata[function(m, "square").metadata["dbg"]]
+    def square :: llvm.DISubprogram = m.metadata[function(m, "square").metadata["dbg"][0]]
     check square.flags ~is {#'prototyped}
     check square.sp_flags ~is {#'definition, #'optimized, #'main_subprogram}
   block:

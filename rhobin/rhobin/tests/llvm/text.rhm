@@ -61,7 +61,7 @@ for (name in ["hello.bc", "instructions.bc", "constants.bc", "globals.bc", "meta
               "program.bc", "exceptions.bc", "extras.bc", "types.bc", "ifunc.bc",
               "sanitizer.bc", "special.bc", "funclets.bc", "labels.bc", "vtables.bc",
               "debug-info.bc", "debug.bc", "debug-O0.bc", "debug-loc.bc",
-              "local-metadata.bc"]):
+              "local-metadata.bc", "vtables-cfi.bc"]):
   def bstr = fixture_bytes(name)
   def m = llvm.Module.from_bytes(bstr)
   check_text(m, bstr)
@@ -396,6 +396,11 @@ check:
   ~is "!DILocation(scope: !0, inlinedAt: !4, isImplicitCode: true, atomGroup: 5, atomRank: 1)"
 check llvm.to_text(llvm.DIAssignID()) ~is "distinct !DIAssignID()"
 check llvm.to_text(llvm.DIExpression([0x10, 5])) ~is "!DIExpression(16, 5)"
+// The attachments of a global value, several of which can be of a kind.
+check:
+  llvm.to_text(llvm.GlobalVariable("g", i32, ~metadata: {"type": [2, 0], "a": 1}))
+  ~is "@g = external global i32, !a !1, !type !2, !type !0"
+
 // Instructions and blocks that refer to no locals need no function. An
 // instruction's debug records come first, and its attachments are sorted.
 check llvm.to_text(llvm.Binary(#'add, int(i32, 1), int(i32, 2), ~name: 5)) ~is "%5 = add i32 1, 2"

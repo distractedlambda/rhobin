@@ -159,10 +159,18 @@ index in that list; that includes the elements of other
 nodes, @rhombus(llvm.NamedMetadata, ~class), the metadata
 attachments of instructions, global variables, functions,
 and ifuncs, @rhombus(llvm.MetadataValue, ~class), and the
-debug locations and debug records of instructions. An
-attachment is recorded in a map from the attachment's kind
-(such as @rhombus("tbaa"), without the @tt{!} of textual IR)
-to the metadata index of the attached node.
+debug locations and debug records of instructions.
+
+Attachments are recorded in a map from the attachment's kind
+(such as @rhombus("tbaa"), without the @tt{!} of textual IR).
+An instruction has at most one attachment of each kind, and
+its map gives the metadata index of the attached node. A
+global variable, function, or ifunc can have several of the
+same kind (such as the @tt{!type} attachments of a vtable,
+one for each type that it is compatible with), and its map
+therefore gives a non-empty list of metadata indices, whose
+order is preserved. The order of attachments of different
+kinds is not.
 
 LLVM's bitcode writer moves the nodes that only one function
 uses into that function's own metadata block. Decoding
@@ -372,11 +380,6 @@ begins with ``unsupported'', unless noted otherwise:
   @rhombus(llvm.BinaryConstant, ~class) and
   @rhombus(llvm.CastConstant, ~class) reject, and GEPs whose
   source type is scalable.},
-
-  @item{Several metadata attachments of the same kind on a
-  global variable, function, or ifunc, which LLVM allows
-  (unlike on an instruction), such as the @tt{!type}
-  attachments of a vtable that has several types.},
 
   @item{GEP constant expressions whose @tt{inrange} is empty
   or wraps around, which LLVM can represent (but textual IR
@@ -591,7 +594,7 @@ begins with ``unsupported'', unless noted otherwise:
     ~section: section :: maybe(Bytes || ReadableString) = #false,
     ~comdat: comdat :: maybe(Bytes || ReadableString) = #false,
     ~dso_local: dso_local :: Boolean = #false,
-    ~metadata: metadata :: Map.of(String, Nat) = {},
+    ~metadata: metadata :: Map.of(String, Nat || NonemptyList.of(Nat)) = {},
     ~partition: partition :: Bytes || ReadableString = #"",
     ~sanitizer: sanitizer :: Set.of(llvm.SanitizerFlag) = Set{},
     ~code_model: code_model :: maybe(llvm.CodeModel) = #false,
@@ -612,10 +615,13 @@ begins with ``unsupported'', unless noted otherwise:
   changes. The @rhombus(section) refers to a section by
   name, and the @rhombus(comdat) to one of
   @rhombus(llvm.Module.comdats) by name. The
-  @rhombus(metadata) maps attachment kinds to
-  @tech(~key: "metadata index"){metadata indices}. The other
-  fields correspond directly to the keywords of textual IR
-  (such as @tt{thread_local(initialexec)} or
+  @rhombus(metadata) maps each attachment kind to the
+  @tech(~key: "metadata index"){metadata indices} of the
+  attachments of that kind, in order; the constructor
+  converts a single index to a list of it, so that the field
+  always has lists. The other fields correspond directly to
+  the keywords of textual IR (such as
+  @tt{thread_local(initialexec)} or
   @tt{externally_initialized}), and moreover:
   @itemlist(
     @item{The @rhombus(partition) names the partition of the
@@ -686,7 +692,7 @@ begins with ``unsupported'', unless noted otherwise:
     ~personality: personality :: maybe(llvm.Constant) = #false,
     ~dso_local: dso_local :: Boolean = #false,
     ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
-    ~metadata: metadata :: Map.of(String, Nat) = {},
+    ~metadata: metadata :: Map.of(String, Nat || NonemptyList.of(Nat)) = {},
     ~prefix: prefix :: maybe(llvm.Constant) = #false,
     ~prologue: prologue :: maybe(llvm.Constant) = #false,
     ~preferred_alignment: preferred_alignment :: maybe(llvm.Alignment) = #false,
@@ -779,7 +785,7 @@ begins with ``unsupported'', unless noted otherwise:
     ~visibility: visibility :: llvm.Visibility = #'default,
     ~dso_local: dso_local :: Boolean = #false,
     ~partition: partition :: Bytes || ReadableString = #"",
-    ~metadata: metadata :: Map.of(String, Nat) = {})
+    ~metadata: metadata :: Map.of(String, Nat || NonemptyList.of(Nat)) = {})
 ){
   An ifunc, which is a name for an address that a dynamic
   linker (or, on Mach-O, the first call) determines at run
@@ -2970,13 +2976,13 @@ name is a symbol in @tech{normal form}.
   decoding gives it a number instead (see
   @secref("llvm-names")). The @rhombus(metadata) maps
   attachment kinds to @tech(~key: "metadata index"){metadata
-  indices}, as for an @rhombus(llvm.GlobalVariable, ~class).
-  The @rhombus(debug_loc) is the instruction's debug
-  location (@tt{!dbg} in textual IR, which is not an
-  attachment in bitcode), if any, and the
-  @rhombus(debug_records) are the debug records that precede
-  the instruction (in order), as described in
-  @secref("llvm-debug").
+  indices}, with only one for each kind (unlike for an
+  @rhombus(llvm.GlobalVariable, ~class)). The
+  @rhombus(debug_loc) is the instruction's debug location
+  (@tt{!dbg} in textual IR, which is not an attachment in
+  bitcode), if any, and the @rhombus(debug_records) are the
+  debug records that precede the instruction (in order), as
+  described in @secref("llvm-debug").
 
   LLVM's writer never writes a @rhombus("dbg") attachment,
   but its reader accepts one, as the instruction's debug

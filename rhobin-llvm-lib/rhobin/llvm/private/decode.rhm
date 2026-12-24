@@ -1550,9 +1550,9 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
         unless id is_a Int && (id :~ Int) < st.global_recs.count
         | fail("invalid global value in a metadata attachment", val("value ID", id))
         match st.global_recs.get(id)
-        | g :: GVarRec: g.metadata := attachments(st, f, 1, node, g.metadata, #true)
-        | fr :: FnRec: fr.metadata := attachments(st, f, 1, node, fr.metadata, #true)
-        | ir :: IFuncRec: ir.metadata := attachments(st, f, 1, node, ir.metadata, #true)
+        | g :: GVarRec: g.metadata := global_attachments(st, f, 1, node, g.metadata)
+        | fr :: FnRec: fr.metadata := global_attachments(st, f, 1, node, fr.metadata)
+        | ir :: IFuncRec: ir.metadata := global_attachments(st, f, 1, node, ir.metadata)
         | ~else: fail("metadata attachment on an alias", val("value ID", id))
     | ~else:
         // The node's operands are kept for `struct_order`.
@@ -1570,20 +1570,23 @@ fun decode_metadata(st :~ St, b :~ bs.Block, in_function :~ Boolean) :~ Void:
   when name
   | fail("metadata name not followed by named metadata")
 
-// Adds to a map from kind names to node indices, from pairs of fields. LLVM
-// allows several attachments of a kind on a global value (such as `type`),
-// but not on an instruction.
-fun attachments(
-  st :~ St, f :~ Array, start :~ Int, node, md :~ Map, on_global :~ Boolean
-) :~ Map:
-  for values(m :~ Map = md) (i in 0 .. (f.length() - start) div 2):
+// The attachments of an instruction, a map from kind names to node indices,
+// from pairs of fields.
+fun instruction_attachments(st :~ St, f :~ Array, start :~ Int, node) :~ Map:
+  for values(m :~ Map = {}) (i in 0 .. (f.length() - start) div 2):
     def j = start + 2 * i
     def kind = md_kind_name(st, f[j])
     when m.has_key(kind)
-    | if on_global
-      | unsupported("global value with several metadata attachments of a kind", val("kind", kind))
-      | fail("duplicate metadata attachment", val("kind", kind))
+    | fail("duplicate metadata attachment", val("kind", kind))
     m ++ { kind: node(f[j + 1]) }
+
+// Adds to the attachments of a global value, a map from kind names to lists
+// of node indices, from pairs of fields.
+fun global_attachments(st :~ St, f :~ Array, start :~ Int, node, md :~ Map) :~ Map:
+  for values(m :~ Map = md) (i in 0 .. (f.length() - start) div 2):
+    def j = start + 2 * i
+    def kind = md_kind_name(st, f[j])
+    m ++ { kind: (m.get(kind, []) :~ List).add(node(f[j + 1])) }
 
 // STRINGS: [count, offset] with a blob of the lengths (as VBR6 fields) and
 // then the characters.
@@ -2392,13 +2395,13 @@ fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
             | fail("unknown metadata attachment record", val("code", r.code))
             def f = r.fields
             if f.length() mod 2 == 0
-            | fr.metadata := attachments(st, f, 0, node, fr.metadata, #true)
+            | fr.metadata := global_attachments(st, f, 0, node, fr.metadata)
             | def index = f[0]
               unless index is_a Int && (index :~ Int) < plan.ninsts
               | fail("invalid instruction index in a metadata attachment", val("index", index))
               when inst_md.has_key(index)
               | fail("several metadata attachment records for an instruction", val("index", index))
-              inst_md[index] := attachments(st, f, 1, node, {}, #false)
+              inst_md[index] := instruction_attachments(st, f, 1, node)
         | ~else: #void
   | ~else: #void
   // The second pass: the instructions.

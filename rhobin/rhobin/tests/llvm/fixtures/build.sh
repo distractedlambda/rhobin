@@ -25,4 +25,8 @@ clang $target --rtlib=compiler-rt -O1 -emit-llvm -c ifunc.c -o ifunc.bc
 clang $target -O1 -fsanitize=address -emit-llvm -c sanitizer.c -o sanitizer.bc
 clang $target -O1 -emit-llvm -c labels.c -o labels.bc
 clang++ $target -O2 -emit-llvm -c vtables.cpp -o vtables.bc
+# With the types of vtables (several `!type` attachments of a global), which
+# need LTO; `opt` drops LTO's module summary, which the library doesn't keep.
+clang++ $target -O2 -flto -fvisibility=hidden -fwhole-program-vtables -emit-llvm \
+  -c vtables.cpp -o - | opt -o vtables-cfi.bc
 clang++ --target=x86_64-pc-windows-msvc -O1 -fexceptions -emit-llvm -c funclets.cpp -o funclets.bc

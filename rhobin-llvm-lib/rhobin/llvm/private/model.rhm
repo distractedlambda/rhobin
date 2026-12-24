@@ -22,6 +22,7 @@ export:
   PlainName
   PlainMDElement
   PlainMDOperand
+  GlobalAttachments
   Alignment
   Type
   PrimitiveType
@@ -717,6 +718,18 @@ class MDNode(elements :: List.of(MDElement) = [], ~distinct: distinct :: Boolean
 
 class NamedMetadata(name :: bytes_like, nodes :: List.of(Nat) = [])
 
+// The attachments of a global value: the nodes of each kind, in order, since
+// (unlike an instruction) it can have several of a kind, such as `type`. The
+// converter accepts the index of a single node as a list of it.
+annot.macro 'GlobalAttachments': 'Map.of(String, attached_nodes)'
+
+annot.macro 'attached_nodes':
+  'converting(
+     fun (nodes :: Nat || NonemptyList.of(Nat)) :: NonemptyList.of(Nat):
+       match nodes
+       | n :: Nat: [n]
+       | ns :: NonemptyList: ns)'
+
 //==============================================================================
 // Function-local metadata and debug information. Like other metadata, the
 // nodes that these refer to (such as a DILocation or DILocalVariable) are
@@ -1138,7 +1151,7 @@ class GlobalVariable(
   ~section: section :: maybe(bytes_like) = #false,
   ~comdat: comdat :: maybe(bytes_like) = #false,
   ~dso_local: dso_local :: Boolean = #false,
-  ~metadata: metadata :: Map.of(String, Nat) = {},
+  ~metadata: metadata :: GlobalAttachments = {},
   ~partition: partition :: bytes_like = #"",
   ~sanitizer: sanitizer :: Set.of(SanitizerFlag) = Set{},
   ~code_model: code_model :: maybe(CodeModel) = #false,
@@ -1168,7 +1181,7 @@ class Function(
   ~personality: personality :: maybe(Constant) = #false,
   ~dso_local: dso_local :: Boolean = #false,
   ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
-  ~metadata: metadata :: Map.of(String, Nat) = {},
+  ~metadata: metadata :: GlobalAttachments = {},
   ~prefix: prefix :: maybe(Constant) = #false,
   ~prologue: prologue :: maybe(Constant) = #false,
   ~preferred_alignment: preferred_alignment :: maybe(Alignment) = #false,
@@ -1192,7 +1205,7 @@ class Function(
     ~personality: personality :: maybe(Constant) = #false,
     ~dso_local: dso_local :: Boolean = #false,
     ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
-    ~metadata: metadata :: Map.of(String, Nat) = {},
+    ~metadata: metadata :: GlobalAttachments = {},
     ~prefix: prefix :: maybe(Constant) = #false,
     ~prologue: prologue :: maybe(Constant) = #false,
     ~preferred_alignment: preferred_alignment :: maybe(Alignment) = #false,
@@ -1249,7 +1262,7 @@ class IFunc(
   ~visibility: visibility :: Visibility = #'default,
   ~dso_local: dso_local :: Boolean = #false,
   ~partition: partition :: bytes_like = #"",
-  ~metadata: metadata :: Map.of(String, Nat) = {},
+  ~metadata: metadata :: GlobalAttachments = {},
 )
 
 // A piece of module asm, with the target CPU and features (`""` for none)

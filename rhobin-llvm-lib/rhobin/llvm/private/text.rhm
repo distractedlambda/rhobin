@@ -836,11 +836,16 @@ class Printer(
     | n :: Int: "!" +& n
     | c :: Constant: tconst(c)
 
+  // The attachments of an instruction (a node for each kind) or of a global
+  // value (a list of them for each kind).
   method attachments(md :~ Map, sep :~ String) :~ String:
     def keys :~ List = md.keys().sort()
     join(
-      for List (k :~ String in keys):
-        sep ++ "!" ++ md_ident(utf8(k)) ++ " !" +& md[k],
+      for List:
+        each k :~ String in keys
+        def nodes = md[k]
+        each n in (if nodes is_a List | nodes | [nodes]) :~ List
+        sep ++ "!" ++ md_ident(utf8(k)) ++ " !" +& n,
       "")
 
   method di_location(dl :~ DebugLoc) :~ String:
