@@ -5,19 +5,24 @@ Racket package:
 
 - `rhobin/`: umbrella package. Holds the Scribble docs and tests for **all** the libraries, and
   depends on every `rhobin-*-lib` package.
-- `rhobin-<name>-lib/`: one library per package. Implementation only: no docs, no tests.
-- `rhobin-llvm-<part>-lib/`: the parts of the LLVM library, of which `rhobin-llvm-lib` holds only
-  `rhobin/llvm`, a module that reexports all of their public modules:
-  - `common`: the visitors, types, attributes, and enumerations (one public module for each topic),
-    and the private modules that the others share (`rhobin/llvm/private/*`: codes, the bitstream
-    layer, and so on).
-  - `decode` (`rhobin/llvm/decode`), `builder` (`rhobin/llvm/builder`), and `text`
-    (`rhobin/llvm/text`), which depend on `common` but not on each other. Keep it that way.
-  - All the public modules are `rhobin/llvm/<module>`, documented as imported with `open`, each on a
-    page of its own (`scribblings/llvm/<module>.scrbl`). When adding one, add it to
-    `rhobin/llvm.rhm` (`tests/llvm/modules.rhm` checks that) and to `llvm.scrbl`. In a page's
-    `meta_label` imports, list the modules that it refers to rather than `rhobin/llvm`, since
-    references such as `ModuleVisitor.int` have no link through a reexport.
+- `rhobin-<name>-lib/`: a library, as a whole. It holds only `rhobin/<name>`, a module that
+  reexports all of the library's public modules (and for `disasm`, the command-line program too).
+- `rhobin-<name>-<part>-lib/`: the parts of a library, which hold its implementation: no docs, no
+  tests.
+  - `common`: the visitors, and the enumerations and other plain data that they take (one public
+    module for each topic), along with private modules that the other parts share, such as codes.
+  - `decode` (all but `jitlink`), and `builder` (`elf`, `macho`, `llvm`), `text` (`aarch64`, `x86`,
+    `disasm`, `llvm`), or `assembly` (`disasm`), each with a public module of the same name. They
+    depend on `common`, but not on each other. Keep it that way, as well as what follows.
+  - `jitlink` has `core` (`rhobin/jitlink/linker`), which knows nothing of object formats, and
+    `elf` and `macho`, which make its link graphs from objects, and depend on `core` but not on each
+    other.
+- All the public modules are `rhobin/<name>/<module>`, documented as imported with `open`, each on a
+  page of its own (`scribblings/<name>/<module>.scrbl`). When adding one, add it to
+  `rhobin/<name>.rhm` and to the list in `tests/modules.rhm` (which checks that nothing is missing,
+  and that no two modules of a library export the same name), and to `<name>.scrbl`. In a page's
+  `meta_label` imports, list the modules that it refers to rather than `rhobin/<name>`, since
+  references such as `ModuleVisitor.int` have no link through a reexport.
 - `rhobin-common-lib/`: internal helpers shared by the libraries (`rhobin/common/*`), such as
   integer access in byte strings and the string-table builder. It isn't a public API, so it's
   undocumented, but it's tested in `rhobin/rhobin/tests/common/`. Put code here once a second
@@ -41,20 +46,46 @@ rhobin/
 rhobin-<name>-lib/
   info.rkt                     ; package deps
   rhobin/
-    <name>.rhm                 ; public module: `import: rhobin/<name>`
-    <name>/                    ; submodules and private implementation
+    <name>.rhm                 ; reexports the public modules: `import: rhobin/<name>`
+rhobin-<name>-<part>-lib/
+  info.rkt                     ; package deps
+  rhobin/
+    <name>/
+      <module>.rhm             ; public module: `import: rhobin/<name>/<module>`
+      private/                 ; private modules
 ```
+
+### Visitors
+
+The libraries have no data model of an object, a module, or an instruction. Instead, whatever reads
+one calls the methods of a visitor, and whatever writes one is a visitor, so that a compiler can
+call it directly. Follow these rules in a new visitor:
+
+- Every method does nothing and returns `#false` by default. What a method returns stands for the
+  thing that it visited, and is passed back wherever something refers to that. Each visitor chooses
+  that representation; for a builder, it's an opaque *handle*, from the library's `handle` module.
+- Things are visited before whatever refers to them. If they can refer to each other in any order,
+  as sections can, visit all of them first, and what they refer to by other methods, later.
+- A part with many parts of its own (such as a function, or a section's relocations) gets a visitor
+  of its own, which a method returns, or `#false` to skip it.
+- `finish` comes last. For an object or module, the decoder returns its result; for one
+  instruction, `decode` returns what the visitor's method did.
+- Enumerations and leaf data (types, operands, versions) stay plain, immutable data.
+- Decoding with a builder must reproduce everything that's visited. Editing is a subclass of a
+  builder that overrides methods, so builders are `nonfinal`.
 
 ### Adding a library
 
-1. Create `rhobin-<name>-lib/info.rkt` with `(define collection 'multi)`, `(define license 'MIT)`,
-   and its runtime `deps`, and copy `LICENSE` into the package (see the licensing convention below).
-2. Put its modules under `rhobin-<name>-lib/rhobin/`.
-3. Add `"rhobin-<name>-lib"` to `deps` in `rhobin/info.rkt`.
-4. Document it in a section under `rhobin/rhobin/scribblings/`, included from `rhobin.scrbl`.
-5. Test it in `rhobin/rhobin/tests/` (a subdirectory per library once there's more than a file).
-6. Install it alongside the others (`raco pkg install --auto rhobin-<name>-lib/`) and add it to
-   the install command in `README.md`.
+1. Create a package for each of its parts, and `rhobin-<name>-lib` to reexport them. Each has an
+   `info.rkt` with `(define collection 'multi)`, `(define license 'MIT)`, and its runtime `deps`,
+   and a copy of `LICENSE` (see the licensing convention below).
+2. Put their modules under `rhobin/<name>/` in the package.
+3. Add the packages to `deps` in `rhobin/info.rkt`.
+4. Document it in a section under `rhobin/rhobin/scribblings/`, included from `rhobin.scrbl`, with a
+   page for each public module.
+5. Test it in `rhobin/rhobin/tests/<name>/`, and add it to `tests/modules.rhm`.
+6. Install the packages alongside the others (`raco pkg install --auto rhobin-<name>-<part>-lib/ ...
+   rhobin-<name>-lib/`) and list them in `README.md`.
 
 ## Building and testing
 
@@ -114,16 +145,16 @@ result files out of the repository: timings are particular to a machine.
 - No unsafe operations (`racket/unsafe/ops`, `rhombus/unsafe`, `unsafe-*` functions) and no Chez
   Scheme primitives (`ffi/unsafe/vm`), even where a check proves them safe. `rhombus/fixnum`'s
   checked operations are fine.
-  - The exception is `rhobin-jitlink-lib`, which can't work without `ffi`. Keep its foreign calls
+  - The exception is `rhobin-jitlink-core-lib`, which can't work without `ffi`. Keep its foreign calls
     and memory access in `rhobin/jitlink/private/native.rhm`, and everything else (parsing,
     layout, relocation) on plain byte strings, so the rest stays safe.
 - Write Rhombus, preferring `#lang rhombus/static`. Docs use `#lang rhombus/scribble/manual`.
 - Test fixtures (e.g., object files) live beside the tests that use them, with the sources and a
   script that regenerates them; tests check properties that survive regeneration, not exact bytes.
 - Some decoding tables are generated from LLVM, with their generators kept in a `gen/`
-  directory beside them: AArch64's SVE and SME tables (`rhobin-aarch64-lib/rhobin/aarch64/
-  private/gen/regen-tables.sh`, from LLVM's TableGen records) and most of x86's EVEX tables
-  (`rhobin-x86-lib/rhobin/x86/private/gen/regen-evex.sh`, from what LLVM's disassembler decodes,
+  directory beside them: AArch64's SVE and SME tables (`rhobin-aarch64-decode-lib/
+  rhobin/aarch64/private/gen/regen-tables.sh`, from LLVM's TableGen records) and most of x86's EVEX tables
+  (`rhobin-x86-decode-lib/rhobin/x86/private/gen/regen-evex.sh`, from what LLVM's disassembler decodes,
   in a module of their own that the hand-written `evex_tables.rhm` adds to).
   Fix their rows by changing the generator and regenerating, not by hand, and regenerate them
   when moving to a new LLVM release.
