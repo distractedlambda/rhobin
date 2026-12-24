@@ -80,9 +80,9 @@ fun encode(
         | fail(
             "RawCommand has a type that is decoded as a different kind of command",
             error.val(~label: "type", raw.type))
-        unless raw.content.length() mod 4 == 0
+        unless raw.content.length() mod pointer_size == 0
         | fail(
-            "RawCommand's content length is not a multiple of 4",
+            "RawCommand's content length is not a multiple of " +& pointer_size,
             error.val(~label: "length", raw.content.length()))
     | le :: LinkEditDataCommand:
         unless command_type(le.type) is_a LinkEditDataType

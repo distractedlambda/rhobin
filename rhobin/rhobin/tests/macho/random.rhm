@@ -278,7 +278,7 @@ fun random_object(rnd :: Random) :: macho.Object:
             pick(rnd, [0x1B, 0x2A, 0x31, 0x8000001C, 0x100, random_uint(rnd, 32)]))
         macho.RawCommand(
           ~type: if layout.is_interpreted_command_type(type) | #'uuid | type,
-          ~content: Bytes.make(4 * rnd.random(6), rnd.random(256)).snapshot())
+          ~content: Bytes.make(pointer_size * rnd.random(6), rnd.random(256)).snapshot())
 
   def commands:
     shuffle(

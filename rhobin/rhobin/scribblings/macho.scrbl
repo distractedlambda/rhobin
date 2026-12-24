@@ -451,8 +451,9 @@ The following are not currently supported:
   The @rhombus(type) must not be one that decoding would
   interpret (i.e., one represented by another subclass of
   @rhombus(macho.Command, ~class)), and the length of
-  @rhombus(content) must be a multiple of 4, since the size
-  of every load command is.
+  @rhombus(content) must be a multiple of 4 in a 32-bit
+  object, and of 8 in a 64-bit object, since the size of
+  every load command is.
 }
 
 @//=============================================================================

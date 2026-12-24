@@ -19,7 +19,7 @@ check macho.Object.from_bytes(patched(hello, 16, u32(hello, 16) + 1)) ~throws "l
 check macho.Object.from_bytes(patched(hello, 16, 0xFFFFFFFF)) ~throws "load command extends past sizeofcmds"
 check macho.Object.from_bytes(patched(hello, 20, u32(hello, 20) - 8)) ~throws "load command extends past sizeofcmds"
 check macho.Object.from_bytes(patched(hello, 20, 0xFFFFFFF8)) ~throws "load commands extends past the end of the file"
-check macho.Object.from_bytes(patched(hello, 36, 0)) ~throws "load command size is not a positive multiple of 4"
+check macho.Object.from_bytes(patched(hello, 36, 0)) ~throws "load command size is not a positive multiple of 8"
 check macho.Object.from_bytes(patched(hello, 32, 0x1)) ~throws "32-bit segment command in a 64-bit object"
 check macho.Object.read(Port.Input.open_bytes(#"\xCF\xFA\xED")) ~throws "not a Mach-O file"
 
@@ -186,9 +186,13 @@ block:
   check commands([0x29, 0]) ~throws "unexpected link-edit data command size"
   check commands([0x29, 0, 0xFFFFFFFF]) ~throws "link-edit data extends past the end of the file"
 
+  // Commands in a 64-bit object have sizes that are multiples of 8.
   def header64 = words(0xFEEDFACF, 0x01000007, 3, 1, 1)
   check macho.Object.from_bytes(header64 ++ words(16, 0, 0, 0x12345, 16, 1, 2)).commands ~is:
     [macho.RawCommand(~type: 0x12345, ~content: words(1, 2))]
+  check:
+    macho.Object.from_bytes(header64 ++ words(12, 0, 0, 0x12345, 12, 1))
+    ~throws "load command size is not a positive multiple of 8"
 
 //==============================================================================
 // Encoding.
@@ -352,7 +356,15 @@ check:
   ~throws "RawCommand has a type that is decoded as a different kind of command"
 check:
   (base with (commands = [macho.RawCommand(~type: #'uuid, ~content: #"abc")])).to_bytes()
+  ~throws "RawCommand's content length is not a multiple of 8"
+check:
+  (base with (commands = [macho.RawCommand(~type: #'uuid, ~content: #"abcd")])).to_bytes()
+  ~throws "RawCommand's content length is not a multiple of 8"
+check:
+  def raw = macho.RawCommand(~type: #'uuid, ~content: #"abcdef")
+  (base with (cls = #'macho32, commands = [raw])).to_bytes()
   ~throws "RawCommand's content length is not a multiple of 4"
+check round_trips(base with (cls = #'macho32, commands = [macho.RawCommand(~type: #'uuid, ~content: #"abcd")])) ~is #true
 check:
   (base with (commands = [macho.LinkEditDataCommand(~type: #'uuid)])).to_bytes()
   ~throws "LinkEditDataCommand's type is not a link-edit data command type"

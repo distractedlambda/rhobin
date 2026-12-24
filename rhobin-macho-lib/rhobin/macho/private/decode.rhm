@@ -114,9 +114,9 @@ fun decode(bstr :: Bytes, make_object :: Function):
         | fail("load command extends past sizeofcmds", error.val(~label: "command", i))
         def cmd = u32(pos)
         def cmdsize = u32(pos + 4)
-        unless cmdsize >= 8 && cmdsize mod 4 == 0
+        unless cmdsize >= 8 && cmdsize mod pointer_size == 0
         | fail(
-            "load command size is not a positive multiple of 4",
+            "load command size is not a positive multiple of " +& pointer_size,
             error.val(~label: "command", i),
             error.val(~label: "cmdsize", cmdsize))
         unless pos + cmdsize <= commands_end

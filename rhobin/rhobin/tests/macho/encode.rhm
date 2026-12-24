@@ -112,7 +112,7 @@ block:
       ~flags: {#'pie, 0x40000000},
       ~commands: [
         macho.RawCommand(~type: #'uuid, ~content: Bytes.make(16, 7).snapshot()),
-        macho.RawCommand(~type: 0x12345, ~content: #"abcd"),
+        macho.RawCommand(~type: 0x12345, ~content: #"abcdefgh"),
         macho.SegmentCommand(
           ~name: "__SEG",
           ~max_protection: 5,
