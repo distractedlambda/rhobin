@@ -93,6 +93,10 @@ check:
                llvm.Block("b", [llvm.Ret(x)])]))
   ~throws "duplicate local name"
 check encode(fn_module([llvm.Block("", [llvm.Ret(x)])])) ~throws "empty name"
+// LLVM's reader rejects a NUL in the name of a parameter or an instruction.
+check:
+  encode(y_module([llvm.Binary(#'add, x, x, ~name: #"y\0")], ~ret: [llvm.Ret(x)]))
+  ~throws "name of a local value contains a NUL character"
 check encode(fn_module([llvm.Block("entry", [llvm.Ret(local("entry"))])])) ~throws "block used as a value"
 
 //==============================================================================

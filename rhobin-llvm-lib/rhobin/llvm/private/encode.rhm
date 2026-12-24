@@ -1418,6 +1418,9 @@ class FnInfo(fn :~ model.Function, params :~ Array, insts :~ Array):
 
 fun declare_local(info :~ FnInfo, name :~ PlainName, d :~ Int, what :~ String) :~ Void:
   check_name(name, what)
+  // LLVM's reader rejects these (though not in the name of a block).
+  when name is_a Bytes && (for any (c in (name :~ Bytes)): c == 0)
+  | fail("name of a local value contains a NUL character", val("name", name))
   def k = name_key(name)
   when info.locals.has_key(k) || info.blocks.has_key(k)
   | fail(

@@ -89,12 +89,14 @@ comdats, and named metadata each have their own. Within each
 namespace, names must be distinct; moreover, since bitcode
 represents an unnamed value (or struct) by the empty name,
 the name of a global value, identified struct, or local
-cannot be @rhombus(#""). Encoding fails with an error
-otherwise. In contrast, the name of a comdat or of named
-metadata can be empty, since bitcode has no unnamed
-comdats or named metadata; LLVM reads, verifies, and writes
-such names (although only the comdat's, as @tt{$""}, has a
-form in textual IR), and so does this library.
+cannot be @rhombus(#""). LLVM also cannot read a parameter's
+or an instruction's name that contains a NUL character.
+Encoding fails with an error for such names. In contrast,
+the name of a comdat or of named metadata can be empty,
+since bitcode has no unnamed comdats or named metadata; LLVM
+reads, verifies, and writes such names (although only the
+comdat's, as @tt{$""}, has a form in textual IR), and so
+does this library.
 
 Names are byte strings rather than strings, since LLVM gives
 them no particular encoding (in particular, it does not

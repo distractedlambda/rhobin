@@ -766,7 +766,8 @@ fun decode_types(st :~ St, b :~ bs.Block) :~ Void:
           cond
           | is_identified_struct_code(code):
               def name :~ PlainName:
-                pending
+                // As in LLVM, an empty name is no name.
+                (pending != #"" && pending)
                   || (block:
                         def prov = unnamed
                         unnamed := unnamed + 1
@@ -2208,6 +2209,12 @@ fun layout_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Layout:
   // The symbol table, for the names of parameters, instructions, and blocks.
   def value_names = MutableMap{}
   def block_names_raw = MutableMap{}
+  fun add_name(names :~ MutableMap, r :~ bs.Record, what :~ String):
+    check_length(r, 1, "value symbol table entry")
+    def name = chars_bytes(r.fields, 1, r.fields.length(), what)
+    // As in LLVM, an empty name is no name.
+    unless name.length() == 0
+    | names[r.fields[0]] := name
   for (item in b.items):
     match item
     | vb :: bs.Block when vb.id == value_symtab_block_id:
@@ -2216,11 +2223,10 @@ fun layout_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Layout:
           | r :: bs.Record:
               match r.code
               | vst_code_entry:
-                  check_length(r, 1, "value symbol table entry")
-                  value_names[r.fields[0]] := chars_bytes(r.fields, 1, r.fields.length(), "value name")
-              | vst_code_bbentry:
-                  check_length(r, 1, "value symbol table entry")
-                  block_names_raw[r.fields[0]] := chars_bytes(r.fields, 1, r.fields.length(), "block name")
+                  add_name(value_names, r, "value name")
+                  when (for any (i in 1 .. r.fields.length()): r.fields[i] == 0)
+                  | fail("value name contains a NUL character")
+              | vst_code_bbentry: add_name(block_names_raw, r, "block name")
               | code: fail("unknown function symbol table record", val("code", code))
           | ~else: #void
     | ~else: #void
@@ -2229,9 +2235,12 @@ fun layout_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Layout:
   fun next_number() :~ Int:
     counter := counter + 1
     counter - 1
+  def mutable names_used :~ Int = 0
   fun local_name(id :~ Int) :~ PlainName:
     match value_names.get(id, #false)
-    | s :: Bytes: s
+    | s :: Bytes:
+        names_used := names_used + 1
+        s
     | ~else: next_number()
   def nparams = fr.type.params.length()
   def param_names:
@@ -2297,6 +2306,14 @@ fun layout_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Layout:
     for (i in bb .. nblocks):
       skip_when i == bb && started
       block_names[i] := block_name(block_names_raw, i, next_number)
+    // Every name is that of a parameter, an instruction, or a block.
+    unless names_used == value_names.length()
+    | for (vid in value_names.keys()):
+        unless (vid >= nmod && vid < nmod + nparams) || (vid >= first && vid < id)
+        | fail("invalid value ID in a function's symbol table", val("value ID", vid))
+    for (i in block_names_raw.keys()):
+      unless i < nblocks
+      | fail("invalid block index in a function's symbol table", val("block", i))
   Layout(nmod, param_names, recs, plan, block_names, inst_names)
 
 fun decode_function(st :~ St, fr :~ FnRec, b :~ bs.Block) :~ Void:
