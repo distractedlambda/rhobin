@@ -296,24 +296,27 @@ class BitReader(
 // its top-level blocks. BLOCKINFO blocks are processed in order and omitted
 // from the tree; as in LLVM, each replaces the abbreviations of any earlier
 // one. Errors are reported with `who`.
-fun read_bitcode(bstr :: Bytes, ~who: who :: String = "read_bitcode") :~ List.of(Block):
+fun read_bitcode(file :: Bytes, ~who: who :: String = "read_bitcode") :~ List.of(Block):
   fun fail(msg :~ String, detail, ...):
     error(~who: who, msg, detail, ...)
-  def total = bstr.length()
-  def (start, end):
-    if total >= 4 && u32_ref(bstr, 0, #false) == wrapper_magic
+  def total = file.length()
+  def (bstr :~ Bytes, start :~ Int, end :~ Int):
+    if total >= 4 && u32_ref(file, 0, #false) == wrapper_magic
     | unless total >= 20
       | fail("bitcode wrapper header is truncated")
-      def offset = u32_ref(bstr, 8, #false)
-      def size = u32_ref(bstr, 12, #false)
+      def offset = u32_ref(file, 8, #false)
+      def size = u32_ref(file, 12, #false)
       unless offset + size <= total
       | fail(
           "bitcode wrapper's contents extend past the end of the file",
           error.val(~label: "offset", offset),
           error.val(~label: "size", size),
           error.val(~label: "file size", total))
-      values(offset, offset + size)
-    | values(0, total)
+      // Alignment is relative to the start of the bitcode.
+      if offset mod 4 == 0
+      | values(file, offset, offset + size)
+      | values(rkt.subbytes(file, offset, offset + size), 0, size)
+    | values(file, 0, total)
   unless end - start >= 4 && rkt.#{bytes=?}(rkt.subbytes(bstr, start, start + 4), bitcode_magic)
   | fail("not an LLVM bitcode file")
   unless (end - start) mod 4 == 0
@@ -533,13 +536,15 @@ fun read_bitcode(bstr :: Bytes, ~who: who :: String = "read_bitcode") :~ List.of
           loop()
 
   // At the top level, there are only blocks, perhaps followed by zero
-  // padding.
-  fun rest_is_zero() :~ Boolean:
+  // padding, or by at most 8 bytes of anything (which LLVM's reader ignores,
+  // since some archivers leave garbage there; a block takes at least 12).
+  fun rest_is_padding() :~ Boolean:
     def p = r.bit_position div 8
-    for all (i in p .. end):
-      bstr[i] == 0
+    p + 8 >= end
+      || (for all (i in p .. end):
+            bstr[i] == 0)
   recur loop(blocks :~ List = []):
-    if r.is_at_end || rest_is_zero()
+    if rest_is_padding()
     | blocks
     | match r.fixed(2)
       | 1:

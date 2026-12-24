@@ -477,7 +477,8 @@ begins with ``unsupported'', unless noted otherwise:
   Decodes a bitcode file, either reading it from
   @rhombus(in) (until an end-of-file) or taking it from
   @rhombus(bstr). The file may start with the wrapper header
-  that Apple platforms use.
+  that Apple platforms use, and may end with padding, of
+  zeros or (as in LLVM) of up to 8 bytes of anything.
 
   Decoding fails with an error if the input is not
   well-formed bitcode of a single module, including when a
