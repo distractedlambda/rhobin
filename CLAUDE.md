@@ -50,6 +50,9 @@ rhobin-<name>-lib/
   (list `rhobin-*-lib/` packages before `rhobin/`).
 - Rebuild after edits, including docs: `raco setup --pkgs rhobin`
 - Tests: `raco test -j 8 rhobin/rhobin/tests` from the repo root.
+  - Give `raco test` one file or directory, or pass `--configure-runtime`: with several, it
+    otherwise skips Rhombus's runtime configuration, and tests that match how an error message
+    prints a value (such as `#'trunc`) fail.
   - The llvm tests also check the encoder against LLVM itself (`opt -passes=verify` and
     `llvm-dis`), and the textual IR printer too (reassembling its text with `llvm-as` and
     comparing what `llvm-dis` prints), when those tools are on `PATH`, and silently skip
@@ -62,7 +65,10 @@ rhobin-<name>-lib/
     `tests/x86/disassembler.rhm` also compares the x86 decoder with `llvm-objdump`, over every
     opcode; the differences that it allows for are listed there, with their reasons.
     The printers follow LLVM 23's syntax, so use that release's tools. Randomized tests
-    take `RHOBIN_TEST_SEED` and `RHOBIN_TEST_TRIALS`, as the macho ones do.
+    take `RHOBIN_TEST_SEED` and `RHOBIN_TEST_TRIALS`, as those of the other libraries do.
+  - Other tests compare results with LLVM's tools too, and also skip that without them: the elf
+    tests use `llvm-readelf`, the macho ones `obj2yaml`, the disasm ones `llvm-objdump`, and the
+    jitlink ones `ld.lld`.
 - Dependency check: `raco setup --check-pkg-deps --unused-pkg-deps --pkgs rhobin` (plus each
   `rhobin-*-lib`). Act only on reports about this repo's packages. Docs and tests are compiled at
   build time, so what only they use goes in `build-deps`, not `deps`.
