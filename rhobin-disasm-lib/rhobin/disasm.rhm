@@ -1,117 +1,39 @@
 #lang rhombus/static
 
-// Disassembly of object files (ELF and Mach-O, for AArch64 and x86) and of
-// raw code: listings of labels, instructions, and data, symbolized with the
-// objects' symbols and relocations, printed in the style of `llvm-objdump`
-// or as assembly that reassembles to the same code and relocations.
+// Everything that the public modules of the disassembler's packages export, and a
+// command line.
 
 import:
-  rhobin/elf
-  rhobin/macho
-  "disasm/private/model.rhm" open
-  "disasm/private/listing.rhm" open
-  "disasm/private/elf_listing.rhm" open
-  "disasm/private/macho_listing.rhm" open
-  "disasm/private/raw_listing.rhm" open
-  "disasm/private/demangle.rhm" open
+  rhobin/disasm/assembly open
+  rhobin/disasm/decode open
+  rhobin/disasm/demangle open
+  rhobin/disasm/relocation open
+  rhobin/disasm/target open
+  rhobin/disasm/text open
+  rhobin/disasm/visitor open
 
 export:
-  disassemble
-  disassemble_bytes
-  filter_demangler
-  Listing
-  Arch
-  Format
-  Section
-  Line
-  Label
-  Code
-  Data
-  Relocation
-  Ref
-  Expr
-  Location
-
-fun to_listing(d :: ListingData) :: Listing:
-  Listing(
-    ~format: d.format,
-    ~arch: d.arch,
-    ~sections: d.sections,
-    ~object: d.object,
-    ~symbols: d.symbols,
-    ~demangle: d.demangle)
-
-// The selector of code sections, as a function of a section's full name
-// (with its segment, for Mach-O) and its plain name: a predicate on full
-// names, or a list of names (strings or byte strings), where a name with a
-// comma is a full name and one without a comma is a plain name.
-fun section_selector(sections) :: maybe(Function.of_arity(2)):
-  match sections
-  | #false: #false
-  | f :: Function: fun (full :: Bytes, plain :: Bytes): f(full)
-  | names :: List:
-      def bytes:
-        for List (n in names):
-          match n
-          | s :: String: s.utf8_bytes().snapshot()
-          | b :: Bytes: b.snapshot()
-      def full_names:
-        for Set (b :: Bytes in bytes):
-          skip_when !(for any (c in b): c == Char",".to_int())
-          b
-      def plain_names:
-        for Set (b :: Bytes in bytes):
-          skip_when full_names.contains(b)
-          b
-      fun (full :: Bytes, plain :: Bytes):
-        full_names.contains(full.snapshot()) || plain_names.contains(plain.snapshot())
-
-// Disassembles an object: its code sections (those that are executable, or
-// those that `sections` selects), with labels for its symbols and its
-// relocations applied to instructions. The `demangle` function (if any)
-// gives the names that the listing's text shows in place of symbol names,
-// or `#false` to show a name as it is.
-fun disassemble(
-  obj :: elf.Object || macho.Object,
-  ~sections: sections :: maybe(List.of(String || Bytes) || Function.of_arity(1)) = #false,
-  ~demangle: demangle :: maybe(Function.of_arity(1)) = #false,
-) :: Listing:
-  def select = section_selector(sections)
-  match obj
-  | e :: elf.Object: to_listing(elf_listing(e, select, demangle))
-  | m :: macho.Object: to_listing(macho_listing(m, select, demangle))
-
-// Disassembles raw code for an architecture, such as the output of a JIT
-// compiler: the bytes of `bstr`, starting at `address`, with labels for
-// `symbols` (a map from names, as strings or byte strings, to addresses),
-// which also name PC-relative targets outside the code.
-fun disassemble_bytes(
-  bstr :: Bytes,
-  ~arch: arch :: Arch,
-  ~address: address :: Nat = 0,
-  ~symbols: symbols :: Map = {},
-  ~demangle: demangle :: maybe(Function.of_arity(1)) = #false,
-) :: Listing:
-  def syms:
-    for List ((name, a) in symbols):
-      def n :~ ImmutableBytes:
-        match name
-        | s :: String: s.utf8_bytes().snapshot()
-        | b :: Bytes: b.snapshot()
-      [a, n]
-  to_listing(raw_listing(bstr, arch, address, syms, demangle))
+  all_from(rhobin/disasm/assembly)
+  all_from(rhobin/disasm/decode)
+  all_from(rhobin/disasm/demangle)
+  all_from(rhobin/disasm/relocation)
+  all_from(rhobin/disasm/target)
+  all_from(rhobin/disasm/text)
+  all_from(rhobin/disasm/visitor)
 
 //==============================================================================
 // A small command-line `objdump`: `racket -l- rhobin/disasm [flag ...] file`.
 
 module main:
   import:
-    rhombus/cmdline
+    "disasm/private/command_words.rhm" open
     lib("racket/base.rkt") as rkt
-    rhobin/elf
-    rhobin/macho
-    parent
-    "disasm/private/demangle.rhm" open
+    rhobin/disasm/assembly open
+    rhobin/disasm/decode open
+    rhobin/disasm/demangle open
+    rhobin/disasm/text open
+    rhobin/disasm/visitor open
+    rhombus/cmdline
 
   def config :: Map:
     cmdline.parse:
@@ -156,32 +78,36 @@ module main:
     in.copy_to(out)
     in.close()
     out.get_bytes()
-  def obj:
-    if bstr.length() >= 4 && bstr[0] == 0x7F && bstr[1] == 0x45
-    | elf.Object.from_bytes(bstr)
-    | macho.Object.from_bytes(bstr)
-  def sections = config[#'sections]
-  def listing0 :: Listing = disassemble(obj, ~sections: sections != [] && sections)
-  def listing :: Listing:
+  def selection :: List = config[#'sections]
+  fun visit(v :: ListingVisitor):
+    disassemble(bstr, v, ~sections: selection != [] && selection)
+  def aliases = !config.get(#'no_aliases, #false)
+  def syntax = if config.get(#'intel, #false) | #'intel | #'att
+
+  // For the names that the text shows.
+  def demangle :: maybe(Function):
     match config.get(#'demangle, #false)
     | #'auto:
-        // Either filter needs `-_` to strip the underscore of Mach-O names.
         def found:
           rkt.#{find-executable-path}("llvm-cxxfilt")
             || rkt.#{find-executable-path}("c++filt")
             || error(~who: "disasm", "no llvm-cxxfilt or c++filt found")
-        def args = if obj is_a macho.Object | ["-_"] | []
-        listing0.with_demangle(filter_demangler(found, args, listing0.names))
+        // Either filter needs `-_` to strip the underscore of Mach-O names.
+        def args = if bstr[0] == 0x7F | [] | ["-_"]
+        filter_demangler(found, args, visit(NameCollector()))
     | [program :: String, arg :: String, ...]:
-        listing0.with_demangle(filter_demangler(program, [arg, ...], listing0.names))
+        filter_demangler(program, [arg, ...], visit(NameCollector()))
     | []: error(~who: "disasm", "empty demangling command")
-    | ~else: listing0
-  def syntax = if config.get(#'intel, #false) | #'intel | #'att
-  print(
+    | ~else: #false
+
+  def out = Port.Output.current()
+  visit(
     if config.get(#'assembly, #false)
-    | listing.to_assembly(~aliases: !config.get(#'no_aliases, #false), ~syntax: syntax)
-    | listing.to_string(
+    | AssemblyPrinter(out, ~aliases: aliases, ~syntax: syntax)
+    | ListingPrinter(
+        out,
         ~relocations: config.get(#'reloc, #false),
-        ~aliases: !config.get(#'no_aliases, #false),
+        ~aliases: aliases,
         ~syntax: syntax,
-        ~raw_bytes: !config.get(#'no_raw, #false)))
+        ~raw_bytes: !config.get(#'no_raw, #false),
+        ~demangle: demangle))

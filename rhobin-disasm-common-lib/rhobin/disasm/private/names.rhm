@@ -1,0 +1,14 @@
+#lang rhombus/static
+
+// Symbols' names that say something about the symbols.
+
+export:
+  is_generated_name
+
+// Whether a Mach-O symbol, if it isn't external, has the name of one that the
+// assembler makes for a section's start (`ltmp0`, ...), and makes again when the
+// object's assembly is assembled.
+fun is_generated_name(name :~ Bytes) :~ Boolean:
+  name.length() > 4
+    && name[0] == 0x6C && name[1] == 0x74 && name[2] == 0x6D && name[3] == 0x70
+    && (for all (i in 4 .. name.length()): name[i] >= 0x30 && name[i] <= 0x39)

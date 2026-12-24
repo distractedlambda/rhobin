@@ -1,0 +1,10 @@
+#lang rhombus/static
+
+// Printing a listing as GNU assembly that LLVM's assembler turns back into an
+// object with the same contents and relocations.
+
+import:
+  "private/assembly_printer.rhm" open
+
+export:
+  AssemblyPrinter

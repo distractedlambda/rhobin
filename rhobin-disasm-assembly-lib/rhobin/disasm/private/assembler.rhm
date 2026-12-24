@@ -1,0 +1,223 @@
+#lang rhombus/static
+
+// How LLVM's assembler reads the assembly that the printer writes: which
+// relocations it makes for the expressions in instructions, and which names it
+// takes for something other than symbols.
+
+import:
+  rhobin/aarch64/operand.Shift
+  rhobin/disasm/private/instruction open
+  rhobin/disasm/relocation.Expr
+  rhobin/disasm/target.Arch
+  rhobin/x86/encoding.Encoding
+  rhobin/x86/field.Field
+  rhobin/x86/register open
+
+export:
+  a64_makes_type
+  a64_is_near
+  a64_is_reserved
+  x64_specifier
+  x64_makes_type
+  x64_is_reserved
+  relocates_with_symbol
+
+//==============================================================================
+// AArch64
+
+// Whether LLVM's assembler encodes an instruction in the same way with a
+// reference for an ELF relocation of the type `type_name` in its field, with the
+// specifier `spec`, and gives it a relocation of that type.
+fun a64_makes_type(
+  type_name :: String,
+  i :: A64,
+  spec :: maybe(String),
+) :: Boolean:
+  cond
+  | type_name == "R_AARCH64_TLSDESC_LD_PREL19":
+      // (LLVM 23 makes an R_AARCH64_LD_PREL_LO19 for `:tlsdesc:` here.)
+      #false
+  | type_name.ends_with("_HI12"):
+      // The assembler shifts the immediate of an `add` with one of these.
+      is_shifted_add(i)
+  | spec && a64_kind(i) == #'mov: keeps_move(i, spec)
+  | ~else: #true
+
+// Whether an instruction's reference is one that LLVM's assembler computes
+// (whatever its specifier) if it's to a local symbol in the same section: a
+// distance from the instruction, rather than from its page.
+fun a64_is_near(i :: A64) :: Boolean:
+  match a64_kind(i)
+  | #'b || #'bl || #'condbr || #'tstbr || #'literal || #'adr: #true
+  | ~else: #false
+
+// Whether LLVM's assembler encodes a `movz`, `movn`, or `movk` in the same
+// way with a specifier for its immediate. The specifier determines the
+// shift, and one for a signed group of a thread-local offset makes a `movz`
+// a `movn` (since the linker chooses between them by the sign), where GNU's
+// assembler keeps the `movz`.
+fun keeps_move(i :: A64, spec :: String) :: Boolean:
+  def shift:
+    match i.operands
+    | [_, _, Shift(_, n)]: n
+    | ~else: 0
+  def group:
+    for values(g = 0) (k in 0 .. 4):
+      if spec.contains("_g" ++ to_string(k)) | k | g
+  def is_signed_tls:
+    (spec.starts_with("tprel_") || spec.starts_with("dtprel_") || spec.starts_with("gottprel_"))
+      && !spec.ends_with("_nc")
+  shift == 16 * group && !(i.opcode == #'movz && is_signed_tls)
+
+// Whether an `add` of an immediate shifts it by 12 bits.
+fun is_shifted_add(i :: A64) :: Boolean:
+  match i.operands
+  | [_, _, _, Shift(_, 12)]: #true
+  | ~else: #false
+
+// The names, besides those of numbered registers, that parse as a register,
+// or as the shift or extension that may follow one.
+def reserved_names :: Set.of(String):
+  {"sp", "wsp", "wsp_hi", "xzr", "wzr", "wzr_hi", "lr", "fp", "nzcv", "fpcr", "fpmr", "fpsr", "ffr",
+   "vg", "za", "zt0",
+   "lsl", "lsr", "asr", "ror", "msl", "uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw",
+   "sxtx"}
+
+// Whether a name would parse as something other than a symbol, and so needs
+// quotes.
+fun a64_is_reserved(s :: String) :: Boolean:
+  def l = s.downcase()
+  reserved_names.contains(l)
+    || (l.length() >= 2
+          && (match l[0]
+              | Char"x" || Char"w" || Char"b" || Char"h" || Char"s" || Char"d" || Char"q"
+                  || Char"v" || Char"z" || Char"p" || Char"c":
+                  for all (c in l.substring(1, l.length())): c >= Char"0" && c <= Char"9"
+              | ~else: #false))
+
+//==============================================================================
+// x86
+
+// The specifier that makes LLVM's assembler give an instruction an ELF
+// relocation of the type `type_name` for a reference with the expression `expr`:
+// that of the expression, except that `GOTPCREL` would give a relaxable
+// relocation to some instructions.
+fun x64_specifier(
+  type_name :: String,
+  i :: X64,
+  expr :: Expr,
+) :: maybe(String):
+  if type_name == "R_X86_64_GOTPCREL" && expr.addend == 0 && is_relaxable_load(i)
+  | "GOTPCREL_NORELAX"
+  | expr.specifier
+
+// Whether LLVM's assembler gives an ELF relocation of the type `type_name` to
+// `expr` in the field at offset `k` of an instruction, given that the expression
+// is that of a reference (and so for a field of the right size), but with the
+// specifier of `x64_specifier`. Some types depend on the instruction too, and
+// LLVM's assembler chooses among them as its `X86MCCodeEmitter` and
+// `X86ELFObjectWriter` do.
+fun x64_makes_type(
+  type_name :: String,
+  i :: X64,
+  k :: Int,
+  expr :: Expr,
+) :: Boolean:
+  def enc :~ Encoding = i.encoding
+  def f :~ Field = x64_field(i, k)
+  def is_plain = expr.addend == 0
+  // This always gets a GOTPC relocation (whose addend, in a field that isn't
+  // PC-relative, counts from the start of the instruction).
+  def is_got_base = expr.symbol == #"_GLOBAL_OFFSET_TABLE_" && f.size >= 4
+  match type_name
+  | "R_386_GOTPC": is_got_base && !x64_is_pc_relative_field(i, f)
+  | "R_X86_64_GOTPC32": is_got_base && x64_is_pc_relative_field(i, f)
+  | _ when is_got_base: #false
+  | "R_X86_64_PC32": !(f.kind == #'relative && is_plain && is_near_branch(enc))
+  | "R_X86_64_32": !is_signed_field(enc, f)
+  | "R_X86_64_32S": is_signed_field(enc, f)
+  | "R_X86_64_GOTPCRELX": is_plain && is_relaxable_load(i) && enc.rex == 0
+  | "R_X86_64_REX_GOTPCRELX": is_plain && is_relaxable_load(i) && enc.rex != 0
+  | "R_386_GOT32": !is_relaxable_got_load(enc)
+  | "R_386_GOT32X": is_relaxable_got_load(enc)
+  | ~else: #true
+
+fun is_legacy(enc :: Encoding) :: Boolean:
+  enc.map == 0 && !enc.vex
+
+// A `call`, `jmp`, or `jcc` with a 32-bit offset, which gets a PLT32
+// relocation.
+fun is_near_branch(enc :: Encoding) :: Boolean:
+  (is_legacy(enc) && (enc.opcode == 0xE8 || enc.opcode == 0xE9))
+    || (enc.map == 1 && !enc.vex && enc.opcode >= 0x80 && enc.opcode <= 0x8F)
+
+// Whether a 32-bit field of a 64-bit-mode instruction is sign-extended: a
+// displacement, or the immediate of a 64-bit operation or of a `push`.
+fun is_signed_field(enc :: Encoding, f :: Field) :: Boolean:
+  if f.kind == #'displacement
+  | // (Not the offset of a `mov` between the accumulator and memory.)
+    !(is_legacy(enc) && enc.opcode >= 0xA0 && enc.opcode <= 0xA3)
+  | enc.operand_size == 64 || (is_legacy(enc) && enc.opcode == 0x68)
+
+// Whether an instruction with a RIP-relative operand is one that a linker
+// can relax if it loads from the GOT: a 32-bit or 64-bit `mov` or ALU
+// operation with a memory source, `test`, `leaq`, or an indirect `call` or
+// `jmp`.
+fun is_relaxable_load(i :: X64) :: Boolean:
+  def enc :~ Encoding = i.encoding
+  is_legacy(enc)
+    && (match enc.opcode
+        | 0x03 || 0x0B || 0x13 || 0x1B || 0x23 || 0x2B || 0x33 || 0x3B || 0x85 || 0x8B:
+            enc.operand_size >= 32
+        | 0x8D: enc.operand_size == 64
+        | 0xFF:
+            def reg = (enc.modrm bits.(>>) 3) bits.and 7
+            reg == 2 || reg == 4
+        | ~else: #false)
+
+// Whether an instruction in 32-bit mode is a `movl` from memory at a base
+// register plus a displacement, without an index.
+fun is_relaxable_got_load(enc :: Encoding) :: Boolean:
+  is_legacy(enc) && enc.opcode == 0x8B && enc.operand_size == 32 && enc.mod == 2 && enc.sib == -1
+
+// The names, besides those of registers that instructions here can have,
+// that LLVM's parser of Intel syntax doesn't take for symbols: other
+// registers, and keywords for sizes, types, and operators.
+def intel_keywords :: Set.of(String):
+  {"st", "ssp", "ip", "flags", "eflags", "rflags", "dirflag", "mxcsr", "fpcr", "fpsr", "fpsw",
+   "fs.base", "gs.base", "tmmcfg",
+   "byte", "word", "dword", "fword", "qword", "mmword", "tbyte", "oword", "xword", "xmmword",
+   "ymmword", "zmmword", "offset", "flat", "near", "far", "short",
+   "and", "eq", "ge", "gt", "le", "lt", "mod", "ne", "not", "or", "shl", "shr", "xor"}
+
+// Whether a name would parse as something other than a symbol in Intel
+// syntax (in which registers have no `%`), and so needs quotes.
+fun x64_is_reserved(s :: String) :: Boolean:
+  def l = s.downcase()
+  fun is_numbered(prefix :: String, suffixes :: List.of(String) = [""]) :: Boolean:
+    for any (suffix in suffixes):
+      l.starts_with(prefix) && l.ends_with(suffix)
+        && l.length() > prefix.length() + suffix.length()
+        && (for all (c in l.substring(prefix.length(), l.length() - suffix.length())):
+              c >= Char"0" && c <= Char"9")
+  intel_keywords.contains(l)
+    || register_by_name(l) is_a Register
+    || is_numbered("r", ["", "d", "w", "b"])
+    || is_numbered("tmm")
+    || is_numbered("fp")
+    || is_numbered("db")
+
+//==============================================================================
+// Whether LLVM's ELF writer for an architecture always makes a relocation
+// with a specifier against the symbol that it names.
+fun relocates_with_symbol(arch :: Arch, spec :: maybe(String)) :: Boolean:
+  match spec
+  | s :: String:
+      match arch
+      | #'aarch64:
+          // Those whose kind of location has the bit of S_GOT: GOT, GOT
+          // offsets, and TLS offsets.
+          s.starts_with("got") || s.starts_with("dtprel") || s.starts_with("tprel")
+            || s == "plt"
+      | ~else: s == "GOT" || s == "PLT" || s == "GOTPCREL" || s == "GOTPCREL_NORELAX"
+  | ~else: #false

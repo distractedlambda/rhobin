@@ -1,0 +1,135 @@
+#lang rhombus/static
+
+// Demangling names by piping them through a filter program, such as
+// `c++filt` or `llvm-cxxfilt`.
+
+import:
+  "private/names.rhm" open
+  lib("racket/base.rkt") as rkt
+  lib("racket/system.rkt") as system
+  rhobin/common/binary open
+  rhobin/disasm/relocation open
+  rhobin/disasm/visitor open
+
+export:
+  NameCollector
+  filter_demangler
+
+// A visitor whose `finish` returns the names that the text of a listing shows,
+// for labels and relocations' symbols (and for raw code, the symbols outside it
+// that targets refer to), each once, in the order in which they first appear in
+// the sections' lines (and then in relocations that no line has).
+class NameCollector():
+  extends ListingVisitor
+
+  private field collected :~ MutableList: MutableList()
+  private field seen :~ MutableSet: MutableSet{}
+  private field names :~ Names: Names(#false)
+
+  method add(name) :~ Void:
+    match name
+    | b :: Bytes when !seen.contains(b):
+        seen.add(b)
+        collected.add(b)
+    | ~else: #void
+
+  method add_relocations(rs :~ List) :~ Void:
+    for (r :~ Relocation in rs):
+      add(r.symbol)
+      add(r.minus)
+
+  method add_target(target :~ maybe(Location)) :~ Void:
+    match target
+    | loc :: Location:
+        match names.outside_symbol(loc)
+        | sym :: TextSymbol: add(sym.name)
+        | ~else: #void
+    | ~else: #void
+
+  override method set_target(format, arch):
+    names.set_target(format, arch)
+
+  override method section(
+    name :: Bytes, ~index: index = 0, ~address: address = 0, ~size: size = 0, ~code: code = #false,
+  ):
+    names.add_section(name, address, size, code)
+
+  override method symbol(name :: Bytes, ~location: location = #false, ~address: address = #false):
+    names.add_symbol(name, location, address, 0)
+
+  override method lines(section): LineCollector(this)
+
+  override method finish() :: List.of(ImmutableBytes):
+    collected.snapshot()
+
+class LineCollector(names :~ NameCollector):
+  extends SectionVisitor
+
+  override method label(offset, address, symbol :: TextSymbol):
+    names.add(symbol.name)
+
+  override method aarch64_instruction(
+    offset, address, word, opcode, operands, quirk, relocations, refs, target,
+  ):
+    names.add_relocations(relocations)
+    names.add_target(target)
+
+  override method x86_instruction(
+    offset, address, bytes, mnemonic, operands, encoding, relocations, refs, target,
+  ):
+    names.add_relocations(relocations)
+    names.add_target(target)
+
+  override method unknown_instruction(offset, address, bytes, relocations):
+    names.add_relocations(relocations)
+
+  override method data(offset, address, size, bytes, relocations, refs):
+    names.add_relocations(relocations)
+
+  override method trailing_relocations(relocations):
+    names.add_relocations(relocations)
+
+//==============================================================================
+// A demangler for `names` that runs `program` (a path, or a name to find on
+// PATH) once, with `args`, giving it the names one per line and reading the
+// results one per line. It gives `#false` for a name that the filter leaves
+// as it is, and for names that aren't in `names`.
+fun filter_demangler(
+  program :: Path || String,
+  args :: List.of(String),
+  names :: List.of(Bytes),
+) :: Function.of_arity(1):
+  def who = "disasm.filter_demangler"
+  def exe :: Path:
+    match program
+    | p :: Path: p
+    | s :: String:
+        (s.contains("/") && Path(s)) || rkt.#{find-executable-path}(s)
+          || error(~who: who, "demangler not found", error.val(~label: "program", s))
+  def plain:
+    for List (n in names):
+      skip_when (for any (b in n): b == 0x0A || b == 0x0D)
+      n.snapshot()
+  def input:
+    def out = Port.Output.open_bytes()
+    for (n :: Bytes in plain):
+      out.write_bytes(n)
+      out.write_bytes(#"\n")
+    out.get_bytes()
+  def out = Port.Output.open_bytes()
+  def ok:
+    parameterize {
+      Port.Input.current: Port.Input.open_bytes(input),
+      Port.Output.current: out,
+      Port.Output.current_error: Port.Output.open_bytes(),
+    }:
+      system.#{system*}(exe, & args)
+  unless ok
+  | error(~who: who, "demangler failed", error.val(~label: "program", exe))
+  def text :: Bytes = out.get_bytes()
+  def results :: List = utf8_string(text, 0, text.length()).split("\n")
+  def table :: Map:
+    for Map (n :: Bytes in plain, r :: String in results):
+      skip_when r == utf8_string(n, 0, n.length())
+      values(n, r)
+  fun (name :: Bytes): table.get(name.snapshot(), #false)

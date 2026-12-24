@@ -1,0 +1,232 @@
+#lang rhombus/static
+
+// How ELF and Mach-O relocations map to expressions in the fields of x86
+// instructions, and in data.
+
+import:
+  rhobin/disasm/private/instruction open
+  rhobin/disasm/relocation open
+  rhobin/x86/field.Field
+
+export:
+  x64_elf_ref
+  x64_elf_data_expr
+  x64_macho_ref
+  i386_macho_ref
+  i386_macho_expr
+
+//==============================================================================
+// ELF relocations: for each type that an instruction's field can carry, the
+// specifier that makes LLVM's assembler choose it; whether it's PC-relative
+// is the relocation's `pc_relative`. (R_X86_64_GOTPC32 is what the assembler
+// makes from `_GLOBAL_OFFSET_TABLE_`, as is R_386_GOTPC, an immediate
+// relative to the GOT.) For i386, whose relocations are REL, the addend
+// is the value in place.
+
+def elf_table :~ Map:
+  {"R_X86_64_PC32": #false,
+   "R_X86_64_PC16": #false,
+   "R_X86_64_PC8": #false,
+   "R_X86_64_PLT32": "PLT",
+   "R_X86_64_GOTPCREL": "GOTPCREL",
+   "R_X86_64_GOTPCRELX": "GOTPCREL",
+   "R_X86_64_REX_GOTPCRELX": "GOTPCREL",
+   "R_X86_64_TLSGD": "TLSGD",
+   "R_X86_64_TLSLD": "TLSLD",
+   "R_X86_64_GOTTPOFF": "GOTTPOFF",
+   "R_X86_64_GOTPC32": #false,
+   "R_X86_64_GOTPC32_TLSDESC": "tlsdesc",
+   "R_X86_64_64": #false,
+   "R_X86_64_32": #false,
+   "R_X86_64_32S": #false,
+   "R_X86_64_16": #false,
+   "R_X86_64_8": #false,
+   "R_X86_64_TPOFF32": "TPOFF",
+   "R_X86_64_TPOFF64": "TPOFF",
+   "R_X86_64_DTPOFF32": "DTPOFF",
+   "R_X86_64_DTPOFF64": "DTPOFF",
+   "R_X86_64_GOTOFF64": "GOTOFF",
+   "R_X86_64_SIZE32": "SIZE",
+   "R_X86_64_SIZE64": "SIZE",
+   "R_386_32": #false,
+   "R_386_16": #false,
+   "R_386_8": #false,
+   "R_386_PC32": #false,
+   "R_386_PC16": #false,
+   "R_386_PC8": #false,
+   "R_386_PLT32": "PLT",
+   "R_386_GOT32": "GOT",
+   "R_386_GOT32X": "GOT",
+   "R_386_GOTOFF": "GOTOFF",
+   "R_386_TLS_GD": "tlsgd",
+   "R_386_TLS_LDM": "tlsldm",
+   "R_386_TLS_LDO_32": "dtpoff",
+   "R_386_TLS_IE": "indntpoff",
+   "R_386_TLS_GOTIE": "gotntpoff",
+   "R_386_TLS_LE": "ntpoff",
+   "R_386_TLS_IE_32": "gottpoff",
+   "R_386_TLS_LE_32": "tpoff"}
+
+// The reference for an ELF relocation of an instruction at offset `off` in
+// its section, with `symbol` as the relocation's symbol, or `#false` if the
+// relocation doesn't apply to a field the way its type implies.
+fun x64_elf_ref(
+  r :: Relocation,
+  i :~ X64,
+  off :: Int,
+  symbol :: ImmutableBytes || Location,
+) :: maybe(Ref):
+  def k = r.offset - off
+  def pcrel = r.pc_relative
+  match [x64_field(i, k), elf_table.get(r.type_name, #'none)]
+  | [f :: Field, _] when r.type_name == "R_386_GOTPC" && f.size == r.size
+                           && f.kind == #'immediate:
+      // The assembler adds the field's offset in the instruction.
+      Ref(~field: k, ~expr: Expr(~symbol: symbol, ~addend: r.addend - k), ~relocation: r)
+  | [f :: Field, spec] when spec != #'none && f.size == r.size
+                              && pcrel == x64_is_pc_relative_field(i, f):
+      // A PC-relative expression is relative to the end of the instruction,
+      // and the relocation to the field.
+      def addend = if pcrel | r.addend + (i.size - k) | r.addend
+      Ref(
+        ~field: k,
+        ~expr: Expr(~symbol: symbol, ~addend: addend, ~specifier: spec),
+        ~relocation: r)
+  | ~else: #false
+
+// The expression for an ELF relocation of data, if its type has one.
+fun x64_elf_data_expr(r :~ Relocation, symbol :~ ImmutableBytes || Location) :~ maybe(Expr):
+  fun expr(specifier, minus) :~ Expr:
+    Expr(~symbol: symbol, ~addend: r.addend, ~specifier: specifier, ~minus: minus)
+  match r.type_name
+  | "R_X86_64_64" || "R_X86_64_32" || "R_X86_64_16" || "R_X86_64_8" || "R_386_32" || "R_386_16"
+      || "R_386_8":
+      expr(#false, #false)
+  | "R_X86_64_PC64" || "R_X86_64_PC32" || "R_386_PC32": expr(#false, #'here)
+  | "R_X86_64_DTPOFF32" || "R_X86_64_DTPOFF64": expr("DTPOFF", #false)
+  | "R_386_GOTOFF": expr("GOTOFF", #false)
+  | "R_386_TLS_LDO_32": expr("dtpoff", #false)
+  | ~else: #false
+
+//==============================================================================
+// Mach-O relocations, whose addends are in place. For a PC-relative one, the
+// value in place is the expression's addend less the distance from the end of
+// the field's word to the end of the instruction.
+
+// The reference for a relocation of an instruction at offset `off` in its
+// section, or `#false` if it doesn't apply to a field the way its type implies.
+// For a relocation that refers to a `section`, `locate` gives the location of an
+// address in it.
+fun x64_macho_ref(
+  r :: Relocation,
+  section,
+  i :~ X64,
+  off :: Int,
+  locate :: Function.of_arity(2),
+) :: maybe(Ref):
+  def k = r.offset - off
+  def spec:
+    match r.type
+    | 1 || 2 || 6 || 7 || 8 || 0: [#false]
+    | 3 || 4: ["GOTPCREL"]
+    | 9: ["TLVP"]
+    | ~else: #false
+  match [x64_field(i, k), spec]
+  | [f :: Field, [s]] when f.size == r.size && r.pc_relative == x64_is_pc_relative_field(i, f)
+                             && !r.minus:
+      def (symbol, addend):
+        if section
+        | // The value in place is the target's address, or for a PC-relative
+          // field, its distance from the end of the instruction.
+          def target = if r.pc_relative | i.address + i.size + r.addend | r.addend
+          values(locate(target, section), 0)
+        | values(
+            r.symbol || #"",
+            if r.pc_relative | r.addend + (i.size - k - 4) | r.addend)
+      Ref(~field: k, ~expr: Expr(~symbol: symbol, ~addend: addend, ~specifier: s), ~relocation: r)
+  | ~else: #false
+
+//==============================================================================
+// Mach-O relocations of 32-bit x86, whose addends are in place, and which
+// refer to addresses (scattered relocations) as well as to symbols and
+// sections. Their expressions name a symbol at an address where LLVM's
+// assembler would make the same relocation from it (`symbol_at`, given an
+// address and `#'external`, `#'local`, or `#'any`), and otherwise its
+// location (`locate`); both also take the section that the address is
+// known to be in, or `#false`.
+
+// The expression for a relocation (which refers to `section`, if it's
+// section-relative) of a field at the address `here`, where
+// a PC-relative value is relative to `end` (the end of its instruction),
+// or `#false` if the relocation has no expression.
+fun i386_macho_expr(
+  r :: Relocation,
+  section,
+  here :: Int,
+  end :: Int,
+  symbol_at :: Function.of_arity(3),
+  locate :: Function.of_arity(2),
+) :: maybe(Expr):
+  def v = r.addend
+  fun place(a :: Int, kind, section = #false) :: maybe(ImmutableBytes || Location):
+    symbol_at(a, kind, section) || locate(a, section)
+  match r.type
+  | 0: // GENERIC_RELOC_VANILLA
+      def target = if r.pc_relative | end + v | v
+      cond
+      | r.address:
+          // Scattered: a symbol (or label) at the address, plus an offset.
+          def a :: Int = r.address
+          match place(a, #'any)
+          | sym :: (ImmutableBytes || Location): Expr(~symbol: sym, ~addend: target - a)
+          | ~else: #false
+      | section:
+          match place(target, #'any, section)
+          | sym :: (ImmutableBytes || Location): Expr(~symbol: sym)
+          | ~else: #false
+      | r.symbol:
+          Expr(~symbol: r.symbol, ~addend: if r.pc_relative | v + end | v)
+      | ~else: #false
+  | t when (t == 2 || t == 4) && r.address && r.minus_address && !r.pc_relative:
+      // GENERIC_RELOC_SECTDIFF (whose symbol is external) or
+      // GENERIC_RELOC_LOCAL_SECTDIFF: the difference of the two addresses,
+      // plus an offset.
+      def a :: Int = r.address
+      def b :: Int = r.minus_address
+      def sym = place(a, if r.type == 2 | #'external | #'local)
+      def minus = place(b, #'any)
+      sym && minus && Expr(~symbol: sym, ~addend: v - (a - b), ~minus: minus)
+  | 5 when (r.symbol && r.size == 4): // GENERIC_RELOC_TLV
+      if r.pc_relative
+      | // Less the PIC base, which is where the value in place is relative
+        // to, plus 4.
+        match place(here + 4 - v, #'any)
+        | minus :: (ImmutableBytes || Location):
+            Expr(~symbol: r.symbol, ~specifier: "TLVP", ~minus: minus)
+        | ~else: #false
+      | Expr(~symbol: r.symbol, ~addend: v, ~specifier: "TLVP")
+  | ~else: #false
+
+// The reference for a relocation of an instruction at offset `off` in its
+// section, if it applies to one of its fields.
+fun i386_macho_ref(
+  r :: Relocation,
+  section,
+  i :~ X64,
+  off :: Int,
+  symbol_at :: Function.of_arity(3),
+  locate :: Function.of_arity(2),
+) :: maybe(Ref):
+  def k = r.offset - off
+  match x64_field(i, k)
+  | f :: Field when f.size == r.size:
+      // Only GENERIC_RELOC_VANILLA is PC-relative as a branch target is;
+      // a PC-relative GENERIC_RELOC_TLV is relative to a PIC base.
+      def relative = f.kind == #'relative
+      def fits = if r.type == 0 | r.pc_relative == relative | !relative
+      fits
+        && (match i386_macho_expr(
+                    r, section, i.address + k, i.address + i.size, symbol_at, locate)
+            | e :: Expr: Ref(~field: k, ~expr: e, ~relocation: r)
+            | ~else: #false)
+  | ~else: #false

@@ -1,0 +1,919 @@
+#lang rhombus/static
+
+// Writing a listing as assembly: section directives, symbol definitions and
+// attributes, labels for local targets, instructions printed exactly (with
+// expressions in place of relocated fields), and data as bytes with relocations
+// as expressions.
+
+import:
+  "assembler.rhm" open
+  "directives.rhm" open
+  "model.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/aarch64/operand.Symbolic as A64Symbolic
+  rhobin/aarch64/symbolize as a64
+  rhobin/aarch64/text.TextPrinter as A64Printer
+  rhobin/common/binary open
+  rhobin/common/list open
+  rhobin/disasm/private/expr open
+  rhobin/disasm/private/instruction open
+  rhobin/disasm/relocation open
+  rhobin/disasm/target open
+  rhobin/macho/command.Version
+  rhobin/x86/field.Field
+  rhobin/x86/field.symbolize as x86_symbolize
+  rhobin/x86/operand.Symbolic as X64Symbolic
+  rhobin/x86/text.TextPrinter as X64Printer
+
+export:
+  Writer
+  build_version_directive
+  version_min_directive
+
+//==============================================================================
+// The size of each entry of a section of symbol pointers or stubs, their indirect
+// symbols, and for stubs, the next one to write.
+class IndirectEntries(size :~ Int, symbols :~ Array):
+  field next :~ Int: 0
+
+// The labels to make in a section, by their sorted offsets, which are taken in
+// order. (None is skipped, since they're all at places where `is_placeable`
+// allows them.)
+class BodyLabels(offsets :~ Array):
+  private field next :~ Int: 0
+
+  // The offset of the next label, if it's before `end`.
+  method next_before(end :~ Int) :~ maybe(Int):
+    next < offsets.length() && (offsets[next] :~ Int) < end && offsets[next]
+
+  // Whether there's a label at an offset that hasn't been taken yet.
+  method take(offset :~ Int) :~ Boolean:
+    next < offsets.length() && offsets[next] == offset
+      && (block:
+            next := next + 1
+            #true)
+
+//==============================================================================
+class Writer(
+  out :~ Port.Output,
+  l :~ Listing,
+  aliases :~ Boolean,
+  syntax :~ Any.of(#'att, #'intel),
+):
+  field format :~ Format: l.format
+  field arch :~ Arch: l.arch
+  field has_atoms :~ Boolean: l.has_atoms
+  field style :~ ExprStyle: expr_style(l.format, l.arch)
+  // Whether relocations are REL, with their addends in place (as for ELF
+  // i386), so that a `.reloc` comes with the addend in the bytes.
+  field is_rel :~ Boolean: l.format == #'elf && l.arch == #'x86
+
+  field a64_printer :~ A64Printer: A64Printer(~aliases: aliases, ~exact: #true)
+  field x64_printer :~ X64Printer:
+    X64Printer(~syntax: syntax, ~aliases: aliases, ~exact: #true, ~separator: "\t")
+  // (For instructions that LLVM can't parse in Intel syntax.)
+  field att_printer :~ X64Printer:
+    X64Printer(~aliases: aliases, ~exact: #true, ~separator: "\t")
+
+  // Local ELF symbols defined in sections (including those that aren't visited),
+  // by name (the first with each), and the visited sections that define symbols,
+  // by name (the last with each).
+  field elf_local_symbols :~ MutableMap: MutableMap{}
+  field elf_symbol_sections :~ MutableMap: MutableMap{}
+  // The locations of Mach-O symbols that the assembler makes itself, by name.
+  field generated :~ MutableMap: MutableMap{}
+
+  // (Racket's `write-string`, which is faster than `Port.Output.write_string`
+  // for many short strings.)
+  method emit(s :~ String) :~ Void:
+    rkt.#{write-string}(s, out)
+    rkt.#{write-char}(Char"\n", out)
+    #void
+
+  method directive(s :~ String) :~ Void:
+    rkt.#{write-char}(Char"\t", out)
+    emit(s)
+
+  // Names as assembly spells them, by name.
+  field spelled_names :~ MutableMap: MutableMap{}
+
+  method name(n :~ Bytes) :~ String:
+    match spelled_names.get(n, #false)
+    | s :: String: s
+    | ~else:
+        def s:
+          quote_name(
+            n,
+            ~is_reserved: cond
+                          | arch == #'aarch64: a64_is_reserved
+                          | syntax == #'intel: x64_is_reserved
+                          | ~else: fun (s): #false)
+        spelled_names[n.snapshot()] := s
+        s
+
+  //============================================================================
+  // Labels and locations
+
+  // `.Ldis1_18` (or `Ldis1_18` for Mach-O), with the section's index.
+  method label_name(s :~ Sec, offset :~ Int) :~ String:
+    label_prefix(s) ++ hex_digits(offset)
+
+  method label_prefix(s :~ Sec) :~ String:
+    (if format == #'macho | "Ldis" | ".Ldis") ++ to_string(s.index) ++ "_"
+
+  // The name of a label to make at a place.
+  method wanted_label(s :~ Sec, offset :~ Int) :~ String:
+    s.wanted.add(offset)
+    label_name(s, offset)
+
+  // Whether a label can be placed at an offset: where a line of code
+  // starts, or anywhere in data but inside a relocated field.
+  method is_placeable(s :~ Sec, offset :~ Int) :~ Boolean:
+    offset >= 0 && offset <= s.size
+      && (if s.code
+          | s.line_starts.contains(offset)
+          | !field_insides(s).contains(offset))
+
+  method field_insides(s :~ Sec) :~ MutableSet:
+    s.field_insides
+      || (block:
+            def set = MutableSet{}
+            for:
+              each d in s.lines
+              keep_when d is_a Data
+              each r :~ Relocation in (d :~ Data).relocations
+              each off in r.offset + 1 .. r.offset + r.size
+              set.add(off)
+            s.field_insides := set
+            set)
+
+  // The text for a location in an expression: the name of an ELF section
+  // (as its section symbol) plus an offset, or a label.
+  method location_text(loc :~ Location) :~ String:
+    def s :~ Sec = loc.section
+    cond
+    | s is_a ElfSec && !(s :~ ElfSec).is_ambiguous: name(s.name) ++ hex_signed(loc.offset)
+    | is_placeable(s, loc.offset): wanted_label(s, loc.offset)
+    | ~else: wanted_label(s, 0) ++ hex_signed(loc.offset)
+
+  method expr(e :~ Expr, ~style: st :~ ExprStyle = style) :~ String:
+    fun symbol_text(sym) :~ String:
+      match sym
+      | n :: Bytes:
+          match generated.get(n, #false)
+          | loc :: Location: location_text(loc)
+          | ~else: name(n)
+      | loc :: Location: location_text(loc)
+    expr_text(e, symbol_text, st)
+
+  //============================================================================
+  // Running
+
+  method run() :~ Void:
+    match format
+    | #'elf: analyze_elf()
+    | #'macho: analyze_macho()
+    | ~else: #void
+    // Every reference is resolved before writing anything, to know which labels
+    // to make.
+    for (s :~ Sec in l.sections):
+      for (line in s.lines):
+        match line
+        | c :: Code: c.directives := code_directives(s, c)
+        | d :: Data:
+            for ([r :~ Relocation, ref] in relocations_with_refs(d)):
+              data_relocation(s, d, r, ref, math.min(r.size, d.offset + d.size - r.offset))
+        | ~else: #void
+      for (r in s.trailing_relocations):
+        reloc_directive(r, 0)
+    when syntax == #'intel && arch != #'aarch64
+    | directive(".intel_syntax noprefix")
+    match format
+    | #'elf: elf_prologue()
+    | #'macho: macho_prologue()
+    | ~else: #void
+    for (s in l.sections):
+      match s
+      | s :: ElfSec: elf_section(s)
+      | s :: MachoSec: macho_section(s)
+      | s :: Sec:
+          directive(".text")
+          body(s)
+    match format
+    | #'elf: elf_epilogue()
+    | #'macho: macho_epilogue()
+    | ~else: #void
+
+  // The lines of a section, with its labels.
+  method body(s :~ Sec) :~ Void:
+    def labels = BodyLabels(list_to_array(s.wanted.snapshot().to_list().sort()))
+    def indirect :~ maybe(IndirectEntries) = indirect_entries(s)
+    for (line in s.lines):
+      match line
+      | lab :: Label:
+          place_label(s, lab.offset, labels)
+          symbol_label(lab.symbol)
+      | c :: Code:
+          place_label(s, c.offset, labels)
+          when indirect
+          | write_stub_symbols(s, indirect, c.offset)
+          for (t in c.directives):
+            directive(t)
+      | d :: Data:
+          when s.code && indirect
+          | write_stub_symbols(s, indirect, d.offset)
+          def rs :~ Array = list_to_array(relocations_with_refs(d))
+          match !s.code && indirect
+          | x :: IndirectEntries:
+              // Each entry of a Mach-O section of symbol pointers or stubs,
+              // after its indirect symbol.
+              for (e in d.offset div x.size .. (d.offset + d.size + x.size - 1) div x.size):
+                def start = math.max(d.offset, e * x.size)
+                def end = math.min(d.offset + d.size, (e + 1) * x.size)
+                place_label(s, start, labels)
+                when start == e * x.size
+                | write_indirect_symbol(x, d.relocations, e)
+                write_data(s, d, start, end, rs, labels)
+          | ~else: write_data(s, d, d.offset, d.offset + d.size, rs, labels)
+    place_label(s, s.size, labels)
+    // Relocations at the end of the section or after it, which no line has
+    // (such as an R_X86_64_NONE that only refers to a symbol).
+    for (r :~ Relocation in s.trailing_relocations):
+      directive(reloc_directive(r, r.offset - s.size))
+    // The symbols of raw code outside it.
+    for (sym in l.symbols):
+      match sym
+      | sym :: RawSym when sym.is_needed:
+          directive(
+            ".set " ++ name(sym.name) ++ ", . " ++ signed_term(sym.address - (s.address + s.size)))
+      | ~else: #void
+
+  method place_label(s :~ Sec, offset :~ Int, labels :~ BodyLabels) :~ Void:
+    when labels.take(offset)
+    | emit(label_name(s, offset) ++ ":")
+
+  //============================================================================
+  // Instructions
+
+  // The directives for an instruction: `.reloc`s for relocations that its
+  // fields don't express, then the instruction.
+  method code_directives(s :~ Sec, c :~ Code) :~ List:
+    fun relocs(is_covered :~ Function) :~ List:
+      for List (r :~ Relocation in c.relocations):
+        skip_when is_covered(r)
+        reloc_directive(r, r.offset - c.offset)
+    match c
+    | u :: Unknown:
+        def text:
+          if arch == #'aarch64
+          | a64_printer.unknown(u.address, u32_ref(u.bytes, 0, #false))
+          | x64_printer.unknown(u.address, u.bytes)
+        relocs(fun (r): #false) ++ [text]
+    | c :: Instruction:
+        // The references that assembly can express, with their text.
+        def refs:
+          for List (r :~ Ref in c.refs):
+            skip_when !(keeps_symbol(r.relocation, r.expr.specifier) && keeps_type(s, c, r))
+            [r, expr(ref_expr(c, r))]
+        def text = instruction_text(s, c, refs)
+        if c.relocations == []
+        | [text]
+        | // A reference is lost if the instruction can only be printed as bytes.
+          def is_bytes = text.starts_with(".inst ")
+          relocs(
+            fun (rel):
+              !is_bytes
+                && (for any ([r :~ Ref, ref_text :~ String] in refs):
+                      r.relocation === rel && text.contains(ref_text)))
+            ++ [text]
+
+  method reloc_directive(r :~ Relocation, delta :~ Int) :~ String:
+    if format == #'elf
+    | def sym:
+        match r.location
+        | loc :: Location: location_text(loc)
+        | ~else:
+            match r.symbol
+            | n :: Bytes: name(n)
+            | ~else: "0"
+      ".reloc ." ++ hex_signed(delta) ++ ", " ++ r.type_name ++ ", " ++ sym
+        ++ (if is_rel | "" | hex_signed(r.addend))
+    | "// unsupported relocation: " ++ r.type_name ++ " "
+        ++ (match r.symbol
+            | n :: Bytes: name_string(n)
+            | ~else: "")
+
+  // Whether LLVM's assembler would make the relocation of a reference, with the
+  // same type.
+  method keeps_type(s :~ Sec, c :~ Instruction, r :~ Ref) :~ Boolean:
+    format != #'elf
+      || (block:
+            def e = ref_expr(c, r)
+            def rel = r.relocation
+            match c.instruction
+            | i :: A64:
+                a64_makes_type(rel.type_name, i, e.specifier)
+                  && !(a64_is_near(i) && is_resolved(rel, s))
+            | i :: X64:
+                x64_makes_type(rel.type_name, i, r.field :~ Int, e) && !is_section_plt(e)
+                  && !(!e.specifier && is_resolved(rel, s)))
+
+  // Whether LLVM's assembler computes a PC-relative reference in a section
+  // instead of making a relocation, since it's to a local symbol (or the
+  // section symbol) in the same section.
+  method is_resolved(r :~ Relocation, s :~ Sec) :~ Boolean:
+    r.pc_relative
+      && (match r.location
+          | loc :: Location: loc.section === s
+          | ~else:
+              match elf_local_symbols.get(r.symbol, #false)
+              | sym :: ElfSym: sym.section === s
+              | ~else: #false)
+
+  // Whether LLVM's assembler makes a relocation against the symbol that an
+  // expression names (with the specifier `spec`), rather than against the
+  // symbol's section. An ELF object can have relocations against local
+  // symbols that LLVM's assembler would make against their sections (as
+  // GNU's assembler leaves many), and those need `.reloc`. This mirrors
+  // `ELFObjectWriter::useSectionSymbol` in LLVM 23: it keeps the symbol of
+  // an indirect function, or one in a TLS section, or one in a mergeable
+  // section with a nonzero addend (or with any addend for R_386_GOTOFF),
+  // and for the specifiers that its target writers keep the symbol for
+  // (`needsRelocateWithSymbol`): GOT, PLT, and GOTPCREL for x86, and those
+  // of GOT and TLS offsets (but not TLS descriptors) for AArch64.
+  method keeps_symbol(r :~ Relocation, spec :~ maybe(String)) :~ Boolean:
+    if format == #'elf && !r.location
+    | match elf_local_symbols.get(r.symbol, #false)
+      | sym :: ElfSym:
+          def flags :~ Set:
+            match sym.section
+            | s :: ElfSec: s.flags
+            | ~else: Set{}
+          any(
+            sym.type == #'gnu_ifunc,
+            flags.contains(#'tls),
+            flags.contains(#'merge) && (r.addend != 0 || r.type_name == "R_386_GOTOFF"),
+            relocates_with_symbol(arch, spec))
+      | ~else: #true
+    | #true
+
+  // The expression of an instruction's reference, for the assembler. An
+  // x86-64 branch to a label gets a PLT32 relocation without the specifier
+  // too, and must do without it where it refers to a section by a label (see
+  // `location_text`), since the specifier would make the assembler keep the
+  // label in the relocation.
+  method ref_expr(c :~ Instruction, r :~ Ref) :~ Expr:
+    def e = r.expr
+    match e.symbol
+    | loc :: Location when is_section_plt(e):
+        def offset = loc.offset + e.addend
+        if is_placeable(loc.section, offset) | Expr(~symbol: Location(loc.section, offset)) | e
+    | ~else:
+        if format == #'elf && arch == #'x86_64
+        | def spec = x64_specifier(r.relocation.type_name, c.instruction, e)
+          if spec == e.specifier | e | e with (specifier = spec)
+        | e
+
+  // Whether an expression has the PLT specifier for a section that only a
+  // label can refer to.
+  method is_section_plt(e :~ Expr) :~ Boolean:
+    e.specifier == "PLT" && arch == #'x86_64
+      && (match e.symbol
+          | Location(s :: ElfSec, _): s.is_ambiguous
+          | ~else: #false)
+
+  // An instruction's text, given the references that it keeps, with their
+  // text.
+  method instruction_text(s :~ Sec, c :~ Instruction, refs :~ List) :~ String:
+    // The location of a target that the references leave as a number: where the
+    // listing found it, or else in the same section.
+    fun target_location(t :~ Int) :~ Location:
+      match c.target
+      | loc :: Location when refs.length() == c.refs.length(): loc
+      | ~else: Location(s, t - s.address)
+    match c.instruction
+    | i :: A64:
+        def field:
+          match refs
+          | [[_, text], & _]: text
+          | ~else:
+              match a64_target(i.address, i.operands)
+              | t :: Int:
+                  // An `adrp` can't be reassembled without a relocation.
+                  if i.opcode == #'adrp
+                  | #'inst
+                  | local_target(target_location(t), s, c)
+              | ~else: #false
+        match field
+        | #false: a64_printer.instruction(i.address, i.word, i.opcode, i.operands, i.quirk)
+        | text :: String:
+            // An instruction that can't have its field is `.inst`, and its
+            // relocation then a `.reloc` (see `code_directives`).
+            match a64.symbolize(i.opcode, i.operands, A64Symbolic(text), ~quirk: i.quirk)
+            | ops :: List: a64_printer.instruction(i.address, i.word, i.opcode, ops, i.quirk)
+            | ~else: a64_printer.unknown(i.address, i.word)
+        | ~else: a64_printer.unknown(i.address, i.word)
+    | i :: X64:
+        def with_refs:
+          for values(ops = i.operands) ([r :~ Ref, text] in refs):
+            // A field that can't keep its size with a symbol keeps its value, and
+            // its relocation is then a `.reloc` (see `code_directives`).
+            x86_symbolize(
+              ops, i.encoding, r.field :~ Int, X64Symbolic(text), ~relocated: #true)
+              || ops
+        // A branch target without a relocation needs a label (where a
+        // RIP-relative displacement can stay a number).
+        fun has_relative_ref() :~ Boolean:
+          for any ([r :~ Ref, _] in refs):
+            match x64_field(i, r.field :~ Int)
+            | f :: Field: f.kind == #'relative
+            | ~else: #false
+        def with_target:
+          match x64_branch_target(i.operands)
+          | t :: Int when !has_relative_ref():
+              x86_symbolize(
+                with_refs, i.encoding, #'relative,
+                X64Symbolic(local_target(target_location(t), s, c)))
+                || with_refs
+          | ~else: with_refs
+        // LLVM's parser of Intel syntax rejects a difference of symbols in
+        // an operand (as in the references of 32-bit Mach-O code to its PIC
+        // base), so such an instruction is in AT&T syntax.
+        def is_difference:
+          syntax == #'intel
+            && (for any ([r :~ Ref, _] in refs):
+                  r.expr.minus is_a Bytes || r.expr.minus is_a Location)
+        if is_difference
+        | ".att_syntax\n\t"
+            ++ att_printer.instruction(i.address, i.bytes, i.mnemonic, with_target, i.encoding)
+            ++ "\n\t.intel_syntax noprefix"
+        | x64_printer.instruction(i.address, i.bytes, i.mnemonic, with_target, i.encoding)
+
+  // A target without a relocation: a symbol there, a label, if one can be
+  // placed there (in the same section and atom, since the assembler would
+  // make a relocation for one in another), or, in raw code, an offset from
+  // the nearest symbol before it (which is set to its address, if it's
+  // outside the code); otherwise, an offset from the instruction (or from a
+  // symbol there).
+  // (Not `.` plus an offset, since exact x86 text may start with prefixes
+  // as separate statements, which move `.`.)
+  method local_target(loc :~ Location, s :~ Sec, c :~ Instruction) :~ String:
+    def target :~ Sec = loc.section
+    def address = target.address + loc.offset
+    // The address without wrapping around 32 bits, for offsets from it that
+    // the assembler can relate to the instruction.
+    def unwrapped:
+      if arch == #'x86
+      | def next = c.address + (c.instruction :~ X64).size
+        next + ((address - next + 0x80000000) mod 0x100000000) - 0x80000000
+      | address
+    def is_near:
+      !has_atoms
+        || (target === s && s.atoms.get(loc.offset, #false) == s.atoms[c.offset])
+    match is_near && target.local_symbols.get(loc.offset, #false)
+    | sym :: Sym: name(sym.name)
+    | ~else:
+        if is_near && target === s && is_placeable(s, loc.offset)
+        | wanted_label(s, loc.offset)
+        | match raw_symbol_before(address)
+          | sym :: RawSym:
+              when sym.address < target.address || sym.address > target.address + target.size
+              | sym.is_needed := #true
+              name(sym.name) ++ hex_signed(unwrapped - sym.address)
+          | ~else:
+              def here :~ String:
+                match s.local_symbols.get(c.offset, #false)
+                | sym :: Sym: name(sym.name)
+                | ~else: wanted_label(s, c.offset)
+              here ++ hex_signed(unwrapped - c.address)
+
+  // The symbol of raw code nearest before an address, or `#false` if there is
+  // none or the listing isn't of raw code.
+  method raw_symbol_before(address :~ Int) :~ maybe(RawSym):
+    format == #'raw
+      && (for values(best :~ maybe(RawSym) = #false) (sym :~ RawSym in l.symbols):
+            def is_better:
+              match best
+              | b :: RawSym: sym.address <= address && sym.address != b.address
+              | ~else: sym.address <= address
+            if is_better | sym | best)
+
+  //============================================================================
+  // Data
+
+  // The relocations of data, each with its reference or `#false`.
+  method relocations_with_refs(d :~ Data) :~ List:
+    def refs :~ Array = list_to_array(d.refs)
+    def mutable next :~ Int = 0
+    for List (r :~ Relocation in d.relocations):
+      if next < refs.length() && (refs[next] :~ Ref).relocation === r
+      | def ref = refs[next]
+        next := next + 1
+        [r, ref]
+      | [r, #false]
+
+  // Writes the bytes of data from `start` to `end`, where `rs` are all of its
+  // relocations, as `relocations_with_refs` gives them.
+  method write_data(
+    s :~ Sec, d :~ Data, start :~ Int, end :~ Int, rs :~ Array, labels :~ BodyLabels,
+  ) :~ Void:
+    fun offset_at(k :~ Int) :~ Int:
+      ((rs[k] :~ List)[0] :~ Relocation).offset
+    place_label(s, start, labels)
+    // The first relocation at `start` or after it.
+    def first:
+      recur search(lo :~ Int = 0, hi :~ Int = rs.length()):
+        if lo == hi
+        | lo
+        | def mid = (lo + hi) div 2
+          if offset_at(mid) < start | search(mid + 1, hi) | search(lo, mid)
+    recur loop(pos :~ Int = start, k :~ Int = first):
+      def label = labels.next_before(end)
+      def reloc = k < rs.length() && offset_at(k) < end && offset_at(k)
+      cond
+      // (A label comes before a relocation at the same offset.)
+      | label && (!reloc || (label :~ Int) <= reloc):
+          write_bytes(d, pos, label)
+          place_label(s, label, labels)
+          loop(math.max(pos, label), k)
+      | reloc:
+          def off :~ Int = reloc
+          write_bytes(d, pos, off)
+          def [r :~ Relocation, ref] = rs[k]
+          def size = math.min(r.size, end - off)
+          def next_label = labels.next_before(end)
+          // A relocation that shares bytes with the next one (or with a label) is
+          // written on its own, without its bytes.
+          if any(
+               k + 1 < rs.length() && offset_at(k + 1) < math.min(end, off + size),
+               next_label && (next_label :~ Int) < off + size)
+          | directive(reloc_directive(r, 0))
+            loop(off, k + 1)
+          | directive(data_relocation(s, d, r, ref, size))
+            loop(off + size, k + 1)
+      | ~else: write_bytes(d, pos, end)
+
+  method write_bytes(d :~ Data, start :~ Int, end :~ Int) :~ Void:
+    when end > start
+    | match d.bytes
+      | bstr :: Bytes:
+          for (k in 0 .. (end - start + 15) div 16):
+            def a = start + 16 * k - d.offset
+            directive(byte_directive(bstr, a, math.min(end - d.offset, a + 16)))
+      | ~else:
+          directive((if format == #'macho | ".space " | ".zero ") ++ to_string(end - start))
+
+  // The directive for a relocation of data, of which it has `size` bytes (which
+  // are fewer than the relocation's if the data ends).
+  method data_relocation(
+    s :~ Sec, d :~ Data, r :~ Relocation, ref :~ maybe(Ref), size :~ Int,
+  ) :~ String:
+    def at = r.offset - d.offset
+    def keeps_ref:
+      ref && size == r.size
+        && (format != #'elf
+              || (block:
+                    def e :~ Expr = (ref :~ Ref).expr
+                    // RELA relocations leave zeros in place; REL ones, the addend.
+                    all(
+                      is_rel || is_zero(d.bytes, at, at + size),
+                      keeps_symbol(r, e.specifier),
+                      !(e.minus == #'here && is_against_section(r, s)))))
+    if keeps_ref
+    | def e :~ Expr = (ref :~ Ref).expr
+      def is_a64_elf = format == #'elf && arch == #'aarch64
+      def dir :~ String:
+        match size
+        | 8: (if is_a64_elf | ".xword " | ".quad ")
+        | 4: (if is_a64_elf | ".word " | ".long ")
+        | 2: (if is_a64_elf | ".hword " | ".short ")
+        | ~else: ".byte "
+      // (LLVM parses the `@GOT` of Mach-O data on arm64 only after the symbol.)
+      dir ++ (if e.specifier == "GOT" | expr(e, ~style: #'after_symbol) | expr(e))
+    | def bstr:
+        match d.bytes
+        | b :: Bytes: b.subbytes(at, at + size)
+        | ~else: Bytes.make(size, 0)
+      reloc_directive(r, 0) ++ "\n\t" ++ byte_directive(bstr, 0, size)
+
+  // Whether an ELF relocation's symbol is in a section, in which case LLVM's
+  // assembler computes its distance from there instead of making a
+  // relocation.
+  method is_against_section(r :~ Relocation, s :~ Sec) :~ Boolean:
+    match r.location
+    | loc :: Location: loc.section === s
+    | ~else: elf_symbol_sections.get(r.symbol, #false) === s
+
+  //============================================================================
+  // Symbols
+
+  method symbol_label(sym :~ Sym) :~ Void:
+    match sym
+    | sym :: ElfSym:
+        elf_symbol_attributes(sym)
+        emit(name(sym.name) ++ ":")
+    | sym :: MachoSym:
+        unless sym.is_generated
+        | macho_symbol_attributes(sym)
+          emit(name(sym.name) ++ ":")
+    | ~else: emit(name(sym.name) ++ ":")
+
+  //============================================================================
+  // ELF
+
+  method analyze_elf() :~ Void:
+    for (sym :~ ElfSym in l.symbols):
+      when sym.section is_a ElfSec && sym.type != #'section
+      | elf_symbol_sections[sym.name] := sym.section
+      when (sym.section is_a ElfSec || !sym.section) && sym.binding == #'local
+             && sym.type != #'section && sym.type != #'file
+             && !elf_local_symbols.has_key(sym.name)
+      | elf_local_symbols[sym.name] := sym
+    def counts :~ MutableMap = MutableMap{}
+    for (s :~ ElfSec in l.sections):
+      counts[s.name] := (counts.get(s.name, 0) :~ Int) + 1
+    def seen = MutableSet{}
+    for (s :~ ElfSec in l.sections):
+      def clashes = clashes_with_predefined(s.name, s.type, s.flags, s.entry_size)
+      def key = [s.name, s.group, s.link && (s.link :~ ElfSec).index]
+      s.is_ambiguous := clashes || (counts[s.name] :~ Int) > 1
+      s.is_unique := seen.contains(key) || (!s.group && !s.link && clashes)
+      unless s.is_unique
+      | seen.add(key)
+
+  method elf_prologue() :~ Void:
+    for (sym :~ ElfSym in l.symbols):
+      when sym.type == #'file
+      | directive(".file " ++ string_literal(sym.name))
+
+  method elf_symbol_attributes(sym :~ ElfSym) :~ Void:
+    def nm = name(sym.name)
+    match sym.binding
+    | #'global: directive(".globl " ++ nm)
+    | #'weak: directive(".weak " ++ nm)
+    | #'gnu_unique: directive(".globl " ++ nm)
+    | ~else: #void
+    match sym.visibility
+    | #'hidden: directive(".hidden " ++ nm)
+    | #'protected: directive(".protected " ++ nm)
+    | #'internal: directive(".internal " ++ nm)
+    | ~else: #void
+    def type:
+      cond
+      | sym.binding == #'gnu_unique: "@gnu_unique_object"
+      | ~else:
+          match sym.type
+          | #'func: "@function"
+          | #'object: "@object"
+          | #'tls: "@tls_object"
+          | #'gnu_ifunc: "@gnu_indirect_function"
+          | #'common: "@common"
+          | ~else: #false
+    match type
+    | t :: String: directive(".type " ++ nm ++ ", " ++ t)
+    | ~else: #void
+    when arch == #'aarch64 && (sym.other bits.and 0x80) != 0
+    | directive(".variant_pcs " ++ nm)
+    when sym.size > 0 && sym.section is_a ElfSec
+    | directive(".size " ++ nm ++ ", " ++ to_string(sym.size))
+
+  // Symbols that aren't labels in a section (undefined, absolute, and common
+  // symbols), and the address-significance table.
+  method elf_epilogue() :~ Void:
+    for (sym :~ ElfSym in l.symbols):
+      def nm = name(sym.name)
+      match sym.section
+      | #'undefined when sym.binding != #'local && sym.name.length() > 0:
+          elf_symbol_attributes(sym)
+      | #'absolute when sym.type != #'file && sym.name.length() > 0:
+          elf_symbol_attributes(sym)
+          directive(".set " ++ nm ++ ", " ++ hex(sym.value))
+      | #'common:
+          when sym.binding == #'local
+          | directive(".local " ++ nm)
+          when sym.visibility != #'default
+          | elf_symbol_attributes(sym)
+          directive(".comm " ++ nm ++ ", " ++ to_string(sym.size) ++ ", " ++ to_string(sym.value))
+      | ~else: #void
+    for (symbols in l.address_significant):
+      directive(".addrsig")
+      for (sym :~ Sym in symbols :~ List):
+        directive(".addrsig_sym " ++ name(sym.name))
+
+  // (LLVM's assembler makes the address-significance table from directives.)
+  method elf_section(s :~ ElfSec) :~ Void:
+    unless s.type == #'llvm_addrsig
+    | elf_section_directive(s)
+      write_alignment(s.alignment)
+      body(s)
+
+  // The `.section` directive of an ELF section, after that of the section
+  // that it links to, if that one hasn't been started yet. A link names a
+  // symbol in the section that's defined already, which is the section's
+  // own symbol if its name tells it apart, and otherwise a label.
+  method elf_section_directive(s :~ ElfSec) :~ Void:
+    def was_started = s.is_started
+    s.is_started := #true
+    fun link_label(s :~ ElfSec) :~ String:
+      label_prefix(s) ++ "link"
+    def link:
+      match s.link
+      | t :: ElfSec:
+          unless t.is_started
+          | elf_section_directive(t)
+          if t.is_ambiguous | link_label(t) | name(t.name)
+      | ~else: "0"
+    directive(".section " ++ elf_section_spec(s, link))
+    when !was_started && s.is_linked && s.is_ambiguous
+    | emit(link_label(s) ++ ":")
+
+  method elf_section_spec(s :~ ElfSec, link :~ String) :~ String:
+    def flags = elf_flags_text(if s.group | s.flags ++ {#'group} | s.flags, arch)
+    def type = if s.type == #'nobits | "@nobits" | elf_type_name(s.type)
+    String.append(
+      name(s.name),
+      ",\"",
+      flags,
+      "\",",
+      type,
+      if s.flags.contains(#'merge) || type == "@llvm_cfi_jump_table"
+      | "," ++ to_string(s.entry_size)
+      | "",
+      if s.flags.contains(#'link_order) | "," ++ link | "",
+      match s.group
+      | [sig :: Bytes, comdat]: "," ++ name(sig) ++ (if comdat | ",comdat" | "")
+      | ~else: "",
+      if s.is_unique | ",unique," ++ to_string(s.index) | "")
+
+  method write_alignment(alignment :~ Int) :~ Void:
+    when alignment > 1
+    | directive(".p2align " ++ to_string(log2(alignment)))
+
+  //============================================================================
+  // Mach-O
+
+  method analyze_macho() :~ Void:
+    for (sym :~ MachoSym in l.symbols):
+      match sym.section
+      | s :: MachoSec when sym.is_generated:
+          generated[sym.name] := Location(s, sym.value - s.address)
+      | ~else: #void
+
+  method macho_prologue() :~ Void:
+    for (v in l.versions):
+      directive(v)
+
+  method macho_section(s :~ MachoSec) :~ Void:
+    def type = macho_type_name(s.type)
+    def attrs:
+      for List (a in [#'pure_instructions, #'no_toc, #'strip_static_syms, #'no_dead_strip,
+                      #'live_support, #'self_modifying_code, #'debug]):
+        skip_when !s.attributes.contains(a)
+        to_string(a)
+    def stub = if s.type == #'symbol_stubs | "," ++ to_string(s.reserved2) | ""
+    directive(
+      ".section " ++ name_string(s.segment_name) ++ "," ++ name_string(s.name)
+        ++ (if type != "regular" || attrs != [] | "," ++ type | "")
+        ++ (cond
+            | attrs != []:
+                "," ++ String.append(& for List (a in attrs, i in 0 ..): (if i > 0 | "+" | "") ++ a)
+            | stub != "": ",none"
+            | ~else: "")
+        ++ stub)
+    write_alignment(s.alignment)
+    body(s)
+
+  // The indirect symbols of a section of symbol pointers or stubs, if it is one.
+  method indirect_entries(s :~ Sec) :~ maybe(IndirectEntries):
+    match s
+    | s :: MachoSec when s.indirect_symbols != []:
+        def size:
+          match s.type
+          | #'symbol_stubs: s.reserved2
+          | #'non_lazy_symbol_pointers || #'lazy_symbol_pointers
+              || #'thread_local_variable_pointers:
+              (if l.cls == #'macho64 | 8 | 4)
+          | ~else: #false
+        size is_a PosInt && IndirectEntries(size, list_to_array(s.indirect_symbols))
+    | ~else: #false
+
+  // The indirect symbols of a section of stubs that is code, each before
+  // the first instruction in its stub (or after it), up to `offset`.
+  method write_stub_symbols(s :~ Sec, x :~ IndirectEntries, offset :~ Int) :~ Void:
+    when s.code && x.next < x.symbols.length() && x.next * x.size <= offset
+    | write_indirect_symbol(x, Array(), x.next)
+      x.next := x.next + 1
+      write_stub_symbols(s, x, offset)
+
+  // The `.indirect_symbol` directive for an entry of a section: the
+  // symbol's name, or for a local entry, the name of a local symbol at the
+  // address that the entry's relocation (among `relocations`) gives.
+  method write_indirect_symbol(x :~ IndirectEntries, relocations :~ Array, e :~ Int) :~ Void:
+    match e < x.symbols.length() && x.symbols[e]
+    | sym :: MachoSym: directive(".indirect_symbol " ++ name(sym.name))
+    | #'local:
+        def target:
+          arch == #'x86
+            && (for any (r :~ Relocation in relocations):
+                  r.offset == e * x.size && r.type == 0 && r.location && !r.address && r.addend)
+        match target && local_macho_symbol_at(target)
+        | sym :: MachoSym: directive(".indirect_symbol " ++ name(sym.name))
+        | ~else: directive("// indirect symbol: local")
+    | entry: directive("// indirect symbol: " ++ to_string(entry))
+
+  // A symbol that LLVM's assembler would make the same relocation from.
+  method local_macho_symbol_at(a :~ Int) :~ maybe(MachoSym):
+    for any (sym :~ MachoSym in l.symbols):
+      sym.value == a && !sym.external && sym.section is_a MachoSec && !sym.is_generated
+        && (sym.description bits.and 0x80) == 0 && sym
+
+  method macho_symbol_attributes(sym :~ MachoSym) :~ Void:
+    def nm = name(sym.name)
+    def desc = sym.description
+    def defined = sym.section is_a MachoSec
+    when sym.external
+    | directive(".globl " ++ nm)
+    when sym.private_external
+    | directive(".private_extern " ++ nm)
+    // The bits without a directive that sets only them (the kind of
+    // reference, which `.globl` clears, and REFERENCED_DYNAMICALLY), before
+    // the others, since this replaces them (including the N_NO_DEAD_STRIP
+    // that `.set` gives an absolute symbol).
+    def low = desc bits.and 0x1F
+    when low != 0 || (sym.section == #'absolute && (desc bits.and 0x20) == 0)
+    | directive(".desc " ++ nm ++ ", " ++ hex(low))
+    cond
+    | defined && (desc bits.and 0xC0) == 0xC0: directive(".weak_def_can_be_hidden " ++ nm)
+    | defined && (desc bits.and 0x80) != 0: directive(".weak_definition " ++ nm)
+    | !defined && (desc bits.and 0x40) != 0: directive(".weak_reference " ++ nm)
+    | ~else: #void
+    when (desc bits.and 0x20) != 0
+    | directive(".no_dead_strip " ++ nm)
+    when (desc bits.and 0x200) != 0
+    | directive(".alt_entry " ++ nm)
+    when (desc bits.and 0x100) != 0
+    | directive(".symbol_resolver " ++ nm)
+    when defined && (desc bits.and 0x400) != 0
+    | directive(".cold " ++ nm)
+
+  method macho_epilogue() :~ Void:
+    for (sym :~ MachoSym in l.symbols):
+      def nm = name(sym.name)
+      match sym.section
+      | #'undefined when sym.external && sym.value > 0:
+          directive(
+            ".comm " ++ nm ++ ", " ++ to_string(sym.value) ++ ", "
+              ++ to_string((sym.description bits.(>>) 8) bits.and 0xF))
+      | #'undefined: macho_symbol_attributes(sym)
+      | #'absolute:
+          directive(".set " ++ nm ++ ", " ++ hex(sym.value))
+          macho_symbol_attributes(sym)
+      | ~else: #void
+    when l.flags.contains(#'subsections_via_symbols)
+    | directive(".subsections_via_symbols")
+
+//==============================================================================
+
+// `+ 0x10` or `- 0x10`.
+fun signed_term(n :~ Int) :~ String:
+  if n < 0 | "- " ++ hex(-n) | "+ " ++ hex(n)
+
+fun is_zero(bytes :~ maybe(Bytes), start :~ Int, end :~ Int) :~ Boolean:
+  match bytes
+  | b :: Bytes: for all (i in start .. end): b[i] == 0
+  | ~else: #true
+
+def byte_texts :~ Array:
+  for Array (b in 0 .. 256): "0x" ++ hex_padded(b, 2)
+
+// A `.byte` directive for the bytes from `start` to `end`.
+fun byte_directive(bstr :~ Bytes, start :~ Int, end :~ Int) :~ String:
+  ".byte "
+    ++ String.append(
+      & for List (i in start .. end):
+        if i > start | "," ++ byte_texts[bstr[i]] | byte_texts[bstr[i]])
+
+//==============================================================================
+// Versions
+
+// A version's `major, minor[, patch]`.
+fun version_text(v :~ Version) :~ String:
+  to_string(v.major) ++ ", " ++ to_string(v.minor)
+    ++ (if v.patch > 0 | ", " ++ to_string(v.patch) | "")
+
+fun versions_text(min_os :~ Version, sdk :~ Version) :~ String:
+  version_text(min_os) ++ (if sdk == Version(0) | "" | " sdk_version " ++ version_text(sdk))
+
+fun version_min_directive(platform, min_os :~ Version, sdk :~ Version) :~ String:
+  "." ++ (if platform == #'macos | "macosx" | to_string(platform)) ++ "_version_min "
+    ++ versions_text(min_os, sdk)
+
+// Gives `#false` for a platform that LLVM's assembler doesn't accept.
+fun build_version_directive(platform, min_os :~ Version, sdk :~ Version) :~ maybe(String):
+  def name:
+    match platform
+    | #'macos || #'ios || #'tvos || #'watchos || #'driverkit: to_string(platform)
+    | #'maccatalyst: "macCatalyst"
+    | #'visionos: "xros"
+    | ~else: #false
+  name && ".build_version " ++ name ++ ", " ++ versions_text(min_os, sdk)

@@ -14,7 +14,7 @@ def libraries :: Map.of(String, List.of(String)):
         "decode", "memory", "operand", "register", "scalable", "symbolize", "system", "text",
         "visitor",
       ],
-    "disasm": ["assembly", "decode", "relocation", "target", "text", "visitor"],
+    "disasm": ["assembly", "decode", "demangle", "relocation", "target", "text", "visitor"],
     "elf": ["builder", "decode", "handle", "header", "section", "symbol", "visitor"],
     "jitlink": ["elf", "linker", "macho"],
     "llvm":

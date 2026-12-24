@@ -8,7 +8,6 @@
 // `llvm-mc`, with every name quoted. Skipped without it.
 
 import:
-  rhobin/disasm
   "common.rhm" open
 
 def names :: List.of(String):
@@ -64,9 +63,9 @@ when llvm_mc
       each target: templates.keys()
       each defined: [#true, #false]
       def obj = assemble(source(target, defined), target)
-      def l = disasm.disassemble(obj)
+      def code = object_code(obj)
       each syntax: if target.contains("86") | [#'att, #'intel] | [#'att]
-      def obj2 = assemble(l.to_assembly(~syntax: syntax), l.triple)
+      def obj2 = assemble(code.assembly(~syntax: syntax), code.triple)
       each problem:
         [& (if content_sections(obj) == content_sections(obj2) | [] | ["contents"]),
          & (if attributes(obj) == attributes(obj2) | [] | ["attributes"])]

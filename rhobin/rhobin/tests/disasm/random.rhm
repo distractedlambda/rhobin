@@ -1,4 +1,4 @@
-#lang rhombus/static
+#lang rhombus/static/and_meta
 
 // Randomized round trips through LLVM's assembler:
 //
@@ -16,13 +16,17 @@
 // code, or the changes to a fixture). Skipped without `llvm-mc`.
 
 import:
-  lib("racket/base.rkt") as rkt
-  rhombus/envvar
-  rhombus/random open
-  rhobin/elf
-  rhobin/disasm
-  lib("rhobin/disasm/private/reloc_names.rhm").elf_reloc_name
   "common.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/disasm/private/reloc_names.elf_reloc_name
+  rhobin/disasm/target.Arch
+  rhobin/elf/builder open
+  rhobin/elf/decode open
+  rhobin/elf/header.Machine
+  rhobin/elf/visitor open
+  rhombus/envvar
+  rhombus/meta open
+  rhombus/random open
 
 fun env_nat(name :: String, default :: Nat) :: Nat:
   match envvar.getenv(name)
@@ -47,20 +51,20 @@ fun pick(items :: List):
 fun chance(p :: Real) :: Boolean:
   rnd.random() < p
 
-fun syntaxes(arch :: disasm.Arch) :: List:
-  if arch == #'aarch64 | [#'att] | [#'att, #'intel]
+fun syntaxes(is_x86 :: Boolean) :: List:
+  if is_x86 | [#'att, #'intel] | [#'att]
 
 //==============================================================================
 // Raw code
 
 // Bytes that start a branch or a prefix (x86), or that are the last of a
 // PC-relative instruction (AArch64).
-fun likely_bytes(arch :: disasm.Arch) :: List.of(Byte):
+fun likely_bytes(arch :: Arch) :: List.of(Byte):
   match arch
   | #'aarch64: [0x14, 0x97, 0x54, 0x34, 0x10, 0x90, 0x58, 0x36]
   | ~else: [0xE8, 0xE9, 0xEB, 0x74, 0x0F, 0xC5, 0x62, 0x66, 0x48]
 
-fun random_code(arch :: disasm.Arch, n :: Nat) :: Bytes:
+fun random_code(arch :: Arch, n :: Nat) :: Bytes:
   def b = Bytes.make(n)
   for (i in 0 .. n):
     def likely:
@@ -74,19 +78,19 @@ fun random_code(arch :: disasm.Arch, n :: Nat) :: Bytes:
   b
 
 // What's wrong with a round trip of random code, or `#false`.
-fun raw_problem(arch :: disasm.Arch) :: maybe(List):
+fun raw_problem(arch :: Arch) :: maybe(List):
   def n = 1 + rnd.random(1000)
   def code = random_code(arch, n)
   def address = pick([0, 0x1000, 0x7FFFFF00, 0xFFFFE000])
   def symbols:
     for Map (i in 0 .. rnd.random(12)):
       values("s" ++ to_string(i), math.max(0, address - 100) + rnd.random(n + 200))
-  def l = disasm.disassemble_bytes(code, ~arch: arch, ~address: address, ~symbols: symbols)
-  def syntax = pick(syntaxes(arch))
+  def raw = raw_code(code, ~arch: arch, ~address: address, ~symbols: symbols)
+  def syntax = pick(syntaxes(arch != #'aarch64))
   def aliases = chance(0.5)
   try:
-    def obj :~ elf.Object:
-      assemble(l.to_assembly(~aliases: aliases, ~syntax: syntax), l.triple ++ "-linux-gnu")
+    def obj:
+      assemble(raw.assembly(~aliases: aliases, ~syntax: syntax), raw.triple ++ "-linux-gnu")
     match code_sections(obj)
     | [[_, content, []], & _]: content != code.snapshot() && [arch, syntax, "different code"]
     | ~else: [arch, syntax, "relocations"]
@@ -107,7 +111,7 @@ when llvm_mc
 
 // The types of an ELF machine's relocations that objects have (rather than
 // only linked files).
-fun relocation_types(machine) :: List.of(Int):
+fun relocation_types(machine :: Machine) :: List.of(Int):
   for List (type in 1 .. 1100):
     def name = elf_reloc_name(machine, type)
     skip_when (!name
@@ -115,54 +119,80 @@ fun relocation_types(machine) :: List.of(Int):
                        (name :~ String).contains(s)))
     type
 
-// An object with some of its relocations changed.
-fun mutate(obj :: elf.Object) :: elf.Object:
-  def types = relocation_types(obj.machine)
-  def secs = obj.sections
-  fun random_symbol(table :: Nat) :: Nat:
-    def syms = (secs[table] :~ elf.SymbolTableSection).symbols
-    def i = rnd.random(syms.length())
-    def sym :~ elf.Symbol = syms[i]
-    if sym.type == #'file || (sym.type != #'section && (sym.name == #"" || is_mapping_symbol(sym)))
-    | random_symbol(table)
-    | i
-  elf.Object(
-    ~cls: obj.cls,
-    ~byte_order: obj.byte_order,
-    ~machine: obj.machine,
-    ~section_names: obj.section_names,
-    ~sections: for List (s in secs):
-                 match s
-                 | r :: elf.RelocationSection:
-                     def size = (secs[r.target] :~ elf.RawSection).content.length()
-                     def relocations:
-                       for List (rel :: elf.Relocation in r.relocations):
-                         if chance(0.5) && rel.offset + 8 <= size
-                         | elf.Relocation(
-                             ~offset: rel.offset,
-                             ~symbol: if chance(0.3) | random_symbol(r.symbol_table) | rel.symbol,
-                             ~type: pick(types),
-                             ~addend: if r.rela && chance(0.5) | rnd.random(40) - 20 | rel.addend)
-                         | rel
-                     elf.RelocationSection(
-                       ~name: r.name,
-                       ~flags: r.flags,
-                       ~alignment: r.alignment,
-                       ~symbol_table: r.symbol_table,
-                       ~target: r.target,
-                       ~rela: r.rela,
-                       ~relocations: relocations)
-                 | ~else: s)
+// Overrides methods to call those of the builder `out`.
+class_clause.macro 'forwarding [$(name :: Identifier), ...]':
+  '«
+    override method $name (& args, ~& options):
+      this.out . $name(& args, ~& options)
+    ...
+  »'
 
-fun is_mapping_symbol(sym :: elf.Symbol) :: Boolean:
-  sym.name.length() >= 2 && sym.name[0] == Char"$".to_int()
+// Copies an object with the builder `out`, changing some of its relocations.
+class Mutator(out :: ObjectBuilder):
+  extends ObjectVisitor
+  field types :: List: []
+  // The symbols that relocations can be changed to refer to.
+  field symbols :: MutableList: MutableList()
+  // The sizes of sections, and whether relocation sections have addends.
+  field sizes :: MutableMap: MutableMap.by(===){}
+  field has_addends :: MutableMap: MutableMap.by(===){}
+
+  forwarding [
+    nobits_section, string_table, symbol_table, symbol_index_table, group_section,
+    set_section_names, set_link, set_string_table, set_symbol_table, set_group, finish]
+
+  override method set_header(machine :: Machine, ~& options):
+    types := relocation_types(machine)
+    out.set_header(machine, ~& options)
+
+  override method section(name, ~content: content :: Bytes, ~& options):
+    def s = out.section(name, ~content: content, ~& options)
+    sizes[s] := content.length()
+    s
+
+  override method relocation_section(name, ~rela: rela, ~& options):
+    def s = out.relocation_section(name, ~rela: rela, ~& options)
+    has_addends[s] := rela
+    s
+
+  override method symbol(table, name :: Bytes, ~type: type, ~& options):
+    def sym = out.symbol(table, name, ~type: type, ~& options)
+    unless type == #'file || (type != #'section && (name == #"" || is_mapping_name(name)))
+    | symbols.add(sym)
+    sym
+
+  override method relocations(section, symbol_table, target):
+    RelocationMutator(
+      this, out.relocations(section, symbol_table, target), sizes.get(target, 0),
+      has_addends[section])
+
+class RelocationMutator(
+  mutator :: Mutator, rb :: RelocationVisitor, size :: Nat, has_addends :: Boolean,
+):
+  extends RelocationVisitor
+  override method relocation(offset :: Nat, type, symbol, addend):
+    if chance(0.5) && offset + 8 <= size
+    | rb.relocation(
+        offset,
+        pick(mutator.types),
+        if chance(0.3) | pick(mutator.symbols.snapshot()) | symbol,
+        if has_addends && chance(0.5) | rnd.random(40) - 20 | addend)
+    | rb.relocation(offset, type, symbol, addend)
+
+fun is_mapping_name(name :: Bytes) :: Boolean:
+  name.length() >= 2 && name[0] == Char"$".to_int()
+
+fun mutate(bstr :: Bytes) :: Bytes:
+  def out = Port.Output.open_bytes()
+  decode(bstr, Mutator(ObjectBuilder(out)))
+  out.get_bytes()
 
 fun mutation_problem(name :: String) :: maybe(List):
-  def obj = mutate(load(name))
-  def l = disasm.disassemble(obj)
-  def syntax = pick(syntaxes(l.arch))
+  def obj = mutate(fixture_bytes(name))
+  def code = object_code(obj)
+  def syntax = pick(syntaxes(!name.contains("aarch64")))
   try:
-    def obj2 = assemble(l.to_assembly(~syntax: syntax), l.triple)
+    def obj2 = assemble(code.assembly(~syntax: syntax), code.triple)
     def differences:
       for List:
         each [a :: List, b :: List]:

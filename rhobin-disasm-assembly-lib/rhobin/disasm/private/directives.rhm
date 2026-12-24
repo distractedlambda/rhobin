@@ -1,0 +1,140 @@
+#lang rhombus/static
+
+// The parts of directives that depend only on enumerations and names.
+
+import:
+  rhobin/common/binary open
+  rhobin/disasm/private/expr open
+  rhobin/disasm/target.Arch
+
+export:
+  log2
+  string_literal
+  elf_flags_text
+  elf_type_name
+  clashes_with_predefined
+  macho_type_name
+
+fun log2(n :: Nat) :: Nat:
+  recur loop (k = 0):
+    if (1 bits.(<<) k) >= n | k | loop(k + 1)
+
+fun string_literal(b :: Bytes) :: String:
+  def out = Port.Output.open_string()
+  out.write_string("\"")
+  for (c in b):
+    cond
+    | c == 0x22 || c == 0x5C:
+        out.write_string("\\")
+        out.write_char(Char.from_int(c))
+    | c >= 0x20 && c < 0x7F: out.write_char(Char.from_int(c))
+    | ~else:
+        out.write_string(
+          "\\" ++ String.append(& for List (k in [6, 3, 0]): to_string((c bits.(>>) k) bits.and 7)))
+  out.write_string("\"")
+  out.get_string()
+
+// The flags of a `.section` directive: letters, or a number if there are
+// flags without one (such as SHF_COMPRESSED).
+fun elf_flags_text(flags :: Set, arch :: Arch) :: String:
+  def table :: List:
+    [[#'alloc, "a", 0x2], [#'write, "w", 0x1], [#'execinstr, "x", 0x4], [#'merge, "M", 0x10],
+     [#'strings, "S", 0x20], [#'tls, "T", 0x400], [#'gnu_retain, "R", 0x200000],
+     [#'exclude, "e", 0x80000000], [#'link_order, "o", 0x80], [#'group, "G", 0x200],
+     [#'info_link, #false, 0x40], [#'os_nonconforming, #false, 0x100],
+     [#'compressed, #false, 0x800]]
+  fun letter_and_bit(f) :: List:
+    match f
+    | 0x20000000 when arch == #'aarch64: ["y", f]
+    | 0x10000000 when arch == #'x86_64: ["l", f]
+    | n :: Int: [#false, n]
+    | ~else: [#false, 0]
+  def rows:
+    (for List ([flag, letter, bit] in table):
+       skip_when !flags.contains(flag)
+       [letter, bit])
+      ++ (for List (f in flags):
+            skip_when !(f is_a Int)
+            letter_and_bit(f))
+  if (for all ([letter, _] in rows): letter)
+  | String.append(& for List ([letter, _] in rows): letter)
+  | "0x" ++ hex_digits(for values(n :: Int = 0) ([_, bit :: Int] in rows): n + bit)
+
+// Whether an ELF section has the name of one that LLVM's assembler defines
+// itself, but not the same type, flags, or entry size, which is an error
+// unless the section has a `unique` ID.
+fun clashes_with_predefined(
+  section_name :: Bytes,
+  type,
+  flags :: Set,
+  entry_size :: Int,
+) :: Boolean:
+  def name = utf8_string(section_name, 0, section_name.length())
+  def expected:
+    cond
+    | name.starts_with(".debug_"):
+        def dwo = if name.ends_with(".dwo") | Set{#'exclude} | Set{}
+        if name.contains("_str.") || name.ends_with("_str")
+        | [#'progbits, {#'merge, #'strings} ++ dwo, 1]
+        | [#'progbits, dwo, 0]
+    | name.starts_with(".rodata.cst"):
+        [#'progbits, {#'alloc, #'merge}, String.to_int(name.substring(11, name.length()))]
+    | ~else:
+        match name
+        | ".text": [#'progbits, {#'alloc, #'execinstr}, 0]
+        | ".data" || ".data.rel.ro": [#'progbits, {#'alloc, #'write}, 0]
+        | ".bss": [#'nobits, {#'alloc, #'write}, 0]
+        | ".tdata": [#'progbits, {#'alloc, #'write, #'tls}, 0]
+        | ".tbss": [#'nobits, {#'alloc, #'write, #'tls}, 0]
+        | ".rodata" || ".gcc_except_table" || ".eh_frame": [#'progbits, {#'alloc}, 0]
+        | ~else: #false
+  def actual = [type, flags, if type != #'nobits && flags.contains(#'merge) | entry_size | 0]
+  expected && actual != expected
+
+fun elf_type_name(type) :: String:
+  match type
+  | #'progbits: "@progbits"
+  | #'note: "@note"
+  | #'init_array: "@init_array"
+  | #'fini_array: "@fini_array"
+  | #'preinit_array: "@preinit_array"
+  | #'llvm_linker_options: "@llvm_linker_options"
+  | #'llvm_dependent_libraries: "@llvm_dependent_libraries"
+  | #'llvm_offloading: "@llvm_offloading"
+  | #'llvm_odrtab: "@llvm_odrtab"
+  | #'llvm_jt_sizes: "@llvm_jt_sizes"
+  | #'llvm_cfi_jump_table: "@llvm_cfi_jump_table"
+  | #'llvm_call_graph: "@llvm_call_graph"
+  | #'llvm_part_ehdr: "@0x6fff4c06"
+  | #'llvm_part_phdr: "@0x6fff4c07"
+  | #'gnu_sframe: "@0x6ffffff4"
+  | #'gnu_attributes: "@0x6ffffff5"
+  | #'llvm_lto: "@llvm_lto"
+  | #'llvm_sympart: "@llvm_sympart"
+  | #'llvm_bb_addr_map: "@llvm_bb_addr_map"
+  | #'llvm_call_graph_profile: "@llvm_call_graph_profile"
+  | n :: Int: "@0x" ++ hex_digits(n)
+  | ~else: "@progbits"
+
+fun macho_type_name(type) :: String:
+  match type
+  | #'regular: "regular"
+  | #'zerofill: "zerofill"
+  | #'cstring_literals: "cstring_literals"
+  | #'four_byte_literals: "4byte_literals"
+  | #'eight_byte_literals: "8byte_literals"
+  | #'sixteen_byte_literals: "16byte_literals"
+  | #'literal_pointers: "literal_pointers"
+  | #'non_lazy_symbol_pointers: "non_lazy_symbol_pointers"
+  | #'lazy_symbol_pointers: "lazy_symbol_pointers"
+  | #'symbol_stubs: "symbol_stubs"
+  | #'mod_init_func_pointers: "mod_init_funcs"
+  | #'mod_term_func_pointers: "mod_term_funcs"
+  | #'coalesced: "coalesced"
+  | #'interposing: "interposing"
+  | #'thread_local_regular: "thread_local_regular"
+  | #'thread_local_zerofill: "thread_local_zerofill"
+  | #'thread_local_variables: "thread_local_variables"
+  | #'thread_local_variable_pointers: "thread_local_variable_pointers"
+  | #'thread_local_init_function_pointers: "thread_local_init_function_pointers"
+  | ~else: "regular"

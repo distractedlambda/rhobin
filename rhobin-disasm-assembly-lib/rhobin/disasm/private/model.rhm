@@ -1,0 +1,156 @@
+#lang rhombus/static
+
+// What an assembly printer keeps of a listing until all of it has been visited.
+
+import:
+  rhobin/disasm/relocation open
+  rhobin/disasm/target open
+
+export:
+  Listing
+  Sec
+  ElfSec
+  MachoSec
+  Sym
+  RawSym
+  ElfSym
+  MachoSym
+  Line
+  Label
+  Code
+  Instruction
+  Unknown
+  Data
+
+class Listing():
+  field format :~ Format: #'raw
+  field arch :~ Arch: #'aarch64
+  field cls: #false
+  field byte_order: #'little
+  // Of a Mach-O object.
+  field flags :~ Set: Set{}
+  field sections :~ MutableList: MutableList()
+  field symbols :~ MutableList: MutableList()
+  // The directives for the versions that a Mach-O object is for.
+  field versions :~ MutableList: MutableList()
+  // The symbols of each address-significance table.
+  field address_significant :~ MutableList: MutableList()
+
+  // Whether LLVM's assembler resolves a reference to an address in the same
+  // section only if it's also in the same atom (the part of a section from
+  // one symbol to the next), and otherwise makes a relocation.
+  property has_atoms :~ Boolean:
+    format == #'macho && arch == #'x86_64
+
+//==============================================================================
+// Sections, by name (without a segment's) and index in the object
+
+class Sec(
+  name :~ Bytes,
+  index :~ Int,
+  address :~ Int,
+  size :~ Int,
+  code :~ Boolean,
+):
+  nonfinal
+  opaque
+  field lines :~ MutableList: MutableList()
+  field trailing_relocations :~ List: []
+  // For a section of code, the offsets where lines start.
+  field line_starts :~ MutableSet: MutableSet{}
+  // Symbols by offset (the first at each place), which branches in the same
+  // section (or for Mach-O, in the same atom) can name without making a
+  // relocation: local ELF symbols, symbols of x86-64 Mach-O, and those of raw
+  // code.
+  field local_symbols :~ MutableMap: MutableMap{}
+  // If the listing has atoms, the number of the last one that has started, and
+  // the numbers of those that hold each line of code (or the section's end).
+  field atom :~ Int: 0
+  field atoms :~ MutableMap: MutableMap{}
+  // The offsets of the labels to make.
+  field wanted :~ MutableSet: MutableSet{}
+  // For a section of data, the offsets inside the fields of relocations, once
+  // they're needed.
+  field field_insides :~ maybe(MutableSet): #false
+
+class ElfSec(type, flags :~ Set, alignment :~ Int, entry_size :~ Int):
+  opaque
+  extends Sec
+  // The section that a section with SHF_LINK_ORDER links to, and whether another
+  // links to this one.
+  field link :~ maybe(ElfSec): #false
+  field is_linked :~ Boolean: #false
+  // The name of its group's symbol, and whether the group is a COMDAT one.
+  field group :~ maybe(List): #false
+  // Whether the name doesn't refer to the section in assembly: when more than
+  // one section has it, or the section needs a `unique` ID because it clashes
+  // with one that the assembler defines.
+  field is_ambiguous :~ Boolean: #false
+  // Whether it needs a `unique` ID, since LLVM's assembler would take it for an
+  // earlier section (one with the same name, group, and linked-to section), or
+  // for one that it defines itself.
+  field is_unique :~ Boolean: #false
+  // Whether it has had a `.section` directive, so that another can link to it.
+  field is_started :~ Boolean: #false
+
+class MachoSec(
+  segment_name :~ Bytes, type, attributes :~ Set, alignment :~ Int, reserved2 :~ Int,
+):
+  opaque
+  extends Sec
+  field indirect_symbols :~ List: []
+
+//==============================================================================
+// Symbols
+
+class Sym(name :~ Bytes):
+  nonfinal
+  opaque
+
+class RawSym(address :~ Int):
+  opaque
+  extends Sym
+  // Whether it's outside the code, but names a target.
+  field is_needed :~ Boolean: #false
+
+class ElfSym(
+  section, value :~ Int, size :~ Int, type, binding, visibility, other :~ Int,
+):
+  opaque
+  extends Sym
+
+class MachoSym(
+  section, value :~ Int, external :~ Boolean, private_external :~ Boolean, description :~ Int,
+  // Whether the assembler makes it by itself.
+  is_generated :~ Boolean,
+):
+  opaque
+  extends Sym
+  // Whether it starts an atom, unlike an alternative entry point (N_ALT_ENTRY).
+  property starts_atom :~ Boolean:
+    (description bits.and 0x200) == 0
+
+//==============================================================================
+// Lines
+
+class Line(offset :~ Int):
+  nonfinal
+
+class Label(symbol :~ Sym):
+  extends Line
+
+// An instruction (an `A64` or `X64`), or bytes that don't encode one.
+class Code(address :~ Int, relocations :~ List):
+  nonfinal
+  extends Line
+  // Its directives, once they're known.
+  field directives :~ List: []
+
+class Instruction(instruction, refs :~ List, target :~ maybe(Location)):
+  extends Code
+
+class Unknown(bytes :~ Bytes):
+  extends Code
+
+class Data(size :~ Int, bytes :~ maybe(Bytes), relocations :~ Array, refs :~ List):
+  extends Line

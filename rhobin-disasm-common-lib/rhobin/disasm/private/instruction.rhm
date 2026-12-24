@@ -1,0 +1,116 @@
+#lang rhombus/static
+
+// Instructions as the disassembler's packages pass them around internally, and
+// what they have in the way of relocatable fields and PC-relative targets.
+
+import:
+  rhobin/aarch64/memory.MemOffset
+  rhobin/aarch64/operand open:
+    only:
+      Imm
+      Target
+  rhobin/aarch64/register.Reg
+  rhobin/x86/encoding.Encoding
+  rhobin/x86/field open:
+    only:
+      Field
+      fields
+      rip_target
+  rhobin/x86/operand.Relative
+
+export:
+  A64
+  X64
+  a64_kind
+  a64_target
+  x64_field
+  x64_branch_target
+  x64_is_pc_relative_field
+
+// The arguments of an instruction visitor's `instruction` method.
+class A64(address :~ Int, word :~ Int, opcode :~ Symbol, operands :~ List, quirk)
+class X64(address :~ Int, bytes :~ Bytes, mnemonic, operands :~ List, encoding :~ Encoding):
+  property size :~ Int: bytes.length()
+
+//==============================================================================
+// AArch64
+
+// The kind of an instruction's relocatable field, for checking that a
+// relocation applies to it: `#'adrp`, `#'adr`, `#'add` (immediate), `#'mov`
+// (wide immediate), `#'b`, `#'bl`, `#'condbr` (b.cond, cbz, cbnz),
+// `#'tstbr`, `#'literal` (PC-relative load), or `#'ldst1` through
+// `#'ldst16` for a load or store with an unsigned offset (by access size).
+fun a64_kind(i :~ A64) :~ maybe(Symbol):
+  def ops = i.operands
+  match i.opcode
+  | #'adrp: #'adrp
+  | #'adr: #'adr
+  | #'add:
+      match ops
+      | [_, _, _ :: Imm, & _]: #'add
+      | ~else: #false
+  | #'movz || #'movk || #'movn: #'mov
+  | #'b: #'b
+  | #'bl: #'bl
+  | #'#{b.cond} || #'cbz || #'cbnz: #'condbr
+  | #'tbz || #'tbnz: #'tstbr
+  | #'ldr || #'str || #'ldrb || #'strb || #'ldrh || #'strh || #'ldrsb || #'ldrsh || #'ldrsw
+      || #'prfm:
+      match ops
+      | [_, _ :: Target]: #'literal
+      | [r, _ :: MemOffset]:
+          match i.opcode
+          | #'ldrb || #'strb || #'ldrsb: #'ldst1
+          | #'ldrh || #'strh || #'ldrsh: #'ldst2
+          | #'ldrsw: #'ldst4
+          | #'prfm: #'ldst8
+          | ~else:
+              match r
+              | r :: Reg:
+                  match r.kind
+                  | #'x: #'ldst8
+                  | #'w: #'ldst4
+                  | #'b: #'ldst1
+                  | #'h: #'ldst2
+                  | #'s: #'ldst4
+                  | #'d: #'ldst8
+                  | #'q: #'ldst16
+                  | ~else: #false
+              | ~else: #false
+      | ~else: #false
+  | ~else: #false
+
+// The address of a PC-relative target among the operands of an instruction at
+// `address`, if there is one. The operand is modulo 2^64, like the processor's
+// arithmetic; this is the address it's an offset from the instruction to, which
+// can be negative (or 2^64 or more), so that a target beyond either end of the
+// address space isn't mistaken for one at the other end.
+fun a64_target(address :~ Int, operands :~ List) :~ maybe(Int):
+  for values(t = #false) (op in operands):
+    match op
+    | Target(a):
+        def half = 1 bits.(<<) 63
+        address + ((a - address + half) mod (2 * half)) - half
+    | ~else: t
+
+//==============================================================================
+// x86
+
+// The field of an instruction at an offset in it, if any.
+fun x64_field(i :~ X64, k :~ Int) :~ maybe(Field):
+  for any (f :~ Field in fields(i.operands, i.encoding)):
+    f.offset == k && f
+
+// The target of a branch among an instruction's operands, if there is one that
+// isn't symbolic.
+fun x64_branch_target(operands :~ List) :~ maybe(Int):
+  for values(t = #false) (op in operands):
+    match op
+    | Relative(a :: Int): a
+    | ~else: t
+
+// Whether a field holds a PC-relative value: a branch target, or the
+// displacement of a RIP-relative operand.
+fun x64_is_pc_relative_field(i :~ X64, f :~ Field) :~ Boolean:
+  f.kind == #'relative
+    || (f.kind == #'displacement && rip_target(i.address, i.size, i.operands) is_a Int)

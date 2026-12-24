@@ -1,0 +1,329 @@
+#lang rhombus/static
+
+// The visits that disassembling makes, for small objects of each format, and
+// what the methods that a visitor doesn't override do.
+
+import:
+  "common.rhm" open
+  rhobin/aarch64/operand open:
+    only:
+      Imm
+      Target
+  rhobin/disasm/decode open
+  rhobin/disasm/relocation open
+  rhobin/disasm/visitor open
+  rhobin/elf/builder as elf_builder
+  rhobin/macho/builder as macho_builder
+  rhobin/macho/command.Version
+
+//==============================================================================
+// ELF
+
+def elf_object:
+  def out = Port.Output.open_bytes()
+  def b = elf_builder.ObjectBuilder(out)
+  b.set_header(#'aarch64)
+  def text:
+    b.section(
+      ".text", ~flags: {#'alloc, #'execinstr}, ~alignment: 4,
+      ~content:
+        #"\x00\x00\x00\x14" // b .
+          ++ #"\xFF\xFF\xFF\x17" // b .-4
+          ++ #"\x00\x00\x00\x00" // udf #0
+          ++ #"\xFF\xFF\xFF\xFF"
+          ++ #"\1\2") // (data)
+  def data:
+    b.section(".data", ~flags: {#'alloc, #'write}, ~content: #"\0\0\0\0\0\0\0\0\7")
+  b.nobits_section(".bss", 16, ~flags: {#'alloc, #'write})
+  def order:
+    b.section(".order", ~flags: {#'alloc, #'link_order}, ~content: #"")
+  b.section(".llvm_addrsig", ~type: #'llvm_addrsig, ~content: #"\4\2")
+  def rela_text = b.relocation_section(".rela.text")
+  def rela_data = b.relocation_section(".rela.data")
+  def group = b.group_section(".group")
+  def symtab = b.symbol_table(".symtab")
+  b.set_link(order, text)
+  def section_symbol = b.symbol(symtab, "", ~type: #'section, ~section: data)
+  b.symbol(symtab, "$d", ~value: 16, ~section: text)
+  def f:
+    b.symbol(symtab, "f", ~value: 4, ~size: 8, ~type: #'func, ~binding: #'global, ~section: text)
+  def g = b.symbol(symtab, "g", ~binding: #'weak, ~visibility: #'hidden)
+  b.symbol(symtab, "past", ~value: 10, ~binding: #'global, ~section: data)
+  b.set_group(group, symtab, f, [text, rela_text])
+  def text_rb = b.relocations(rela_text, symtab, text)
+  text_rb.relocation(0, 282, g, 8) // R_AARCH64_JUMP26
+  text_rb.relocation(18, 0, g) // R_AARCH64_NONE
+  text_rb.finish()
+  def data_rb = b.relocations(rela_data, symtab, data)
+  data_rb.relocation(4, 261, section_symbol, 1) // R_AARCH64_PREL32
+  data_rb.relocation(0, 257, g) // R_AARCH64_ABS64
+  data_rb.finish()
+  b.finish()
+  out.get_bytes()
+
+// The recorded call of a method.
+fun call(name :: Symbol, & args, ~& kws) :: Call:
+  Call(name, args, kws)
+
+def calls = object_code(elf_object).calls
+check:
+  calls.take(calls.index(call(#'lines, Sec(0))))
+  ~is [
+    call(#'set_elf_target, #'aarch64, ~cls: #'elf64, ~byte_order: #'little),
+    call(
+      #'elf_section, #".text", ~index: 0, ~type: #'progbits, ~flags: {#'alloc, #'execinstr},
+      ~address: 0, ~alignment: 4, ~size: 18, ~entry_size: 0, ~code: #true),
+    call(
+      #'elf_section, #".data", ~index: 1, ~type: #'progbits, ~flags: {#'alloc, #'write},
+      ~address: 0, ~alignment: 1, ~size: 9, ~entry_size: 0, ~code: #false),
+    call(
+      #'elf_section, #".bss", ~index: 2, ~type: #'nobits, ~flags: {#'alloc, #'write},
+      ~address: 0, ~alignment: 1, ~size: 16, ~entry_size: 0, ~code: #false),
+    call(
+      #'elf_section, #".order", ~index: 3, ~type: #'progbits, ~flags: {#'alloc, #'link_order},
+      ~address: 0, ~alignment: 1, ~size: 0, ~entry_size: 0, ~code: #false),
+    call(
+      #'elf_section, #".llvm_addrsig", ~index: 4, ~type: #'llvm_addrsig, ~flags: Set{},
+      ~address: 0, ~alignment: 1, ~size: 2, ~entry_size: 0, ~code: #false),
+    call(#'set_elf_link, Sec(3), Sec(0)),
+    call(
+      #'elf_symbol, #"", ~location: #false, ~address: 0, ~section: Sec(1), ~value: 0, ~size: 0,
+      ~type: #'section, ~binding: #'local, ~visibility: #'default, ~other: 0),
+    call(
+      #'elf_symbol, #"$d", ~location: #false, ~address: 16, ~section: Sec(0), ~value: 16,
+      ~size: 0, ~type: #'notype, ~binding: #'local, ~visibility: #'default, ~other: 0),
+    call(
+      #'elf_symbol, #"f", ~location: Location(Sec(0), 4), ~address: 4, ~section: Sec(0),
+      ~value: 4, ~size: 8, ~type: #'func, ~binding: #'global, ~visibility: #'default, ~other: 0),
+    call(
+      #'elf_symbol, #"g", ~location: #false, ~address: #false, ~section: #'undefined, ~value: 0,
+      ~size: 0, ~type: #'notype, ~binding: #'weak, ~visibility: #'hidden, ~other: 0),
+    // (A symbol past the end of its section has no label.)
+    call(
+      #'elf_symbol, #"past", ~location: #false, ~address: 10, ~section: Sec(1), ~value: 10,
+      ~size: 0, ~type: #'notype, ~binding: #'global, ~visibility: #'default, ~other: 0),
+    call(#'elf_group, Sym(2), [Sec(0)], ~comdat: #true),
+    call(#'elf_address_significant, [Sym(3), Sym(1)])]
+
+def jump26:
+  Relocation(
+    ~offset: 0, ~size: 4, ~type: 282, ~type_name: "R_AARCH64_JUMP26", ~symbol: #"g", ~addend: 8,
+    ~pc_relative: #true)
+def abs64:
+  Relocation(
+    ~offset: 0, ~size: 8, ~type: 257, ~type_name: "R_AARCH64_ABS64", ~symbol: #"g")
+def prel32:
+  Relocation(
+    ~offset: 4, ~size: 4, ~type: 261, ~type_name: "R_AARCH64_PREL32", ~symbol: #".data",
+    ~location: Location(Sec(1), 0), ~addend: 1, ~pc_relative: #true)
+
+check:
+  calls.drop(calls.index(call(#'lines, Sec(0))))
+  ~is [
+    call(#'lines, Sec(0)),
+    // Its target is relocated.
+    call(
+      #'aarch64_instruction, 0, 0, 0x14000000, #'b, [Target(0)], #false, [jump26],
+      [Ref(~expr: Expr(~symbol: #"g", ~addend: 8), ~relocation: jump26)], #false),
+    call(#'label, 4, 4, Sym(2)),
+    call(
+      #'aarch64_instruction, 4, 4, 0x17FFFFFF, #'b, [Target(0)], #false, [], [],
+      Location(Sec(0), 0)),
+    call(#'aarch64_instruction, 8, 8, 0, #'udf, [Imm(0)], #false, [], [], #false),
+    call(#'unknown_instruction, 12, 12, #"\xFF\xFF\xFF\xFF", []),
+    call(#'data, 16, 16, 2, #"\1\2", [], []),
+    call(
+      #'trailing_relocations,
+      [Relocation(
+         ~offset: 18, ~size: 4, ~type: 0, ~type_name: "R_AARCH64_NONE", ~symbol: #"g")]),
+    call(#'finish_lines),
+    call(#'lines, Sec(1)),
+    call(
+      #'data, 0, 0, 9, #"\0\0\0\0\0\0\0\0\7", [abs64, prel32],
+      [Ref(~field: 0, ~expr: Expr(~symbol: #"g"), ~relocation: abs64),
+       Ref(
+         ~field: 4,
+         ~expr: Expr(~symbol: Location(Sec(1), 0), ~addend: 1, ~minus: #'here),
+         ~relocation: prel32)]),
+    call(#'finish_lines),
+    call(#'lines, Sec(2)),
+    call(#'data, 0, 0, 16, #false, [], []),
+    call(#'finish_lines),
+    call(#'lines, Sec(3)),
+    call(#'finish_lines),
+    call(#'lines, Sec(4)),
+    call(#'data, 0, 0, 2, #"\4\2", [], []),
+    call(#'finish_lines)]
+
+//==============================================================================
+// Mach-O
+
+def macho_object:
+  def out = Port.Output.open_bytes()
+  def b = macho_builder.ObjectBuilder(out)
+  b.set_header(#'x86_64, ~flags: {#'subsections_via_symbols})
+  b.build_version(#'macos, Version(11), ~sdk: Version(12, 1))
+  def segment = b.segment()
+  def text:
+    b.section(
+      segment, "__TEXT", "__text", ~attributes: {#'pure_instructions}, ~address: 0,
+      // callq _g; jmp .+3 (`_data`)
+      ~content: #"\xE8\0\0\0\0\xEB\1")
+  def data:
+    b.section(segment, "__DATA", "__data", ~address: 8, ~content: #"\0\0\0\0\0\0\0\0")
+  def pointers:
+    b.section(
+      segment, "__DATA", "__got", ~type: #'non_lazy_symbol_pointers, ~address: 16,
+      ~content: #"\0\0\0\0\0\0\0\0")
+  b.symbol("_data", ~section: data, ~value: 8)
+  def f = b.symbol("_f", ~section: text, ~external: #true)
+  def g = b.symbol("_g", ~external: #true)
+  b.set_indirect_symbols(pointers, [g])
+  def text_rb = b.relocations(text)
+  text_rb.symbol_relocation(1, 2, 2, g, #true) // X86_64_RELOC_BRANCH
+  text_rb.finish()
+  def data_rb = b.relocations(data)
+  data_rb.symbol_relocation(0, 5, 3, f) // X86_64_RELOC_SUBTRACTOR
+  data_rb.symbol_relocation(0, 0, 3, g) // X86_64_RELOC_UNSIGNED
+  data_rb.finish()
+  b.finish()
+  out.get_bytes()
+
+def branch:
+  Relocation(
+    ~offset: 1, ~size: 4, ~type: 2, ~type_name: "X86_64_RELOC_BRANCH", ~symbol: #"_g",
+    ~pc_relative: #true)
+def difference:
+  Relocation(
+    ~offset: 0, ~size: 8, ~type: 0, ~type_name: "X86_64_RELOC_UNSIGNED", ~symbol: #"_g",
+    ~minus: #"_f")
+
+fun macho_section(segment, name, ~& options) :: Call:
+  Call(
+    #'macho_section, [segment, name],
+    {#'~type: #'regular, #'~attributes: Set{}, #'~alignment: 1, #'~size: 8, #'~reserved2: 0,
+     #'~code: #false}
+      ++ options)
+fun macho_symbol(name, ~& options) :: Call:
+  Call(
+    #'macho_symbol, [name],
+    {#'~value: 0, #'~private_external: #false, #'~description: 0} ++ options)
+
+// Without the parts of instructions that x86's own tests cover.
+check:
+  for List (c in object_code(macho_object).calls):
+    match c
+    | Call(#'x86_instruction, [offset, address, bytes, mnemonic, _, _, & rest], _):
+        call(#'x86_instruction, offset, address, bytes, mnemonic, & rest)
+    | ~else: c
+  ~is [
+    call(
+      #'set_macho_target, #'x86_64, ~cls: #'macho64, ~byte_order: #'little,
+      ~flags: {#'subsections_via_symbols}),
+    call(#'macho_build_version, #'macos, Version(11), ~sdk: Version(12, 1), ~tools: []),
+    macho_section(
+      #"__TEXT", #"__text", ~index: 0, ~attributes: {#'pure_instructions}, ~address: 0,
+      ~size: 7, ~code: #true),
+    macho_section(#"__DATA", #"__data", ~index: 1, ~address: 8),
+    macho_section(
+      #"__DATA", #"__got", ~index: 2, ~type: #'non_lazy_symbol_pointers, ~address: 16),
+    macho_symbol(
+      #"_data", ~location: Location(Sec(1), 0), ~address: 8, ~section: Sec(1), ~value: 8,
+      ~external: #false),
+    macho_symbol(
+      #"_f", ~location: Location(Sec(0), 0), ~address: 0, ~section: Sec(0), ~external: #true),
+    macho_symbol(
+      #"_g", ~location: #false, ~address: #false, ~section: #'undefined, ~external: #true),
+    call(#'macho_indirect_symbols, Sec(2), [Sym(2)]),
+    call(#'lines, Sec(0)),
+    call(#'label, 0, 0, Sym(1)),
+    call(
+      #'x86_instruction, 0, 0, #"\xE8\0\0\0\0", #'call, [branch],
+      [Ref(~field: 1, ~expr: Expr(~symbol: #"_g"), ~relocation: branch)], #false),
+    // A target in another section.
+    call(#'x86_instruction, 5, 5, #"\xEB\1", #'jmp, [], [], Location(Sec(1), 0)),
+    call(#'finish_lines),
+    call(#'lines, Sec(1)),
+    call(#'label, 0, 8, Sym(0)),
+    call(
+      #'data, 0, 8, 8, #"\0\0\0\0\0\0\0\0", [difference],
+      [Ref(~field: 0, ~expr: Expr(~symbol: #"_g", ~minus: #"_f"), ~relocation: difference)]),
+    call(#'finish_lines),
+    call(#'lines, Sec(2)),
+    call(#'data, 0, 16, 8, #"\0\0\0\0\0\0\0\0", [], []),
+    call(#'finish_lines)]
+
+//==============================================================================
+// Raw code
+
+check:
+  raw_code(
+    #"\xFF\xFF\xFF\x17", // b .-4
+    ~arch: #'aarch64, ~address: 0x100, ~symbols: {"b": 0x104, "a": 0xF0, #"c": 0x100}).calls
+  ~is [
+    call(#'set_target, #'raw, #'aarch64),
+    call(#'section, #".text", ~index: 0, ~address: 0x100, ~size: 4, ~code: #true),
+    // In order of address.
+    call(#'symbol, #"a", ~location: #false, ~address: 0xF0),
+    call(#'symbol, #"c", ~location: Location(Sec(0), 0), ~address: 0x100),
+    call(#'symbol, #"b", ~location: Location(Sec(0), 4), ~address: 0x104),
+    call(#'lines, Sec(0)),
+    call(#'label, 0, 0x100, Sym(1)),
+    call(
+      #'aarch64_instruction, 0, 0x100, 0x17FFFFFF, #'b, [Target(0xFC)], #false, [], [],
+      Location(Sec(0), -4)),
+    call(#'label, 4, 0x104, Sym(2)),
+    call(#'finish_lines)]
+
+//==============================================================================
+// By default, the methods that are specific to a format call the general ones,
+// ...
+
+class Generic():
+  extends ListingVisitor
+  field calls :: MutableList: MutableList()
+  method add(& call):
+    calls.add(call)
+  override method set_target(format, arch):
+    add(format, arch)
+  override method section(
+    name, ~index: index, ~address: address, ~size: size, ~code: code,
+  ):
+    add(name, index, address, size, code)
+    name
+  override method symbol(name, ~location: location, ~address: address):
+    add(name, location, address)
+  override method finish(): calls.snapshot()
+
+check:
+  [disassemble(elf_object, Generic()), disassemble(macho_object, Generic())]
+  ~is [[[#'elf, #'aarch64],
+        [#".text", 0, 0, 18, #true],
+        [#".data", 1, 0, 9, #false],
+        [#".bss", 2, 0, 16, #false],
+        [#".order", 3, 0, 0, #false],
+        [#".llvm_addrsig", 4, 0, 2, #false],
+        [#"", #false, 0],
+        [#"$d", #false, 16],
+        [#"f", Location(#".text", 4), 4],
+        [#"g", #false, #false],
+        [#"past", #false, 10]],
+       [[#'macho, #'x86_64],
+        [#"__TEXT,__text", 0, 0, 7, #true],
+        [#"__DATA,__data", 1, 8, 8, #false],
+        [#"__DATA,__got", 2, 16, 8, #false],
+        [#"_data", Location(#"__DATA,__data", 0), 8],
+        [#"_f", Location(#"__TEXT,__text", 0), 0],
+        [#"_g", #false, #false]]]
+
+// ... and the others do nothing, with or without visiting lines.
+class Lines():
+  extends ListingVisitor
+  override method lines(section): SectionVisitor()
+
+check:
+  for List:
+    each source in [elf_object, macho_object, fixture_bytes("cc-O0-i386-apple-macos10.7.o")]
+    each v in [ListingVisitor(), Lines()]
+    disassemble(source, v)
+  ~is for List (_ in 0 .. 6): #void

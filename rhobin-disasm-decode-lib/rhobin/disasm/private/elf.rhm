@@ -1,0 +1,356 @@
+#lang rhombus/static
+
+// Disassembling ELF objects: a visitor that collects what an object consists of,
+// and then visits it as a listing.
+
+import:
+  "a64_refs.rhm" open
+  "in_place.rhm" open
+  "lines.rhm" open
+  "reloc_names.rhm" open
+  "x64_refs.rhm" open
+  rhobin/disasm/relocation open
+  rhobin/disasm/target open
+  rhobin/disasm/visitor open:
+    only:
+      ListingVisitor
+      SectionVisitor
+  rhobin/elf/visitor open:
+    only:
+      ObjectVisitor
+      RelocationVisitor
+
+export:
+  ElfSource
+
+// The number of bytes that a relocation type applies to.
+fun relocation_size(arch :~ Arch, type_name :~ String) :~ Int:
+  match arch
+  | #'aarch64:
+      match type_name
+      | "R_AARCH64_ABS64" || "R_AARCH64_PREL64" || "R_AARCH64_TLS_DTPMOD64"
+          || "R_AARCH64_TLS_DTPREL64" || "R_AARCH64_TLS_TPREL64" || "R_AARCH64_GLOB_DAT"
+          || "R_AARCH64_JUMP_SLOT" || "R_AARCH64_RELATIVE" || "R_AARCH64_TLSDESC"
+          || "R_AARCH64_IRELATIVE":
+          8
+      | "R_AARCH64_ABS16" || "R_AARCH64_PREL16": 2
+      | ~else: 4
+  | ~else:
+      cond
+      | type_name.ends_with("64") || type_name == "R_X86_64_GLOB_DAT"
+          || type_name == "R_X86_64_JUMP_SLOT" || type_name == "R_X86_64_RELATIVE"
+          || type_name == "R_X86_64_IRELATIVE":
+          8
+      | type_name.ends_with("_16") || type_name.ends_with("PC16"): 2
+      | type_name.ends_with("_8") || type_name.ends_with("PC8"): 1
+      | ~else: 4
+
+// Whether a symbol is a mapping symbol (`$x`, `$d`, and so on), which marks
+// code and data but isn't a label.
+fun is_mapping_symbol(name :~ Bytes) :~ Boolean:
+  name.length() >= 2
+    && name[0] == Char"$".to_int()
+    && (name.length() == 2 || name[2] == Char".".to_int())
+    && (match name[1]
+        | 0x78 || 0x64 || 0x61 || 0x74: #true // x d a t
+        | ~else: #false)
+
+// The data ranges of a section, from its mapping symbols: a list of
+// `[offset, is_data]`.
+fun mapping_ranges(ms :~ List, size :~ Int) :~ List:
+  def sorted = ms.sort(fun (a :~ List, b :~ List): (a[0] :~ Int) < b[0])
+  def (ranges, open):
+    for values(ranges :~ List = [], open = #false) ([off, is_data] in sorted):
+      cond
+      | is_data && !open: values(ranges, off)
+      | !is_data && open: values(ranges.add([open, off]), #false)
+      | ~else: values(ranges, open)
+  if open | ranges.add([open, size]) | ranges
+
+// The numbers of an address-significance table.
+fun uleb_list(b :~ Bytes) :~ List:
+  recur loop (pos = 0, acc :~ List = [], v = 0, shift = 0):
+    if pos >= b.length()
+    | acc
+    | def byte = b[pos]
+      def v2 = v bits.or ((byte bits.and 0x7F) bits.(<<) shift)
+      if (byte bits.and 0x80) != 0
+      | loop(pos + 1, acc, v2, shift + 7)
+      | loop(pos + 1, acc.add(v2), 0, 0)
+
+//==============================================================================
+// A section, which is part of the listing if it has contents of its own (or a
+// size without any), as opposed to a table that ties others together.
+class Section(
+  ~index: index :~ Int,
+  ~name: name :~ ImmutableBytes,
+  ~is_listed: is_listed :~ Boolean = #false,
+  ~type: type = #'progbits,
+  ~flags: flags :~ Set = Set{},
+  ~address: address :~ Int = 0,
+  ~alignment: alignment :~ Int = 1,
+  ~entry_size: entry_size :~ Int = 0,
+  ~content: content :~ maybe(Bytes) = #false,
+  ~size: size :~ Int = 0,
+  ~rela: rela :~ Boolean = #true,
+):
+  field link :~ maybe(Section): #false
+  field labels :~ MutableList: MutableList()
+  // As `mapping_ranges` takes them.
+  field mappings :~ List: []
+  field relocations :~ MutableList: MutableList()
+  // What the visitor returned for it, and the location of its start.
+  field handle: #false
+  field start :~ Location: Location(#false, 0)
+  field code :~ Boolean: #false
+
+// A symbol, whose `section` is a `Section`, or as `ObjectVisitor` has it.
+class Symbol(
+  name :~ ImmutableBytes,
+  section,
+  value :~ Int,
+  size :~ Int,
+  type,
+  binding,
+  visibility,
+  other :~ Int,
+):
+  // What the visitor returned for it.
+  field handle: #false
+  // Whether it's in the object's first symbol table, whose symbols are the
+  // listing's.
+  field is_listed :~ Boolean: #false
+
+class Group(signature :~ Symbol, members :~ List, comdat :~ Boolean)
+
+// What a relocation's type implies.
+class RelocationType(name :~ String, size :~ Int, pc_relative :~ Boolean)
+
+//==============================================================================
+// Visits an object as a listing, for `visitor`, where `select` (if any) chooses
+// the sections to disassemble as code by their full and plain names, which are
+// the same (otherwise, those with SHF_EXECINSTR). The listing starts once
+// everything but relocations is known.
+class ElfSource(who :~ String, visitor :~ ListingVisitor, select :~ maybe(Function)):
+  extends ObjectVisitor
+
+  field machine: #false
+  field arch :~ Arch: #'aarch64
+  field cls: #'elf64
+  field byte_order: #'little
+  field sections :~ MutableList: MutableList()
+  field symbol_table_section :~ maybe(Section): #false
+  field symbols :~ MutableList: MutableList()
+  field groups :~ MutableList: MutableList()
+  field is_started :~ Boolean: #false
+  field relocation_types :~ MutableMap: MutableMap{}
+
+  override method set_header(m, ~cls: c, ~byte_order: b, ~& _):
+    machine := m
+    arch := (
+      match m
+      | #'aarch64 || #'x86_64 || #'x86: m
+      | ~else: error(~who: who, "unsupported machine", error.val(~label: "machine", m)))
+    cls := c
+    byte_order := b
+
+  private method add(s :~ Section) :~ Section:
+    sections.add(s)
+    s
+
+  // (Not listed.)
+  private method add_table(name, rela = #true) :~ Section:
+    add(Section(~index: sections.length(), ~name: name, ~rela: rela))
+
+  override method section(
+    name,
+    ~type: type, ~flags: flags, ~address: address, ~alignment: alignment,
+    ~entry_size: entry_size, ~info: info, ~content: content :~ Bytes,
+  ):
+    add(
+      Section(
+        ~index: sections.length(), ~name: name, ~is_listed: #true, ~type: type, ~flags: flags,
+        ~address: address, ~alignment: alignment, ~entry_size: entry_size, ~content: content,
+        ~size: content.length()))
+
+  override method nobits_section(
+    name, size, ~flags: flags, ~address: address, ~alignment: alignment,
+  ):
+    add(
+      Section(
+        ~index: sections.length(), ~name: name, ~is_listed: #true, ~type: #'nobits, ~flags: flags,
+        ~address: address, ~alignment: alignment, ~size: size))
+
+  override method string_table(name, ~& _): add_table(name)
+  override method symbol_index_table(name, ~& _): add_table(name)
+  override method group_section(name, ~& _): add_table(name)
+  override method relocation_section(name, ~rela: rela, ~& _): add_table(name, rela)
+  override method symbol_table(name, ~& _):
+    def s = add_table(name)
+    unless symbol_table_section
+    | symbol_table_section := s
+    s
+
+  override method set_link(section :~ Section, link):
+    section.link := link
+
+  override method symbol(
+    table, name,
+    ~section: section, ~value: value, ~size: size, ~type: type, ~binding: binding,
+    ~visibility: visibility, ~other: other,
+  ):
+    def sym = Symbol(name, section, value, size, type, binding, visibility, other)
+    when table === symbol_table_section
+    | sym.is_listed := #true
+      symbols.add(sym)
+    sym
+
+  override method set_group(group, table, signature, members, ~comdat: comdat):
+    groups.add(Group(signature, members, comdat))
+
+  override method relocations(section :~ Section, table, target :~ Section):
+    start()
+    target.is_listed && Relocations(this, target, !section.rela)
+
+  override method finish():
+    start()
+    for (s :~ Section in sections):
+      when s.is_listed
+      | match visitor.lines(s.handle)
+        | sv :: SectionVisitor: visit_lines(s, sv)
+        | ~else: #void
+    visitor.finish()
+
+  //----------------------------------------------------------------------------
+
+  // Visits everything before the sections' lines.
+  private method start() :~ Void:
+    unless is_started
+    | is_started := #true
+      visitor.set_elf_target(arch, ~cls: cls, ~byte_order: byte_order)
+      for (s :~ Section in sections):
+        when s.is_listed
+        | s.code := (
+            s.type != #'nobits
+              && (match select
+                  | f :: Function: f(s.name, s.name) && #true
+                  | ~else: s.flags.contains(#'execinstr)))
+          s.handle := (
+            visitor.elf_section(
+              s.name, ~index: s.index, ~type: s.type, ~flags: s.flags, ~address: s.address,
+              ~alignment: s.alignment, ~size: s.size, ~entry_size: s.entry_size, ~code: s.code))
+          s.start := Location(s.handle, 0)
+      for (s :~ Section in sections):
+        match s.link
+        | link :: Section when link.is_listed: visitor.set_elf_link(s.handle, link.handle)
+        | ~else: #void
+      for (sym :~ Symbol in symbols):
+        visit_symbol(sym)
+      for (g :~ Group in groups):
+        when g.signature.is_listed
+        | visitor.elf_group(
+            g.signature.handle,
+            for List (m :~ Section in g.members):
+              skip_when !m.is_listed
+              m.handle,
+            ~comdat: g.comdat)
+      for (s :~ Section in sections):
+        match s.content
+        | bstr :: Bytes when s.type == #'llvm_addrsig:
+            visitor.elf_address_significant(
+              for List (i :~ Int in uleb_list(bstr)):
+                skip_when !(i >= 1 && i <= symbols.length())
+                (symbols[i - 1] :~ Symbol).handle)
+        | ~else: #void
+
+  private method visit_symbol(sym :~ Symbol) :~ Void:
+    def mutable location :~ maybe(Location) = #false
+    def (section, address):
+      match sym.section
+      | s :: Section:
+          def off:
+            if s.address > 0 && sym.value >= s.address
+            | sym.value - s.address
+            | sym.value
+          when s.is_listed && sym.type != #'section && sym.type != #'file
+          | cond
+            | is_mapping_symbol(sym.name):
+                s.mappings := s.mappings.add([off, sym.name[1] == 0x64])
+            | off <= s.size: location := Location(s.handle, off)
+            | ~else: #void
+          values(s.is_listed && s.handle, s.address + off)
+      | #'absolute: values(#'absolute, sym.value)
+      | s: values(s, #false)
+    sym.handle := (
+      visitor.elf_symbol(
+        sym.name, ~location: location, ~address: address, ~section: section, ~value: sym.value,
+        ~size: sym.size, ~type: sym.type, ~binding: sym.binding, ~visibility: sym.visibility,
+        ~other: sym.other))
+    match location
+    | loc :: Location: (sym.section :~ Section).labels.add(Label(loc.offset, sym.handle))
+    | ~else: #void
+
+  private method visit_lines(s :~ Section, sv :~ SectionVisitor) :~ Void:
+    // The symbol of a relocation's expression: its name, or for a relocation
+    // against a section symbol, the section's start.
+    fun symbol_of(r :~ Relocation) :~ maybe(ImmutableBytes || Location):
+      r.location || r.symbol
+    Lines(
+      ~visitor: sv,
+      ~arch: arch,
+      ~content: s.content,
+      ~address: s.address,
+      ~size: s.size,
+      ~code: s.code,
+      ~labels: sort_by_offset(s.labels, fun (l :~ Label): l.offset),
+      ~data: if s.code && arch == #'aarch64 | mapping_ranges(s.mappings, s.size) | [],
+      ~relocations: sort_by_offset(s.relocations, fun (r :~ Relocation): r.offset),
+      ~ref: fun (r, i, off):
+              match symbol_of(r)
+              | #false: #false
+              | sym:
+                  if arch == #'aarch64
+                  | a64_elf_ref(r, i, sym)
+                  | x64_elf_ref(r, i, off, sym),
+      ~data_ref: fun (r):
+                   def sym = symbol_of(r) || #""
+                   if arch == #'aarch64
+                   | a64_elf_data_expr(r, sym)
+                   | x64_elf_data_expr(r, sym),
+      ~locate: fun (a :~ Int): Location(s.handle, a - s.address),
+    ).visit()
+
+  method relocation_type(type :~ Int) :~ RelocationType:
+    relocation_types.get(type, #false)
+      || (block:
+            def name = elf_reloc_name(machine, type) || to_string(type)
+            def t = RelocationType(name, relocation_size(arch, name), elf_reloc_pc_relative(name))
+            relocation_types[type] := t
+            t)
+
+// Collects the relocations of the section `target`, whose addends are the values
+// in place if `is_rel`.
+class Relocations(source :~ ElfSource, target :~ Section, is_rel :~ Boolean):
+  extends RelocationVisitor
+
+  override method relocation(offset, type, symbol, addend):
+    def t = source.relocation_type(type)
+    def (name, location):
+      match symbol
+      | sym :: Symbol:
+          match sym.section
+          | s :: Section when sym.type == #'section: values(s.name, s.is_listed && s.start)
+          | ~else: values(sym.name, #false)
+      | ~else: values(#false, #false)
+    target.relocations.add(
+      Relocation(
+        ~offset: offset,
+        ~size: t.size,
+        ~type: type,
+        ~type_name: t.name,
+        ~symbol: name,
+        ~location: location,
+        ~addend: match is_rel && target.content
+                 | bstr :: Bytes: in_place(bstr, offset, t.size, source.byte_order == #'big)
+                 | ~else: addend,
+        ~pc_relative: t.pc_relative))

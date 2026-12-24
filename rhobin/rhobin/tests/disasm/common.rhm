@@ -1,21 +1,27 @@
-#lang rhombus/static
+#lang rhombus/static/and_meta
 
-// Helpers for the disasm tests: fixtures, running LLVM's assembler on a
-// listing's assembly, and the code sections and relocations of objects, in
-// a form that two objects can be compared by.
+// Helpers for the disasm tests: fixtures, printing, recording visits, running
+// LLVM's assembler on the assembly, and the sections and relocations of objects,
+// in a form that two objects can be compared by.
 
 import:
   lib("racket/base.rkt") as rkt
   lib("racket/system.rkt") as system
+  rhobin/disasm/assembly open
+  rhobin/disasm/decode open
+  rhobin/disasm/target.Arch
+  rhobin/disasm/text open
+  rhobin/disasm/visitor open
+  rhobin/elf/decode as elf_decode
+  rhobin/elf/visitor as elf_visitor
+  rhobin/macho/decode as macho_decode
+  rhobin/macho/visitor as macho_visitor
   rhombus/meta open
   rhombus/runtime_path
-  rhobin/elf
-  rhobin/macho
-  rhobin/disasm
 
 export:
   fixture_path
-  load
+  fixture_bytes
   fixture_names
   vector_fixture_names
   reloc_fixture_names
@@ -25,6 +31,15 @@ export:
   llvm_mc
   find_tool
   run
+  Code
+  object_code
+  raw_code
+  Sec
+  Sym
+  Call
+  Recorder
+  SectionLines
+  section_lines
   assemble
   code_sections
   content_sections
@@ -35,17 +50,11 @@ runtime_path.def fixtures: "fixtures"
 fun fixture_path(name :: String) :: Path:
   Path.add(fixtures, name)
 
-fun load(name :: String) :: elf.Object || macho.Object:
-  def in = Port.Input.open_file(fixture_path(name))
+fun fixture_bytes(name :: String) :: Bytes:
+  Closeable.let in = Port.Input.open_file(fixture_path(name))
   def out = Port.Output.open_bytes()
   in.copy_to(out)
-  in.close()
-  read_object(out.get_bytes())
-
-fun read_object(bstr :: Bytes) :: elf.Object || macho.Object:
-  if bstr.length() >= 4 && bstr[0] == 0x7F && bstr[1] == 0x45
-  | elf.Object.from_bytes(bstr)
-  | macho.Object.from_bytes(bstr)
+  out.get_bytes()
 
 // The fixture objects for each target, compiled from the same sources.
 def fixture_names :: List.of(String):
@@ -114,181 +123,390 @@ fun run(exe :: Path, args :: List, input :: Bytes) :: values(Boolean, Bytes, Str
       system.#{system*}(exe, & args)
   values(ok, out.get_bytes(), err.get_string())
 
-// Assembles a listing's assembly for its target with `llvm-mc`.
-fun assemble(text :: String, triple :: String) :: elf.Object || macho.Object:
+// Assembles assembly for a target with `llvm-mc`, giving an object file.
+fun assemble(text :: String, triple :: String) :: Bytes:
   def args:
     ["-triple=" ++ triple, "-filetype=obj", "-o", "-"]
       ++ (if triple.starts_with("aarch64") || triple.starts_with("arm64") | ["-mattr=+all"] | [])
   def (ok, out, err) = run(llvm_mc :~ Path, args, text.utf8_bytes())
   unless ok
   | error(~who: "assemble", "llvm-mc failed", error.text(~label: "stderr", err))
-  read_object(out)
+  out
 
 //==============================================================================
-// Code sections
+// Disassembling
+
+// Something to disassemble, where `visit` does that for a visitor.
+class Code(visit :: Function.of_arity(1)):
+  // The text, given the options of a `ListingPrinter`.
+  method text(~& options) :: String:
+    def out = Port.Output.open_string()
+    visit(ListingPrinter(out, ~& options))
+    out.get_string()
+
+  // The assembly, given the options of an `AssemblyPrinter`.
+  method assembly(~& options) :: String:
+    def out = Port.Output.open_string()
+    visit(AssemblyPrinter(out, ~& options))
+    out.get_string()
+
+  property triple :: String:
+    def p = AssemblyPrinter(Port.Output.open_string())
+    visit(p)
+    p.triple
+
+  // The visits, as a list of `Call`s.
+  property calls :: List:
+    visit(Recorder())
+
+// An object file, or the name of a fixture.
+fun object_code(source :: String || Bytes, ~sections: sections = #false) :: Code:
+  def bstr:
+    match source
+    | name :: String: fixture_bytes(name)
+    | ~else: source
+  Code(fun (v :: ListingVisitor): disassemble(bstr, v, ~sections: sections))
+
+fun raw_code(
+  bstr :: Bytes,
+  ~arch: arch :: Arch,
+  ~address: address :: Nat = 0,
+  ~symbols: symbols :: Map = {},
+) :: Code:
+  Code(
+    fun (v :: ListingVisitor):
+      disassemble_raw(bstr, v, ~arch: arch, ~address: address, ~symbols: symbols))
+
+//==============================================================================
+// Visits as data: the calls of a visitor's methods, where sections are
+// represented by their indices in the object, and symbols by the order in which
+// they're visited (from 0).
+
+class Sec(index :: Nat)
+class Sym(index :: Nat)
+class Call(name :: Symbol, args :: List, kws :: Map)
+
+// Overrides methods to pass their names and arguments to `record`.
+class_clause.macro 'recording [$(name :: Identifier), ...]':
+  '«
+    override method $name (& args, ~& kws):
+      this.record(#'$name, args, kws)
+    ...
+  »'
+
+// The calls of a `SectionVisitor` follow that of `lines`, and its `finish` is
+// recorded as `finish_lines`.
+class Recorder():
+  extends ListingVisitor
+  field calls :: MutableList: MutableList()
+  field symbols :: Nat: 0
+
+  method record(name :: Symbol, args :: List, kws :: Map):
+    calls.add(Call(name, args, kws))
+    match name
+    | #'section || #'elf_section || #'macho_section: Sec(kws.get(#'~index, 0))
+    | #'symbol || #'elf_symbol || #'macho_symbol:
+        symbols := symbols + 1
+        Sym(symbols - 1)
+    | ~else: #false
+
+  recording [
+    set_target, set_elf_target, set_macho_target, macho_build_version, macho_version_min, section,
+    elf_section, macho_section, set_elf_link, symbol, elf_symbol, macho_symbol, elf_group,
+    elf_address_significant, macho_indirect_symbols]
+
+  override method lines(section):
+    calls.add(Call(#'lines, [section], {}))
+    LineRecorder(calls)
+
+  override method finish(): calls.snapshot()
+
+class LineRecorder(calls :: MutableList):
+  extends SectionVisitor
+
+  method record(name :: Symbol, args :: List, kws :: Map):
+    calls.add(Call(name, args, kws))
+    #false
+
+  recording [
+    label, aarch64_instruction, x86_instruction, unknown_instruction, data, trailing_relocations]
+
+  override method finish():
+    calls.add(Call(#'finish_lines, [], {}))
+    #void
+
+// The call that visited a section, and those that visited its lines.
+class SectionLines(section :: Call, lines :: List.of(Call)):
+  // As tools print it.
+  property name :: Bytes:
+    match section
+    | Call(#'macho_section, [segment :: Bytes, name :: Bytes], _):
+        (segment ++ #"," ++ name).snapshot()
+    | ~else: section.args[0]
+  property is_code :: Boolean: section.kws[#'~code]
+
+  // The relocations of the section, by the call that has them.
+  property relocations :: List.of(List):
+    for List (c in lines):
+      match c.name
+      | #'aarch64_instruction || #'x86_instruction: c.args[c.args.length() - 3]
+      | #'unknown_instruction: c.args[3]
+      | #'data: c.args[4]
+      | #'trailing_relocations: c.args[0]
+      | ~else: []
+
+fun section_lines(code :: Code) :: List.of(SectionLines):
+  def sections :: MutableMap = MutableMap{}
+  def result :: MutableList = MutableList()
+  def mutable current :: List = []
+  def mutable section = #false
+  for (c :: Call in code.calls):
+    match c.name
+    | #'section || #'elf_section || #'macho_section: sections[Sec(c.kws[#'~index])] := c
+    | #'lines:
+        section := sections[c.args[0]]
+        current := []
+    | #'finish_lines:
+        result.add(SectionLines(section, current))
+        section := #false
+    | ~else:
+        when section
+        | current := current.add(c)
+  result.snapshot()
+
+//==============================================================================
+// Reading objects, to compare them
 
 // The code sections of an object, as a list of `[name, content,
 // relocations]`, where relocations are lists that compare with `==`: for
 // ELF, `[offset, type, symbol, addend]` (with a section symbol's section
 // name); for Mach-O, `[offset, type, length, pc_relative, target]`, where
-// the target is a symbol's name, a section's `segment,name`, the addend of
-// an ARM64_RELOC_ADDEND, or the address of a scattered relocation (with
+// the target is a symbol's name, a section's `segment,name`, a number (such as
+// that of an ARM64_RELOC_ADDEND), or the address of a scattered relocation (with
 // that of the GENERIC_RELOC_PAIR after it, if any); and the indirect
 // symbols of each section, by name.
-fun code_sections(obj :: elf.Object || macho.Object) :: List:
-  match obj
-  | e :: elf.Object: elf_code_sections(e, #true)
-  | m :: macho.Object: macho_code_sections(m, #true)
+fun code_sections(bstr :: Bytes) :: List:
+  read_object(bstr).content_sections(#true)
 
 // Likewise, but for every section with contents (leaving out ELF's
 // address-significance table, whose contents are symbol indices).
-fun content_sections(obj :: elf.Object || macho.Object) :: List:
-  match obj
-  | e :: elf.Object: elf_code_sections(e, #false)
-  | m :: macho.Object: macho_code_sections(m, #false)
-
-fun elf_code_sections(obj :: elf.Object, code_only :: Boolean) :: List:
-  def secs = obj.sections
-  for List (s in secs, i in 0 ..):
-    skip_when !(s is_a elf.RawSection
-                  && (if code_only
-                      | (s :~ elf.RawSection).flags.contains(#'execinstr)
-                      | (s :~ elf.RawSection).type != #'llvm_addrsig))
-    def sec :~ elf.RawSection = s
-    def relocs:
-      for values(acc :: List = []) (rs in secs):
-        match rs
-        | r :: elf.RelocationSection when r.target == i:
-            def syms = (secs[r.symbol_table] :~ elf.SymbolTableSection).symbols
-            acc ++ (for List (rel :: elf.Relocation in r.relocations):
-                      def name:
-                        match rel.symbol
-                        | n :: Nat:
-                            def sym :~ elf.Symbol = syms[n]
-                            match sym.section
-                            | k :: Nat when sym.type == #'section: (secs[k] :~ elf.Section).name
-                            | ~else: sym.name
-                        | ~else: #false
-                      [rel.offset, rel.type, name, rel.addend])
-        | ~else: acc
-    [sec.name, sec.content, relocs.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0])]
-
-fun macho_code_sections(obj :: macho.Object, code_only :: Boolean) :: List:
-  def secs = obj.sections
-  def syms = obj.symbols
-  for List (s in secs):
-    skip_when !(s is_a macho.ContentSection
-                  && (!code_only
-                        || s.attributes.contains(#'pure_instructions)
-                        || s.attributes.contains(#'some_instructions)))
-    def sec :~ macho.ContentSection = s
-    def relocs:
-      for values(acc :: List = []) (e in sec.relocations):
-        match e
-        | r :: macho.Relocation:
-            def target:
-              cond
-              | r.extern: (syms[r.symbol_number] :~ macho.SymbolEntry).name
-              | (obj.cpu_type == #'arm64 && r.type == 10): r.symbol_number
-              | ~else:
-                  def t :~ macho.Section = secs[r.symbol_number - 1]
-                  (t.segment ++ #"," ++ t.name).snapshot()
-            acc.add([r.offset, r.type, r.length, r.pc_relative, target])
-        | r :: macho.ScatteredRelocation when r.type == 1 && acc != []:
-            // A PAIR, with the relocation before it.
-            acc.take(acc.length() - 1).add((acc.last :~ List).add(["pair", r.value]))
-        | r :: macho.ScatteredRelocation:
-            acc.add([r.offset, r.type, r.length, r.pc_relative, ["scattered", r.value]])
-    def indirect:
-      for List (i in sec.indirect_symbols):
-        match i
-        | n :: Nat: (syms[n] :~ macho.SymbolEntry).name
-        | ~else: i
-    [(sec.segment ++ #"," ++ sec.name).snapshot(), sec.content,
-     relocs.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0]) ++ indirect]
-
-//==============================================================================
-// Attributes
+fun content_sections(bstr :: Bytes) :: List:
+  read_object(bstr).content_sections(#false)
 
 // The attributes of an object's sections (with contents, or zero-fill), in
 // order, and those of its symbols, sorted, as lists that compare with `==`;
 // and for Mach-O, its flags and minimum versions. Sections are identified by
 // name, and the mapping symbols of AArch64 ELF are left out.
-fun attributes(obj :: elf.Object || macho.Object) :: List:
-  match obj
-  | e :: elf.Object: elf_attributes(e)
-  | m :: macho.Object: macho_attributes(m)
+fun attributes(bstr :: Bytes) :: List:
+  read_object(bstr).attributes()
+
+interface Object:
+  method content_sections(code_only :: Boolean) :: List
+  method attributes() :: List
+
+fun read_object(bstr :: Bytes) :: Object:
+  if bstr[0] == 0x7F
+  | elf_decode.decode(bstr, ElfReader())
+  | macho_decode.decode(bstr, MachoReader())
 
 fun sort_by_text(l :: List) :: List:
   l.sort(fun (a, b): to_string(a) < to_string(b))
 
-fun elf_attributes(obj :: elf.Object) :: List:
-  def secs = obj.sections
-  fun section_name(i :: Nat) :: Bytes:
-    (secs[i] :~ elf.Section).name
-  def symbol_tables:
-    for List (s in secs):
-      skip_when !(s is_a elf.SymbolTableSection)
-      s
-  def groups:
-    for Map:
-      each s: secs
-      skip_when !(s is_a elf.GroupSection)
-      def g :~ elf.GroupSection = s
-      def table :~ elf.SymbolTableSection = secs[g.symbol_table]
-      def signature :~ elf.Symbol = table.symbols[g.signature]
-      each m: g.members
-      values(m, [signature.name, g.comdat])
-  def sections:
-    for List (s :: elf.Section in secs, i in 0 ..):
-      skip_when !(s is_a elf.RawSection || s is_a elf.NoBitsSection)
-      def specific:
-        match s
-        | r :: elf.RawSection when r.type == #'llvm_addrsig: [r.type]
-        | r :: elf.RawSection:
-            [r.type, r.entry_size, if r.link is_a PosInt | section_name(r.link) | r.link]
-        | n :: elf.NoBitsSection: [#'nobits, n.size]
-      [s.name, s.flags, math.max(1, s.alignment), groups.get(i, #false), & specific]
-  def symbols:
-    for List:
-      each table :: elf.SymbolTableSection: symbol_tables
-      each sym :: elf.Symbol: table.symbols
-      skip_when sym.type == #'section || is_mapping_symbol(sym.name)
-      def place:
-        match sym.section
-        | i :: Nat: section_name(i)
-        | ~else: sym.section
-      [sym.name, place, sym.value, sym.size, sym.type, sym.binding, sym.other]
-  sections ++ sort_by_text(symbols)
+fun sort_by_first(l :: List) :: List:
+  l.sort(fun (a :: List, b :: List): (a[0] :~ Int) < b[0])
+
+//------------------------------------------------------------------------------
+class ElfSection(
+  name, ~type: type = #false, ~flags: flags = Set{}, ~alignment: alignment = 0,
+  // The contents, or the size of a section without any.
+  ~content: content = #false, ~entry_size: entry_size = 0,
+):
+  field link :: maybe(ElfSection): #false
+  field group: #false
+  field relocations :: MutableList: MutableList()
+
+class ElfSymbol(name :: Bytes, section, ~type: type, ~details: details :: List):
+  // The name, or that of a section symbol's section.
+  property target_name:
+    match section
+    | s :: ElfSection when type == #'section: s.name
+    | ~else: name
+
+class ElfReader():
+  extends elf_visitor.ObjectVisitor
+  implements Object
+  field sections :: MutableList: MutableList()
+  field symbols :: MutableList: MutableList()
+
+  method add(s :: ElfSection):
+    sections.add(s)
+    s
+
+  override method section(
+    name, ~type: type, ~flags: flags, ~alignment: alignment, ~entry_size: entry_size,
+    ~content: content, ~& _,
+  ):
+    add(
+      ElfSection(
+        name, ~type: type, ~flags: flags, ~alignment: alignment, ~entry_size: entry_size,
+        ~content: content))
+  override method nobits_section(name, size, ~flags: flags, ~alignment: alignment, ~& _):
+    add(
+      ElfSection(name, ~type: #'nobits, ~flags: flags, ~alignment: alignment, ~content: size))
+  override method set_link(section :: ElfSection, link):
+    section.link := link
+  override method symbol(
+    table, name, ~section: section, ~value: value, ~size: size, ~type: type, ~binding: binding,
+    ~visibility: visibility, ~other: other,
+  ):
+    def sym:
+      ElfSymbol(
+        name, section, ~type: type, ~details: [value, size, type, binding, visibility, other])
+    symbols.add(sym)
+    sym
+  override method set_group(group, table, signature :: ElfSymbol, members :: List, ~comdat: comdat):
+    for (m in members):
+      match m
+      | s :: ElfSection: s.group := [signature.name, comdat]
+      | ~else: #void
+  override method relocations(section, table, target :: ElfSection):
+    ElfRelocations(target.relocations)
+  override method finish(): this
+
+  override method content_sections(code_only):
+    for List (s :: ElfSection in sections):
+      skip_when s.content !is_a Bytes
+                  || (if code_only
+                      | !(s.flags :~ Set).contains(#'execinstr)
+                      | s.type == #'llvm_addrsig)
+      [s.name, s.content, sort_by_first(s.relocations.snapshot())]
+
+  override method attributes():
+    def section_attributes:
+      for List (s :: ElfSection in sections):
+        def specific:
+          match s.type
+          | #'llvm_addrsig: []
+          | #'nobits: [s.content]
+          | ~else: [s.entry_size, s.link && (s.link :~ ElfSection).name]
+        [s.name, s.type, s.flags, math.max(1, s.alignment), s.group, & specific]
+    def symbol_attributes:
+      for List (sym :: ElfSymbol in symbols):
+        skip_when sym.type == #'section || is_mapping_symbol(sym.name)
+        def place:
+          match sym.section
+          | s :: ElfSection: s.name
+          | s: s
+        [sym.name, place, & sym.details]
+    section_attributes ++ sort_by_text(symbol_attributes)
+
+class ElfRelocations(found :: MutableList):
+  extends elf_visitor.RelocationVisitor
+  override method relocation(offset, type, symbol, addend):
+    found.add([offset, type, symbol && (symbol :: ElfSymbol).target_name, addend])
 
 fun is_mapping_symbol(name :: Bytes) :: Boolean:
   name.length() >= 2 && name[0] == 0x24 && (name[1] == 0x64 || name[1] == 0x78) // $d or $x
 
-fun macho_attributes(obj :: macho.Object) :: List:
-  def secs = obj.sections
-  def sections:
-    for List (s :: macho.Section in secs):
-      def specific:
+//------------------------------------------------------------------------------
+class MachoSection(
+  segment_name :: Bytes, name :: Bytes, ~type: type, ~attributes: attributes :: Set,
+  ~alignment: alignment,
+  // The contents, or the size of a section without any.
+  ~content: content, ~reserved2: reserved2 = 0,
+):
+  field relocations :: MutableList: MutableList()
+  field indirect_symbols :: List: []
+  property full_name:
+    (segment_name ++ #"," ++ name).snapshot()
+
+class MachoSymbol(name :: Bytes, section, ~details: details :: List)
+
+class MachoReader():
+  extends macho_visitor.ObjectVisitor
+  implements Object
+  field flags: #false
+  field sections :: MutableList: MutableList()
+  field symbols :: MutableList: MutableList()
+  field versions :: MutableList: MutableList()
+
+  method add(s :: MachoSection):
+    sections.add(s)
+    s
+
+  override method set_header(cpu_type, ~flags: f, ~& _):
+    flags := f
+  override method section(
+    segment, segment_name, name, ~type: type, ~attributes: attributes, ~alignment: alignment,
+    ~reserved2: reserved2, ~content: content, ~& _,
+  ):
+    add(
+      MachoSection(
+        segment_name, name, ~type: type, ~attributes: attributes, ~alignment: alignment,
+        ~content: content, ~reserved2: reserved2))
+  override method zerofill_section(
+    segment, segment_name, name, size, ~type: type, ~attributes: attributes,
+    ~alignment: alignment, ~& _,
+  ):
+    add(
+      MachoSection(
+        segment_name, name, ~type: type, ~attributes: attributes, ~alignment: alignment,
+        ~content: size))
+  override method build_version(platform, min_os, ~sdk: sdk, ~& _):
+    versions.add([platform, min_os, sdk])
+  override method version_min(platform, min_os, ~sdk: sdk):
+    versions.add([platform, min_os, sdk])
+  override method symbol(
+    name, ~section: section, ~value: value, ~external: external,
+    ~private_external: private_external, ~description: description,
+  ):
+    def sym:
+      MachoSymbol(name, section, ~details: [value, external, private_external, description])
+    symbols.add(sym)
+    sym
+  override method set_indirect_symbols(section :: MachoSection, symbols :: List):
+    section.indirect_symbols := (
+      for List (s in symbols):
         match s
-        | c :: macho.ContentSection: c.reserved2
-        | z :: macho.ZeroFillSection: z.size
-      [s.segment, s.name, s.section_type, s.attributes, s.alignment, specific]
-  def symbols:
-    for List (e in obj.symbols):
-      def sym :~ macho.Symbol = e
-      def place:
-        match sym.section
-        | i :: Nat: (secs[i] :~ macho.Section).name
-        | ~else: sym.section
-      [sym.name, place, sym.value, sym.external, sym.private_external, sym.description]
-  def versions:
-    for List:
-      each c: obj.commands
-      def v:
-        match c
-        | b :: macho.BuildVersionCommand: [b.platform, b.min_os, b.sdk]
-        | m :: macho.VersionMinCommand: [m.platform, m.min_os, m.sdk]
-        | ~else: #false
-      skip_when !v
-      v
-  sections ++ sort_by_text(symbols) ++ [obj.flags] ++ versions
+        | sym :: MachoSymbol: sym.name
+        | ~else: s)
+  override method relocations(section :: MachoSection):
+    MachoRelocations(section.relocations)
+  override method finish(): this
+
+  override method content_sections(code_only):
+    for List (s :: MachoSection in sections):
+      skip_when s.content !is_a Bytes
+                  || (code_only
+                        && !s.attributes.contains(#'pure_instructions)
+                        && !s.attributes.contains(#'some_instructions))
+      [s.full_name, s.content, sort_by_first(s.relocations.snapshot()) ++ s.indirect_symbols]
+
+  override method attributes():
+    def section_attributes:
+      for List (s :: MachoSection in sections):
+        def specific = if s.content is_a Bytes | s.reserved2 | s.content
+        [s.segment_name, s.name, s.type, s.attributes, s.alignment, specific]
+    def symbol_attributes:
+      for List (sym :: MachoSymbol in symbols):
+        def place:
+          match sym.section
+          | s :: MachoSection: s.name
+          | s: s
+        [sym.name, place, & sym.details]
+    section_attributes ++ sort_by_text(symbol_attributes) ++ [flags] ++ versions.snapshot()
+
+class MachoRelocations(found :: MutableList):
+  extends macho_visitor.RelocationVisitor
+  override method symbol_relocation(offset, type, length, symbol :: MachoSymbol, pc_relative):
+    found.add([offset, type, length, pc_relative, symbol.name])
+  override method section_relocation(offset, type, length, section :: MachoSection, pc_relative):
+    found.add([offset, type, length, pc_relative, section.full_name])
+  override method number_relocation(offset, type, length, number, pc_relative):
+    found.add([offset, type, length, pc_relative, number])
+  override method scattered_relocation(offset, type, length, address, pc_relative):
+    def n = found.length()
+    if type == 1 && n > 0
+    | // A PAIR, with the relocation before it.
+      found[n - 1] := (found[n - 1] :~ List).add(["pair", address])
+    | found.add([offset, type, length, pc_relative, ["scattered", address]])

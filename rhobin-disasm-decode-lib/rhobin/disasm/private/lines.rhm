@@ -1,0 +1,218 @@
+#lang rhombus/static
+
+// Visiting the lines of a section: decoding its code between boundaries (labels
+// and data ranges), and passing each relocation along with the line that it
+// applies to.
+
+import:
+  rhobin/aarch64/decode as a64_decode
+  rhobin/aarch64/visitor as a64_visitor
+  rhobin/common/binary open
+  rhobin/common/list open
+  rhobin/disasm/private/instruction open
+  rhobin/disasm/relocation open
+  rhobin/disasm/target open
+  rhobin/disasm/visitor.SectionVisitor
+  rhobin/x86/decode as x86_decode
+  rhobin/x86/field as x86_field
+  rhobin/x86/visitor as x86_visitor
+
+export:
+  Label
+  Lines
+  sort_by_offset
+
+class Label(offset :~ Int, symbol)
+
+// Sorts `Label`s or `Relocation`s, which usually are sorted already, keeping the
+// order of those at the same offset.
+fun sort_by_offset(items :~ MutableList, offset_of :~ Function) :~ Array:
+  def arr = list_to_array(items.snapshot())
+  def is_sorted:
+    for all (i in 1 .. math.max(1, arr.length())):
+      (offset_of(arr[i - 1]) :~ Int) <= offset_of(arr[i])
+  if is_sorted
+  | arr
+  | list_to_array(
+      items.snapshot().sort(fun (a, b): (offset_of(a) :~ Int) < offset_of(b)))
+
+// The lines of a section at `address`, where `labels` and `relocations` are
+// sorted by offset, and `data` lists the ranges (`[start, end]`) of a code
+// section that hold data. `ref` gives the reference (if any) for a relocation of
+// an instruction (an `A64` or `X64`) at an offset, `data_ref` the expression (if
+// any) for one of data, and `locate` the location (if any) of a PC-relative
+// target address.
+class Lines(
+  ~visitor: visitor :~ SectionVisitor,
+  ~arch: arch :~ Arch,
+  ~content: content :~ maybe(Bytes),
+  ~address: address :~ Int,
+  ~size: size :~ Int,
+  ~code: code :~ Boolean,
+  ~labels: labels :~ Array,
+  ~data: data :~ List = [],
+  ~relocations: relocations :~ Array = Array(),
+  ~ref: ref :~ Function = fun (r, i, off): #false,
+  ~data_ref: data_expr :~ Function = fun (r): #false,
+  ~locate: locate :~ Function,
+):
+  private field next_relocation :~ Int: 0
+
+  // The offsets at which decoding starts afresh, sorted: the ends, labels, and
+  // data ranges.
+  private method boundaries() :~ List:
+    if labels.length() == 0 && data == []
+    | [0, size]
+    | def s = MutableSet{0, size}
+      for (l :~ Label in labels):
+        when l.offset <= size
+        | s.add(l.offset)
+      for ([start :~ Int, end :~ Int] in data):
+        s.add(math.max(0, math.min(size, start)))
+        s.add(math.max(0, math.min(size, end)))
+      s.snapshot().to_list().sort()
+
+  method visit() :~ Void:
+    def bounds = boundaries()
+    def mutable next_label :~ Int = 0
+    // Visits the labels at offsets up to `offset`.
+    fun visit_labels(offset :~ Int) :~ Void:
+      when next_label < labels.length()
+      | def l :~ Label = labels[next_label]
+        when l.offset <= offset
+        | next_label := next_label + 1
+          visitor.label(l.offset, address + l.offset, l.symbol)
+          visit_labels(offset)
+    for (b :~ Int in bounds, e :~ Int in bounds.drop(1)):
+      visit_labels(b)
+      if code && content && !(for any ([start :~ Int, end :~ Int] in data): start <= b && b < end)
+      | visit_code(b, e)
+      | visit_data(b, e)
+    visit_labels(size)
+    when next_relocation < relocations.length()
+    | visitor.trailing_relocations(take_relocations(#false))
+    visitor.finish()
+    #void
+
+  // The relocations at offsets before `end`, or all the rest.
+  method take_relocations(end :~ maybe(Int)) :~ List:
+    recur take(acc :~ List = []):
+      if next_relocation < relocations.length()
+      | def r :~ Relocation = relocations[next_relocation]
+        if !end || r.offset < end
+        | next_relocation := next_relocation + 1
+          take(acc.add(r))
+        | acc
+      | acc
+
+  private method visit_data(start :~ Int, end :~ Int) :~ Void:
+    when end > start
+    | def rs = take_relocations(end)
+      def refs:
+        for List (r :~ Relocation in rs):
+          def expr = data_expr(r)
+          skip_when !expr
+          Ref(~field: r.offset - start, ~expr: expr :~ Expr, ~relocation: r)
+      visitor.data(
+        start, address + start, end - start,
+        match content
+        | bstr :: Bytes: immutable_subbytes(bstr, start, end)
+        | ~else: #false,
+        rs, refs)
+      #void
+
+  // The instructions may cover less than the range (leaving out a partial AArch64
+  // word), and the rest is data.
+  private method visit_code(start :~ Int, end :~ Int) :~ Void:
+    def bstr :~ Bytes = content
+    match arch
+    | #'aarch64:
+        a64_decode.decode_all(
+          bstr, A64Visitor(this, visitor, address, start),
+          ~start: start, ~end: end, ~address: (address + start) bits.and 0xFFFFFFFFFFFFFFFF)
+        visit_data(end - (end - start) mod 4, end)
+    | ~else:
+        def (mode, mask):
+          if arch == #'x86_64 | values(64, 0xFFFFFFFFFFFFFFFF) | values(32, 0xFFFFFFFF)
+        x86_decode.decode_all(
+          bstr, X64Visitor(this, visitor, address, start),
+          ~start: start, ~end: end, ~address: (address + start) bits.and mask, ~mode: mode)
+        #void
+
+  // The references that `make_ref` gives for relocations of the instruction at
+  // `off`.
+  method instruction_refs(rs :~ List, i, off :~ Int) :~ List:
+    for List (r in rs):
+      def f = ref(r, i, off)
+      skip_when !f
+      f
+
+// These visit each instruction at the next offset, `off`.
+
+class A64Visitor(
+  lines :~ Lines, visitor :~ SectionVisitor, base :~ Int, mutable off :~ Int,
+):
+  extends a64_visitor.InstructionVisitor
+
+  override method instruction(address, word, opcode, operands, quirk):
+    def start = off
+    off := start + 4
+    def rs = lines.take_relocations(start + 4)
+    def refs:
+      if rs == []
+      | []
+      | lines.instruction_refs(rs, A64(address, word, opcode, operands, quirk), start)
+    def target:
+      refs == []
+        && (match a64_target(address, operands)
+            | a :: Int: lines.locate(a)
+            | ~else: #false)
+    visitor.aarch64_instruction(
+      start, base + start, word, opcode, operands, quirk, rs, refs, target)
+    #false
+
+  override method unknown(address, word):
+    def start = off
+    off := start + 4
+    def bytes = Bytes.make(4)
+    u32_set(bytes, 0, word, #false)
+    visitor.unknown_instruction(
+      start, base + start, bytes.snapshot(), lines.take_relocations(start + 4))
+    #false
+
+class X64Visitor(
+  lines :~ Lines, visitor :~ SectionVisitor, base :~ Int, mutable off :~ Int,
+):
+  extends x86_visitor.InstructionVisitor
+
+  override method instruction(address, bytes, mnemonic, operands :~ List, encoding):
+    def start = off
+    def size = (bytes :~ Bytes).length()
+    off := start + size
+    def rs = lines.take_relocations(start + size)
+    def refs:
+      if rs == []
+      | []
+      | lines.instruction_refs(rs, X64(address, bytes, mnemonic, operands, encoding), start)
+    // Whether a reference replaces a field of a kind.
+    fun covered(kind) :~ Boolean:
+      refs != []
+        && (for any (f :~ x86_field.Field in x86_field.fields(operands, encoding)):
+              f.kind == kind && (for any (r :~ Ref in refs): r.field == f.offset))
+    def target_address:
+      match x64_branch_target(operands)
+      | t :: Int: !covered(#'relative) && t
+      | ~else: !covered(#'displacement) && x86_field.rip_target(address, size, operands)
+    def target:
+      match target_address
+      | a :: Int: lines.locate(a)
+      | ~else: #false
+    visitor.x86_instruction(
+      start, base + start, bytes, mnemonic, operands, encoding, rs, refs, target)
+    #false
+
+  override method unknown(address, bytes):
+    def start = off
+    off := start + (bytes :~ Bytes).length()
+    visitor.unknown_instruction(start, base + start, bytes, lines.take_relocations(off))
+    #false

@@ -1,0 +1,9 @@
+#lang rhombus/static
+
+// Printing a listing as text, like `llvm-objdump -d`.
+
+import:
+  "private/listing_printer.rhm" open
+
+export:
+  ListingPrinter

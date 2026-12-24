@@ -5,10 +5,12 @@
 import:
   lib("racket/base.rkt") as rkt
   rhobin/common/binary open
-  "model.rhm" open
+  rhobin/disasm/relocation open
+  rhobin/disasm/target open
 
 export:
   ExprStyle
+  expr_style
   expr_text
   hex
   hex_digits
@@ -24,6 +26,13 @@ enum ExprStyle
 | colon
 | after_addend
 | after_symbol
+
+// The style of LLVM's syntax for a target.
+fun expr_style(format :~ Format, arch :~ Arch) :~ ExprStyle:
+  cond
+  | arch != #'aarch64: #'after_symbol
+  | format == #'elf: #'colon
+  | ~else: #'after_addend
 
 // `n` (which isn't negative) in hexadecimal digits.
 fun hex_digits(n :: Int) :: String:

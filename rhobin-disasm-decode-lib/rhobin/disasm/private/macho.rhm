@@ -1,0 +1,521 @@
+#lang rhombus/static
+
+// Disassembling Mach-O objects: a visitor that collects what an object consists
+// of, and then visits it as a listing.
+
+import:
+  "a64_refs.rhm" open
+  "in_place.rhm" open
+  "lines.rhm" open
+  "reloc_names.rhm" open
+  "x64_refs.rhm" open
+  rhobin/common/binary open
+  rhobin/disasm/private/names open
+  rhobin/disasm/relocation open
+  rhobin/disasm/target open
+  rhobin/disasm/visitor open:
+    only:
+      ListingVisitor
+      SectionVisitor
+  rhobin/macho/visitor open:
+    only:
+      ObjectVisitor
+      RelocationVisitor
+
+export:
+  MachoSource
+
+// A section, whose `content` is `#false` if it's a zero-fill section.
+class Section(
+  ~index: index :~ Int,
+  ~segment_name: segment_name :~ ImmutableBytes,
+  ~name: name :~ ImmutableBytes,
+  ~type: type,
+  ~attributes: attributes :~ Set,
+  ~address: address :~ Int,
+  ~alignment: alignment :~ Int,
+  ~reserved2: reserved2 :~ Int = 0,
+  ~content: content :~ maybe(Bytes),
+  ~size: size :~ Int,
+):
+  field labels :~ MutableList: MutableList()
+  field relocations :~ MutableList: MutableList()
+  // Lists of symbols (or as `ObjectVisitor` has them), or `#false`.
+  field indirect_symbols: #false
+  // Data in code: a list of `[start, end]`.
+  field data :~ List: []
+  // What the visitor returned for it, and the location of its start.
+  field handle: #false
+  field start :~ Location: Location(#false, 0)
+  field code :~ Boolean: #false
+
+  method location(a :~ Int) :~ Location:
+    Location(handle, a - address)
+
+// A symbol, whose `section` is a `Section`, or as `ObjectVisitor` has it, or a
+// stab, whose `section` is `#false`.
+class Symbol(
+  name :~ ImmutableBytes,
+  section,
+  value :~ Int,
+  external :~ Boolean,
+  private_external :~ Boolean,
+  description :~ Int,
+):
+  // What the visitor returned for it.
+  field handle: #false
+
+  property is_generated :~ Boolean:
+    !external && is_generated_name(name)
+
+//==============================================================================
+// Visits an object as a listing, for `visitor`, where `select` (if any) chooses
+// the sections to disassemble as code by their full names (`__TEXT,__text`) and
+// plain names (`__text`), and otherwise, those with instructions. The listing
+// starts once everything but relocations is known.
+class MachoSource(who :~ String, visitor :~ ListingVisitor, select :~ maybe(Function)):
+  extends ObjectVisitor
+
+  field cpu_type: #false
+  field arch :~ Arch: #'aarch64
+  field cls: #'macho64
+  field byte_order: #'little
+  field flags :~ Set: Set{}
+  // Functions that visit the versions that the object is for.
+  field versions :~ List: []
+  field sections :~ MutableList: MutableList()
+  field symbols :~ MutableList: MutableList()
+  field is_started :~ Boolean: #false
+  // The total size of the load commands, as LLVM's writer lays them out.
+  field commands_size :~ Int: 0
+  // The contents of the first LC_DATA_IN_CODE.
+  field data_in_code :~ maybe(Bytes): #false
+
+  property is_big :~ Boolean: byte_order == #'big
+  private property is_64 :~ Boolean: cls == #'macho64
+
+  override method set_header(c, ~cls: k, ~byte_order: b, ~flags: f, ~& _):
+    cpu_type := c
+    arch := (
+      match c
+      | #'arm64: #'aarch64
+      | #'x86_64: #'x86_64
+      | #'x86: #'x86
+      | ~else: error(~who: who, "unsupported CPU type", error.val(~label: "CPU type", c)))
+    cls := k
+    byte_order := b
+    flags := f
+
+  //----------------------------------------------------------------------------
+  // Load commands
+
+  private method add_command(size :~ Int) :~ Void:
+    commands_size := commands_size + size
+
+  override method segment(name, ~& _):
+    add_command(if is_64 | 72 | 56)
+
+  private method add_section(s :~ Section) :~ Section:
+    add_command(if is_64 | 80 | 68)
+    sections.add(s)
+    s
+
+  override method section(
+    segment, segment_name, name,
+    ~type: type, ~attributes: attributes, ~address: address, ~alignment: alignment,
+    ~reserved2: reserved2, ~content: content :~ Bytes,
+  ):
+    add_section(
+      Section(
+        ~index: sections.length(), ~segment_name: segment_name, ~name: name, ~type: type,
+        ~attributes: attributes, ~address: address, ~alignment: alignment,
+        ~reserved2: reserved2, ~content: content, ~size: content.length()))
+
+  override method zerofill_section(
+    segment, segment_name, name, size,
+    ~type: type, ~attributes: attributes, ~address: address, ~alignment: alignment,
+  ):
+    add_section(
+      Section(
+        ~index: sections.length(), ~segment_name: segment_name, ~name: name, ~type: type,
+        ~attributes: attributes, ~address: address, ~alignment: alignment, ~content: #false,
+        ~size: size))
+
+  override method symbol_table(): add_command(24)
+  override method dynamic_symbol_table(): add_command(80)
+
+  override method build_version(platform, min_os, ~sdk: sdk, ~tools: tools :~ List):
+    add_command(24 + 8 * tools.length())
+    versions := versions.add(
+      fun (): visitor.macho_build_version(platform, min_os, ~sdk: sdk, ~tools: tools))
+
+  override method version_min(platform, min_os, ~sdk: sdk):
+    add_command(16)
+    versions := versions.add(fun (): visitor.macho_version_min(platform, min_os, ~sdk: sdk))
+
+  override method linker_option(options :~ List):
+    def n = for values(n = 12) (o :~ Bytes in options): n + o.length() + 1
+    def align = if is_64 | 8 | 4
+    add_command(((n + align - 1) div align) * align)
+
+  override method link_edit_data(type, content):
+    add_command(16)
+    when type == #'data_in_code && !data_in_code
+    | data_in_code := content
+
+  override method raw_command(type, content :~ Bytes):
+    add_command(8 + content.length())
+
+  //----------------------------------------------------------------------------
+  // Symbols
+
+  override method symbol(
+    name,
+    ~section: section, ~value: value, ~external: external, ~private_external: private_external,
+    ~description: description,
+  ):
+    def sym = Symbol(name, section, value, external, private_external, description)
+    symbols.add(sym)
+    sym
+
+  override method stab(name, type, ~& _):
+    Symbol(name, #false, 0, #false, #false, 0)
+
+  override method set_indirect_symbols(section :~ Section, symbols):
+    section.indirect_symbols := symbols
+
+  override method relocations(section :~ Section):
+    start()
+    Relocations(this, section)
+
+  override method finish():
+    start()
+    for (s :~ Section in sections):
+      match visitor.lines(s.handle)
+      | sv :: SectionVisitor: visit_lines(s, sv)
+      | ~else: #void
+    visitor.finish()
+
+  //============================================================================
+
+  // Visits everything before the sections' lines.
+  private method start() :~ Void:
+    unless is_started
+    | is_started := #true
+      visitor.set_macho_target(arch, ~cls: cls, ~byte_order: byte_order, ~flags: flags)
+      for (f :~ Function in versions):
+        f()
+      for (s :~ Section in sections):
+        s.code := (
+          s.content is_a Bytes
+            && (match select
+                | f :: Function:
+                    f((s.segment_name ++ #"," ++ s.name).snapshot(), s.name) && #true
+                | ~else:
+                    s.attributes.contains(#'pure_instructions)
+                      || s.attributes.contains(#'some_instructions)))
+        s.handle := (
+          visitor.macho_section(
+            s.segment_name, s.name, ~index: s.index, ~type: s.type, ~attributes: s.attributes,
+            ~address: s.address, ~alignment: s.alignment, ~size: s.size,
+            ~reserved2: s.reserved2, ~code: s.code))
+        s.start := Location(s.handle, 0)
+        sections_by_start[s.start] := s
+      for (sym :~ Symbol in symbols):
+        visit_symbol(sym)
+      for (s :~ Section in sections):
+        match s.indirect_symbols
+        | entries :: List:
+            visitor.macho_indirect_symbols(
+              s.handle,
+              // (A stab can't be an indirect symbol.)
+              entries.map(
+                fun (e):
+                  match e
+                  | sym :: Symbol: (if sym.section | sym.handle | #'local)
+                  | ~else: e))
+        | ~else: #void
+      find_data_in_code()
+
+  private method visit_symbol(sym :~ Symbol) :~ Void:
+    def mutable location :~ maybe(Location) = #false
+    def (section, address):
+      match sym.section
+      | s :: Section:
+          when sym.value >= s.address && sym.value <= s.address + s.size
+          | location := s.location(sym.value)
+          values(s.handle, sym.value)
+      | #'absolute: values(#'absolute, sym.value)
+      | s: values(s, #false)
+    sym.handle := (
+      visitor.macho_symbol(
+        sym.name, ~location: location, ~address: address, ~section: section, ~value: sym.value,
+        ~external: sym.external, ~private_external: sym.private_external,
+        ~description: sym.description))
+    match location
+    | loc :: Location: (sym.section :~ Section).labels.add(Label(loc.offset, sym.handle))
+    | ~else: #void
+
+  // Finds the data ranges of sections, from the LC_DATA_IN_CODE command (if
+  // any). Its entries give offsets in the file (which visitors don't get), except
+  // that LLVM writes addresses into relocatable objects. An entry's offset is
+  // taken as an address if it lies in a section, and otherwise as a file offset,
+  // assuming that section contents start after the load commands at offsets that
+  // follow their addresses (as in objects that LLVM writes).
+  private method find_data_in_code() :~ Void:
+    match data_in_code
+    | bstr :: Bytes:
+        def start = (if is_64 | 32 | 28) + commands_size
+        for (k in 0 .. bstr.length() div 8):
+          def raw = u32_ref(bstr, 8 * k, is_big)
+          def len = u16_ref(bstr, 8 * k + 4, is_big)
+          fun place(off :~ Int) :~ Boolean:
+            for any (s :~ Section in sections):
+              s.content is_a Bytes && s.address <= off && off < s.address + s.size
+                && (block:
+                      def rel = off - s.address
+                      s.data := s.data.add([rel, rel + len])
+                      #true)
+          place(raw) || place(raw - start)
+    | ~else: #void
+
+  //----------------------------------------------------------------------------
+  // Finding sections and symbols
+
+  // Sections by the identity of their starts, to tell which section a relocation
+  // is relative to.
+  field sections_by_start :~ MutableMap: MutableMap.by(===){}
+
+  private method section_of(r :~ Relocation) :~ maybe(Section):
+    r.location && sections_by_start.get(r.location, #false)
+
+  // The section that holds an address, or that it ends.
+  method section_at(a :~ Int) :~ maybe(Section):
+    (for any (s :~ Section in sections): s.address <= a && a < s.address + s.size && s)
+      || (for any (s :~ Section in sections): s.address + s.size == a && s)
+
+  // The location of an address, in the given section, or without one, in the
+  // section that holds it (or that it ends).
+  private method location_of(a :~ Int, section :~ maybe(Section)) :~ maybe(Location):
+    match section || section_at(a)
+    | s :: Section: s.location(a)
+    | ~else: #false
+
+  // Symbols by address, for `symbol_at`: those that LLVM's assembler would make
+  // a relocation that's relative to a section from, which aren't those that the
+  // assembler makes itself, nor weak definitions (which need external
+  // relocations).
+  private field symbols_by_address :~ maybe(MutableMap): #false
+
+  private method find_symbols_by_address() :~ MutableMap:
+    symbols_by_address
+      || (block:
+            def m = MutableMap{}
+            for (sym :~ Symbol in symbols):
+              when sym.section is_a Section && !sym.is_generated
+                     && (sym.description bits.and 0x80) == 0
+              | m[sym.value] := (m.get(sym.value, []) :~ List).add(sym)
+            symbols_by_address := m
+            m)
+
+  // The name of a symbol at an address for an expression of a 32-bit x86
+  // relocation (see `i386_macho_expr`), of a kind (`#'external`, `#'local`, or
+  // `#'any`, preferring an external one), and in a section, if one is given
+  // (since an address can be both the end of a section and the start of the
+  // next).
+  private method symbol_at(a :~ Int, kind, section) :~ maybe(ImmutableBytes):
+    def candidates :~ List = find_symbols_by_address().get(a, [])
+    fun find(external :~ Boolean) :~ maybe(ImmutableBytes):
+      for any (sym :~ Symbol in candidates):
+        sym.external == external && (!section || sym.section === section) && sym.name
+    match kind
+    | #'external: find(#true)
+    | #'local: find(#false)
+    | ~else: find(#true) || find(#false)
+
+  // The locations of the symbols that the assembler makes for the starts of
+  // sections, by name.
+  private field generated :~ maybe(Map): #false
+
+  private method find_generated() :~ Map:
+    generated
+      || (block:
+            def m:
+              for Map (sym :~ Symbol in symbols):
+                skip_when !(sym.is_generated && sym.section is_a Section)
+                values(sym.name, (sym.section :~ Section).location(sym.value))
+            generated := m
+            m)
+
+  // The offsets of defined symbols in their sections, by name.
+  private field symbol_offsets :~ maybe(Map): #false
+
+  private method symbol_offset(name) :~ Int:
+    def offsets :~ Map:
+      symbol_offsets
+        || (block:
+              def m:
+                for Map (sym :~ Symbol in symbols):
+                  skip_when !(sym.section is_a Section)
+                  values(sym.name, sym.value - (sym.section :~ Section).address)
+              symbol_offsets := m
+              m)
+    offsets.get(name, 0)
+
+  //----------------------------------------------------------------------------
+  // Lines
+
+  private method visit_lines(s :~ Section, sv :~ SectionVisitor) :~ Void:
+    fun find_symbol(a, kind, section): symbol_at(a, kind, section)
+    fun locate(a, section): location_of(a, section)
+    Lines(
+      ~visitor: sv,
+      ~arch: arch,
+      ~content: s.content,
+      ~address: s.address,
+      ~size: s.size,
+      ~code: s.code,
+      ~labels: sort_by_offset(s.labels, fun (l :~ Label): l.offset),
+      ~data: s.data,
+      ~relocations: sort_by_offset(s.relocations, fun (r :~ Relocation): r.offset),
+      ~ref: fun (r, i, off):
+              match arch
+              | #'aarch64: a64_ref(r, i)
+              | #'x86_64: x64_macho_ref(r, section_of(r), i, off, locate)
+              | #'x86: i386_macho_ref(r, section_of(r), i, off, find_symbol, locate),
+      ~data_ref: fun (r :~ Relocation):
+                   if arch == #'x86
+                   | def here = s.address + r.offset
+                     r.size <= 4
+                       && i386_macho_expr(
+                            r, section_of(r), here, here + r.size, find_symbol, locate)
+                   | data_expr(r),
+      // A target without a relocation is in the instruction's own section, if it
+      // can be (it may be its end, where another section starts).
+      ~locate: fun (a :~ Int):
+                 if s.address <= a && a <= s.address + s.size
+                 | s.location(a)
+                 | location_of(a, #false),
+    ).visit()
+
+  // A reference to a section, or to a symbol that the assembler makes (with the
+  // addend folded in), is to a location.
+  private method a64_ref(r :~ Relocation, i) :~ maybe(Ref):
+    def (symbol, addend):
+      match section_of(r)
+      | s :: Section: values(s.location(0), 0)
+      | ~else:
+          match find_generated().get(r.symbol, #false)
+          | loc :: Location: values(Location(loc.section, loc.offset + r.addend), 0)
+          | ~else: values(r.symbol, r.addend)
+    symbol && a64_macho_ref(r, i, symbol, addend)
+
+  // The expression for a relocation of data (other than for 32-bit x86).
+  private method data_expr(r :~ Relocation) :~ maybe(Expr):
+    def section = section_of(r)
+    cond
+    | r.type == 0 && (r.size == 8 || r.size == 4): // *_RELOC_UNSIGNED
+        // One against a section has the target's address in place.
+        match section
+        | s :: Section: Expr(~symbol: s.location(r.addend), ~minus: r.minus)
+        | ~else: Expr(~symbol: r.symbol || #"", ~addend: r.addend, ~minus: r.minus)
+    | r.size == 4 && !section && arch == #'aarch64 && r.type == 7: // ARM64_RELOC_POINTER_TO_GOT
+        // The value in place is the addend less the offset in the section, plus
+        // the symbol's offset in its section if it's defined.
+        Expr(
+          ~symbol: r.symbol || #"",
+          ~addend: r.addend + r.offset - symbol_offset(r.symbol),
+          ~specifier: "GOT",
+          ~minus: #'here)
+    | r.size == 4 && !section && arch == #'x86_64 && r.type == 4: // X86_64_RELOC_GOT
+        Expr(~symbol: r.symbol || #"", ~addend: r.addend, ~specifier: "GOTPCREL")
+    | ~else: #false
+
+//==============================================================================
+// Collects the relocations of a section, merging those that come in pairs.
+class Relocations(source :~ MachoSource, section :~ Section):
+  extends RelocationVisitor
+
+  // The addend of an ARM64_RELOC_ADDEND, or the symbol of a SUBTRACTOR, for the
+  // relocation after it.
+  private field addend: #false
+  private field minus: #false
+
+  // Whether a type is a SECTDIFF or LOCAL_SECTDIFF of 32-bit x86, which a
+  // GENERIC_RELOC_PAIR follows.
+  private method is_difference_type(type) :~ Boolean:
+    source.arch == #'x86 && (type == 2 || type == 4)
+
+  private method value_in_place(offset, size) :~ Int:
+    in_place(section.content :~ Bytes, offset, size, source.is_big)
+
+  private method add(
+    offset, type, length, pc_relative,
+    ~symbol: symbol = #false,
+    ~location: location = #false,
+  ) :~ Void:
+    def size = 1 bits.(<<) (length :~ Int)
+    def is_instruction_field:
+      source.arch == #'aarch64 && (type :~ Int) >= 2 && type <= 9 && type != 7
+    def value:
+      cond
+      | addend: addend
+      | is_instruction_field: 0
+      | ~else: value_in_place(offset, size)
+    section.relocations.add(
+      Relocation(
+        ~offset: offset,
+        ~size: size,
+        ~type: type,
+        ~type_name: macho_reloc_name(source.cpu_type, type) || to_string(type),
+        ~symbol: symbol,
+        ~location: location,
+        ~addend: value,
+        ~pc_relative: pc_relative,
+        ~minus: minus))
+    addend := #false
+    minus := #false
+
+  override method symbol_relocation(offset, type, length, symbol :~ Symbol, pc_relative):
+    def is_subtractor:
+      match source.arch
+      | #'aarch64: type == 1
+      | #'x86_64: type == 5
+      | ~else: #false
+    if is_subtractor && !minus
+    | addend := #false
+      minus := symbol.name
+    | add(offset, type, length, pc_relative, ~symbol: symbol.name)
+
+  override method section_relocation(offset, type, length, s :~ Section, pc_relative):
+    add(offset, type, length, pc_relative, ~symbol: s.name, ~location: s.start)
+
+  override method number_relocation(offset, type, length, number, pc_relative):
+    if source.arch == #'aarch64 && type == 10
+    | addend := sign_extend(number, 24)
+      minus := #false
+    | add(offset, type, length, pc_relative)
+
+  override method scattered_relocation(offset, type, length, address, pc_relative):
+    addend := #false
+    minus := #false
+    if source.arch == #'x86 && type == 1
+    | // The address that the preceding SECTDIFF or LOCAL_SECTDIFF subtracts.
+      def rs = section.relocations
+      when rs.length() > 0
+      | def last :~ Relocation = rs[rs.length() - 1]
+        when is_difference_type(last.type) && !last.minus_address
+        | rs[rs.length() - 1] := last with (minus_address = address)
+    | def size = 1 bits.(<<) (length :~ Int)
+      def holder :~ maybe(Section) = source.section_at(address)
+      section.relocations.add(
+        Relocation(
+          ~offset: offset,
+          ~size: size,
+          ~type: type,
+          ~type_name: macho_reloc_name(source.cpu_type, type) || to_string(type),
+          ~symbol: holder && (holder :~ Section).name,
+          ~location: holder && (holder :~ Section).location(address),
+          ~addend: value_in_place(offset, size),
+          ~pc_relative: pc_relative,
+          ~address: address))

@@ -1,21 +1,24 @@
 #lang rhombus/static
 
 // The parts of the API that the tests of listings and round trips don't
-// reach: the options of `to_string`, small and empty inputs, target triples,
+// reach: the options of the printers, small and empty inputs, target triples,
 // unsupported machines, demanglers and their failures, and the command line.
 
 import:
-  lib("racket/base.rkt") as rkt
-  rhobin/elf
-  rhobin/disasm
-  lib("rhobin/disasm/private/demangle.rhm").command_words
   "common.rhm" open
+  lib("racket/base.rkt") as rkt
+  lib("rhobin/disasm/private/command_words.rhm").command_words
+  rhobin/disasm/decode open
+  rhobin/disasm/demangle open
+  rhobin/disasm/target.Arch
+  rhobin/disasm/text open
+  rhobin/elf/builder open
 
 //==============================================================================
 // Text
 
 def x86_code:
-  disasm.disassemble_bytes(
+  raw_code(
     #"\x48\x8B\x05\x04\x00\x00\x00" // movq 0x4(%rip), %rax
       ++ #"\x74\xF7" // je .-0x7
       ++ #"\xE8\xF9\x0F\x00\x00" // callq .+0xffe
@@ -25,7 +28,7 @@ def x86_code:
     ~symbols: {"f": 0x1000, "end": 0x100F, #"end2": 0x100F, "after": 0x2000, "far": 0x3000})
 
 check:
-  x86_code.to_string()
+  x86_code.text()
   ~is ("\nDisassembly of section .text:\n"
          ++ "\n0000000000001000 <f>:\n"
          ++ "    1000: 48 8b 05 04 00 00 00         \tmovq\t0x4(%rip), %rax\t# 0x100b <f+0xb>\n"
@@ -36,7 +39,7 @@ check:
          ++ "\n000000000000100f <end2>:\n")
 
 check:
-  x86_code.to_string(~raw_bytes: #false, ~syntax: #'intel)
+  x86_code.text(~raw_bytes: #false, ~syntax: #'intel)
   ~is ("\nDisassembly of section .text:\n"
          ++ "\n0000000000001000 <f>:\n"
          ++ "    1000: mov\trax, qword ptr [rip + 0x4]\t# 0x100b <f+0xb>\n"
@@ -47,14 +50,14 @@ check:
          ++ "\n000000000000100f <end2>:\n")
 
 def a64_code:
-  disasm.disassemble_bytes(
+  raw_code(
     #"\xE0\x03\x01\xAA" // mov x0, x1
       ++ #"\xFF\xFF\xFF\x17" // b .-0x4
       ++ #"\x01\x02", // (part of an instruction)
     ~arch: #'aarch64)
 
 check:
-  [a64_code.to_string(), a64_code.to_string(~aliases: #false, ~raw_bytes: #false)]
+  [a64_code.text(), a64_code.text(~aliases: #false, ~raw_bytes: #false)]
   ~is ["\nDisassembly of section .text:\n"
          ++ "\n0000000000000000 <.text>:\n"
          ++ "       0: aa0103e0     \tmov\tx0, x1\n"
@@ -72,61 +75,71 @@ check:
 check:
   for List (symbolize in [#true, #false]):
     def t:
-      disasm.disassemble(load("locals-x86_64-linux-gnu.o"))
-        .to_string(~symbolize: symbolize, ~raw_bytes: #false)
+      object_code("locals-x86_64-linux-gnu.o").text(~symbolize: symbolize, ~raw_bytes: #false)
     [t.contains(": callq\tlocal_fn@PLT\n"), t.contains(": movl\t$0x0, %eax\n")]
   ~is [[#true, #false], [#false, #true]]
 
 // Empty code has only its symbols.
 check:
-  def l = disasm.disassemble_bytes(#"", ~arch: #'x86, ~symbols: {"f": 0, "g": 4})
-  [l.to_string(), l.to_assembly(), l.names, l.symbols,
-   disasm.disassemble_bytes(#"", ~arch: #'x86).to_string()]
+  def code = raw_code(#"", ~arch: #'x86, ~symbols: {"f": 0, "g": 4})
+  [code.text(), code.assembly(), code.visit(NameCollector()),
+   raw_code(#"", ~arch: #'x86).text()]
   ~is ["\nDisassembly of section .text:\n\n00000000 <f>:\n",
        "\t.text\nf:\n",
        [#"f"],
-       [[0, #"f"], [4, #"g"]],
        "\nDisassembly of section .text:\n\n00000000 <.text>:\n"]
 
-// Objects without sections, or without any that hold code.
+check:
+  raw_code(#"\x90", ~arch: #'x86, ~address: 0x100000000).text()
+  ~throws "address out of range"
+
+// Objects without sections, or without any that hold code. (The builder adds
+// string tables to them.)
 fun object(
+  visit :: Function.of_arity(1) = fun (b): #void,
   ~machine: machine = #'x86_64,
   ~cls: cls = #'elf64,
   ~byte_order: byte_order = #'little,
-  ~sections: sections :: List = [],
-) :: elf.Object:
-  elf.Object(
-    ~machine: machine,
-    ~cls: cls,
-    ~byte_order: byte_order,
-    ~section_names: 0,
-    ~sections: [elf.StringTableSection(~name: ".strtab"), & sections])
+) :: Bytes:
+  def out = Port.Output.open_bytes()
+  def b = ObjectBuilder(out)
+  b.set_header(machine, ~cls: cls, ~byte_order: byte_order)
+  visit(b)
+  b.finish()
+  out.get_bytes()
 
 def data_object:
-  object(~sections: [elf.RawSection(~name: ".data", ~flags: {#'alloc, #'write}, ~content: #"\1\2"),
-                     elf.NoBitsSection(~name: ".bss", ~flags: {#'alloc, #'write}, ~size: 4)])
+  object(
+    fun (b :: ObjectBuilder):
+      b.section(".data", ~flags: {#'alloc, #'write}, ~content: #"\1\2")
+      b.nobits_section(".bss", 4, ~flags: {#'alloc, #'write}))
 
 check:
-  [disasm.disassemble(object()).to_string(), disasm.disassemble(data_object).to_string()]
+  [object_code(object()).text(), object_code(data_object).text()]
   ~is ["", ""]
+
+// Disassembling reads from a port, too.
+check:
+  def bstr = fixture_bytes("c-O2-x86_64-linux-gnu.o")
+  def out = Port.Output.open_string()
+  disassemble(Port.Input.open_bytes(bstr), ListingPrinter(out))
+  out.get_string() == object_code(bstr).text()
+  ~is #true
 
 // Selecting no sections is not the default; and a zero-fill section can't be
 // selected, nor is a predicate asked about it.
 check:
   def seen = MutableList()
-  def l:
-    disasm.disassemble(
-      data_object,
-      ~sections: fun (n):
-                   seen.add(n)
-                   #true)
-  fun code_names(l :: disasm.Listing) :: List:
-    for List (s :: disasm.Section in l.sections):
-      skip_when !s.code
-      s.name
-  [seen.to_list(), code_names(l),
-   code_names(disasm.disassemble(data_object, ~sections: [".bss", ".none"])),
-   code_names(disasm.disassemble(load("c-O2-x86_64-linux-gnu.o"), ~sections: []))]
+  fun select(n):
+    seen.add(n)
+    #true
+  fun code_names(source, sections) :: List:
+    for List (sec in section_lines(object_code(source, ~sections: sections))):
+      skip_when !sec.is_code
+      sec.name
+  [code_names(data_object, select), seen.to_list(),
+   code_names(data_object, [".bss", ".none"]),
+   code_names("c-O2-x86_64-linux-gnu.o", [])]
   ~is [[#".data"], [#".data"], [], []]
 
 //==============================================================================
@@ -141,19 +154,19 @@ check:
                                       [#'x86_64, #'elf64, #'little],
                                       [#'x86_64, #'elf32, #'little],
                                       [#'x86, #'elf32, #'little]]
-    disasm.disassemble(object(~machine: machine, ~cls: cls, ~byte_order: byte_order)).triple
+    object_code(object(~machine: machine, ~cls: cls, ~byte_order: byte_order)).triple
   ~is ["aarch64-linux-gnu", "aarch64_be-linux-gnu", "aarch64-linux-gnu_ilp32",
        "aarch64_be-linux-gnu_ilp32", "x86_64-linux-gnu", "x86_64-linux-gnux32",
        "i386-linux-gnu"]
 
 check:
   for List (target in ["arm64-apple-macos11", "x86_64-apple-macos11", "i386-apple-macos10.7"]):
-    disasm.disassemble(load("relocs-" ++ target ++ ".o")).triple
+    object_code("relocs-" ++ target ++ ".o").triple
   ~is ["arm64-apple-macos", "x86_64-apple-macos", "i386-apple-macos"]
 
 check:
-  for List (arch in [#'aarch64, #'x86_64, #'x86]):
-    disasm.disassemble_bytes(#"", ~arch: arch).triple
+  for List (arch :: Arch in [#'aarch64, #'x86_64, #'x86]):
+    raw_code(#"", ~arch: arch).triple
   ~is ["aarch64", "x86_64", "i386"]
 
 // The data of the 32-bit and big-endian ELF variants reassembles as such.
@@ -163,44 +176,32 @@ when llvm_mc
       each [machine, cls, byte_order]: [[#'aarch64, #'elf64, #'big],
                                         [#'aarch64, #'elf32, #'little],
                                         [#'x86_64, #'elf32, #'little]]
-      def obj:
-        object(
-          ~machine: machine,
-          ~cls: cls,
-          ~byte_order: byte_order,
-          ~sections: [
-            elf.RawSection(
-              ~name: ".text",
-              ~flags: {#'alloc, #'execinstr},
-              ~alignment: 4,
-              ~content: if machine == #'aarch64 | #"\xC0\x03\x5F\xD6" | #"\x90\x90\x90\xC3"),
-            elf.RawSection(
-              ~name: ".data",
-              ~flags: {#'alloc, #'write},
-              ~content: #"\1\2\3\4\0\0\0\0"),
-            elf.SymbolTableSection(
-              ~name: ".symtab",
-              ~string_table: 0,
-              ~symbols: [elf.Symbol(~name: "ext", ~binding: #'global)]),
-            elf.RelocationSection(
-              ~name: ".rela.data",
-              ~symbol_table: 3,
-              ~target: 2,
-              ~relocations: [
-                elf.Relocation(
-                  ~offset: 4,
-                  // R_X86_64_32, R_AARCH64_P32_ABS32, or R_AARCH64_ABS32
-                  ~type: match [machine, cls]
-                         | [#'x86_64, _]: 10
-                         | [_, #'elf32]: 1
-                         | ~else: 258,
-                  ~symbol: 0,
-                  ~addend: 8)])])
-      def l = disasm.disassemble(obj)
-      def obj2 :~ elf.Object = assemble(l.to_assembly(), l.triple)
-      skip_when obj2.cls == cls && obj2.byte_order == byte_order
+      fun visit(b :: ObjectBuilder):
+        b.section(
+          ".text", ~flags: {#'alloc, #'execinstr}, ~alignment: 4,
+          ~content: if machine == #'aarch64 | #"\xC0\x03\x5F\xD6" | #"\x90\x90\x90\xC3")
+        def data:
+          b.section(".data", ~flags: {#'alloc, #'write}, ~content: #"\1\2\3\4\0\0\0\0")
+        def symtab = b.symbol_table(".symtab")
+        def rela = b.relocation_section(".rela.data")
+        def ext = b.symbol(symtab, "ext", ~binding: #'global)
+        def rb = b.relocations(rela, symtab, data)
+        rb.relocation(
+          4,
+          // R_X86_64_32, R_AARCH64_P32_ABS32, or R_AARCH64_ABS32
+          match [machine, cls]
+          | [#'x86_64, _]: 10
+          | [_, #'elf32]: 1
+          | ~else: 258,
+          ext, 8)
+        rb.finish()
+      def obj = object(visit, ~machine: machine, ~cls: cls, ~byte_order: byte_order)
+      def code = object_code(obj)
+      def obj2 = assemble(code.assembly(), code.triple)
+      // (The class and byte order are in the first bytes.)
+      skip_when obj2.subbytes(0, 6) is_now obj.subbytes(0, 6)
                   && content_sections(obj2) == content_sections(obj)
-      [l.triple, content_sections(obj2)]
+      [code.triple, content_sections(obj2)]
     ~is []
 
 // (Fixtures of the elf and macho tests.)
@@ -210,21 +211,26 @@ check:
                            ["elf/fixtures/hello-ppc64.o", "unsupported machine"],
                            ["macho/fixtures/hello-armv7.o", "unsupported CPU type"],
                            ["macho/fixtures/hello-arm64_32.o", "unsupported CPU type"]]
-    def obj = load("../../" ++ name)
     def problem :~ String:
       try:
-        disasm.disassemble(obj)
-        "none"
+        object_code("../../" ++ name).text()
         ~catch e :: Exn: e.message
     skip_when problem.contains(message)
     [name, problem]
   ~is []
 
+check:
+  for List (bstr in [#"", #"\x7FEL", #"int main() {}"]):
+    try:
+      object_code(bstr).text()
+      ~catch e :: Exn: e.message
+  ~is for List (_ in 0 .. 3): "disasm.disassemble: not an ELF or Mach-O file"
+
 //==============================================================================
 // Demangling
 
-// A demangler is called at most once for each name in a rendering, and only
-// for text; and any result but a string leaves a name as it is.
+// A demangler is called at most once for each name, and any result but a string
+// leaves a name as it is.
 check:
   def calls = MutableList()
   fun demangle(n):
@@ -233,19 +239,16 @@ check:
     | #"after": "sym()"
     | #"end": #'not_a_string
     | ~else: #false
-  def l = x86_code.with_demangle(demangle)
-  l.to_assembly()
-  def before = calls.length()
-  def t = l.to_string()
-  [before, calls.length() == (for Set (n in calls): n).length(),
+  def t = x86_code.text(~demangle: demangle)
+  [calls.length() == (for Set (n in calls): n).length(),
    t.contains("callq\t0x2007 <sym()+0x7>\n"), t.contains("<end>:"),
-   t.contains("0x100b <f+0xb>"), l.with_demangle(#false).to_string() == x86_code.to_string()]
-  ~is [0, #true, #true, #true, #true, #true]
+   t.contains("0x100b <f+0xb>")]
+  ~is [#true, #true, #true, #true]
 
 // The names include that of a symbol outside raw code only if it names a
 // target.
 check:
-  x86_code.names
+  x86_code.visit(NameCollector())
   ~is [#"f", #"after", #"end", #"end2"]
 
 // Filters, with `sed` as a stand-in for a demangler. Names that it leaves
@@ -255,17 +258,17 @@ def sed = find_tool("sed")
 when sed
 | check:
     def names = [#"_Zf", #"g", #"_Z\nh", #"_Zi\r", #"_Z\xCE\xBB"]
-    def f = disasm.filter_demangler("sed", ["s/^_Z\\(.*\\)/\\1()/"], names)
+    def f = filter_demangler("sed", ["s/^_Z\\(.*\\)/\\1()/"], names)
     [& names.map(f), f(#"_Zother"), f(#"_Zf".copy())]
     ~is ["f()", #false, #false, #false, "λ()", #false, "f()"]
 
 check:
-  disasm.filter_demangler("no-such-demangler", [], [#"f"])
+  filter_demangler("no-such-demangler", [], [#"f"])
   ~throws "demangler not found"
 
 when find_tool("false")
 | check:
-    disasm.filter_demangler("false", [], [#"f"])
+    filter_demangler("false", [], [#"f"])
     ~throws "demangler failed"
 
 check:
@@ -299,28 +302,27 @@ when racket
 | check:
     def x64 = "c-O2-x86_64-linux-gnu.o"
     def m64 = "cc-O0-arm64-apple-macos11.o"
-    def x64_listing = disasm.disassemble(load(x64))
-    def m64_listing0 = disasm.disassemble(load(m64), ~sections: ["__text", "__TEXT,__const"])
+    def x64_code = object_code(x64)
+    def m64_code = object_code(m64, ~sections: ["__text", "__TEXT,__const"])
     // (Demangled only if there's a demangler.)
     def cxxfilt = find_tool("llvm-cxxfilt")
-    def m64_listing :: disasm.Listing:
+    def demangle:
       match cxxfilt
-      | p :: Path:
-          m64_listing0.with_demangle(disasm.filter_demangler(p, ["-_"], m64_listing0.names))
-      | ~else: m64_listing0
+      | p :: Path: filter_demangler(p, ["-_"], m64_code.visit(NameCollector()))
+      | ~else: #false
     // The arguments (but for the file's name, which is last), and the output,
     // or for an error, a part of its message.
     def runs :: List.of(List):
       [[["-r", "--no-aliases", "--intel", "--no-show-raw-insn", x64], #true,
-        x64_listing.to_string(
+        x64_code.text(
           ~relocations: #true,
           ~aliases: #false,
           ~syntax: #'intel,
           ~raw_bytes: #false)],
        [["-S", "--no-aliases", "--intel", x64], #true,
-        x64_listing.to_assembly(~aliases: #false, ~syntax: #'intel)],
+        x64_code.assembly(~aliases: #false, ~syntax: #'intel)],
        [["-j", "__text", "--section", "__TEXT,__const", & (if cxxfilt | ["-C"] | []), m64], #true,
-        m64_listing.to_string()],
+        m64_code.text(~demangle: demangle)],
        [["--demangle-with", " ", x64], #false, "empty demangling command"],
        [["prog.c"], #false, "Mach-O"]]
     def results:

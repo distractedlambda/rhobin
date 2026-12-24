@@ -1,0 +1,142 @@
+#lang rhombus/static
+
+// How ELF and Mach-O relocations map to expressions in the fields of AArch64
+// instructions, and in data.
+
+import:
+  rhobin/disasm/private/instruction open
+  rhobin/disasm/relocation open
+
+export:
+  a64_elf_ref
+  a64_elf_data_expr
+  a64_macho_ref
+
+//==============================================================================
+// ELF relocations: for each type that an instruction's field can carry, the
+// specifier that makes LLVM's assembler choose that type, and the kind of
+// instruction it applies to. A type whose specifier is `#false` is the one
+// an expression without a specifier gives. (LLVM has no specifiers for the
+// TLSGD and TLSLD page relocations, nor for an `adr` of a TLS descriptor;
+// those get a `.reloc`.)
+
+fun ldst_rows(prefix :: String, suffix :: String, spec :: String) :: List:
+  for List (size in [8, 16, 32, 64, 128]):
+    [prefix ++ to_string(size) ++ suffix, spec, Symbol.from_string("ldst" ++ to_string(size div 8))]
+
+def elf_rows :: List:
+  [["R_AARCH64_ADR_PREL_LO21", #false, #'adr],
+   ["R_AARCH64_ADR_PREL_PG_HI21", #false, #'adrp],
+   ["R_AARCH64_ADR_PREL_PG_HI21_NC", "pg_hi21_nc", #'adrp],
+   ["R_AARCH64_ADD_ABS_LO12_NC", "lo12", #'add],
+   & ldst_rows("R_AARCH64_LDST", "_ABS_LO12_NC", "lo12"),
+   ["R_AARCH64_JUMP26", #false, #'b],
+   ["R_AARCH64_CALL26", #false, #'bl],
+   ["R_AARCH64_CONDBR19", #false, #'condbr],
+   ["R_AARCH64_TSTBR14", #false, #'tstbr],
+   ["R_AARCH64_LD_PREL_LO19", #false, #'literal],
+   ["R_AARCH64_MOVW_UABS_G0", "abs_g0", #'mov],
+   ["R_AARCH64_MOVW_UABS_G0_NC", "abs_g0_nc", #'mov],
+   ["R_AARCH64_MOVW_UABS_G1", "abs_g1", #'mov],
+   ["R_AARCH64_MOVW_UABS_G1_NC", "abs_g1_nc", #'mov],
+   ["R_AARCH64_MOVW_UABS_G2", "abs_g2", #'mov],
+   ["R_AARCH64_MOVW_UABS_G2_NC", "abs_g2_nc", #'mov],
+   ["R_AARCH64_MOVW_UABS_G3", "abs_g3", #'mov],
+   ["R_AARCH64_MOVW_SABS_G0", "abs_g0_s", #'mov],
+   ["R_AARCH64_MOVW_SABS_G1", "abs_g1_s", #'mov],
+   ["R_AARCH64_MOVW_SABS_G2", "abs_g2_s", #'mov],
+   ["R_AARCH64_MOVW_PREL_G0", "prel_g0", #'mov],
+   ["R_AARCH64_MOVW_PREL_G0_NC", "prel_g0_nc", #'mov],
+   ["R_AARCH64_MOVW_PREL_G1", "prel_g1", #'mov],
+   ["R_AARCH64_MOVW_PREL_G1_NC", "prel_g1_nc", #'mov],
+   ["R_AARCH64_MOVW_PREL_G2", "prel_g2", #'mov],
+   ["R_AARCH64_MOVW_PREL_G2_NC", "prel_g2_nc", #'mov],
+   ["R_AARCH64_MOVW_PREL_G3", "prel_g3", #'mov],
+   ["R_AARCH64_ADR_GOT_PAGE", "got", #'adrp],
+   ["R_AARCH64_LD64_GOT_LO12_NC", "got_lo12", #'ldst8],
+   ["R_AARCH64_LD64_GOTPAGE_LO15", "gotpage_lo15", #'ldst8],
+   ["R_AARCH64_GOT_LD_PREL19", "got", #'literal],
+   ["R_AARCH64_TLSLD_MOVW_DTPREL_G2", "dtprel_g2", #'mov],
+   ["R_AARCH64_TLSLD_MOVW_DTPREL_G1", "dtprel_g1", #'mov],
+   ["R_AARCH64_TLSLD_MOVW_DTPREL_G1_NC", "dtprel_g1_nc", #'mov],
+   ["R_AARCH64_TLSLD_MOVW_DTPREL_G0", "dtprel_g0", #'mov],
+   ["R_AARCH64_TLSLD_MOVW_DTPREL_G0_NC", "dtprel_g0_nc", #'mov],
+   ["R_AARCH64_TLSLD_ADD_DTPREL_HI12", "dtprel_hi12", #'add],
+   ["R_AARCH64_TLSLD_ADD_DTPREL_LO12", "dtprel_lo12", #'add],
+   ["R_AARCH64_TLSLD_ADD_DTPREL_LO12_NC", "dtprel_lo12_nc", #'add],
+   & ldst_rows("R_AARCH64_TLSLD_LDST", "_DTPREL_LO12", "dtprel_lo12"),
+   & ldst_rows("R_AARCH64_TLSLD_LDST", "_DTPREL_LO12_NC", "dtprel_lo12_nc"),
+   ["R_AARCH64_TLSIE_MOVW_GOTTPREL_G1", "gottprel_g1", #'mov],
+   ["R_AARCH64_TLSIE_MOVW_GOTTPREL_G0_NC", "gottprel_g0_nc", #'mov],
+   ["R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21", "gottprel", #'adrp],
+   ["R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC", "gottprel_lo12", #'ldst8],
+   ["R_AARCH64_TLSIE_LD_GOTTPREL_PREL19", "gottprel", #'literal],
+   ["R_AARCH64_TLSLE_MOVW_TPREL_G2", "tprel_g2", #'mov],
+   ["R_AARCH64_TLSLE_MOVW_TPREL_G1", "tprel_g1", #'mov],
+   ["R_AARCH64_TLSLE_MOVW_TPREL_G1_NC", "tprel_g1_nc", #'mov],
+   ["R_AARCH64_TLSLE_MOVW_TPREL_G0", "tprel_g0", #'mov],
+   ["R_AARCH64_TLSLE_MOVW_TPREL_G0_NC", "tprel_g0_nc", #'mov],
+   ["R_AARCH64_TLSLE_ADD_TPREL_HI12", "tprel_hi12", #'add],
+   ["R_AARCH64_TLSLE_ADD_TPREL_LO12", "tprel_lo12", #'add],
+   ["R_AARCH64_TLSLE_ADD_TPREL_LO12_NC", "tprel_lo12_nc", #'add],
+   & ldst_rows("R_AARCH64_TLSLE_LDST", "_TPREL_LO12", "tprel_lo12"),
+   & ldst_rows("R_AARCH64_TLSLE_LDST", "_TPREL_LO12_NC", "tprel_lo12_nc"),
+   ["R_AARCH64_TLSDESC_LD_PREL19", "tlsdesc", #'literal],
+   ["R_AARCH64_TLSDESC_ADR_PAGE21", "tlsdesc", #'adrp],
+   ["R_AARCH64_TLSDESC_LD64_LO12", "tlsdesc_lo12", #'ldst8],
+   ["R_AARCH64_TLSDESC_ADD_LO12", "tlsdesc_lo12", #'add]]
+
+def elf_table :~ Map:
+  for Map (row in elf_rows):
+    def [name, spec, kind] = row
+    values(name, [spec, kind])
+
+// The reference for an ELF relocation of an instruction, with `symbol` as
+// the relocation's symbol (a name or location), or `#false` if the
+// relocation's type doesn't apply to the instruction's field.
+fun a64_elf_ref(
+  r :~ Relocation,
+  i :~ A64,
+  symbol :~ ImmutableBytes || Location,
+) :~ maybe(Ref):
+  match elf_table.get(r.type_name, #false)
+  | [spec, kind]:
+      a64_kind(i) == kind
+        && Ref(~expr: Expr(~symbol: symbol, ~addend: r.addend, ~specifier: spec), ~relocation: r)
+  | ~else: #false
+
+// The expression for an ELF relocation of data, if its type has one.
+fun a64_elf_data_expr(r :~ Relocation, symbol :~ ImmutableBytes || Location) :~ maybe(Expr):
+  match r.type_name
+  | "R_AARCH64_ABS64" || "R_AARCH64_ABS32" || "R_AARCH64_ABS16":
+      Expr(~symbol: symbol, ~addend: r.addend)
+  | "R_AARCH64_PREL64" || "R_AARCH64_PREL32" || "R_AARCH64_PREL16":
+      Expr(~symbol: symbol, ~addend: r.addend, ~minus: #'here)
+  | ~else: #false
+
+//==============================================================================
+// Mach-O relocations (by type: BRANCH26, PAGE21, PAGEOFF12, GOT_LOAD_PAGE21,
+// GOT_LOAD_PAGEOFF12, TLVP_LOAD_PAGE21, TLVP_LOAD_PAGEOFF12).
+
+fun macho_spec(type :: Int, kind :: maybe(Symbol)) :: Any:
+  def is_ldst = kind is_a Symbol && (to_string(kind).starts_with("ldst"))
+  match type
+  | 2: (kind == #'b || kind == #'bl) && [#false]
+  | 3: kind == #'adrp && ["PAGE"]
+  | 4: (kind == #'add || is_ldst) && ["PAGEOFF"]
+  | 5: kind == #'adrp && ["GOTPAGE"]
+  | 6: kind == #'ldst8 && ["GOTPAGEOFF"]
+  | 8: kind == #'adrp && ["TLVPPAGE"]
+  | 9: kind == #'ldst8 && ["TLVPPAGEOFF"]
+  | ~else: #false
+
+fun a64_macho_ref(
+  r :: Relocation,
+  i :~ A64,
+  symbol :: ImmutableBytes || Location,
+  addend :: Int,
+) :: maybe(Ref):
+  match macho_spec(r.type, a64_kind(i))
+  | [spec]:
+      Ref(~expr: Expr(~symbol: symbol, ~addend: addend, ~specifier: spec), ~relocation: r)
+  | ~else: #false

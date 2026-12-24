@@ -1,0 +1,168 @@
+#lang rhombus/static
+
+// Names for the text of a listing: demangled names, and the nearest label
+// for a location (`classify+0x24`).
+
+import:
+  rhobin/common/list open
+  rhobin/disasm/private/expr open
+  rhobin/disasm/relocation open
+  rhobin/disasm/target open
+
+export:
+  TextSection
+  TextSymbol
+  Names
+
+// A symbol, where a higher `score` makes it the better name for its `location`
+// (if it has a label).
+class TextSymbol(
+  name :~ Bytes, location :~ maybe(Location), address :~ maybe(Int), score :~ Int,
+):
+  // The name as text, once it's needed.
+  field text :~ maybe(String): #false
+
+class TextSection(name :~ Bytes, address :~ Int, size :~ Int, code :~ Boolean):
+  field symbols :~ MutableList: MutableList()
+  field has_label_at_start :~ Boolean: #false
+  // The best symbol at each offset that has any, sorted by offset, once they're
+  // needed.
+  private field labels :~ maybe(Array): #false
+
+  method add(sym :~ TextSymbol, offset :~ Int) :~ Void:
+    symbols.add(sym)
+    when offset == 0
+    | has_label_at_start := #true
+
+  // The best symbol at the last place that has any, up to `offset`.
+  method label_before(offset :~ Int) :~ maybe(TextSymbol):
+    unless labels
+    | labels := sorted_labels()
+    def arr :~ Array = labels
+    recur search (lo :~ Int = 0, hi :~ Int = arr.length()):
+      // The last one in [lo, hi), if any.
+      if lo >= hi
+      | lo > 0 && arr[lo - 1]
+      | def mid = (lo + hi) div 2
+        if offset_of(arr[mid]) <= offset
+        | search(mid + 1, hi)
+        | search(lo, mid)
+
+  private method sorted_labels() :~ Array:
+    def best :~ MutableMap = MutableMap{}
+    for (sym :~ TextSymbol in symbols):
+      def offset = offset_of(sym)
+      match best.get(offset, #false)
+      | prev :: TextSymbol when prev.score >= sym.score: #void
+      | ~else: best[offset] := sym
+    list_to_array(
+      best.values().sort(fun (a :~ TextSymbol, b :~ TextSymbol): offset_of(a) < offset_of(b)))
+
+fun offset_of(sym :~ TextSymbol) :~ Int:
+  (sym.location :~ Location).offset
+
+class Names(demangle :~ maybe(Function)):
+  field format :~ Format: #'elf
+  field arch :~ Arch: #'aarch64
+  private field style :~ ExprStyle: #'after_symbol
+  private field sections :~ MutableList: MutableList()
+  // Those of raw code.
+  private field raw_symbols :~ MutableList: MutableList()
+  private field demangled :~ MutableMap: MutableMap{}
+
+  method set_target(f :~ Format, a :~ Arch) :~ Void:
+    format := f
+    arch := a
+    style := expr_style(f, a)
+
+  method add_section(name, address, size, code) :~ TextSection:
+    def s = TextSection(name, address, size, code)
+    sections.add(s)
+    s
+
+  method add_symbol(name, location, address, score) :~ TextSymbol:
+    def sym = TextSymbol(name, location, address, score)
+    match location
+    | loc :: Location: (loc.section :~ TextSection).add(sym, loc.offset)
+    | ~else: #void
+    when format == #'raw
+    | raw_symbols.add(sym)
+    sym
+
+  // An address as wide as the architecture's.
+  method padded_address(a :~ Int) :~ String:
+    hex_padded(a, if arch == #'x86 | 8 | 16)
+
+  // A name as the listing shows it: demangled, if the demangler gives a
+  // string for it.
+  method display(name :~ Bytes) :~ String:
+    match demangle
+    | f :: Function:
+        match demangled.get(name, #false)
+        | s :: String: s
+        | ~else:
+            def key = name.snapshot()
+            def s:
+              match f(key)
+              | s :: String: s
+              | ~else: name_string(name)
+            demangled[key] := s
+            s
+    | ~else: name_string(name)
+
+  method symbol_text(sym :~ TextSymbol) :~ String:
+    sym.text
+      || (block:
+            def s = display(sym.name)
+            sym.text := s
+            s)
+
+  method address_of(loc :~ Location) :~ Int:
+    (loc.section :~ TextSection).address + loc.offset
+
+  // Whether a location is outside raw code (rather than in it, or at its end).
+  method is_outside(loc :~ Location) :~ Boolean:
+    format == #'raw
+      && (loc.offset < 0 || loc.offset > (loc.section :~ TextSection).size)
+
+  // The symbol that names a location outside raw code, which is the last one up
+  // to there, or `#false` if there's none, or the location isn't outside.
+  method outside_symbol(loc :~ Location) :~ maybe(TextSymbol):
+    is_outside(loc)
+      && (block:
+            def a = address_of(loc)
+            for values(best :~ maybe(TextSymbol) = #false) (sym :~ TextSymbol in raw_symbols):
+              if (sym.address :~ Int) <= a | sym | best)
+
+  // A location as `name+0x10`, for comments.
+  method location_display(loc :~ Location) :~ String:
+    def section :~ TextSection = loc.section
+    def offset = loc.offset
+    if is_outside(loc)
+    | def a = address_of(loc)
+      match outside_symbol(loc)
+      | sym :: TextSymbol: symbol_text(sym) ++ hex_signed(a - (sym.address :~ Int))
+      | ~else: hex(a)
+    | match section.label_before(offset)
+      | sym :: TextSymbol: symbol_text(sym) ++ hex_signed(offset - offset_of(sym))
+      | ~else: name_string(section.name) ++ hex_signed(offset)
+
+  // An address as `name+0x10`, by the section that holds it (or ends at it).
+  method address_display(a :~ Int) :~ String:
+    def holder:
+      for values(found = #false) (s :~ TextSection in sections):
+        final_when s.address <= a && a < s.address + s.size
+        if s.address <= a && a <= s.address + s.size | s | found
+    match holder
+    | s :: TextSection: location_display(Location(s, a - s.address))
+    | ~else: hex(a)
+
+  method expr(e :~ Expr) :~ String:
+    fun text_of(sym) :~ String:
+      match sym
+      | name :: Bytes: display(name)
+      | loc :: Location:
+          if format == #'elf
+          | name_string((loc.section :~ TextSection).name) ++ hex_signed(loc.offset)
+          | location_display(loc)
+    expr_text(e, text_of, style)

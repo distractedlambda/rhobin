@@ -1,0 +1,64 @@
+#lang rhombus/static
+
+export:
+  command_words
+
+// The words of a command line, split as a POSIX shell splits them (without
+// expansions): at unquoted whitespace, with single quotes around literal
+// text, double quotes around text in which a backslash escapes `"`, `\`,
+// `$`, and a backquote, and a backslash outside quotes escaping any
+// character.
+fun command_words(s :: String) :: List.of(String):
+  def n = s.length()
+  def words :: MutableList = MutableList()
+  def mutable word :: Port.Output.String = Port.Output.open_string()
+  def mutable in_word = #false
+  fun finish() :: Void:
+    when in_word
+    | words.add(word.get_string())
+      word := Port.Output.open_string()
+      in_word := #false
+  fun unterminated(what :: String):
+    error(~who: "disasm", "unterminated " ++ what, error.val(~label: "command", s))
+  recur loop (i :: Int = 0):
+    when i < n
+    | def c = s[i]
+      cond
+      | c == Char" " || c == Char"\t" || c == Char"\n":
+          finish()
+          loop(i + 1)
+      | c == Char"'":
+          in_word := #true
+          def close = (for values(j = #false) (k in i + 1 .. n):
+                         final_when s[k] == Char"'"
+                         s[k] == Char"'" && k)
+                        || unterminated("single quote")
+          word.write_string(s.substring(i + 1, close))
+          loop(close + 1)
+      | c == Char"\"":
+          in_word := #true
+          recur inner (j :: Int = i + 1):
+            cond
+            | j >= n: unterminated("double quote")
+            | s[j] == Char"\"": loop(j + 1)
+            | s[j] == Char"\\" && j + 1 < n
+                && (match s[j + 1]
+                    | Char"\"" || Char"\\" || Char"$" || Char"`": #true
+                    | ~else: #false):
+                word.write_char(s[j + 1])
+                inner(j + 2)
+            | ~else:
+                word.write_char(s[j])
+                inner(j + 1)
+      | c == Char"\\":
+          in_word := #true
+          if i + 1 < n
+          | word.write_char(s[i + 1])
+            loop(i + 2)
+          | unterminated("backslash")
+      | ~else:
+          in_word := #true
+          word.write_char(c)
+          loop(i + 1)
+  finish()
+  words.snapshot()

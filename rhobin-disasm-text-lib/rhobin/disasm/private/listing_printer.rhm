@@ -1,0 +1,294 @@
+#lang rhombus/static
+
+// Printing a listing in the style of `llvm-objdump -d -r`: each code
+// section's labels and instructions, with addresses, raw bytes, symbolic
+// operands for relocated fields, `<sym+0x10>` comments for PC-relative
+// targets, and relocation lines. Every line is written as it's visited.
+
+import:
+  "names.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/aarch64/operand.Symbolic as A64Symbolic
+  rhobin/aarch64/symbolize as a64
+  rhobin/aarch64/text.TextPrinter as A64Printer
+  rhobin/common/binary open
+  rhobin/disasm/private/expr open
+  rhobin/disasm/private/instruction.x64_branch_target
+  rhobin/disasm/private/names open
+  rhobin/disasm/relocation open
+  rhobin/disasm/target open
+  rhobin/disasm/visitor open
+  rhobin/x86/field.symbolize as x86_symbolize
+  rhobin/x86/operand.Symbolic as X64Symbolic
+  rhobin/x86/text.TextPrinter as X64Printer
+
+export:
+  ListingPrinter
+
+class ListingPrinter(
+  private out :~ Port.Output,
+  private relocations :~ Boolean,
+  private raw_bytes :~ Boolean,
+  private symbolize :~ Boolean,
+  private names :~ Names,
+  private a64_printer :~ A64Printer,
+  private x64_printer :~ X64Printer,
+):
+  extends ListingVisitor
+
+  // The text is written to `out`: with the relocations of each line (if
+  // `relocations`, as with `-r`), preferred aliases (if `aliases`), the given x86
+  // syntax, raw bytes (if `raw_bytes`), and expressions in place of relocated
+  // fields (if `symbolize`). A `demangle` function receives a name as a byte
+  // string and returns the string to show in its place, or anything else to show
+  // the name as it is.
+  constructor (
+    out :: Port.Output,
+    ~relocations: relocations :: Any.to_boolean = #false,
+    ~aliases: aliases :: Any.to_boolean = #true,
+    ~syntax: syntax :: Any.of(#'att, #'intel) = #'att,
+    ~raw_bytes: raw_bytes :: Any.to_boolean = #true,
+    ~symbolize: symbolize :: Any.to_boolean = #true,
+    ~demangle: demangle :: maybe(Function.of_arity(1)) = #false,
+  ):
+    super()(
+      out, relocations, raw_bytes, symbolize, Names(demangle),
+      A64Printer(~aliases: aliases, ~separator: "\t"),
+      X64Printer(~syntax: syntax, ~aliases: aliases, ~separator: "\t"))
+
+  override method set_target(format :: Format, arch :: Arch):
+    names.set_target(format, arch)
+
+  override method section(
+    name :: Bytes,
+    ~index: index :: Nat = 0,
+    ~address: address :: Nat = 0,
+    ~size: size :: Nat = 0,
+    ~code: code :: Boolean = #false,
+  ):
+    names.add_section(name, address, size, code)
+
+  override method symbol(
+    name :: Bytes,
+    ~location: location :: maybe(Location) = #false,
+    ~address: address :: maybe(Int) = #false,
+  ):
+    names.add_symbol(name, location, address, label_score(name, #true, #true, #false))
+
+  override method elf_symbol(
+    name :: Bytes,
+    ~location: location :: maybe(Location) = #false,
+    ~address: address :: maybe(Int) = #false,
+    ~type: type = #'notype,
+    ~binding: binding = #'local,
+    ~& _,
+  ):
+    names.add_symbol(
+      name, location, address,
+      label_score(name, binding != #'local, type == #'func || type == #'object, #false))
+
+  override method macho_symbol(
+    name :: Bytes,
+    ~location: location :: maybe(Location) = #false,
+    ~address: address :: maybe(Int) = #false,
+    ~external: external = #false,
+    ~& _,
+  ):
+    names.add_symbol(
+      name, location, address,
+      label_score(name, external, #true, !external && is_generated_name(name)))
+
+  override method lines(section :: TextSection) :: maybe(SectionVisitor):
+    section.code
+      && (block:
+            def name = name_string(section.name)
+            write("\nDisassembly of section " ++ name ++ ":\n")
+            unless section.has_label_at_start
+            | write("\n" ++ names.padded_address(section.address) ++ " <" ++ name ++ ">:\n")
+            SectionPrinter(
+              out, section, names, relocations, raw_bytes, symbolize, a64_printer, x64_printer))
+
+  override method finish():
+    out.flush()
+    #void
+
+  private method write(s :~ String) :~ Void:
+    // (Racket's `write-string` is faster than `Port.Output.write_string`.)
+    rkt.#{write-string}(s, out)
+    #void
+
+// How likely a symbol is to be the name of something in a source program, to
+// choose among those at the same place. (Names that are local to an assembler
+// are those that start with `.L`, or for Mach-O, `L` or `l_`.)
+fun label_score(
+  name :~ Bytes, is_global :~ Boolean, is_typed :~ Boolean, is_generated :~ Boolean,
+) :~ Int:
+  def len = name.length()
+  def kind:
+    cond
+    | is_generated: 0
+    | (len >= 2 && name[0] == 0x2E && name[1] == 0x4C)
+        || (len >= 1 && name[0] == 0x4C)
+        || (len >= 2 && name[0] == 0x6C && name[1] == 0x5F):
+        1
+    | ~else: 2
+  kind * 4 + (if is_global | 2 | 0) + (if is_typed | 1 | 0)
+
+//==============================================================================
+class SectionPrinter(
+  out :~ Port.Output,
+  section :~ TextSection,
+  names :~ Names,
+  show_relocations :~ Boolean,
+  raw_bytes :~ Boolean,
+  symbolize :~ Boolean,
+  a64_printer :~ A64Printer,
+  x64_printer :~ X64Printer,
+):
+  extends SectionVisitor
+
+  private method write(s :~ String) :~ Void:
+    rkt.#{write-string}(s, out)
+    #void
+
+  override method label(offset, address :: Nat, symbol :: TextSymbol):
+    write("\n" ++ names.padded_address(address) ++ " <" ++ names.display(symbol.name) ++ ">:\n")
+
+  override method aarch64_instruction(
+    offset, address :: Nat, word :: Int, opcode :: Symbol, operands :: List, quirk,
+    relocations :: List, refs :: List, target :: maybe(Location),
+  ):
+    // (If the field can't show the reference, a relocation line after it still
+    // can.)
+    def symbolic_operands:
+      symbolize
+        && (match refs
+            | [r :: Ref, & _]:
+                a64.symbolize(opcode, operands, A64Symbolic(names.expr(r.expr)), ~quirk: quirk)
+            | ~else: #false)
+    def text = a64_printer.instruction(address, word, opcode, symbolic_operands || operands, quirk)
+    line(
+      address, if raw_bytes | word_column(word) | "", text,
+      match target
+      | loc :: Location: " <" ++ names.location_display(loc) ++ ">"
+      | ~else: "")
+    write_relocations(relocations)
+
+  override method x86_instruction(
+    offset, address :: Nat, bytes :: Bytes, mnemonic, operands :: List, encoding,
+    relocations :: List, refs :: List, target :: maybe(Location),
+  ):
+    def symbolic_operands:
+      if symbolize
+      | for values(ops = operands) (r :~ Ref in refs):
+          // (Likewise.)
+          x86_symbolize(
+            ops, encoding, r.field :~ Nat, X64Symbolic(names.expr(r.expr)), ~relocated: #true)
+            || ops
+      | operands
+    def text = x64_printer.instruction(address, bytes, mnemonic, symbolic_operands, encoding)
+    line(
+      address, if raw_bytes | byte_column(bytes) ++ "\t" | "", text,
+      match target
+      | loc :: Location:
+          if x64_branch_target(operands)
+          | " <" ++ names.location_display(loc) ++ ">"
+          | "\t# " ++ hex(names.address_of(loc)) ++ " <" ++ names.location_display(loc) ++ ">"
+      | ~else: "")
+    write_relocations(relocations)
+
+  override method unknown_instruction(
+    offset, address :: Nat, bytes :: Bytes, relocations :: List,
+  ):
+    if names.arch == #'aarch64
+    | def word = u32_ref(bytes, 0, #false)
+      line(
+        address, if raw_bytes | word_column(word) | "", a64_printer.unknown(address, word), "")
+    | line(
+        address, if raw_bytes | byte_column(bytes) ++ "\t" | "",
+        x64_printer.unknown(address, bytes), "")
+    write_relocations(relocations)
+
+  override method data(
+    offset, address :: Nat, size :: Nat, bytes :: maybe(Bytes), relocations :: List, refs,
+  ):
+    def bstr :~ Bytes = bytes || Bytes.make(size, 0)
+    if names.arch == #'aarch64
+    | write_words(bstr, address)
+    | for (k in 0 .. (size + 7) div 8):
+        def chunk = bstr.subbytes(8 * k, math.min(size, 8 * k + 8))
+        line(
+          address + 8 * k, if raw_bytes | byte_column(chunk) ++ "\t" | "",
+          ".byte\t"
+            ++ String.append(
+              & for List (c in chunk, i in 0 ..):
+                (if i > 0 | ", 0x" | "0x") ++ hex_padded(c, 2)),
+          "")
+    write_relocations(relocations)
+
+  // A `.word` for each full word, and a `.byte` for each byte after them.
+  private method write_words(bstr :~ Bytes, address :~ Int) :~ Void:
+    def size = bstr.length()
+    recur loop(pos :~ Int = 0):
+      cond
+      | pos + 4 <= size:
+          def v = u32_ref(bstr, pos, #false)
+          line(
+            address + pos, if raw_bytes | word_column(v) | "", ".word\t0x" ++ hex_padded(v, 8),
+            "")
+          loop(pos + 4)
+      | pos < size:
+          def digits = hex_padded(bstr[pos], 2)
+          line(
+            address + pos, if raw_bytes | digits ++ "           \t" | "", ".byte\t0x" ++ digits,
+            "")
+          loop(pos + 1)
+      | ~else: #void
+
+  private method line(
+    address :~ Int, raw :~ String, text :~ String, comment :~ String,
+  ) :~ Void:
+    def a = hex_digits(address)
+    def n = a.length()
+    when n < 8
+    | rkt.#{write-string}("        ", out, 0, 8 - n)
+    write(rkt.#{string-append}(a, ": ", raw, text, comment, "\n"))
+
+  private method write_relocations(rs :~ List) :~ Void:
+    when show_relocations
+    | for (r :~ Relocation in rs):
+        // A scattered relocation shows the addresses it refers to (as the
+        // nearest labels), without the value in place.
+        def sym :~ String:
+          match [r.address, r.symbol]
+          | [a :: Int, _]: names.address_display(a)
+          | [_, s :: Bytes]: names.display(s)
+          | ~else: "*ABS*"
+        def minus :~ String:
+          match [r.minus_address, r.minus]
+          | [a :: Int, _]:
+              def t = names.address_display(a)
+              if t.contains("+") || t.contains("-") | "-(" ++ t ++ ")" | "-" ++ t
+          | [_, m :: Bytes]: "-" ++ names.display(m)
+          | ~else: ""
+        def addend = (if r.address | "" | hex_signed(r.addend))
+        write(
+          rkt.#{string-append}(
+            "\t\t", names.padded_address(section.address + r.offset), ":  ", r.type_name, "\t", sym,
+            minus, addend, "\n"))
+
+//==============================================================================
+
+fun word_column(word :~ Int) :~ String:
+  hex_padded(word, 8) ++ "     \t"
+
+def byte_digits :~ Array:
+  for Array (b in 0 .. 256): hex_padded(b, 2)
+
+// Bytes as `xx xx xx`, padded to the width of ten.
+fun byte_column(b :~ Bytes) :~ String:
+  def n = b.length()
+  def s = rkt.#{make-string}(math.max(29, 3 * n - 1), Char" ")
+  for (i in 0 .. n):
+    rkt.#{string-copy!}(s, 3 * i, byte_digits[b[i]])
+  rkt.#{string->immutable-string}(s)

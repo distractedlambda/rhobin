@@ -1,0 +1,24 @@
+#lang rhombus/static
+
+// The value in place at a relocation, for relocations without an explicit addend.
+
+import:
+  rhobin/common/binary open
+
+export:
+  in_place
+  sign_extend
+
+fun sign_extend(v :~ Int, width :~ Int) :~ Int:
+  if v bits.and (1 bits.(<<) (width - 1)) != 0
+  | v - (1 bits.(<<) width)
+  | v
+
+// The signed number of `size` bytes at `offset`, or 0 if it isn't all there.
+fun in_place(content :~ Bytes, offset :~ Int, size :~ Int, big :~ Boolean) :~ Int:
+  cond
+  | offset + size > content.length(): 0
+  | size == 8: s64_ref(content, offset, big)
+  | size == 4: s32_ref(content, offset, big)
+  | size == 2: sign_extend(u16_ref(content, offset, big), 16)
+  | ~else: sign_extend(content[offset], 8)

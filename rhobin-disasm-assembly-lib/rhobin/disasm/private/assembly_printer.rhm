@@ -1,0 +1,270 @@
+#lang rhombus/static
+
+// The visitor, which keeps the listing (since which labels to make, among other
+// things, depends on all of it), and has it written at the end.
+
+import:
+  "model.rhm" open
+  "writer.rhm" open
+  rhobin/common/list open
+  rhobin/disasm/private/instruction open
+  rhobin/disasm/private/names open
+  rhobin/disasm/relocation open
+  rhobin/disasm/target open
+  rhobin/disasm/visitor open
+  rhobin/macho/command.Version
+
+export:
+  AssemblyPrinter
+
+class AssemblyPrinter(
+  private out :~ Port.Output,
+  private aliases :~ Boolean,
+  private syntax :~ Any.of(#'att, #'intel),
+  private listing :~ Listing,
+):
+  extends ListingVisitor
+
+  // The assembly is written to `out` by `finish`, with instructions as their
+  // preferred aliases (if `aliases`), and in the given x86 syntax.
+  constructor (
+    out :: Port.Output,
+    ~aliases: aliases :: Any.to_boolean = #true,
+    ~syntax: syntax :: Any.of(#'att, #'intel) = #'att,
+  ):
+    super()(out, aliases, syntax, Listing())
+
+  // An LLVM target triple for assembling the assembly, once the target has been
+  // visited.
+  property triple :: String:
+    // Whether it's an ELF object for an ABI with 32-bit pointers on a 64-bit
+    // machine (x32 or ILP32).
+    def is_elf32 = listing.cls == #'elf32
+    match [listing.format, listing.arch]
+    | [#'elf, #'aarch64]:
+        (if listing.byte_order == #'big | "aarch64_be" | "aarch64") ++ "-linux-gnu"
+          ++ (if is_elf32 | "_ilp32" | "")
+    | [#'elf, #'x86_64]: "x86_64-linux-gnu" ++ (if is_elf32 | "x32" | "")
+    | [#'elf, #'x86]: "i386-linux-gnu"
+    | [#'macho, #'aarch64]: "arm64-apple-macos"
+    | [#'macho, #'x86_64]: "x86_64-apple-macos"
+    | [#'macho, #'x86]: "i386-apple-macos"
+    | [_, #'aarch64]: "aarch64"
+    | [_, #'x86_64]: "x86_64"
+    | ~else: "i386"
+
+  override method set_target(format :: Format, arch :: Arch):
+    listing.format := format
+    listing.arch := arch
+
+  override method set_elf_target(
+    arch :: Arch, ~cls: cls = #'elf64, ~byte_order: byte_order = #'little,
+  ):
+    set_target(#'elf, arch)
+    listing.cls := cls
+    listing.byte_order := byte_order
+
+  override method set_macho_target(
+    arch :: Arch,
+    ~cls: cls = #'macho64,
+    ~byte_order: byte_order = #'little,
+    ~flags: flags :: Set = Set{},
+  ):
+    set_target(#'macho, arch)
+    listing.cls := cls
+    listing.byte_order := byte_order
+    listing.flags := flags
+
+  override method macho_build_version(
+    platform, min_os :: Version, ~sdk: sdk :: Version = Version(0), ~tools: tools = [],
+  ):
+    match build_version_directive(platform, min_os, sdk)
+    | s :: String: listing.versions.add(s)
+    | ~else: #void
+
+  override method macho_version_min(
+    platform, min_os :: Version, ~sdk: sdk :: Version = Version(0),
+  ):
+    listing.versions.add(version_min_directive(platform, min_os, sdk))
+
+  //----------------------------------------------------------------------------
+  // Sections
+
+  private method add_section(s :~ Sec) :~ Sec:
+    listing.sections.add(s)
+    s
+
+  // (Of raw code.)
+  override method section(
+    name :: Bytes,
+    ~index: index :: Nat = 0,
+    ~address: address :: Nat = 0,
+    ~size: size :: Nat = 0,
+    ~code: code :: Boolean = #false,
+  ):
+    add_section(Sec(name, index, address, size, code))
+
+  override method elf_section(
+    name :: Bytes,
+    ~index: index :: Nat = 0,
+    ~type: type = #'progbits,
+    ~flags: flags :: Set = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: Nat = 1,
+    ~size: size :: Nat = 0,
+    ~entry_size: entry_size :: Nat = 0,
+    ~code: code :: Boolean = #false,
+  ):
+    add_section(ElfSec(name, index, address, size, code, type, flags, alignment, entry_size))
+
+  override method macho_section(
+    segment_name :: Bytes,
+    name :: Bytes,
+    ~index: index :: Nat = 0,
+    ~type: type = #'regular,
+    ~attributes: attributes :: Set = Set{},
+    ~address: address :: Nat = 0,
+    ~alignment: alignment :: Nat = 1,
+    ~size: size :: Nat = 0,
+    ~reserved2: reserved2 :: Nat = 0,
+    ~code: code :: Boolean = #false,
+  ):
+    add_section(
+      MachoSec(
+        name, index, address, size, code, segment_name, type, attributes, alignment, reserved2))
+
+  // (Assembly expresses only the links of sections with SHF_LINK_ORDER.)
+  override method set_elf_link(section :: ElfSec, link :: ElfSec):
+    when section.flags.contains(#'link_order)
+    | section.link := link
+      link.is_linked := #true
+
+  //----------------------------------------------------------------------------
+  // Symbols
+
+  private method add_symbol(sym :~ Sym) :~ Sym:
+    listing.symbols.add(sym)
+    sym
+
+  // (Of raw code.)
+  override method symbol(
+    name :: Bytes,
+    ~location: location :: maybe(Location) = #false,
+    ~address: address :: maybe(Nat) = #false,
+  ):
+    add_symbol(RawSym(name, address || 0))
+
+  override method elf_symbol(
+    name :: Bytes,
+    ~location: location = #false,
+    ~address: address = #false,
+    ~section: section = #'undefined,
+    ~value: value :: Nat = 0,
+    ~size: size :: Nat = 0,
+    ~type: type = #'notype,
+    ~binding: binding = #'local,
+    ~visibility: visibility = #'default,
+    ~other: other :: Nat = 0,
+  ):
+    add_symbol(ElfSym(name, section, value, size, type, binding, visibility, other))
+
+  override method macho_symbol(
+    name :: Bytes,
+    ~location: location = #false,
+    ~address: address = #false,
+    ~section: section = #'undefined,
+    ~value: value :: Nat = 0,
+    ~external: external :: Boolean = #false,
+    ~private_external: private_external :: Boolean = #false,
+    ~description: description :: Nat = 0,
+  ):
+    add_symbol(
+      MachoSym(
+        name, section, value, external, private_external, description,
+        !external && is_generated_name(name)))
+
+  override method elf_group(
+    signature :: ElfSym, members :: List.of(ElfSec), ~comdat: comdat :: Boolean = #true,
+  ):
+    for (m in members):
+      m.group := [signature.name, comdat]
+
+  override method elf_address_significant(symbols :: List.of(ElfSym)):
+    listing.address_significant.add(symbols)
+
+  override method macho_indirect_symbols(section :: MachoSec, symbols :: List):
+    section.indirect_symbols := symbols
+
+  override method lines(section :: Sec):
+    LineRecorder(section, listing.format, listing.has_atoms)
+
+  override method finish():
+    Writer(out, listing, aliases, syntax).run()
+    out.flush()
+    #void
+
+//==============================================================================
+class LineRecorder(section :~ Sec, format :~ Format, has_atoms :~ Boolean):
+  extends SectionVisitor
+
+  private method add(line :~ Line) :~ Void:
+    section.lines.add(line)
+    when section.code
+    | section.line_starts.add(line.offset)
+
+  // Notes which atom a line is in.
+  private method add_to_atom(offset :~ Int) :~ Void:
+    when has_atoms && section.code
+    | section.atoms[offset] := section.atom
+
+  override method label(offset :: Nat, address, symbol :: Sym):
+    add(Label(offset, symbol))
+    def is_local:
+      match symbol
+      | sym :: ElfSym: sym.binding == #'local
+      | sym :: MachoSym:
+          when sym.starts_atom
+          | section.atom := section.atom + 1
+          has_atoms && !sym.is_generated
+      | ~else: #true
+    when is_local && !section.local_symbols.has_key(offset)
+    | section.local_symbols[offset] := symbol
+
+  override method aarch64_instruction(
+    offset :: Nat, address :: Nat, word :: Int, opcode :: Symbol, operands :: List, quirk,
+    relocations :: List, refs :: List, target :: maybe(Location),
+  ):
+    add(
+      Instruction(
+        offset, address, relocations, A64(address, word, opcode, operands, quirk), refs, target))
+    add_to_atom(offset)
+
+  override method x86_instruction(
+    offset :: Nat, address :: Nat, bytes :: Bytes, mnemonic, operands :: List, encoding,
+    relocations :: List, refs :: List, target :: maybe(Location),
+  ):
+    add(
+      Instruction(
+        offset, address, relocations, X64(address, bytes, mnemonic, operands, encoding), refs,
+        target))
+    add_to_atom(offset)
+
+  override method unknown_instruction(
+    offset :: Nat, address :: Nat, bytes :: Bytes, relocations :: List,
+  ):
+    add(Unknown(offset, address, relocations, bytes))
+    add_to_atom(offset)
+
+  override method data(
+    offset :: Nat, address, size :: Nat, bytes :: maybe(Bytes), relocations :: List, refs :: List,
+  ):
+    add(Data(offset, size, bytes, list_to_array(relocations), refs))
+    add_to_atom(offset)
+
+  override method trailing_relocations(relocations :: List):
+    section.trailing_relocations := relocations
+
+  override method finish():
+    when section.code
+    | section.line_starts.add(section.size)
+    add_to_atom(section.size)

@@ -6,24 +6,23 @@
 // survive regenerating the fixtures.
 
 import:
-  lib("racket/base.rkt") as rkt
-  rhobin/elf
-  rhobin/macho
-  rhobin/aarch64
-  rhobin/x86
-  rhobin/disasm
-  lib("rhobin/disasm/private/demangle.rhm").command_words
   "common.rhm" open
-
-fun listing(name :: String, ~demangle: demangle = #false) :: disasm.Listing:
-  disasm.disassemble(load(name), ~demangle: demangle)
+  lib("racket/base.rkt") as rkt
+  lib("rhobin/disasm/private/command_words.rhm").command_words
+  rhobin/disasm/demangle open
+  rhobin/disasm/relocation open
+  rhobin/disasm/target.Arch
+  rhobin/elf/decode as elf_decode
+  rhobin/elf/visitor as elf_visitor
+  rhobin/macho/decode as macho_decode
+  rhobin/macho/visitor as macho_visitor
 
 fun text(
   name :: String,
   ~demangle: demangle = #false,
   ~syntax: syntax = #'att,
 ) :: String:
-  listing(name, ~demangle: demangle).to_string(~relocations: #true, ~syntax: syntax)
+  object_code(name).text(~relocations: #true, ~demangle: demangle, ~syntax: syntax)
 
 // The instruction lines of a listing's text (with their tab-separated
 // address-and-bytes, mnemonic, and operands).
@@ -50,39 +49,45 @@ def elf_fixtures :: List.of(String):
 // Labels
 
 // Every function symbol of a code section has a label.
-fun function_names(obj) :: List.of(ImmutableBytes):
-  match obj
-  | e :: elf.Object:
-      for List:
-        each s: e.sections
-        skip_when !(s is_a elf.SymbolTableSection)
-        each sym :: elf.Symbol: (s :~ elf.SymbolTableSection).symbols
-        skip_when sym.type != #'func
-        sym.name
-  | m :: macho.Object:
-      def secs = m.sections
-      for List:
-        each sym: m.symbols
-        skip_when !(sym is_a macho.Symbol)
-        def s :~ macho.Symbol = sym
-        skip_when !(s.section is_a Nat)
-        def sec :~ macho.Section = secs[s.section]
-        skip_when !sec.attributes.contains(#'pure_instructions)
-        s.name
+class ElfFunctions():
+  extends elf_visitor.ObjectVisitor
+  field found :: MutableList: MutableList()
+  override method symbol(table, name, ~type: type, ~& _):
+    when type == #'func
+    | found.add(name)
+  override method finish(): found.snapshot()
 
-fun label_names(l :: disasm.Listing) :: Set:
-  for Set:
-    each s :: disasm.Section: l.sections
-    each line: s.lines
-    skip_when !(line is_a disasm.Label)
-    (line :~ disasm.Label).name
+class MachoFunctions():
+  extends macho_visitor.ObjectVisitor
+  field found :: MutableList: MutableList()
+  // Whether it has code.
+  override method section(segment, segment_name, name, ~attributes: attributes :: Set, ~& _):
+    attributes.contains(#'pure_instructions)
+  override method symbol(name, ~section: section, ~& _):
+    when section == #true
+    | found.add(name)
+  override method finish(): found.snapshot()
+
+fun function_names(bstr :: Bytes) :: List.of(ImmutableBytes):
+  if bstr[0] == 0x7F
+  | elf_decode.decode(bstr, ElfFunctions())
+  | macho_decode.decode(bstr, MachoFunctions())
+
+fun label_names(code :: Code) :: Set:
+  // The names of symbols, in the order in which they're visited.
+  def names :: List:
+    for List (c :: Call in code.calls):
+      skip_when c.name != #'elf_symbol && c.name != #'macho_symbol
+      c.args[0]
+  for Set (c :: Call in code.calls):
+    skip_when c.name != #'label
+    names[(c.args[2] :: Sym).index]
 
 check:
   for List:
     each name: fixture_names
-    def l = listing(name)
-    def labels = label_names(l)
-    each f: function_names(load(name))
+    def labels = label_names(object_code(name))
+    each f: function_names(fixture_bytes(name))
     skip_when labels.contains(f)
     [name, f]
   ~is []
@@ -102,33 +107,61 @@ check:
 //==============================================================================
 // Relocations
 
-// Every relocation of a code section belongs to one line, and every one that
-// applies to a field (all but the markers of TLS descriptor calls) replaces
-// that field with an expression.
+// The relocations and references of a recorded instruction.
+fun instruction_references(c :: Call) :: values(List.of(Relocation), List.of(Ref)):
+  if c.name == #'aarch64_instruction || c.name == #'x86_instruction
+  | def n = c.args.length()
+    values(c.args[n - 3], c.args[n - 2])
+  | values([], [])
+
+// The types of the relocations of instructions that no reference expresses.
+fun unreferenced(sec :: SectionLines) :: List.of(String):
+  for List:
+    each c in sec.lines
+    def (relocations, refs) = instruction_references(c)
+    each r in relocations
+    skip_when (for any (ref in refs): ref.relocation === r)
+    r.type_name
+
+// Every relocation of a code section belongs to the line whose bytes it applies
+// to, ...
 check:
   for List:
     each name: fixture_names
-    each s :: disasm.Section: listing(name).sections
-    skip_when !s.code
+    def code = object_code(name)
+    // (Mach-O has pairs that count as one.)
+    def counts:
+      for List ([_, _, relocations :: List] in code_sections(fixture_bytes(name))):
+        relocations.length()
     def attached:
-      for values(n = 0) (line in s.lines):
-        match line
-        | c :: disasm.Code: n + c.relocations.length()
-        | d :: disasm.Data: n + d.relocations.length()
-        | ~else: n
-    def unreferenced:
+      for List (sec in section_lines(code)):
+        skip_when !sec.is_code
+        for values(n = 0) (rs in sec.relocations): n + rs.length()
+    def misplaced:
       for List:
-        each line: s.lines
-        skip_when !(line is_a disasm.Code)
-        def c :~ disasm.Code = line
-        each r :: disasm.Relocation: c.relocations
-        skip_when r.type_name.contains("TLSDESC_CALL")
-        skip_when (for any (ref :: disasm.Ref in c.refs): ref.relocation == r)
-        r.type_name
-    each problem:
-      [& (if attached == s.relocations.length() | [] | [[name, "unattached"]]),
-       & unreferenced.map(fun (t): [name, t])]
-    problem
+        each sec in section_lines(code)
+        each c in sec.lines
+        def (relocations, _) = instruction_references(c)
+        def start :: Nat = c.args[0]
+        def size:
+          if c.name == #'x86_instruction | (c.args[2] :: Bytes).length() | 4
+        each r in relocations
+        skip_when start <= r.offset && r.offset < start + size
+        r
+    skip_when misplaced == [] && (name.contains("apple") || attached == counts)
+    [name, attached, counts, misplaced]
+  ~is []
+
+// ... and every one that applies to a field (all but the markers of TLS
+// descriptor calls) replaces that field with an expression.
+check:
+  for List:
+    each name: fixture_names
+    each sec: section_lines(object_code(name))
+    skip_when !sec.is_code
+    each type: unreferenced(sec)
+    skip_when type.contains("TLSDESC_CALL")
+    [name, type]
   ~is []
 
 // In the relocation fixtures, only the relocations without a specifier in
@@ -136,13 +169,9 @@ check:
 check:
   for List:
     each name: reloc_fixture_names
-    each s :: disasm.Section: listing(name).sections
-    each line: s.lines
-    skip_when !(line is_a disasm.Code)
-    def c :~ disasm.Code = line
-    each r :: disasm.Relocation: c.relocations
-    skip_when (for any (ref :: disasm.Ref in c.refs): ref.relocation == r)
-    r.type_name
+    each sec: section_lines(object_code(name))
+    each type: unreferenced(sec)
+    type
   ~is ["R_X86_64_TLSDESC_CALL", "R_AARCH64_TLSDESC_CALL", "R_AARCH64_TLSGD_ADR_PAGE21",
        "R_AARCH64_TLSLD_ADD_LO12_NC"]
 
@@ -153,8 +182,9 @@ check:
                 "relocs-i386-linux-gnu.o"]
     def types:
       for Set:
-        each s :: disasm.Section: listing(name).sections
-        each r :: disasm.Relocation: s.relocations
+        each sec: section_lines(object_code(name))
+        each rs: sec.relocations
+        each r :: Relocation: rs
         skip_when !r.pc_relative
         r.type_name
     types.to_list().sort(fun (a :: String, b :: String): a < b)
@@ -278,7 +308,7 @@ check:
                         ["locals-aarch64-linux-gnu.o", "\t.reloc ., R_AARCH64_CALL26, local_fn\n"],
                         ["locals-aarch64-linux-gnu.o",
                          "\t.reloc ., R_AARCH64_ADR_PREL_PG_HI21, local_str\n"]]
-    skip_when listing(name).to_assembly().contains(part)
+    skip_when object_code(name).assembly().contains(part)
     [name, part]
   ~is []
 
@@ -288,9 +318,9 @@ check:
 // and in Intel syntax, an instruction with a difference of symbols is in
 // AT&T syntax, which LLVM can parse.
 check:
-  def l = listing("relocs-i386-apple-macos10.7.o")
-  def a = l.to_assembly()
-  def intel = l.to_assembly(~syntax: #'intel)
+  def code = object_code("relocs-i386-apple-macos10.7.o")
+  def a = code.assembly()
+  def intel = code.assembly(~syntax: #'intel)
   [a.contains("\tcalll\t_g+0x4\n"), a.contains("\tmovl\t_var+0x8, %eax\n"),
    a.contains("\tmovl\t_var-Ldis0_37(%ecx), %eax\n"),
    a.contains("\tmovl\t_lvar-Ldis0_37+0x4(%ecx), %eax\n"),
@@ -308,7 +338,7 @@ check:
 check:
   for List:
     each name: ["c-O2-i386-linux-gnu.o", "cc-O2-i386-linux-gnu.o", "vec-avx512-i386-linux-gnu.o"]
-    each line: listing(name).to_assembly().split("\n")
+    each line: object_code(name).assembly().split("\n")
     skip_when !line.contains("R_386_GOTOFF")
     [name, line]
   ~is []
@@ -324,8 +354,7 @@ check:
   for List:
     each name: fixture_names
     skip_when !name.starts_with("cc-")
-    def l = listing(name, ~demangle: toy_demangle)
-    def t = l.to_string(~relocations: #true)
+    def t = text(name, ~demangle: toy_demangle)
     def prefix = if name.contains("apple") | "_" | ""
     each problem:
       [& (if t.contains("<demangled(" ++ prefix ++ "_ZN6shapes10total_areaEPKPKNS_5ShapeEi)>:")
@@ -342,27 +371,25 @@ check:
                      line.starts_with("\t\t")
                        && line.contains("\tdemangled(" ++ prefix ++ "_Z7checkedi)"))
           | []
-          | ["relocation"]),
-       & (if l.to_assembly().contains("demangled(") | ["assembly"] | [])]
+          | ["relocation"])]
     [name, problem]
   ~is []
 
 // The names that the text shows, for a demangling filter: each once, in
 // the order of their first appearance.
 check:
-  def l = disasm.disassemble_bytes(
-    #"\x00\x00\x00\x14\x00\x00\x00\x94",
-    ~arch: #'aarch64,
-    ~symbols: {"b": 4, "a": 0, "c": 4, "z": 0x100})
-  l.names
+  def code:
+    raw_code(
+      #"\x00\x00\x00\x14\x00\x00\x00\x94",
+      ~arch: #'aarch64,
+      ~symbols: {"b": 4, "a": 0, "c": 4, "z": 0x100})
+  code.visit(NameCollector())
   ~is [#"a", #"b", #"c"]
 
 check:
-  def names = listing("cc-O2-x86_64-linux-gnu.o").names
-  [names.contains(#"_Z7checkedi"),
-   names.length() == (for Set (n in names): n).length(),
-   names == listing("cc-O2-x86_64-linux-gnu.o").names]
-  ~is [#true, #true, #true]
+  def names :: List = object_code("cc-O2-x86_64-linux-gnu.o").visit(NameCollector())
+  [names.contains(#"_Z7checkedi"), names.length() == (for Set (n in names): n).length()]
+  ~is [#true, #true]
 
 // A real demangler: `llvm-cxxfilt` as a filter (stripping Mach-O's leading
 // underscore).
@@ -373,10 +400,9 @@ when cxxfilt
     for List:
       each name: ["cc-O0-aarch64-linux-gnu.o", "cc-O0-x86_64-linux-gnu.o",
                   "cc-O0-arm64-apple-macos11.o", "cc-O0-x86_64-apple-macos11.o"]
-      def l0 = listing(name)
+      def names = object_code(name).visit(NameCollector())
       def args = if name.contains("apple") | ["-_"] | []
-      def l = l0.with_demangle(disasm.filter_demangler(cxxfilt :~ Path, args, l0.names))
-      def t = l.to_string()
+      def t = text(name, ~demangle: filter_demangler(cxxfilt :~ Path, args, names))
       each part: ["<shapes::total_area(shapes::Shape const* const*, int)>:",
                   "\tchecked(int)", "accumulate<int>(int const*, int)"]
       skip_when t.contains(part)
@@ -410,38 +436,28 @@ when cxxfilt && racket
 //==============================================================================
 // Choosing sections
 
-check:
-  def l = disasm.disassemble(load("c-O2-aarch64-linux-gnu.o"), ~sections: [".rodata"])
-  for List (s :: disasm.Section in l.sections):
-    skip_when !s.code
-    s.name
-  ~is [#".rodata"]
-
-fun code_section_names(l :: disasm.Listing) :: List:
-  for List (s :: disasm.Section in l.sections):
-    skip_when !s.code
-    s.full_name
+fun code_section_names(bstr :: Bytes, sections) :: List:
+  for List (sec in section_lines(object_code(bstr, ~sections: sections))):
+    skip_when !sec.is_code
+    sec.name
 
 check:
-  code_section_names(
-    disasm.disassemble(load("c-O2-arm64-apple-macos11.o"), ~sections: ["__DATA,__data"]))
-  ~is [#"__DATA,__data"]
+  [code_section_names(fixture_bytes("c-O2-aarch64-linux-gnu.o"), [".rodata"]),
+   code_section_names(fixture_bytes("c-O2-arm64-apple-macos11.o"), ["__DATA,__data"])]
+  ~is [[#".rodata"], [#"__DATA,__data"]]
 
 // For Mach-O, a name with a comma is a segment's and a section's, and one
 // without a comma a section's in any segment; a predicate gets the full
 // names, once for each section.
 check:
-  def obj = load("cc-O2-arm64-apple-macos11.o")
+  def obj = fixture_bytes("cc-O2-arm64-apple-macos11.o")
   def seen = MutableList()
-  def from_predicate:
-    disasm.disassemble(
-      obj,
-      ~sections: fun (n :: Bytes):
-                   seen.add(n)
-                   n == #"__DATA,__const")
-  [code_section_names(disasm.disassemble(obj, ~sections: ["__const", "__StaticInit"])),
-   code_section_names(disasm.disassemble(obj, ~sections: [#"__DATA,__const", "__TEXT,__text"])),
-   code_section_names(from_predicate),
+  fun is_selected(n :: Bytes):
+    seen.add(n)
+    n == #"__DATA,__const"
+  [code_section_names(obj, ["__const", "__StaticInit"]),
+   code_section_names(obj, [#"__DATA,__const", "__TEXT,__text"]),
+   code_section_names(obj, is_selected),
    seen.length() == (for Set (n in seen): n).length(),
    seen.contains(#"__TEXT,__text"),
    seen.contains(#"__text")]
@@ -454,124 +470,101 @@ check:
 // Raw code
 
 fun text_bytes(name :: String) :: Bytes:
-  for values(b = #"") (s :: disasm.Section in listing(name).sections):
-    final_when s.code
-    match load(name)
-    | e :: elf.Object: (e.sections[s.index] :~ elf.RawSection).content
-    | ~else: b
+  def [[_, content, _], & _] = code_sections(fixture_bytes(name))
+  content
 
 check:
   def code = text_bytes("c-O2-aarch64-linux-gnu.o")
-  def l = disasm.disassemble_bytes(
-    code,
-    ~arch: #'aarch64,
-    ~address: 0x10000,
-    ~symbols: {"start": 0x10000, #"before": 0x8000, "middle": 0x10040})
-  def t = l.to_string()
+  def raw:
+    raw_code(
+      code,
+      ~arch: #'aarch64,
+      ~address: 0x10000,
+      ~symbols: {"start": 0x10000, #"before": 0x8000, "middle": 0x10040})
+  def t = raw.text()
   [t.contains("\n0000000000010000 <start>:\n"),
    t.contains("\n0000000000010040 <middle>:\n"),
    has_instruction(t, "<middle+0x"),
    // `bl` with an unrelocated field targets itself.
    has_instruction(t, "\tbl\t0x"),
-   (l.sections[0] :~ disasm.Section).lines.length() > code.length() div 4]
+   instruction_lines(t).length() == code.length() div 4]
   ~is [#true, #true, #true, #true, #true]
 
-// The bytes of raw code, from its lines.
-fun raw_bytes(l :: disasm.Listing) :: Bytes:
-  def out = Port.Output.open_bytes()
-  for (line in (l.sections[0] :~ disasm.Section).lines):
-    match line
-    | c :: disasm.Code:
-        match c.instruction
-        | i :: aarch64.Instruction:
-            out.write_bytes(
-              Bytes.make(1, i.word bits.and 0xFF)
-                ++ Bytes.make(1, (i.word bits.(>>) 8) bits.and 0xFF)
-                ++ Bytes.make(1, (i.word bits.(>>) 16) bits.and 0xFF)
-                ++ Bytes.make(1, (i.word bits.(>>) 24) bits.and 0xFF))
-        | i :: x86.Instruction: out.write_bytes(i.bytes)
-    | d :: disasm.Data: out.write_bytes(d.bytes || Bytes.make(d.size, 0))
-    | ~else: #void
-  out.get_bytes()
+// Whether the assembly of raw code reassembles to the same bytes, without
+// relocations.
+fun round_trips(bstr :: Bytes, raw :: Code, ~& options) :: Boolean:
+  match code_sections(assemble(raw.assembly(~& options), raw.triple ++ "-linux-gnu"))
+  | [[#".text", content, []], & _]: content == bstr.snapshot()
+  | ~else: #false
 
-// Raw code reassembles to the same bytes.
 when llvm_mc
 | check:
     for List:
-      each [name, arch]: [["c-O2-aarch64-linux-gnu.o", #'aarch64],
-                          ["c-O0-aarch64-linux-gnu.o", #'aarch64],
-                          ["c-O2-x86_64-linux-gnu.o", #'x86_64],
-                          ["cc-O0-x86_64-linux-gnu.o", #'x86_64]]
-      def code = text_bytes(name)
-      def l:
-        disasm.disassemble_bytes(code, ~arch: arch, ~address: 0x400000, ~symbols: {"f": 0x400010})
-      def obj :~ elf.Object = assemble(l.to_assembly(), l.triple ++ "-linux-gnu")
-      def [text :: elf.RawSection, _, ...]:
-        for List (s in obj.sections):
-          skip_when !(s.name is_now #".text")
-          s
-      skip_when text.content == code
+      each [name, arch :: Arch]: [["c-O2-aarch64-linux-gnu.o", #'aarch64],
+                                  ["c-O0-aarch64-linux-gnu.o", #'aarch64],
+                                  ["c-O2-x86_64-linux-gnu.o", #'x86_64],
+                                  ["cc-O0-x86_64-linux-gnu.o", #'x86_64]]
+      def bstr = text_bytes(name)
+      skip_when round_trips(
+        bstr, raw_code(bstr, ~arch: arch, ~address: 0x400000, ~symbols: {"f": 0x400010}))
       name
     ~is []
 
 // The assembly of raw code names targets with its symbols: those inside
 // as their labels, and those outside as symbols set to their addresses;
 // it still reassembles to the same bytes.
+def raw_aarch64_bytes:
+  #"\xFD\x7B\xBF\xA9" // stp x29, x30, [sp, #-0x10]!
+    ++ #"\x04\x00\x00\x94" // bl .+0x10 (helper)
+    ++ #"\xFD\x7B\xC1\xA8" // ldp x29, x30, [sp], #0x10
+    ++ #"\x00\x3C\x00\x14" // b .+0xf000 (log+0x18)
+    ++ #"\xFF\xFF\xFF\x97" // bl .-0x4 (a label)
+    ++ #"\x00\x05\x80\x52" // mov w0, #0x28 (helper)
+    ++ #"\xC0\x03\x5F\xD6" // ret
+    ++ #"\x00\xE0\xFF\x97" // bl .-0x8000 (start+0x1c)
+
 def raw_aarch64:
-  disasm.disassemble_bytes(
-    #"\xFD\x7B\xBF\xA9" // stp x29, x30, [sp, #-0x10]!
-      ++ #"\x04\x00\x00\x94" // bl .+0x10 (helper)
-      ++ #"\xFD\x7B\xC1\xA8" // ldp x29, x30, [sp], #0x10
-      ++ #"\x00\x3C\x00\x14" // b .+0xf000 (log+0x18)
-      ++ #"\xFF\xFF\xFF\x97" // bl .-0x4 (a label)
-      ++ #"\x00\x05\x80\x52" // mov w0, #0x28 (helper)
-      ++ #"\xC0\x03\x5F\xD6" // ret
-      ++ #"\x00\xE0\xFF\x97", // bl .-0x8000 (start+0x1c)
+  raw_code(
+    raw_aarch64_bytes,
     ~arch: #'aarch64,
     ~address: 0x10000,
     ~symbols: {"entry": 0x10000, "helper": 0x10014, "log": 0x1EFF4, "start": 0x8000})
 
+def raw_x86_64_bytes:
+  #"\xE8\x00\x10\x00\x00" // call .+0x1005 (g+0x5)
+    ++ #"\x74\x02" // je .+4
+    ++ #"\xEB\x01" // jmp .+3 (h)
+    ++ #"\x90" // nop
+    ++ #"\xE9\xF0\xFF\xFF\xFF" // jmp .-0xb (f-0x1)
+    ++ #"\x0F\x84\x00\x00\x00\x00" // je .+6
+    ++ #"\xE9\x00\xF0\xFF\xFF" // jmp .-0xffb
+    ++ #"\xC3" // ret
+
 def raw_x86_64:
-  disasm.disassemble_bytes(
-    #"\xE8\x00\x10\x00\x00" // call .+0x1005 (g+0x5)
-      ++ #"\x74\x02" // je .+4
-      ++ #"\xEB\x01" // jmp .+3 (h)
-      ++ #"\x90" // nop
-      ++ #"\xE9\xF0\xFF\xFF\xFF" // jmp .-0xb (f-0x1)
-      ++ #"\x0F\x84\x00\x00\x00\x00" // je .+6
-      ++ #"\xE9\x00\xF0\xFF\xFF" // jmp .-0xffb
-      ++ #"\xC3", // ret
+  raw_code(
+    raw_x86_64_bytes,
     ~arch: #'x86_64,
     ~address: 0x400000,
     ~symbols: {"f": 0x400000, "g": 0x401000, "h": 0x40000A})
 
 check:
-  def a = raw_aarch64.to_assembly()
+  def a = raw_aarch64.assembly()
   [a.contains("\tbl helper\n"), a.contains("\tb log+0x18\n"), a.contains("\tbl start+0x1c\n"),
    a.contains("\t.set log, . "), a.contains("\t.set start, . ")]
   ~is [#true, #true, #true, #true, #true]
 
 check:
-  def a = raw_x86_64.to_assembly()
+  def a = raw_x86_64.assembly()
   [a.contains("\tcallq\tg+0x5\n"), a.contains("\tjmp\th\n"), a.contains("jmp\th-0xb\n"),
    a.contains("\t.set g, . ")]
   ~is [#true, #true, #true, #true]
 
 when llvm_mc
 | check:
-    for List:
-      each l :~ disasm.Listing: [raw_aarch64, raw_x86_64]
-      each syntax: if l.arch == #'aarch64 | [#'att] | [#'att, #'intel]
-      def obj :~ elf.Object:
-        assemble(l.to_assembly(~syntax: syntax), l.triple ++ "-linux-gnu")
-      def [text :: elf.RawSection, _, ...]:
-        for List (s in obj.sections):
-          skip_when !(s.name is_now #".text")
-          s
-      def code = raw_bytes(l).snapshot()
-      skip_when text.content == code
-      [l.arch, syntax]
-    ~is []
+    [round_trips(raw_aarch64_bytes, raw_aarch64),
+     round_trips(raw_x86_64_bytes, raw_x86_64),
+     round_trips(raw_x86_64_bytes, raw_x86_64, ~syntax: #'intel)]
+    ~is [#true, #true, #true]
 
 //==============================================================================
 // Agreement with `llvm-objdump` on addresses and mnemonics, and on the lines
@@ -599,7 +592,7 @@ when llvm_objdump
       def theirs = rkt.#{string->immutable-string}(rkt.#{bytes->string/utf-8}(out, Char"?"))
       // (Without symbolic operands, for which some instructions print
       // without an alias.)
-      def ours = listing(name).to_string(~relocations: #true, ~symbolize: #false)
+      def ours = object_code(name).text(~relocations: #true, ~symbolize: #false)
       each lines :~ Function:
         // (It doesn't show the addends in place that i386's relocations have.)
         if name.contains("i386") | [mnemonics] | [mnemonics, relocation_lines]

@@ -1,7 +1,7 @@
 #lang rhombus/static
 
-// Round trips of objects through assembly: disassembling each fixture and
-// assembling the listing's assembly with `llvm-mc` gives an object with the
+// Round trips of objects through assembly: assembling a fixture's assembly
+// with `llvm-mc` gives an object with the
 // same code sections, byte for byte, and the same relocations (by offset,
 // type, symbol name, and addend), with aliases on and off (and for x86, in
 // both AT&T and Intel syntax); likewise for its other sections with
@@ -9,7 +9,6 @@
 // without `llvm-mc`.
 
 import:
-  rhobin/disasm
   "common.rhm" open
 
 // Descriptions of the ways in which the round trip of a fixture differs
@@ -20,11 +19,10 @@ fun differences(
   syntax :: Any.of(#'att, #'intel),
   sections :: Function.of_arity(1),
 ) :: List.of(String):
-  def obj = load(name)
-  def l = disasm.disassemble(obj)
-  def obj2 = assemble(l.to_assembly(~aliases: aliases, ~syntax: syntax), l.triple)
-  def a :: List = sections(obj)
-  def b :: List = sections(obj2)
+  def code = object_code(name)
+  def a :: List = sections(fixture_bytes(name))
+  def b :: List:
+    sections(assemble(code.assembly(~aliases: aliases, ~syntax: syntax), code.triple))
   def what:
     name ++ (if aliases | "" | " (no aliases)") ++ (if syntax == #'intel | " (Intel)" | "")
   if a.length() != b.length()
@@ -80,9 +78,9 @@ when llvm_mc
 | check:
     for List:
       each name: fixtures
-      def l = disasm.disassemble(load(name))
-      def before = attributes(load(name))
-      def after = attributes(assemble(l.to_assembly(), l.triple))
+      def code = object_code(name)
+      def before = attributes(fixture_bytes(name))
+      def after = attributes(assemble(code.assembly(), code.triple))
       each d:
         (for List (a in before):
            skip_when after.contains(a)
@@ -99,9 +97,9 @@ check:
   for List:
     each name: fixtures
     skip_when !is_x86(name)
-    def l = disasm.disassemble(load(name))
+    def code = object_code(name)
     fun count(syntax) :: Int:
-      for values(n = 0) (line in l.to_assembly(~syntax: syntax).split("\n")):
+      for values(n = 0) (line in code.assembly(~syntax: syntax).split("\n")):
         if line.contains(".reloc ") | n + 1 | n
     skip_when count(#'intel) == count(#'att)
     name

@@ -1,0 +1,117 @@
+#lang rhombus/static
+
+// Disassembling object files (ELF and Mach-O, for AArch64 and x86) and raw code,
+// by calling the methods of a visitor for their sections, symbols, labels,
+// instructions, and data, where instructions come with the symbolic expressions
+// that their relocations put in them.
+
+import:
+  "private/elf.rhm".ElfSource
+  "private/lines.rhm" open:
+    only:
+      Label
+      Lines
+  "private/macho.rhm".MachoSource
+  rhobin/common/bytes_like open
+  rhobin/common/list open
+  rhobin/disasm/relocation.Location
+  rhobin/disasm/target.Arch
+  rhobin/disasm/visitor open:
+    only:
+      ListingVisitor
+      SectionVisitor
+  rhobin/elf/decode as elf_decode
+  rhobin/macho/decode as macho_decode
+
+export:
+  disassemble
+  disassemble_raw
+
+// The selector of code sections, as a function of a section's full name
+// (with its segment, for Mach-O) and its plain name: a predicate on full
+// names, or a list of names, where a name with a comma is a full name and one
+// without a comma is a plain name.
+fun section_selector(sections :~ maybe(List || Function)) :~ maybe(Function):
+  match sections
+  | #false: #false
+  | f :: Function: fun (full, plain): f(full)
+  | names :: List:
+      def (full_names, plain_names):
+        for values(full :~ Set = Set{}, plain :~ Set = Set{}) (name :: bytes_like in names):
+          if (for any (c in name): c == Char",".to_int())
+          | values(full ++ {name}, plain)
+          | values(full, plain ++ {name})
+      fun (full, plain):
+        full_names.contains(full) || plain_names.contains(plain)
+
+// Disassembles an object file: its code sections (those that are executable, or
+// those that `sections` selects), with labels for its symbols, and with its
+// relocations applied to instructions and data. Returns what the visitor's
+// `finish` does.
+fun disassemble(
+  source :: Bytes || Port.Input,
+  visitor :: ListingVisitor,
+  ~sections: sections :: maybe(List.of(String || Bytes) || Function.of_arity(1)) = #false,
+):
+  def who = "disasm.disassemble"
+  def bstr :~ Bytes:
+    match source
+    | b :: Bytes: b
+    | p :: Port.Input:
+        def out = Port.Output.open_bytes()
+        p.copy_to(out)
+        out.get_bytes()
+  def select = section_selector(sections)
+  def magic = bstr.subbytes(0, math.min(4, bstr.length())).snapshot()
+  match magic
+  | #"\x7FELF": elf_decode.decode(bstr, ElfSource(who, visitor, select))
+  // In either class and byte order.
+  | #"\xFE\xED\xFA\xCE" || #"\xFE\xED\xFA\xCF" || #"\xCE\xFA\xED\xFE" || #"\xCF\xFA\xED\xFE":
+      macho_decode.decode(bstr, MachoSource(who, visitor, select))
+  | ~else: error(~who: who, "not an ELF or Mach-O file")
+
+// Disassembles raw code for an architecture, such as the output of a JIT
+// compiler: the bytes of `bstr`, starting at `address`, with labels for
+// `symbols` (a map from names to addresses), which also name PC-relative targets
+// outside the code. The code is the only section.
+fun disassemble_raw(
+  bstr :: Bytes,
+  visitor :: ListingVisitor,
+  ~arch: arch :: Arch,
+  ~address: address :: Int.in(0, 0xFFFFFFFFFFFFFFFF) = 0,
+  ~symbols: symbols :: Map.of(String || Bytes, Nat) = {},
+):
+  when arch == #'x86 && address > 0xFFFFFFFF
+  | error(
+      ~who: "disasm.disassemble_raw",
+      "address out of range for a 32-bit architecture",
+      error.val(~label: "address", address))
+  def size = bstr.length()
+  def sorted:
+    (for List ((name :: bytes_like, a) in symbols): [a, name])
+      .sort(
+        fun ([a :~ Int, name :~ Bytes], [b :~ Int, other :~ Bytes]):
+          a < b || (a == b && name < other))
+  visitor.set_target(#'raw, arch)
+  def section:
+    visitor.section(#".text", ~index: 0, ~address: address, ~size: size, ~code: #true)
+  def labels:
+    for List ([a :~ Int, name] in sorted):
+      def location = a >= address && a <= address + size && Location(section, a - address)
+      def symbol = visitor.symbol(name, ~location: location, ~address: a)
+      skip_when !location
+      Label(a - address, symbol)
+  match visitor.lines(section)
+  | sv :: SectionVisitor:
+      Lines(
+        ~visitor: sv,
+        ~arch: arch,
+        ~content: bstr,
+        ~address: address,
+        ~size: size,
+        ~code: #true,
+        ~labels: list_to_array(labels),
+        ~locate: fun (a :~ Int): Location(section, a - address),
+      ).visit()
+  | ~else: #void
+  visitor.finish()

@@ -5,25 +5,30 @@
 // section, which a `SectionVisitor` visits. The disassembler calls them, and
 // the listing and assembly printers implement them.
 //
-// Sections are identified by their index in the object (from 0, without ELF's
-// null section), and symbols by their index in its symbol table (likewise). By
-// default, a method does nothing and returns `#false`.
+// What a method returns stands for the section or symbol that it visited, and
+// is passed back wherever something refers to that. By default, a method that's
+// specific to a format calls the general one, if there is one, and any other
+// method does nothing and returns `#false`; so a visitor need only override the
+// ones that matter to it.
+
+import:
+  rhobin/macho/command.Version
 
 export:
   ListingVisitor
   SectionVisitor
 
-// The lines of a section, in order. Each is at an `offset` in the section, and
-// an `address`.
+// The lines of a section, in order, which cover all of its bytes. Each is at an
+// `offset` in the section, and an `address`.
 class SectionVisitor():
   nonfinal
 
-  // The label of a symbol (an index).
+  // The label of a symbol, which comes before the line at the same offset.
   method label(offset, address, symbol): #false
 
   // An instruction, as in the visitors of `rhobin/aarch64/visitor` and
   // `rhobin/x86/visitor`, with:
-  //  - `relocations`, those that apply to its bytes;
+  //  - `relocations`, a list of the `Relocation`s that apply to its bytes;
   //  - `refs`, a list of `Ref`s: the expressions that replace its relocated
   //    fields; and
   //  - `target`, the `Location` of its PC-relative target (a branch target, or
@@ -38,66 +43,82 @@ class SectionVisitor():
   ):
     #false
 
-  // The bytes of a code section that were decoded, but don't encode an
-  // instruction: a word for AArch64.
+  // Bytes of code that don't encode an instruction: a word for AArch64.
   method unknown_instruction(offset, address, bytes, relocations): #false
 
-  // Bytes that aren't instructions: data in a code section, or a partial
-  // instruction at its end, or in a data section. The `bytes` are `#false` in a
-  // section without contents.
-  method data(offset, address, size, bytes, relocations): #false
+  // Bytes that aren't code: data in a code section, or a partial instruction at
+  // its end, or in a data section. The `bytes` are `#false` in a section without
+  // contents.
+  method data(offset, address, size, bytes, relocations, refs): #false
 
-  // Called after the lines of a section.
+  // Relocations at the end of the section or past it, which apply to no line
+  // (such as an R_X86_64_NONE that only refers to a symbol). Visited after the
+  // lines, and only if there are any.
+  method trailing_relocations(relocations): #false
+
+  // Called after everything else in the section.
   method finish(): #void
 
 class ListingVisitor():
   nonfinal
 
-  // What is disassembled, visited before everything else: one of these.
+  // What is disassembled, visited before everything else: a `Format`, and an
+  // `Arch`.
+  method set_target(format, arch): #false
+
   method set_elf_target(
     arch,
     ~cls: cls = #'elf64,
     ~byte_order: byte_order = #'little,
   ):
-    #false
+    set_target(#'elf, arch)
+
   method set_macho_target(
     arch,
     ~cls: cls = #'macho64,
     ~byte_order: byte_order = #'little,
     ~flags: flags = Set{},
   ):
-    #false
-  method set_raw_target(arch): #false
+    set_target(#'macho, arch)
 
   // The versions that a Mach-O object is for, as in `rhobin/macho/visitor`.
-  method macho_build_version(platform, min_os, sdk, tools): #false
-  method macho_version_min(platform, min_os, sdk): #false
+  method macho_build_version(platform, min_os, ~sdk: sdk = Version(0), ~tools: tools = []): #false
+  method macho_version_min(platform, min_os, ~sdk: sdk = Version(0)): #false
 
   //----------------------------------------------------------------------------
-  // Sections, all of them visited before anything that refers to one. Each has
-  // a `size` in memory, and `code` says whether it's disassembled as code.
+  // Sections, all of them visited before anything that refers to one
 
-  // An ELF section with contents, or without any if `type` is `#'nobits`. The
-  // `link` is the index of the section that it links to, if any.
-  method elf_section(
-    index,
+  // A section, with its name as tools print it (`__TEXT,__text`, for Mach-O),
+  // its index in the object (from 0, without ELF's null section), its size in
+  // memory, and whether it's disassembled as code.
+  method section(
     name,
-    type,
+    ~index: index = 0,
+    ~address: address = 0,
+    ~size: size = 0,
+    ~code: code = #false,
+  ):
+    #false
+
+  // An ELF section with contents, or without any if its type is `#'nobits`.
+  method elf_section(
+    name,
+    ~index: index = 0,
+    ~type: type = #'progbits,
     ~flags: flags = Set{},
     ~address: address = 0,
     ~alignment: alignment = 1,
     ~size: size = 0,
     ~entry_size: entry_size = 0,
-    ~link: link = #false,
     ~code: code = #false,
   ):
-    #false
+    section(name, ~index: index, ~address: address, ~size: size, ~code: code)
 
   method macho_section(
-    index,
     segment_name,
     name,
-    type,
+    ~index: index = 0,
+    ~type: type = #'regular,
     ~attributes: attributes = Set{},
     ~address: address = 0,
     ~alignment: alignment = 1,
@@ -105,19 +126,26 @@ class ListingVisitor():
     ~reserved2: reserved2 = 0,
     ~code: code = #false,
   ):
-    #false
+    section(
+      ((segment_name :~ Bytes) ++ #"," ++ (name :~ Bytes)).snapshot(),
+      ~index: index, ~address: address, ~size: size, ~code: code)
 
-  // The only section of raw code.
-  method raw_section(name, address, size): #false
+  // The section that an ELF section links to.
+  method set_elf_link(section, link): #false
 
   //----------------------------------------------------------------------------
   // Symbols, in the order of the symbol table
 
-  // The `section` that defines the symbol is an index, or else as in
-  // `rhobin/elf/visitor`.
+  // A symbol, with the `Location` of its label, or `#false` if it has none, and
+  // its address, or `#false` if it isn't defined.
+  method symbol(name, ~location: location = #false, ~address: address = #false): #false
+
+  // The `section` that defines the symbol is what a method returned for it, or
+  // else as in `rhobin/elf/visitor`.
   method elf_symbol(
-    index,
     name,
+    ~location: location = #false,
+    ~address: address = #false,
     ~section: section = #'undefined,
     ~value: value = 0,
     ~size: size = 0,
@@ -126,42 +154,37 @@ class ListingVisitor():
     ~visibility: visibility = #'default,
     ~other: other = 0,
   ):
-    #false
+    symbol(name, ~location: location, ~address: address)
 
   // The same, for `rhobin/macho/visitor`.
   method macho_symbol(
-    index,
     name,
+    ~location: location = #false,
+    ~address: address = #false,
     ~section: section = #'undefined,
     ~value: value = 0,
     ~external: external = #false,
     ~private_external: private_external = #false,
     ~description: description = 0,
   ):
-    #false
-
-  // A symbol of raw code, in order of address and then of name, which can lie
-  // outside the code.
-  method raw_symbol(index, name, address): #false
+    symbol(name, ~location: location, ~address: address)
 
   //----------------------------------------------------------------------------
   // Whatever refers to symbols
 
-  // An ELF section group: the index of the symbol that identifies it, and those
-  // of its members.
+  // An ELF section group: the symbol that identifies it, and its members.
   method elf_group(signature, members, ~comdat: comdat = #true): #false
 
-  // The indices of the symbols in an ELF object's address-significance table.
+  // The symbols in an ELF object's address-significance table.
   method elf_address_significant(symbols): #false
 
-  // The indirect symbols of a Mach-O section: indices, `#'local`, `#'absolute`,
+  // The indirect symbols of a Mach-O section: symbols, `#'local`, `#'absolute`,
   // or `#'local_absolute`.
   method macho_indirect_symbols(section, symbols): #false
 
-  // Starts the lines of a section, with the relocations that apply to it (a
-  // list of `Relocation`s, sorted by offset), returning a `SectionVisitor` for
-  // them, or `#false` to skip them.
-  method lines(section, relocations) :: maybe(SectionVisitor):
+  // Starts the lines of a section, returning a `SectionVisitor` for them, or
+  // `#false` to skip them.
+  method lines(section) :: maybe(SectionVisitor):
     #false
 
   //----------------------------------------------------------------------------
