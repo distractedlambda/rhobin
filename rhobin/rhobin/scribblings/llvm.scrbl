@@ -358,16 +358,23 @@ begins with ``unsupported'', unless noted otherwise:
   @rhombus(llvm.DIFlag, ~annot)), and a
   @tt{DIGlobalVariableExpression} without an expression.},
 
+  @item{The constant expressions @tt{extractelement},
+  @tt{insertelement}, and @tt{shufflevector}. LLVM writes a
+  @tt{splat} of a nonzero constant whose type is scalable
+  with the last two of these.},
+
   @item{The constant expressions that LLVM 23 no longer has
-  (although older versions wrote them), which are those
-  other than the ones represented by
-  @rhombus(llvm.CastConstant, ~class),
-  @rhombus(llvm.BinaryConstant, ~class), and
-  @rhombus(llvm.GepConstant, ~class): @tt{select},
-  @tt{icmp}, @tt{fcmp}, @tt{extractelement},
-  @tt{insertelement}, @tt{shufflevector}, and @tt{fneg}, and
-  the binary operations and casts that the constructors of
-  those classes reject.},
+  (although older versions wrote them): @tt{select},
+  @tt{icmp}, @tt{fcmp}, and @tt{fneg}, the binary operations
+  and casts that the constructors of
+  @rhombus(llvm.BinaryConstant, ~class) and
+  @rhombus(llvm.CastConstant, ~class) reject, and GEPs whose
+  source type is scalable.},
+
+  @item{Several metadata attachments of the same kind on a
+  global variable, function, or ifunc, which LLVM allows
+  (unlike on an instruction), such as the @tt{!type}
+  attachments of a vtable that has several types.},
 
   @item{GEP constant expressions whose @tt{inrange} is empty
   or wraps around, which LLVM can represent (but textual IR

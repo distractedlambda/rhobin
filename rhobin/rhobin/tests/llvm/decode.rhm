@@ -1830,6 +1830,24 @@ block:
            vt_type, llvm.GlobalRef("vt"), [int(i64, 0), int(i32, 0), int(i64, 1)],
            ~flags: {#'inbounds}),
          llvm.GepConstant(vt_type, llvm.GlobalRef("vt"), [int(i64, 0), int(i32, 1), int(i64, 0)])]
+  // A GEP whose source type, a vector or a named struct of one, is made
+  // scalable.
+  for (source in [llvm.VectorType(4, i32), llvm.NamedType("s")]):
+    check:
+      def bstr:
+        llvm.Module(
+          ~structs: [llvm.NamedStruct("s", ~body: [llvm.VectorType(4, i32)])],
+          ~globals: [
+            llvm.GlobalVariable(
+              "g", ptr,
+              ~initializer: llvm.GepConstant(source, llvm.GlobalRef("g"), [int(i64, 1)]))])
+          .to_bytes()
+      from_bytes(
+        rewrite(
+          bstr,
+          fun (r :: bs.Record, ids):
+            if ids == [8, 17] && r.code == 12 | bs.Record(12, r.fields.to_list().add(1)) | r))
+      ~throws "llvm.Module.from_bytes: unsupported GEP constant with a scalable source type"
   // A callbr of inline asm without label constraints, whose indirect
   // destinations older versions of LLVM passed as blockaddress arguments.
   check:
@@ -2004,6 +2022,51 @@ block:
       rewrite(bstr, fun (r :: bs.Record, ids):
                             if ids == fn_ids && r.code == 65 | bs.Record(65, [0, 5]) | r))
     ~throws "invalid metadata ID in a debug record's label"
+
+// Metadata attachments. LLVM allows several of a kind on a global value,
+// which the model doesn't.
+block:
+  // Module (GLOBAL_DECL_ATTACHMENT) and function (METADATA_ATTACHMENT) records.
+  def global_ids = [8, 15]
+  def fn_ids = [8, 12, 16]
+  def m:
+    llvm.Module(
+      ~globals: [
+        llvm.GlobalVariable("a", i32, ~metadata: {"x": 0}),
+        llvm.GlobalVariable("b", i32, ~metadata: {"y": 1})],
+      ~functions: [
+        llvm.Function(
+          "f", llvm.FunctionType(#'void),
+          ~metadata: {"x": 0},
+          ~blocks: [llvm.Block("entry", [llvm.Ret(~metadata: {"y": 1})])])],
+      ~metadata: [llvm.MDNode([]), llvm.MDNode([], ~distinct: #true)])
+  def bstr = m.to_bytes()
+  fun attachments_rewrite(block_ids, f) :: llvm.Module:
+    from_bytes(
+      rewrite(
+        bstr,
+        fun (r :: bs.Record, ids):
+          if ids == block_ids && (r.code == 36 || r.code == 11)
+          | bs.Record(r.code, f(r.fields.to_list()))
+          | r))
+  check from_bytes(bstr) ~is m
+  // Two records for one global add up.
+  check:
+    def m = attachments_rewrite(global_ids, fun (fs :: List): fs.set(0, 0))
+    [global(m, "a").metadata, global(m, "b").metadata]
+    ~is [{"x": 0, "y": 1}, {}]
+  check:
+    attachments_rewrite(global_ids, fun (fs :: List): fs ++ fs.rest)
+    ~throws values(
+      "llvm.Module.from_bytes: unsupported global value with several metadata attachments of a kind",
+      "kind: \"x\"")
+  check:
+    attachments_rewrite(fn_ids, fun (fs :: List): if fs.length() == 2 | fs ++ fs | fs)
+    ~throws "unsupported global value with several metadata attachments of a kind"
+  check:
+    attachments_rewrite(fn_ids, fun (fs :: List): if fs.length() == 3 | fs ++ fs.rest | fs)
+    ~throws "llvm.Module.from_bytes: duplicate metadata attachment"
+
 // Module asm properties, ifuncs, and the extras of global values.
 block:
   // Replaces the field `i` of records with the code `code` in the module
