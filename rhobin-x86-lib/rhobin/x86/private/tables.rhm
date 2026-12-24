@@ -269,6 +269,7 @@ def one_byte_map :~ Array:
   put(m, 0xD3, shift_grp("Ev,CL", ""))
   put(m, 0xD4, modes(#false, "aam Ib i64"))
   put(m, 0xD5, modes(#false, "aad Ib i64"))
+  put(m, 0xD6, modes(#false, "salc i64"))
   put(m, 0xD7, "xlatb")
   put(m, 0xE0, "loopne Jb f64")
   put(m, 0xE1, "loope Jb f64")
@@ -354,20 +355,41 @@ fun shift_imm(names :~ List) :~ ModSplit:
 fun descriptor(name :~ String) :~ ModeSplit:
   modes(name ++ "/" ++ name ++ "q M", name ++ "/" ++ name ++ "l M")
 
+// An entry with an operand (`kind`, and then `rest`) of the address size.
+fun by_asize(name :~ String, kind :~ String, rest :~ String = "") :~ AszSplit:
+  fun sized(size :~ String):
+    name ++ " " ++ kind ++ size ++ rest
+  asz(sized("w"), sized("d"), sized("q"))
+
+// The VIA PadLock instructions, which take a `rep` prefix that LLVM's
+// assembler adds (except to `xstorerng`), and its disassembler doesn't show.
+fun padlock(name :~ String) :~ RmSplit:
+  rm0(pfx(~none: name ++ " noexact", ~f3: name))
+
 def two_byte_map :~ Array:
   def m = make_map()
   put(
     m, 0x00,
     grp(
       mod("sldt~ Mw", "sldt~ Rv"), mod("str~ Mw", "str~ Rv"),
-      "lldt~ Ew", "ltr~ Ew", "verr Ew", "verw Ew", #false, #false))
+      "lldt~ Ew", "ltr~ Ew", "verr Ew", "verw Ew", pfx(~f2: modes("lkgs Ew", #false)), #false))
   put(
     m, 0x01,
     grp(
       mod(
         descriptor("sgdt"),
-        rm(#false, "vmcall", "vmlaunch", "vmresume", "vmxoff", #false, #false, #false)),
-      mod(descriptor("sidt"), rm("monitor", "mwait", "clac", "stac", #false, #false, #false, "encls")),
+        rm(
+          "enclv", "vmcall", "vmlaunch", "vmresume", "vmxoff", "pconfig",
+          pfx(~none: "wrmsrns", ~f3: modes("wrmsrlist", #false), ~f2: modes("rdmsrlist", #false)),
+          modes("pbndkb", #false))),
+      mod(
+        descriptor("sidt"),
+        rm(
+          "monitor", "mwait",
+          pfx(~none: "clac", ~f3: modes("eretu", #false), ~f2: modes("erets", #false)),
+          "stac", pfx(~p66: "tdcall"), pfx(~p66: modes("seamret", #false)),
+          pfx(~p66: modes("seamops", #false)),
+          pfx(~none: "encls", ~p66: modes("seamcall", #false)))),
       mod(
         descriptor("lgdt"),
         rm("xgetbv", "xsetbv", #false, #false, "vmfunc", "xend", "xtest", "enclu")),
@@ -375,9 +397,26 @@ def two_byte_map :~ Array:
         descriptor("lidt"),
         rm("vmrun", "vmmcall", "vmload", "vmsave", "stgi", "clgi", "skinit", "invlpga")),
       mod("smsw~ Mw", "smsw~ Rv"),
-      mod(#false, rm(#false, #false, #false, #false, #false, #false, "rdpkru", "wrpkru")),
+      mod(
+        // (The operand is 64 bits, but LLVM's Intel syntax calls it a
+        // `dword`, as with `clrssbsy`.)
+        pfx(~f3: "rstorssp M"),
+        rm(
+          pfx(~none: "serialize", ~f3: "setssbsy", ~f2: "xsusldtrk"),
+          pfx(~f2: "xresldtrk"), pfx(~f3: "saveprevssp"), #false,
+          pfx(~f3: modes("uiret", #false)), pfx(~f3: modes("testui", #false)),
+          pfx(~none: "rdpkru", ~f3: modes("clui", #false)),
+          pfx(~none: "wrpkru", ~f3: modes("stui", #false)))),
       "lmsw~ Ew",
-      mod("invlpg Mb", rm("swapgs", "rdtscp", "monitorx", "mwaitx", "clzero", "rdpru", #false, #false))))
+      mod(
+        "invlpg Mb",
+        rm(
+          "swapgs", "rdtscp", "monitorx", "mwaitx", "clzero",
+          pfx(~none: "rdpru", ~f3: modes("rmpquery", #false)),
+          pfx(
+            ~none: "invlpgb", ~f3: modes("rmpadjust", #false),
+            ~f2: modes("rmpupdate", #false)),
+          pfx(~none: "tlbsync", ~f3: modes("psmash", #false), ~f2: "pvalidate")))))
   put(m, 0x02, "lar~ Gv,Ew")
   put(m, 0x03, "lsl~ Gv,Ew")
   put(m, 0x05, "syscall")
@@ -414,8 +453,8 @@ def two_byte_map :~ Array:
       ~none: mod("movhps Vx,Mq", "movlhps Vx,Ux"), ~p66: mod("movhpd Vx,Mq", #false),
       ~f3: "movshdup Vx,Wx"))
   put(m, 0x17, pfx(~none: mod("movhps Mq,Vx", #false), ~p66: mod("movhpd Mq,Vx", #false)))
-  // Of the hint NOPs (0F 18-1F), LLVM decodes only 0F 1F, and assembles
-  // `nop` only as 0F 1F /0.
+  // Of the hint NOPs (0F 18-1F) that aren't other instructions, LLVM
+  // decodes only 0F 1F, and assembles `nop` only as 0F 1F /0.
   put(
     m, 0x18,
     mod(
@@ -423,6 +462,7 @@ def two_byte_map :~ Array:
         "prefetchnta Mb", "prefetcht0 Mb", "prefetcht1 Mb", "prefetcht2 Mb",
         "prefetchrst2 Mb", #false, modes("prefetchit1 Mb", #false), modes("prefetchit0 Mb", #false)),
       #false))
+  put(m, 0x1C, mod(reg0("cldemote Mb"), #false))
   put(
     m, 0x1E,
     pfx(
@@ -430,7 +470,9 @@ def two_byte_map :~ Array:
         #false,
         grp(
           #false, wsplit("rdsspd Rd", "rdsspq Rq"), #false, #false, #false, #false, #false,
-          rm(#false, #false, "endbr64", "endbr32", #false, #false, #false, #false)))))
+          rm(
+            wsplit(#false, "ibhf"), #false, "endbr64", "endbr32",
+            #false, #false, #false, #false)))))
   def hint = "nop~ Ev noexact"
   put(m, 0x1F, grp("nop~ Ev", hint, hint, hint, hint, hint, hint, hint))
   // LLVM doesn't decode these with ModRM.mod other than 3 (which the
@@ -557,6 +599,20 @@ def two_byte_map :~ Array:
   put(m, 0xA3, "bt~ Ev,Gv")
   put(m, 0xA4, "shld~ Ev,Gv,Ib")
   put(m, 0xA5, "shld~ Ev,Gv,CL")
+  put(
+    m, 0xA6,
+    mod(
+      #false,
+      grp(
+        padlock("montmul"), padlock("xsha1"), padlock("xsha256"),
+        #false, #false, #false, #false, #false)))
+  put(
+    m, 0xA7,
+    mod(
+      #false,
+      grp(
+        rm0("xstorerng"), padlock("xcryptecb"), padlock("xcryptcbc"), padlock("xcryptctr"),
+        padlock("xcryptcfb"), padlock("xcryptofb"), #false, #false)))
   put(m, 0xA8, "push~ GS d64")
   put(m, 0xA9, "pop~ GS d64")
   put(m, 0xAA, "rsm")
@@ -573,16 +629,19 @@ def two_byte_map :~ Array:
           wsplit("xsave M", "xsave64 M"), wsplit("xrstor M", "xrstor64 M"),
           wsplit("xsaveopt M", "xsaveopt64 M"), "clflush Mb"),
         grp(#false, #false, #false, #false, #false, fence("lfence"), fence("mfence"), fence("sfence"))),
-      ~p66: mod(grp(#false, #false, #false, #false, #false, #false, "clwb Mb", "clflushopt Mb"), #false),
+      ~p66: mod(
+        grp(#false, #false, #false, #false, #false, #false, "clwb Mb", "clflushopt Mb"),
+        grp(#false, #false, #false, #false, #false, #false, "tpause Rd", #false)),
       ~f3: mod(
-        #false,
+        grp(#false, #false, #false, #false, "ptwrite~ My", #false, "clrssbsy M", #false),
         grp(
           // (fsgsbase is only in 64-bit mode.)
-          modes(wsplit("rdfsbase Rd", "rdfsbase Rq"), #false),
-          modes(wsplit("rdgsbase Rd", "rdgsbase Rq"), #false),
-          modes(wsplit("wrfsbase Rd", "wrfsbase Rq"), #false),
-          modes(wsplit("wrgsbase Rd", "wrgsbase Rq"), #false),
-          #false, wsplit("incsspd Rd", "incsspq Rq"), #false, #false))))
+          modes("rdfsbase~ Ry", #false), modes("rdgsbase~ Ry", #false),
+          modes("wrfsbase~ Ry", #false), modes("wrgsbase~ Ry", #false),
+          "ptwrite~ Ry", wsplit("incsspd Rd", "incsspq Rq"), by_asize("umonitor", "R"), #false)),
+      ~f2: mod(
+        #false,
+        grp(#false, #false, #false, #false, #false, #false, "umwait Rd", #false))))
   put(m, 0xAF, "imul~ Gv,Ev")
   put(m, 0xB0, "cmpxchg~ Eb,Gb")
   put(m, 0xB1, "cmpxchg~ Ev,Gv")
@@ -630,7 +689,10 @@ def two_byte_map :~ Array:
         pfx(~none: "vmptrst Mq")),
       grp(
         #false, #false, #false, #false, #false, #false,
-        pfx(~none: "rdrand~ Rv"), pfx(~none: "rdseed~ Rv", ~f3: modes("rdpid Rq", "rdpid Rd")))))
+        pfx(~none: "rdrand~ Rv", ~f3: modes("senduipi Rq", #false)),
+        pfx(~none: "rdseed~ Rv", ~f3: modes("rdpid Rq", "rdpid Rd")))))
+  // (The 16-bit form is undefined, and LLVM decodes it but doesn't
+  // assemble it.)
   for (r in 0 .. 8):
     put(m, 0xC8 + r, "bswap~ Zy")
   put(m, 0xD0, pfx(~p66: "addsubpd Vx,Wx", ~f2: "addsubps Vx,Wx"))
@@ -700,12 +762,15 @@ def map_38 :~ Array:
   put(m, 0x80, pfx(~p66: mod(modes("invept Gq,Mx", "invept Gd,Mx"), #false)))
   put(m, 0x81, pfx(~p66: mod(modes("invvpid Gq,Mx", "invvpid Gd,Mx"), #false)))
   put(m, 0x82, pfx(~p66: mod(modes("invpcid Gq,Mx", "invpcid Gd,Mx"), #false)))
+  put(m, 0x8A, mod(modes("movrs~ Gb,Mb", #false), #false))
+  put(m, 0x8B, mod(modes("movrs~ Gv,Mv", #false), #false))
   put(m, 0xC8, pfx(~none: "sha1nexte Vx,Wx"))
   put(m, 0xC9, pfx(~none: "sha1msg1 Vx,Wx"))
   put(m, 0xCA, pfx(~none: "sha1msg2 Vx,Wx"))
   put(m, 0xCB, pfx(~none: "sha256rnds2 Vx,Wx,XMM0"))
   put(m, 0xCC, pfx(~none: "sha256msg1 Vx,Wx"))
   put(m, 0xCD, pfx(~none: "sha256msg2 Vx,Wx"))
+  put(m, 0xCF, pfx(~p66: "gf2p8mulb Vx,Wx"))
   // `movbe` takes 0x66 as an operand-size prefix; `crc32` takes 0xF2 as a
   // mandatory prefix, and 0x66 too for 16-bit operands.
   put(m, 0xF0, pfx(~none: mod("movbe~ Gv,Mv", #false), ~f2: "crc32~2 Gy,Eb"))
@@ -716,6 +781,18 @@ def map_38 :~ Array:
     pfx(
       ~none: mod(wsplit("wrssd Md,Gd", "wrssq Mq,Gq"), #false),
       ~p66: "adcx~ Gy,Ey", ~f3: "adox~ Gy,Ey"))
+  put(
+    m, 0xF8,
+    pfx(
+      ~p66: mod(by_asize("movdir64b", "G", ",Mzz"), #false),
+      ~f3: mod(by_asize("enqcmds", "G", ",Mzz"), modes("uwrmsr Gq,Rq", #false)),
+      ~f2: mod(by_asize("enqcmd", "G", ",Mzz"), modes("urdmsr Gq,Rq", #false))))
+  put(m, 0xF9, mod("movdiri My,Gy", #false))
+  put(
+    m, 0xFC,
+    mod(
+      pfx(~none: "aadd~ My,Gy", ~p66: "aand~ My,Gy", ~f3: "axor~ My,Gy", ~f2: "aor~ My,Gy"),
+      #false))
   m
 
 def map_3a :~ Array:
@@ -746,7 +823,10 @@ def map_3a :~ Array:
   put(m, 0x62, pfx(~p66: "pcmpistrm Vx,Wx,Ib"))
   put(m, 0x63, pfx(~p66: "pcmpistri Vx,Wx,Ib"))
   put(m, 0xCC, pfx(~none: "sha1rnds4 Vx,Wx,Ib"))
+  put(m, 0xCE, pfx(~p66: "gf2p8affineqb Vx,Wx,Ib"))
+  put(m, 0xCF, pfx(~p66: "gf2p8affineinvqb Vx,Wx,Ib"))
   put(m, 0xDF, pfx(~p66: "aeskeygenassist Vx,Wx,Ib"))
+  put(m, 0xF0, pfx(~f3: mod(#false, reg0(rm0("hreset Ib")))))
   m
 
 def one_byte_modrm = modrm_table(one_byte_map)

@@ -84,7 +84,8 @@ specifically:
   @tt{0F}, @tt{0F38}, and @tt{0F3A} maps), with the
   general-purpose and system instructions, x87, MMX, SSE
   through SSE4.2 (and SSE4a), and extensions such as AES-NI,
-  SHA, CET, and the like.},
+  SHA, GFNI, CET, WAITPKG, ENQCMD, RAO-INT, UINTR, FRED,
+  SEV-SNP, TDX, VIA's PadLock, and the like.},
 
   @item{The VEX maps, with AVX, AVX2, FMA, FMA4, F16C, BMI1
   and BMI2, AVX-VNNI (and its INT8 and INT16 variants),
@@ -176,8 +177,8 @@ decoder deliberately differs from LLVM, are as follows:
   VEX or EVEX form whose W bit selects a 64-bit
   general-purpose register outside 64-bit mode; and it
   decodes CMPccXADD, the @tt{fsgsbase} instructions,
-  @tt{prefetchit0} and @tt{prefetchit1}, and MOVRS only in
-  64-bit mode.},
+  @tt{prefetchit0} and @tt{prefetchit1}, MOVRS, and
+  @tt{urdmsr} and @tt{uwrmsr} only in 64-bit mode.},
 
   @item{A SIB byte without an index produces a
   @rhombus(x86.Memory, ~class) whose index is @tt{%riz} (or
