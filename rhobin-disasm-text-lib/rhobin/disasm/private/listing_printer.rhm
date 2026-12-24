@@ -6,7 +6,7 @@
 // targets, and relocation lines. Every line is written as it's visited.
 
 import:
-  "names.rhm" open
+  "text_names.rhm" open
   lib("racket/base.rkt") as rkt
   rhobin/aarch64/operand.Symbolic as A64Symbolic
   rhobin/aarch64/symbolize as a64

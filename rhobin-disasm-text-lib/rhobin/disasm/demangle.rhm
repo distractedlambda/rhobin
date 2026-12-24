@@ -4,7 +4,7 @@
 // `c++filt` or `llvm-cxxfilt`.
 
 import:
-  "private/names.rhm" open
+  "private/text_names.rhm" open
   lib("racket/base.rkt") as rkt
   lib("racket/system.rkt") as system
   rhobin/common/binary open

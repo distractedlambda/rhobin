@@ -31,7 +31,9 @@ Racket package:
 ## Package layout
 
 Every package uses `(define collection 'multi)`, so its subdirectories are collections, and every
-package contributes to the shared `rhobin` collection:
+package contributes to the shared `rhobin` collection. No two packages can have a module of the same
+name, therefore, not even a private one (`raco pkg install` rejects them, but linked packages that
+are already installed aren't checked):
 
 ```
 rhobin/
@@ -116,9 +118,9 @@ call it directly. Follow these rules in a new visitor:
 - Dependency check: `raco setup --check-pkg-deps --unused-pkg-deps --pkgs rhobin` (plus each
   `rhobin-*-lib`). Act only on reports about this repo's packages. Docs and tests are compiled at
   build time, so what only they use goes in `build-deps`, not `deps`.
-  - Because every package shares the `rhobin` collection, the checker attributes `rhobin/<name>`
-    modules to the `rhobin` package itself. It therefore reports `rhobin`'s dependencies on the
-    `rhobin-*-lib` packages as unused, and wouldn't notice them missing; keep them in `deps`.
+  - Because every package shares the `rhobin` collection, the checker can't tell which package a
+    `rhobin/...` module comes from. It therefore reports the packages' dependencies on each other as
+    unused, and wouldn't notice a missing one, so keep those in line with the imports by hand.
 
 ## Benchmarking
 

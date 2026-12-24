@@ -67,7 +67,7 @@
 
   The @rhombus(cls), @rhombus(byte_order), and
   @rhombus(flags) are those of the object's header (see
-  @secref("elf-visitor") and @secref("macho-visitor")).
+  @secref("elf-visitor") and @secref("macho-object")).
 }
 
 @doc(
@@ -85,7 +85,7 @@
 ){
   Visits a platform that a Mach-O object is for, with the
   versions of the operating system and SDK, as in
-  @secref("macho-visitor").
+  @secref("macho-object").
 }
 
 @doc(
@@ -163,7 +163,7 @@
 ){
   Visits a section of a Mach-O object, and by default, calls
   @rhombus(ListingVisitor.section) with its full name. The
-  additional arguments are as in @secref("macho-visitor").
+  additional arguments are as in @secref("macho-object").
 }
 
 @//=============================================================================
@@ -213,7 +213,7 @@
   default, calls @rhombus(ListingVisitor.symbol).
 
   The additional arguments are as in
-  @secref("elf-visitor") and @secref("macho-visitor"), where
+  @secref("elf-visitor") and @secref("macho-object"), where
   the @rhombus(section) that defines a symbol is what this
   visitor returned for it, or @rhombus(#false) if the
   section is not visited (such as a string table). Debugging
