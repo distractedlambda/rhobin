@@ -1,0 +1,246 @@
+#lang rhombus/static
+
+// Comparison with LLVM's disassembler: every addressing form, every opcode of
+// the legacy and VEX maps with each mandatory prefix, and random EVEX
+// encodings must decode as `llvm-objdump` decodes them, with the same size and
+// text in both syntaxes, except for the differences listed here. (The round trips of `random.rhm`
+// can't see an instruction that decodes as another one, with a prefix that
+// the other ignores, nor one that doesn't decode at all.)
+//
+// The seed, which chooses the fields that shouldn't matter, works as in
+// `random.rhm`; RHOBIN_TEST_TRIALS is the number of EVEX encodings, and
+// RHOBIN_TEST_VERBOSE=1 prints every difference.
+
+import:
+  rhobin/x86
+  "common.rhm" open
+
+def trials = env_nat("RHOBIN_TEST_TRIALS", 12000)
+def verbose = env_nat("RHOBIN_TEST_VERBOSE", 0) > 0
+
+def case_size = 15
+
+// Pads an encoding, by default with bytes that are positive immediates and
+// offsets, and no compare predicate that has an alias.
+fun padded(bytes :: List, ~fill: fill :: Byte = 0x45) :: Bytes:
+  def b = Bytes.make(case_size, fill)
+  for (x in bytes, i in 0 ..): b[i] := x
+  b.snapshot()
+
+//==============================================================================
+// Encodings
+
+// The opcodes, in each map, for which ModRM.reg selects an instruction, and
+// those for which ModRM.rm does too.
+def groups = {
+  []: [& (0x80 ..= 0x83), 0x8F, 0xC0, 0xC1, 0xC6, 0xC7, & (0xD0 ..= 0xD3), 0xF6, 0xF7, 0xFE, 0xFF],
+  [0x0F]: [0x00, 0x0D, 0x18, 0x1C, 0x1F, 0x71, 0x72, 0x73, 0x78, 0xB9, 0xBA],
+  [0x0F, 0x38]: [0xD8],
+  [0x0F, 0x3A]: [],
+}
+def rm_groups = {
+  []: [& (0xD8 ..= 0xDF)],
+  [0x0F]: [0x01, 0x1E, 0xA6, 0xA7, 0xAE, 0xC7],
+  [0x0F, 0x38]: [],
+  [0x0F, 0x3A]: [0xF0],
+}
+
+// Likewise in any of the VEX maps.
+def vex_groups = [0x71, 0x72, 0x73, 0xAE, 0xF3]
+
+// Memory operands without a displacement or a SIB byte.
+fun memory_modrm(reg :: Int) :: Int:
+  (reg bits.(<<) 3) bits.or pick([0, 1, 2, 3, 6, 7])
+
+fun register_modrm(reg :: Int) :: Int:
+  0xC0 bits.or (reg bits.(<<) 3) bits.or rnd.random(8)
+
+fun plain_modrms() :: List:
+  [memory_modrm(rnd.random(8)), register_modrm(rnd.random(8))]
+
+fun group_modrms() :: List:
+  for List:
+    each reg in 0 .. 8
+    each modrm in [memory_modrm(reg), register_modrm(reg)]
+    modrm
+
+fun modrms(map :: List, op :: Int) :: List:
+  cond
+  | op in (rm_groups[map] :: List):
+      (for List (reg in 0 .. 8): memory_modrm(reg)) ++ [& (0xC0 ..= 0xFF)]
+  | op in (groups[map] :: List): group_modrms()
+  | ~else: plain_modrms()
+
+// Opcodes of the one-byte map that are prefixes, or that begin encodings
+// other than those of the legacy maps.
+fun not_legacy(mode :: Int, op :: Int, modrm :: Int) :: Boolean:
+  any(
+    op in [0x0F, 0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3],
+    // REX and REX2.
+    mode == 64 && ((op bits.and 0xF0) == 0x40 || op == 0xD5),
+    // EVEX and VEX.
+    op in [0x62, 0xC4, 0xC5] && (mode == 64 || modrm >= 0xC0),
+    // XOP.
+    op == 0x8F && (modrm bits.and 0x1F) >= 8)
+
+fun legacy_cases(mode :: Int) :: List.of(Bytes):
+  for List:
+    each map :: List in [[], [0x0F], [0x0F, 0x38], [0x0F, 0x3A]]
+    each op in 0 .. 256
+    // The other maps, and 3DNow!.
+    skip_when map == [0x0F] && op in [0x0F, 0x38, 0x3A]
+    each prefix in [[], [0x66], [0xF3], [0xF2]]
+    each rex in (if mode == 64 | [[], [0x48]] | [[]])
+    each modrm in modrms(map, op)
+    skip_when map == [] && not_legacy(mode, op, modrm)
+    padded([& prefix, & rex, & map, op, modrm])
+
+// Every ModRM byte of a memory operand, with every SIB byte.
+fun addressing_cases(mode :: Int) :: List.of(Bytes):
+  for List:
+    each prefix in [[], [0x67]]
+    each modrm in 0 .. 0xC0
+    // (Without a SIB byte, this is part of a displacement.)
+    each sib in (if (modrm bits.and 7) == 4 | 0 .. 256 | 0x45 .. 0x46)
+    // One ModRM.reg is enough for these.
+    skip_when (modrm bits.and 7) == 4 && (modrm bits.and 0x38) != 0x08
+    def rex = if mode == 64 && chance(0.5) | [0x40 + rnd.random(16)] | []
+    padded([& prefix, & rex, 0x8B, modrm, sib], ~fill: pick([0, 0x45, 0x80, 0xFF]))
+
+// (In 32-bit mode, only with W = 0: LLVM ignores W there where it matters, and
+// the library rejects W = 1 where it would select a 64-bit register.)
+fun vex_cases(mode :: Int) :: List.of(Bytes):
+  for List:
+    each map in 1 ..= 3
+    each pp in 0 .. 4
+    each op in 0 .. 256
+    each w in 0 .. (if mode == 64 | 2 | 1)
+    each l in 0 .. 2
+    // vvvv (inverted) must be 15 if it isn't used.
+    def vvvv = if chance(0.5) | 15 | 8 + rnd.random(7)
+    each modrm in (if op in vex_groups | group_modrms() | plain_modrms())
+    padded(
+      [0xC4, 0xE0 bits.or map,
+       (w bits.(<<) 7) bits.or (vvvv bits.(<<) 3) bits.or (l bits.(<<) 2) bits.or pp, op, modrm])
+
+fun evex_cases(mode :: Int, n :: Nat) :: List.of(Bytes):
+  for List (_ in 0 .. n):
+    def map = pick([1, 1, 2, 2, 2, 3, 5, 6])
+    def w = if mode == 64 | rnd.random(2) | 0
+    def vvvv = if chance(0.5) | 15 | 8 + rnd.random(7)
+    def ll = rnd.random(3)
+    def b = if chance(0.3) | 1 | 0
+    def aaa = if chance(0.4) | rnd.random(8) | 0
+    def z = if aaa != 0 && chance(0.3) | 1 | 0
+    def reg = rnd.random(8)
+    padded(
+      [0x62, 0xF0 bits.or map,
+       (w bits.(<<) 7) bits.or (vvvv bits.(<<) 3) bits.or 4 bits.or rnd.random(4),
+       (z bits.(<<) 7) bits.or (ll bits.(<<) 5) bits.or (b bits.(<<) 4) bits.or 8 bits.or aaa,
+       rnd.random(256),
+       if chance(0.5) | memory_modrm(reg) | register_modrm(reg)])
+
+//==============================================================================
+// Differences
+
+// What LLVM decodes but the library doesn't: Key Locker, AMX (or by its
+// registers), `vpermil2ps` and `vpermil2pd`, `vp2intersect`, AVX512-BMM,
+// AVX512-PF, and far branches with an immediate.
+def undecoded = [
+  "aesencwide", "aesdecwide", "aesenc128kl", "aesenc256kl", "aesdec128kl", "aesdec256kl",
+  "encodekey", "loadiwkey", "ldtilecfg", "sttilecfg", "tilerelease", "vpermil2p", "vp2intersect",
+  "vbmac", "vgatherpf", "vscatterpf", "lcall", "ljmp"]
+
+// Likewise outside 64-bit mode, where processors don't have them.
+def undecoded_32 = ["cmp", "vmovrs", "urdmsr", "uwrmsr"]
+
+fun without_rep(text :: String) :: String:
+  match String.split(text, " ")
+  | ["rep" || "repne", & more]: String.join(more, " ")
+  | ~else: text
+
+fun is_undecoded(mode :: Int, bytes :: Bytes, text :: String) :: Boolean:
+  def main = without_rep(text)
+  any(
+    for any (name in undecoded): main.starts_with(name),
+    mode == 32 && (for any (name in undecoded_32): main.starts_with(name)),
+    main.contains("tmm"),
+    // The instructions that APX promotes to EVEX.
+    bytes[0] == 0x62 && !(for any (reg in ["xmm", "ymm", "zmm"]): main.contains(reg)))
+
+// What LLVM doesn't decode.
+def extra = ["int1", "ud0", "wbinvd"]
+
+// Encodings that LLVM decodes otherwise than processors do.
+fun is_llvm_quirk(bytes :: Bytes, text :: String) :: Boolean:
+  def b3 = bytes[3]
+  any(
+    // It decodes some `xacquire` and `xrelease` prefixes on their own.
+    text == "xacquire" || text == "xrelease",
+    // With REX.W, it lets 0x66 set the operand size, or takes it or 0xF3 as
+    // no mandatory prefix.
+    all(
+      bytes[1] == 0x48,
+      bytes[2] == 0x0F,
+      any(
+        bytes[0] == 0x66 && ((b3 bits.and 0xF0) == 0x80 || b3 in [0xA0, 0xA1, 0xA8, 0xA9, 0xAE]),
+        bytes[0] == 0xF3 && b3 in [0x7E, 0xAE])),
+    bytes[0] == 0xF3 && bytes[1] == 0x48 && bytes[2] == 0x90,
+    // It takes a mandatory 0x66 for none, in these with rounding.
+    any(
+      text.starts_with("vcvtqq2ps {rn-sae}"),
+      text.starts_with("vcvtqq2ph {rn-sae}"),
+      bytes[0] == 0x62 && text.starts_with("vcvtqq2p") && text.ends_with(", {rn-sae}")))
+
+// Instructions whose Intel syntax differs, where LLVM's isn't Intel's, or
+// doesn't assemble as the same instruction.
+def intel_differs = [
+  "data16", "pushad", "popad", "pushfw", "popfw", "sgdt", "sidt", "lgdt", "lidt", "lcall",
+  "jmp fword ptr", "rstorssp", "clrssbsy"]
+
+// Whether a difference between LLVM's size and text and ours (or `#false`
+// for either) is one of those above, or is only in the text of an operand:
+// an unsigned immediate, or the size of a register that's moved to a segment
+// register with 0x66.
+fun explained(mode :: Int, style :: Symbol, bytes :: Bytes, theirs, ours) :: Boolean:
+  match [theirs, ours]
+  | [#false, Pair(_, text :: String)]:
+      for any (name in extra): without_rep(text).starts_with(name)
+  | [Pair(_, text :: String), _] when is_llvm_quirk(bytes, text): #true
+  | [Pair(_, text :: String), #false]: is_undecoded(mode, bytes, text)
+  | [Pair(size, _), Pair(size2, _)] when size != size2: #false
+  | [Pair(_, their_text :: String), Pair(_, text0 :: String)]:
+      def text = without_rep(text0)
+      any(
+        // A 16-bit absolute address, which LLVM sign-extends and shows with
+        // an `addr16` that would reassemble as part of another instruction.
+        mode == 32 && their_text.starts_with("addr16 "),
+        text.starts_with("aam ") || text.starts_with("aad "),
+        bytes[0] == 0x66 && bytes[1] == 0x8E,
+        style == #'intel && (for any (name in intel_differs): text.starts_with(name)))
+
+fun compare(what :: String, mode :: Int, cases :: List.of(Bytes)):
+  def insns:
+    for List (bytes in cases, i in 0 ..):
+      x86.decode(bytes, ~address: i * case_size, ~mode: mode)
+  for (style in [#'att, #'intel]):
+    def llvm = disassemble(cases, ~mode: mode, ~syntax: style)
+    // (Otherwise, the comparison would mean nothing.)
+    check (for any (r in llvm): r) ~is_a Pair
+    def differences:
+      for List (bytes in cases, insn :: x86.Instruction in insns, theirs in llvm):
+        def ours = if insn is_a x86.Unknown | #false | Pair(insn.size, insn.to_string(~syntax: style))
+        skip_when ours == theirs || explained(mode, style, bytes, theirs, ours)
+        [bytes, theirs, ours]
+    when differences.length() > 0
+    | println("seed " +& base_seed +& ", " +& what +& ", mode " +& mode +& ", " +& style +& ":")
+    for ([bytes, theirs, ours] in differences, _ in 0 .. (if verbose | 1000000 | 20)):
+      println("  [" ++ show_bytes(bytes) ++ "] LLVM: " +& theirs +& ", ours: " +& ours)
+    check differences.length() ~is 0
+
+when llvm_mc && llvm_objdump
+| for (mode in [64, 32]):
+    compare("addressing", mode, addressing_cases(mode))
+    compare("legacy", mode, legacy_cases(mode))
+    compare("VEX", mode, vex_cases(mode))
+    compare("EVEX", mode, evex_cases(mode, if mode == 64 | trials | trials div 4))

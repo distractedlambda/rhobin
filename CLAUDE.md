@@ -59,7 +59,9 @@ rhobin-<name>-lib/
   - The aarch64, x86, and disasm tests are round trips through an assembler: they print
     instructions (or whole objects as assembly), reassemble them with `llvm-mc`, and require the
     original bytes (and relocations) back. They skip those checks without `llvm-mc` on `PATH`.
-    The printers follow LLVM 23's syntax, so use that release's `llvm-mc`. Randomized tests
+    `tests/x86/disassembler.rhm` also compares the x86 decoder with `llvm-objdump`, over every
+    opcode; the differences that it allows for are listed there, with their reasons.
+    The printers follow LLVM 23's syntax, so use that release's tools. Randomized tests
     take `RHOBIN_TEST_SEED` and `RHOBIN_TEST_TRIALS`, as the macho ones do.
 - Dependency check: `raco setup --check-pkg-deps --unused-pkg-deps --pkgs rhobin` (plus each
   `rhobin-*-lib`). Act only on reports about this repo's packages. Docs and tests are compiled at

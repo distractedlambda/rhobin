@@ -18,40 +18,14 @@
 // `.byte` fallbacks and every failure.
 
 import:
-  lib("racket/base.rkt") as rkt
-  rhombus/envvar
-  rhombus/random open
   rhobin/x86
   rhobin/x86/private/tables
   rhobin/x86/private/vex_tables
   rhobin/x86/private/evex_tables
   "common.rhm" open
 
-def seed_limit = 1 bits.(<<) 31
-
-fun env_nat(name :: String, default :: Nat) :: Nat:
-  match envvar.getenv(name)
-  | s :: String:
-      match String.to_int(s)
-      | n :: Nat: n
-      | ~else: error(~who: "random.rhm", "expected a natural number", error.val(~label: name, s))
-  | ~else: default
-
-def base_seed = env_nat("RHOBIN_TEST_SEED", Random().random(seed_limit))
 def trials = env_nat("RHOBIN_TEST_TRIALS", 20000)
 def verbose = env_nat("RHOBIN_TEST_VERBOSE", 0) > 0
-
-def rnd :: Random:
-  def r = Random()
-  parameterize { Random.current: r }:
-    rkt.#{random-seed}(base_seed)
-  r
-
-fun pick(items :: List):
-  items[rnd.random(items.length())]
-
-fun chance(p :: Real) :: Boolean:
-  rnd.random() < p
 
 //==============================================================================
 // Generators
@@ -210,12 +184,10 @@ fun make_trials(mode :: Int, n :: Nat) :: List:
 
 class Failure(what :: String, insn :: x86.Instruction, text :: String, detail)
 
-fun show_bytes(b :: Bytes) :: String:
-  String.join(for List (x in b): (if x < 16 | "0" | "") ++ rkt.#{number->string}(x, 16), " ")
-
 fun report(failures :: List, what :: String):
-  when verbose || failures.length() > 0
-  | for (f :: Failure in failures.take(math.min(failures.length(), if verbose | 1000 | 20))):
+  when failures.length() > 0
+  | println("seed " +& base_seed +& ":")
+    for (f :: Failure in failures.take(math.min(failures.length(), if verbose | 1000 | 20))):
       println(f.what +& ": [" +& show_bytes(f.insn.bytes) +& "] " +& f.text +& "  =>  "
                 +& (match f.detail
                     | b :: Bytes: "[" ++ show_bytes(b) ++ "]"

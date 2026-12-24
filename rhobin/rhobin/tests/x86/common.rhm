@@ -1,12 +1,14 @@
 #lang rhombus/static
 
-// Helpers for the x86 tests: running LLVM's assembler on many instructions
-// at once, and comparing instructions.
+// Helpers for the x86 tests: running LLVM's assembler and disassembler on
+// many instructions at once, comparing instructions, and random choices.
 
 import:
   lib("racket/base.rkt") as rkt
   lib("racket/system.rkt") as system
+  rhombus/envvar
   rhombus/meta open
+  rhombus/random open
   rhombus/runtime_path
   rhobin/elf
   rhobin/x86
@@ -21,6 +23,14 @@ export:
   label_for
   symbolize_targets
   symbolized_failures
+  llvm_objdump
+  disassemble
+  env_nat
+  base_seed
+  rnd
+  pick
+  chance
+  show_bytes
 
 runtime_path.def fixtures: "fixtures"
 
@@ -243,3 +253,83 @@ fun symbolized_failures(
       | ~else: #false
     skip_when ok
     [text, insn.bytes, code || result.errors.get(k, #false)]
+
+//==============================================================================
+// Disassembling
+
+// LLVM's disassembler, if it's on PATH, like `llvm_mc`.
+def llvm_objdump :: maybe(Path) = rkt.#{find-executable-path}("llvm-objdump")
+
+// Disassembles the first instruction of each of `cases`, laid out one after
+// another from address 0. The result for each is a pair of the instruction's
+// size and text (with single spaces, and without comments), or `#false` for
+// one that LLVM doesn't know.
+fun disassemble(
+  cases :: List.of(Bytes),
+  ~mode: mode :: Any.of(64, 32) = 64,
+  ~syntax: syntax :: Any.of(#'att, #'intel) = #'att,
+) :: List:
+  // A label before each case makes objdump start afresh there.
+  def source = Port.Output.open_string()
+  for (c in cases, i in 0 ..):
+    source.write_string(label_for(i) ++ ":")
+    for (b in c): source.write_string(byte_directives[b])
+    source.write_string("\n")
+  def triple = if mode == 64 | "-triple=x86_64" | "-triple=i386"
+  def (_, obj, _):
+    run(
+      llvm_mc :: Path, [triple, "-filetype=obj", "-o", "-"],
+      source.get_string().utf8_bytes())
+  def (_, listing, _):
+    run(
+      llvm_objdump :: Path,
+      ["-d", & (if syntax == #'intel | ["-M", "intel"] | []), "-"],
+      obj)
+  def results = Array.make(cases.length(), #false)
+  def lines :: PairList = rkt.#{regexp-match*}(first_line, listing, ~#{match-select}: rkt.cdr)
+  for (line in lines):
+    match line
+    | PairList[index :: Bytes, bytes :: Bytes, text :: Bytes]:
+        when text.length() > 0
+        | results[String.to_int(index.utf8_string())] := Pair(
+            (bytes.length() + 1) div 3,
+            String.join(String.split(text.utf8_string()), " "))
+  results.to_list()
+
+def byte_directives :: Array = for Array (b in 0 .. 256): ".byte " +& b +& ";"
+
+// The line after a label of objdump's listing: the label's number, the
+// instruction's bytes, and its text, up to an annotation (`<symbol+0x10>` or
+// `# 0x1234`), and so empty for `<unknown>`.
+def first_line:
+  rkt.#{byte-pregexp}(#"<i([0-9]+)>:\n *[0-9a-f]+: ((?:[0-9a-f]{2} ?)+) *\t?([^\n#<]*)")
+
+//==============================================================================
+// Random choices
+
+fun env_nat(name :: String, default :: Nat) :: Nat:
+  match envvar.getenv(name)
+  | s :: String:
+      match String.to_int(s)
+      | n :: Nat: n
+      | ~else: error(~who: "x86 tests", "expected a natural number", error.val(~label: name, s))
+  | ~else: default
+
+// The seed of `rnd`, which is chosen afresh on every run, unless
+// RHOBIN_TEST_SEED says otherwise.
+def base_seed = env_nat("RHOBIN_TEST_SEED", Random().random(1 bits.(<<) 31))
+
+def rnd :: Random:
+  def r = Random()
+  parameterize { Random.current: r }:
+    rkt.#{random-seed}(base_seed)
+  r
+
+fun pick(items :: List):
+  items[rnd.random(items.length())]
+
+fun chance(p :: Real) :: Boolean:
+  rnd.random() < p
+
+fun show_bytes(b :: Bytes) :: String:
+  String.join(for List (x in b): (if x < 16 | "0" | "") ++ rkt.#{number->string}(x, 16), " ")

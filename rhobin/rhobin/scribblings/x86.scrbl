@@ -100,10 +100,10 @@ specifically:
   displacements, the vector registers 16 through 31, and
   gathers and scatters.})
 
-The tables of the VEX and EVEX maps were checked against
-LLVM's disassembler over every value of the fields that
-select an instruction, and the decoder and printer against
-LLVM's assembler and disassembler over random encodings and
+The tables of the opcode maps were checked against LLVM's
+disassembler over every value of the fields that select an
+instruction, and the decoder and printer against LLVM's
+assembler and disassembler over random encodings and
 compiler output; see @secref("x86-decoding") for the few
 places where they deliberately differ.
 
