@@ -383,7 +383,8 @@ fun select_legacy(
 
 // Selects the entry of a node of a VEX or EVEX map, giving it (or
 // `#false`) and what selected it besides the opcode and ModRM (`via_w` and
-// `via_l`). `l` is the vector length (0-2).
+// `via_l`). `l` is the vector length (0-2), or 3 for rounding, which goes
+// with 512 bits, or with a scalar form.
 fun select_vex(
   n,
   via :~ Int,
@@ -404,7 +405,8 @@ fun select_vex(
         match l
         | 0: s.l0
         | 1: s.l1
-        | ~else: s.l2,
+        | 2: s.l2
+        | ~else: s.l2 || s.l0,
         via bits.or via_l, modrm, w, l, long_mode)
   | s :: ModeSplit: select_vex(if long_mode | s.m64 | s.m32, via, modrm, w, l, long_mode)
   | ~else: values(#false, via)
@@ -513,7 +515,7 @@ fun decode_evex(
       && (evex_maps[(mmm - 1) * 4 + pp] :~ Array)[opcode]
   // With rounding, the vector length is 512 bits.
   def l = if rounding || ll == 3 | 2 | ll
-  def (found, via :~ Int) = select_vex(node, 0, modrm, w, l, long_mode)
+  def (found, via :~ Int) = select_vex(node, 0, modrm, w, if rounding | 3 | l, long_mode)
   def entry:
     match found
     | e0 :: Entry:
