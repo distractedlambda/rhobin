@@ -1572,9 +1572,8 @@ kept in @rhombus(llvm.Module.metadata) like any other node,
 and is referred to by its @tech{metadata index} in the same
 way; in particular, the @tt{!dbg} attachments of global
 variables and functions are ordinary attachments, of the
-kind @rhombus("dbg"). The debug locations of instructions
-and debug records are not currently supported, however (see
-@secref("llvm-unsupported")).
+kind @rhombus("dbg"). @secref("llvm-debug") describes the
+debug locations and debug records of instructions.
 
 The fields of each class correspond to those of the node in
 textual IR, in snake case (e.g., @rhombus(inlined_at) for
