@@ -402,6 +402,24 @@ check:
   llvm.Cast(#'bitcast, local("a"), i32, ~fast_math: Set{#'nnan})
   ~throws "fast-math flags not allowed"
 
+// `with` updates any instruction, and checks the ones that have constraints.
+check:
+  def insts = [
+    llvm.Binary(#'add, local("a"), local("b"), ~flags: {#'nsw}),
+    llvm.Cast(#'zext, local("a"), i32, ~flags: {#'nneg}),
+    llvm.Load(i32, local("p"), ~align: 4)]
+  for List (i :: llvm.Instruction in insts): i with (name = "x", metadata = {"m": 1})
+  ~is [
+    llvm.Binary(#'add, local("a"), local("b"), ~flags: {#'nsw}, ~name: "x", ~metadata: {"m": 1}),
+    llvm.Cast(#'zext, local("a"), i32, ~flags: {#'nneg}, ~name: "x", ~metadata: {"m": 1}),
+    llvm.Load(i32, local("p"), ~align: 4, ~name: "x", ~metadata: {"m": 1})]
+check:
+  llvm.Binary(#'add, local("a"), local("b"), ~flags: {#'nsw}) with (op = #'fadd)
+  ~throws values("llvm.Binary", "flag not allowed")
+check:
+  llvm.Cast(#'zext, local("a"), i32, ~flags: {#'nneg}) with (op = #'sext)
+  ~throws values("llvm.Cast", "flag not allowed")
+
 check llvm.Alloca(i32).count ~is llvm.IntConstant(i32, 1)
 check llvm.Alloca(i32, ~align: 16).align ~is 16
 check llvm.Alloca(i32, ~align: 12) ~throws "does not satisfy annotation"

@@ -167,6 +167,60 @@ block:
   check fb.add_incoming(l, int(i32, 0), b) ~throws "not the result of a phi"
   check fb.add_incoming(llvm.LocalRef("q"), int(i32, 0), b) ~throws "not the result of a phi"
 
+// `emit` returns a reference to a result exactly if there is one (i.e., it has
+// a type other than void), and a block is terminated by exactly the
+// terminators.
+block:
+  def zero = int(i32, 0)
+  def token = llvm.NullConstant(#'token)
+  def vec = llvm.PoisonConstant(llvm.VectorType(2, i32))
+  def null = llvm.NullConstant(ptr)
+  def pair = llvm.UndefConstant(llvm.StructType([i32, i32]))
+  def callee = llvm.GlobalRef("f")
+  def void_fn = fn(#'void, [])
+  def int_fn = fn(i32, [])
+  fun results(insts :: List.of(llvm.Instruction)) :: List:
+    for List (inst in insts):
+      def fb = llvm.FunctionBuilder("f", void_fn)
+      fb.position_at_end(fb.block("b"))
+      match fb.emit(inst)
+      | r :: llvm.LocalRef: [fb.type_of(r) != #'void, fb.is_terminated()]
+      | #false: [#false, fb.is_terminated()]
+  fun all_are(insts :: List.of(llvm.Instruction), has_result, is_terminator):
+    check results(insts) ~is for List (_ in insts): [has_result, is_terminator]
+  all_are(
+    [
+      llvm.Binary(#'add, zero, zero), llvm.FNeg(llvm.FloatConstant(#'float, 0)),
+      llvm.Cast(#'zext, zero, i64), llvm.ICmp(#'eq, zero, zero),
+      llvm.FCmp(#'oeq, llvm.FloatConstant(#'float, 0), llvm.FloatConstant(#'float, 0)),
+      llvm.Select(int(i1, 1), zero, zero), llvm.Phi(i32, []), llvm.Alloca(i32),
+      llvm.Load(i32, null), llvm.CmpXchg(null, zero, zero, #'seq_cst, #'seq_cst),
+      llvm.AtomicRmw(#'add, null, zero, #'seq_cst), llvm.Gep(i8, null, [zero]),
+      llvm.Call(int_fn, callee, []), llvm.LandingPad(i32, [], ~cleanup: #true),
+      llvm.ExtractValue(pair, [0]), llvm.InsertValue(pair, zero, [0]),
+      llvm.ExtractElement(vec, zero), llvm.InsertElement(vec, zero, zero),
+      llvm.ShuffleVector(vec, vec, [0]), llvm.Freeze(zero), llvm.VaArg(i32, null),
+      llvm.CatchPad(token, []), llvm.CleanupPad(token, []),
+    ],
+    #true, #false)
+  all_are(
+    [llvm.Store(zero, null), llvm.Fence(#'seq_cst), llvm.Call(void_fn, callee, [])],
+    #false, #false)
+  all_are(
+    [
+      llvm.Invoke(int_fn, callee, [], "b", "b"), llvm.CallBr(int_fn, callee, [], "b"),
+      llvm.CatchSwitch(token, ["b"]),
+    ],
+    #true, #true)
+  all_are(
+    [
+      llvm.Ret(), llvm.Br("b"), llvm.CondBr(int(i1, 1), "b", "b"), llvm.Switch(zero, "b"),
+      llvm.IndirectBr(null, []), llvm.Resume(zero), llvm.Unreachable(),
+      llvm.Invoke(void_fn, callee, [], "b", "b"), llvm.CallBr(void_fn, callee, [], "b"),
+      llvm.CatchRet(token, "b"), llvm.CleanupRet(token),
+    ],
+    #false, #true)
+
 // Inserting at the start of a block inserts in order, before what was
 // there, as for allocas in the entry block; the end is then still the end.
 block:
@@ -240,11 +294,30 @@ block:
   check fb.type_of(llvm.LocalRef(2)) ~throws "local is a block"
   check mb.type_of(g) ~is llvm.PtrType(3)
   check mb.type_of(llvm.GlobalRef("f")) ~is llvm.PtrType(1)
+  check:
+    mb.type_of(mb.add_alias(llvm.Alias("a", pair, g, ~addrspace: 3)))
+    ~is llvm.PtrType(3)
+  check:
+    mb.type_of(mb.add_ifunc(llvm.IFunc("i", fn(#'void, []), fb.ref, ~addrspace: 1)))
+    ~is llvm.PtrType(1)
+  check mb.type_of(llvm.CastConstant(#'ptrtoint, g, i32)) ~is i32
   check mb.type_of(llvm.GlobalRef(mb.fresh_name())) ~throws "no such global value"
-  // An instruction that refers to itself has no type.
+  // Only a type that another operand has too can be inferred for an
+  // instruction that refers to itself.
+  def z = fb.emit(llvm.Binary(#'add, llvm.LocalRef("z"), x, ~name: "z"))
+  check fb.type_of(z) ~is i64
   def y = fb.emit(llvm.Freeze(llvm.LocalRef("y"), ~name: "y"))
   check fb.type_of(y) ~throws "depends on itself"
   check fb.type_of(y) ~throws "depends on itself"
+
+// An inferred type is that of the function's current address space.
+block:
+  def fb = llvm.FunctionBuilder("f", fn(#'void, []))
+  fb.position_at_end(fb.block())
+  def x = fb.emit(llvm.Freeze(fb.ref))
+  check fb.type_of(x) ~is ptr
+  fb.update(~addrspace: 1)
+  check fb.type_of(x) ~is llvm.PtrType(1)
 
 // A function builder that isn't in a module knows only its own reference,
 // and no structs.
@@ -305,6 +378,18 @@ block:
   def out = encode(m)
   check verifies(out) ~is #true
   check llvm.Module.from_bytes(out) ~is m
+  // An instruction's own records come after those that were added, and
+  // without a default location, only its own is used.
+  fb.debug_loc := #false
+  fb.position_at_start(#"entry")
+  fb.add_debug_record(llvm.DbgLabel(var, loc))
+  fb.emit(llvm.Freeze(y, ~name: "z", ~debug_records: [llvm.DbgLabel(expr, loc)]))
+  check:
+    fb.build().blocks[0].instructions[0]
+    ~is llvm.Freeze(
+      y,
+      ~name: "z",
+      ~debug_records: [llvm.DbgLabel(var, loc), llvm.DbgLabel(expr, loc)])
   // Records that no instruction follows.
   fb.add_debug_record(llvm.DbgValue(y, var, expr, loc))
   check fb.build() ~throws "debug records do not precede an instruction"
