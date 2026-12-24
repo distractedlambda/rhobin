@@ -342,6 +342,19 @@ check att("660f0100", ~mode: 32) ~is "sgdtw (%eax)"
 check intel("660f0118", ~mode: 32) ~is "data16 lidt [eax]"
 check att("660f0100") ~is "sgdtq (%rax)"
 
+// VEX.W and EVEX.W don't make a general-purpose register or an integer in
+// memory 64 bits.
+check att("c4e1f96ec0", ~mode: 32) ~is "vmovd %eax, %xmm0"
+check att("c4e1f97e00", ~mode: 32) ~is "vmovd %xmm0, (%eax)"
+check att("62f1fd086e4001", ~mode: 32) ~is "vmovd 0x4(%eax), %xmm0"
+check att("62f1fd086e4001") ~is "vmovq 0x8(%rax), %xmm0"
+check att("62f1ff082a4001", ~mode: 32) ~is "vcvtsi2sdl 0x4(%eax), %xmm0, %xmm0"
+check att("62f1ff082a4001") ~is "vcvtsi2sdq 0x8(%rax), %xmm0, %xmm0"
+check att("c4e1fb2ac0", ~mode: 32) ~is "vcvtsi2sd %eax, %xmm0, %xmm0"
+// (But an EVEX form with a 64-bit register is rejected, and one that has no
+// 32-bit counterpart.)
+check dec("62f1ff082ac0", ~mode: 32) ~is_a x86.Unknown
+check dec("c4e3f916c001", ~mode: 32) ~is_a x86.Unknown
 
 //==============================================================================
 // Exact printing

@@ -125,13 +125,22 @@ block:
      [0x5F, & arith4("vmax")],
      // LLVM assembles `vmovq` between memory and an XMM register with the
      // forms of F3 0F 7E and 66 0F D6.
-     [0x6E, #false, l0(wsplit("vmovd Vx,Ed", mod("vmovq Vx,Eq noexact", "vmovq Vx,Eq"))),
+     // (Outside 64-bit mode, `vmovd` ignores VEX.W.)
+     [0x6E, #false,
+      l0(
+        wsplit(
+          "vmovd Vx,Ed",
+          modes(mod("vmovq Vx,Eq noexact", "vmovq Vx,Eq"), "vmovd Vx,Ed noexact"))),
       #false, #false],
      [0x6F, #false, "vmovdqa Vl,Wl", "vmovdqu Vl,Wl", #false],
      [0x70, #false, "vpshufd Vl,Wl,Ib", "vpshufhw Vl,Wl,Ib", "vpshuflw Vl,Wl,Ib"],
      [0x7C, #false, "vhaddpd Vl,Hl,Wl", #false, "vhaddps Vl,Hl,Wl"],
      [0x7D, #false, "vhsubpd Vl,Hl,Wl", #false, "vhsubps Vl,Hl,Wl"],
-     [0x7E, #false, l0(wsplit("vmovd Ed,Vx", mod("vmovq Eq,Vx noexact", "vmovq Eq,Vx"))),
+     [0x7E, #false,
+      l0(
+        wsplit(
+          "vmovd Ed,Vx",
+          modes(mod("vmovq Eq,Vx noexact", "vmovq Eq,Vx"), "vmovd Ed,Vx noexact"))),
       l0("vmovq Vx,Wq"), #false],
      [0x7F, #false, "vmovdqa Wl,Vl rev", "vmovdqu Wl,Vl rev", #false],
      [0x90, l0(wsplit("kmovw KG,KEw", "kmovq KG,KEq")), l0(wsplit("kmovb KG,KEb", "kmovd KG,KEd")),

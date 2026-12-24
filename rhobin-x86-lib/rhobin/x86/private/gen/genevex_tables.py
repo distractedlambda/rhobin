@@ -183,20 +183,30 @@ def entry_str(f, ops, att_suffix=None):
     s = name + (' ' + ','.join(ops) if ops else '')
     flags = list(f['flags'])
     if att_suffix: flags.append(att_suffix)
-    wrap64 = ('/' in name and name.endswith('q') and 'Mq' in ops) or f['intel'].startswith('vmovrs')
     if f['pfx'] == '{evex}': flags.append('evexpfx')
     if CUR.get('rev'): flags.append('rev')
     # Compressing and expanding scale an 8-bit displacement by the element.
     m = re.match(r'^v(p?)(compress|expand)(b|w|d|q|ps|pd)$', f['intel'])
     if m: flags.append('e' + str({'b': 1, 'w': 2, 'd': 4, 'q': 8, 'ps': 4, 'pd': 8}[m.group(3)]))
     r = '"' + s + (' ' + ' '.join(flags) if flags else '') + '"'
-    # (A 64-bit integer conversion, or MOVRS, only in 64-bit mode.)
-    return f'modes({r}, #false)' if wrap64 else r
+    # (MOVRS exists only in 64-bit mode.)
+    return f'modes({r}, #false)' if f['intel'].startswith('vmovrs') else r
+
+# Outside 64-bit mode, W is ignored by `vmovd`, and by the conversions of an
+# integer in memory (whose AT&T name has its size as a suffix), so that
+# their 64-bit forms are 32-bit there. (The conversions to or from a 64-bit
+# register, on the other hand, are left as they are, for the decoder to
+# reject.)
+W_IGNORED_32 = {(1, 1, 0x6E), (1, 1, 0x7E)}
+def w_ignored_32(f1, ops1):
+    return CUR['key'] in W_IGNORED_32 or (f1['att'] == f1['intel'] + 'q' and 'Mq' in ops1)
 
 def wnode(f0, f1, ops0, ops1, sfx0, sfx1):
     e0 = f0 and entry_str(f0, ops0, sfx0)
     e1 = f1 and entry_str(f1, ops1, sfx1)
     if e0 == e1: return e0
+    if e0 and e1 and w_ignored_32(f1, ops1):
+        e1 = f'modes({e1}, {e0[:-1]} noexact")'
     return f'wsplit({e0 or "#false"}, {e1 or "#false"})'
 
 def key_has_vec(recs, key):
@@ -258,6 +268,7 @@ for key in sorted(D):
     if key in SKIP: continue
     recs = D[key]
     mm, pp, op = key
+    CUR['key'] = key
     nodes = {}
     for isreg in (False, True):
         CUR['rev'] = isreg and key in REV

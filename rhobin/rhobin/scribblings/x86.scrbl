@@ -176,7 +176,8 @@ decoder deliberately differs from LLVM, are as follows:
   only three bits outside 64-bit mode, where LLVM shows the
   nonexistent @tt{xmm8} through @tt{xmm15}; it rejects a
   VEX or EVEX form whose W bit selects a 64-bit
-  general-purpose register outside 64-bit mode; and it
+  general-purpose register outside 64-bit mode (except where
+  LLVM ignores W in a VEX form, or in a @tt{vmovd}); and it
   decodes CMPccXADD, the @tt{fsgsbase} instructions,
   @tt{prefetchit0} and @tt{prefetchit1}, MOVRS, and
   @tt{urdmsr} and @tt{uwrmsr} only in 64-bit mode.},

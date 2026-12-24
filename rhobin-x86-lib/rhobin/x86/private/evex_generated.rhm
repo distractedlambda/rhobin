@@ -210,8 +210,9 @@ fun put_generated(put :~ Function) :~ Void:
   put(
     1, p_66, 0x6E,
     mod(
-      vl(wsplit("vmovd Vx,Md", "vmovq Vx,Mq noexact"), #false, #false),
-      vl(wsplit("vmovd Vx,Rd", "vmovq Vx,Rq"), #false, #false)))
+      vl(
+        wsplit("vmovd Vx,Md", modes("vmovq Vx,Mq noexact", "vmovd Vx,Md noexact")), #false, #false),
+      vl(wsplit("vmovd Vx,Rd", modes("vmovq Vx,Rq", "vmovd Vx,Rd noexact")), #false, #false)))
   put(
     1, p_66, 0x6F,
     mod(
@@ -281,8 +282,9 @@ fun put_generated(put :~ Function) :~ Void:
   put(
     1, p_66, 0x7E,
     mod(
-      vl(wsplit("vmovd Md,Vx", "vmovq Mq,Vx noexact"), #false, #false),
-      vl(wsplit("vmovd Rd,Vx", "vmovq Rq,Vx"), #false, #false)))
+      vl(
+        wsplit("vmovd Md,Vx", modes("vmovq Mq,Vx noexact", "vmovd Md,Vx noexact")), #false, #false),
+      vl(wsplit("vmovd Rd,Vx", modes("vmovq Rq,Vx", "vmovd Rd,Vx noexact")), #false, #false)))
   put(
     1, p_66, 0x7F,
     mod(
@@ -407,7 +409,9 @@ fun put_generated(put :~ Function) :~ Void:
   put(
     1, p_f3, 0x2A,
     mod(
-      wsplit("vcvtsi2ss/vcvtsi2ssl Vx,Hx,Md", modes("vcvtsi2ss/vcvtsi2ssq Vx,Hx,Mq", #false)),
+      wsplit(
+        "vcvtsi2ss/vcvtsi2ssl Vx,Hx,Md",
+        modes("vcvtsi2ss/vcvtsi2ssq Vx,Hx,Mq", "vcvtsi2ss/vcvtsi2ssl Vx,Hx,Md noexact")),
       wsplit("vcvtsi2ss Vx,Hx,RC,Rd", "vcvtsi2ss Vx,Hx,RC,Rq")))
   put(
     1, p_f3, 0x2C,
@@ -472,7 +476,9 @@ fun put_generated(put :~ Function) :~ Void:
   put(
     1, p_f3, 0x7B,
     mod(
-      wsplit("vcvtusi2ss/vcvtusi2ssl Vx,Hx,Md", modes("vcvtusi2ss/vcvtusi2ssq Vx,Hx,Mq", #false)),
+      wsplit(
+        "vcvtusi2ss/vcvtusi2ssl Vx,Hx,Md",
+        modes("vcvtusi2ss/vcvtusi2ssq Vx,Hx,Mq", "vcvtusi2ss/vcvtusi2ssl Vx,Hx,Md noexact")),
       wsplit("vcvtusi2ss Vx,Hx,RC,Rd", "vcvtusi2ss Vx,Hx,RC,Rq")))
   put(
     1, p_f3, 0x7E,
@@ -507,7 +513,9 @@ fun put_generated(put :~ Function) :~ Void:
   put(
     1, p_f2, 0x2A,
     mod(
-      wsplit("vcvtsi2sd/vcvtsi2sdl Vx,Hx,Md", modes("vcvtsi2sd/vcvtsi2sdq Vx,Hx,Mq", #false)),
+      wsplit(
+        "vcvtsi2sd/vcvtsi2sdl Vx,Hx,Md",
+        modes("vcvtsi2sd/vcvtsi2sdq Vx,Hx,Mq", "vcvtsi2sd/vcvtsi2sdl Vx,Hx,Md noexact")),
       wsplit("vcvtsi2sd Vx,Hx,Rd", "vcvtsi2sd Vx,Hx,RC,Rq")))
   put(
     1, p_f2, 0x2C,
@@ -569,7 +577,9 @@ fun put_generated(put :~ Function) :~ Void:
   put(
     1, p_f2, 0x7B,
     mod(
-      wsplit("vcvtusi2sd/vcvtusi2sdl Vx,Hx,Md", modes("vcvtusi2sd/vcvtusi2sdq Vx,Hx,Mq", #false)),
+      wsplit(
+        "vcvtusi2sd/vcvtusi2sdl Vx,Hx,Md",
+        modes("vcvtusi2sd/vcvtusi2sdq Vx,Hx,Mq", "vcvtusi2sd/vcvtusi2sdl Vx,Hx,Md noexact")),
       wsplit("vcvtusi2sd Vx,Hx,Rd", "vcvtusi2sd Vx,Hx,RC,Rq")))
   put(
     1, p_f2, 0x7F,
@@ -1813,7 +1823,9 @@ fun put_generated(put :~ Function) :~ Void:
   put(
     5, p_f3, 0x2A,
     mod(
-      wsplit("vcvtsi2sh/vcvtsi2shl Vx,Hx,Md", modes("vcvtsi2sh/vcvtsi2shq Vx,Hx,Mq", #false)),
+      wsplit(
+        "vcvtsi2sh/vcvtsi2shl Vx,Hx,Md",
+        modes("vcvtsi2sh/vcvtsi2shq Vx,Hx,Mq", "vcvtsi2sh/vcvtsi2shl Vx,Hx,Md noexact")),
       wsplit("vcvtsi2sh Vx,Hx,RC,Rd", "vcvtsi2sh Vx,Hx,RC,Rq")))
   put(
     5, p_f3, 0x2C,
@@ -1898,7 +1910,9 @@ fun put_generated(put :~ Function) :~ Void:
   put(
     5, p_f3, 0x7B,
     mod(
-      wsplit("vcvtusi2sh/vcvtusi2shl Vx,Hx,Md", modes("vcvtusi2sh/vcvtusi2shq Vx,Hx,Mq", #false)),
+      wsplit(
+        "vcvtusi2sh/vcvtusi2shl Vx,Hx,Md",
+        modes("vcvtusi2sh/vcvtusi2shq Vx,Hx,Mq", "vcvtusi2sh/vcvtusi2shl Vx,Hx,Md noexact")),
       wsplit("vcvtusi2sh Vx,Hx,RC,Rd", "vcvtusi2sh Vx,Hx,RC,Rq")))
   put(
     5, p_f3, 0x7D,
