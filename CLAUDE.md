@@ -115,6 +115,12 @@ call it directly. Follow these rules in a new visitor:
   - Other tests compare results with LLVM's tools too, and also skip that without them: the elf
     tests use `llvm-readelf`, the macho ones `obj2yaml`, the disasm ones `llvm-objdump`, and the
     jitlink ones `ld.lld`.
+- CI (`.github/workflows/ci.yml`) builds the packages and the docs, and runs the tests, on x86-64 and
+  AArch64 Linux, with the Rhombus release (and its Racket) that `scripts/ci/install-racket.sh` pins, so
+  don't depend on unreleased changes to either. `scripts/ci/install-llvm.sh` installs LLVM's tools,
+  and fails if one is missing, since the tests wouldn't: when a test starts using another tool, add
+  it to the list there. Likewise, add a new dependency from outside the repository to the list in
+  `install-racket.sh`, which CI caches.
 - Dependency check: `raco setup --check-pkg-deps --unused-pkg-deps --pkgs rhobin` (plus each
   `rhobin-*-lib`). Act only on reports about this repo's packages. Docs and tests are compiled at
   build time, so what only they use goes in `build-deps`, not `deps`.

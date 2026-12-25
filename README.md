@@ -5,11 +5,12 @@ Rhobin is a collection of [Rhombus][1] libraries for working with native binarie
 Rhobin is a work-in-progress, and APIs will change without notice.
 
 ## Installation
-1. Install Racket from Git, or from a recent snapshot release. Consider [rackup][2] for managing simultaneous Racket installations.
-2. Install the Racket packages in this repository (they are not yet on the package index):
-   ```sh
-   raco pkg install rhobin-*-lib/ rhobin/
-   ```
+Rhobin requires Rhombus 1.1 or later, on Racket 9.3 or later.
+
+To install the Racket packages in this repository (they are not yet on the package index):
+```sh
+raco pkg install rhobin-*-lib/ rhobin/
+```
 
 ## Repository Structure
 The code is organized into subdirectories that are each Racket packages:
@@ -61,4 +62,3 @@ A few modules are derived from the LLVM Project's sources, and so are also under
 Each package carries its own copy of the licenses that apply to it, and declares them in its `info.rkt`: `rhobin-aarch64-decode-lib`, `rhobin-disasm-decode-lib`, `rhobin-llvm-common-lib`, and `rhobin-x86-decode-lib` are under `MIT AND (Apache-2.0 WITH LLVM-exception)`, and the others under `MIT`.
 
 [1]: https://rhombus-lang.org
-[2]: https://samth.github.io/rackup

@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer run for the same branch or pull request cancels the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Builds every package, including the docs, and runs the tests. The jitlink tests link and run
+  # code for the host's architecture, so this runs on both that they support.
+  test:
+    name: Build and test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      RACKET_DIR: /home/runner/racket
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install LLVM's tools
+        run: scripts/ci/install-llvm.sh
+
+      - name: Restore Racket and Rhombus
+        id: racket
+        uses: actions/cache/restore@v6
+        with:
+          key: racket-${{ matrix.runner }}-${{ hashFiles('scripts/ci/install-racket.sh') }}
+          path: ${{ env.RACKET_DIR }}
+
+      - name: Install Racket and Rhombus
+        if: steps.racket.outputs.cache-hit != 'true'
+        run: scripts/ci/install-racket.sh "$RACKET_DIR"
+
+      # Before this repository's packages are installed, and even if a later step fails.
+      - name: Save Racket and Rhombus
+        if: steps.racket.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.racket.outputs.cache-primary-key }}
+          path: ${{ env.RACKET_DIR }}
+
+      - name: Put Racket on PATH
+        run: echo "$RACKET_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Build the packages
+        id: build
+        run: >-
+          raco pkg install --installation --auto --batch --no-docs -j "$(nproc)"
+          rhobin-*-lib/ rhobin/
+
+      # Scribble needs SQLite's library, which not every runner's image has.
+      - name: Build the docs
+        run: |
+          sudo apt-get install -y -q --no-install-recommends libsqlite3-0
+          raco setup -j "$(nproc)" --pkgs rhobin
+
+      # Even if the docs don't build, so that one failing doesn't hide what the other would find.
+      - name: Run the tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: raco test -j "$(nproc)" rhobin/rhobin/tests
