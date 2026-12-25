@@ -85,22 +85,22 @@ fun mutate(rnd :: Random, layout :: String) :: String:
 def floats:
   [#'half, #'bfloat, #'float, #'double, #'x86_fp80, #'fp128, #'ppc_fp128]
 
-def target_types :: List.of(llvm.TargetExtType):
-  def scalable = llvm.VectorType(3, llvm.i16, ~scalable: #true)
+def target_types :: List.of(llvm.Type.TargetExt):
+  def scalable = llvm.Type.Vector(3, llvm.i16, ~scalable: #true)
   [
-    llvm.TargetExtType("spirv.Event"), llvm.TargetExtType("spirv.Image", [#'float], [1]),
-    llvm.TargetExtType("spirv.Type", [], [1, 7, 16]),
-    llvm.TargetExtType("spirv.Type", [], [1, 0, 16]),
-    llvm.TargetExtType("spirv.Type", [], [1, 0x20000001, 24]),
-    llvm.TargetExtType("spirv.Padding", [], [5]), llvm.TargetExtType("spirv.Literal", [], [5]),
-    llvm.TargetExtType("dx.Padding", [], [3]), llvm.TargetExtType("dx.Texture"),
-    llvm.TargetExtType("aarch64.svcount"),
-    llvm.TargetExtType("riscv.vector.tuple", [scalable], [3]),
-    llvm.TargetExtType(
-      "riscv.vector.tuple", [llvm.VectorType(16, llvm.i8, ~scalable: #true)], [2]),
-    llvm.TargetExtType("amdgcn.named.barrier", [], [1]), llvm.TargetExtType("amdgpu.stridemark"),
-    llvm.TargetExtType("llvm.test.vectorelement"), llvm.TargetExtType("wasm.externref"),
-    llvm.TargetExtType("custom")]
+    llvm.Type.TargetExt("spirv.Event"), llvm.Type.TargetExt("spirv.Image", [#'float], [1]),
+    llvm.Type.TargetExt("spirv.Type", [], [1, 7, 16]),
+    llvm.Type.TargetExt("spirv.Type", [], [1, 0, 16]),
+    llvm.Type.TargetExt("spirv.Type", [], [1, 0x20000001, 24]),
+    llvm.Type.TargetExt("spirv.Padding", [], [5]), llvm.Type.TargetExt("spirv.Literal", [], [5]),
+    llvm.Type.TargetExt("dx.Padding", [], [3]), llvm.Type.TargetExt("dx.Texture"),
+    llvm.Type.TargetExt("aarch64.svcount"),
+    llvm.Type.TargetExt("riscv.vector.tuple", [scalable], [3]),
+    llvm.Type.TargetExt(
+      "riscv.vector.tuple", [llvm.Type.Vector(16, llvm.i8, ~scalable: #true)], [2]),
+    llvm.Type.TargetExt("amdgcn.named.barrier", [], [1]), llvm.Type.TargetExt("amdgpu.stridemark"),
+    llvm.Type.TargetExt("llvm.test.vectorelement"), llvm.Type.TargetExt("wasm.externref"),
+    llvm.Type.TargetExt("custom")]
 
 // A type that an array or struct can have as an element, which mostly has a
 // size. Unless `targets`, it has no target extension types.
@@ -111,26 +111,26 @@ fun random_type(
   fun element() :: llvm.Type: random_type(rnd, depth - 1, ~targets: targets)
   fun scalar():
     match rnd.random(6)
-    | 0 || 1: llvm.IntType(random_width(rnd))
-    | 2: llvm.ByteType(random_width(rnd))
-    | 3: llvm.PtrType(pick(rnd, [0, 1, 2, 3, 7, 9]))
+    | 0 || 1: llvm.Type.Int(random_width(rnd))
+    | 2: llvm.Type.Byte(random_width(rnd))
+    | 3: llvm.Type.Ptr(pick(rnd, [0, 1, 2, 3, 7, 9]))
     | ~else: pick(rnd, floats)
-  fun vector() :: llvm.VectorType:
+  fun vector() :: llvm.Type.Vector:
     def element:
       if targets && one_in(rnd, 12)
-      | llvm.TargetExtType("llvm.test.vectorelement")
+      | llvm.Type.TargetExt("llvm.test.vectorelement")
       | scalar()
-    llvm.VectorType(1 + rnd.random(20), element, ~scalable: one_in(rnd, 4))
+    llvm.Type.Vector(1 + rnd.random(20), element, ~scalable: one_in(rnd, 4))
   def packed = one_in(rnd, 4)
   match rnd.random(if depth == 0 | 5 | 10)
   | 0 || 1 || 2: scalar()
   | 3: vector()
   | 4: (if targets && one_in(rnd, 2) | pick(rnd, target_types) | scalar())
-  | 5 || 6: llvm.ArrayType(rnd.random(6), element())
+  | 5 || 6: llvm.Type.Array(rnd.random(6), element())
   | 7:
       def v = vector()
-      llvm.StructType(for List (_ in 0 ..= rnd.random(4)): v, ~packed: packed)
+      llvm.Type.Struct(for List (_ in 0 ..= rnd.random(4)): v, ~packed: packed)
   | ~else:
-      llvm.StructType(
+      llvm.Type.Struct(
         random_list(rnd, 6, element),
         ~packed: packed)

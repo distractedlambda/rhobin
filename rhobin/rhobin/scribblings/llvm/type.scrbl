@@ -16,19 +16,7 @@ whose constructors fail with an error for a type that LLVM
 does not allow.
 
 @doc(
-  annot.macro 'Type'
-){
-  Satisfied by a type: an @rhombus(IntType, ~class),
-  @rhombus(ByteType, ~class), @rhombus(PtrType, ~class),
-  @rhombus(FunctionType, ~class),
-  @rhombus(StructType, ~class), @rhombus(ArrayType, ~class),
-  @rhombus(VectorType, ~class),
-  @rhombus(TargetExtType, ~class), or
-  @rhombus(PrimitiveType, ~annot).
-}
-
-@doc(
-  enum PrimitiveType
+  enum Type
   | void
   | half
   | bfloat
@@ -41,18 +29,18 @@ does not allow.
   | metadata
   | token
   | x86_amx
-  enum FloatType
-  | half
-  | bfloat
-  | float
-  | double
-  | x86_fp80
-  | fp128
-  | ppc_fp128
+  | ~is_a Type.Int
+  | ~is_a Type.Byte
+  | ~is_a Type.Ptr
+  | ~is_a Type.Function
+  | ~is_a Type.Struct
+  | ~is_a Type.Array
+  | ~is_a Type.Vector
+  | ~is_a Type.TargetExt
 ){
-  The types that have no parameters, each named as in
-  textual IR, and the floating-point types among them,
-  respectively.
+  A type: a symbol for one that has no parameters, named as
+  in textual IR, or else an instance of one of the classes
+  below.
 
   The type @rhombus(#'x86_amx) is that of an AMX tile
   register on x86, which only a few intrinsics take or
@@ -63,12 +51,26 @@ does not allow.
 }
 
 @doc(
-  class IntType(bits :: Int.in(1, 8388608))
-  def i1 :: IntType = IntType(1)
-  def i8 :: IntType = IntType(8)
-  def i16 :: IntType = IntType(16)
-  def i32 :: IntType = IntType(32)
-  def i64 :: IntType = IntType(64)
+  enum Type.Float
+  | half
+  | bfloat
+  | float
+  | double
+  | x86_fp80
+  | fp128
+  | ppc_fp128
+){
+  The floating-point types, which are among the symbols of
+  @rhombus(Type, ~annot).
+}
+
+@doc(
+  class Type.Int(bits :: Int.in(1, 8388608))
+  def i1 :: Type.Int = Type.Int(1)
+  def i8 :: Type.Int = Type.Int(8)
+  def i16 :: Type.Int = Type.Int(16)
+  def i32 :: Type.Int = Type.Int(32)
+  def i64 :: Type.Int = Type.Int(64)
 ){
   An integer type of the given width (@tt{i@italic{bits}}),
   which is at most 2@superscript{23}, as in LLVM; and the
@@ -76,10 +78,10 @@ does not allow.
 }
 
 @doc(
-  class ByteType(bits :: Int.in(1, 8388608))
+  class Type.Byte(bits :: Int.in(1, 8388608))
 ){
   A byte type of the given width (@tt{b@italic{bits}}),
-  which, as for @rhombus(IntType, ~class), is at most
+  which, as for @rhombus(Type.Int, ~class), is at most
   2@superscript{23}. A value of a byte type is raw memory:
   each of its bits is an integer bit, part of a pointer, or
   poison, so that a program can copy memory (e.g., to lower
@@ -89,16 +91,14 @@ does not allow.
 }
 
 @doc(
-  class PtrType(addrspace :: Int.in(0, 0xFFFFFF) = 0)
-  def ptr :: PtrType = PtrType()
+  class Type.Ptr(addrspace :: Int.in(0, 0xFFFFFF) = 0)
 ){
   The (opaque) pointer type of an address space (@tt{ptr} or
-  @tt{ptr addrspace(@italic{n})}), and that of address space
-  @rhombus(0).
+  @tt{ptr addrspace(@italic{n})}).
 }
 
 @doc(
-  class FunctionType(
+  class Type.Function(
     ret :: Type,
     params :: List.of(Type) = [],
     ~vararg: vararg :: Boolean = #false)
@@ -113,7 +113,7 @@ does not allow.
 }
 
 @doc(
-  class StructType(
+  class Type.Struct(
     elements :: maybe(List.of(Type)) = [],
     ~packed: packed :: Boolean = #false,
     ~name: name :: maybe(Bytes || ReadableString) = #false)
@@ -146,16 +146,16 @@ does not allow.
 }
 
 @doc(
-  class ArrayType(length :: Nat, element :: Type)
-  class VectorType(
+  class Type.Array(length :: Nat, element :: Type)
+  class Type.Vector(
     length :: PosInt,
-    element :: IntType || PtrType || FloatType
-      || ByteType || TargetExtType,
+    element :: Type.Int || Type.Ptr || Type.Float
+      || Type.Byte || Type.TargetExt,
     ~scalable: scalable :: Boolean = #false)
 ){
   An array type (@tt{[@italic{length} x @italic{element}]}),
   whose @rhombus(element) type is as for
-  @rhombus(StructType, ~class) but cannot be
+  @rhombus(Type.Struct, ~class) but cannot be
   @rhombus(#'x86_amx), and a vector type
   (@tt{<@italic{length} x @italic{element}>}, or @tt{<vscale
   x @italic{length} x @italic{element}>} when
@@ -166,12 +166,12 @@ does not allow.
 
   The @rhombus(element) of a vector can be a target
   extension type only if LLVM allows that type in vectors
-  (as described for @rhombus(TargetExtType, ~class)); the
+  (as described for @rhombus(Type.TargetExt, ~class)); the
   constructor fails with an error otherwise.
 }
 
 @doc(
-  class TargetExtType(
+  class Type.TargetExt(
     name :: String,
     types :: List.of(Type) = [],
     ints :: List.of(Int.in(0, 0xFFFFFFFF)) = [])

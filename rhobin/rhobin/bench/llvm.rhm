@@ -44,7 +44,7 @@ fun input_of_module(build :: Function.of_arity(0)) :: Input:
 
 def i32 = llvm.i32
 def i64 = llvm.i64
-def ptr = llvm.ptr
+def ptr = llvm.Type.Ptr()
 
 // Builds a module of `count` functions, each a chain of `blocks` loops over an
 // array (with phis, arithmetic, a GEP, a load and a store with metadata
@@ -56,9 +56,9 @@ fun synthetic_module(count :: Nat, blocks :: Nat) :: Bytes:
   def out = Port.Output.open_bytes()
   def mb = llvm.ModuleBuilder(
     out, ~source_filename: "synthetic.c", ~triple: "aarch64-unknown-linux-gnu")
-  def pair = llvm.StructType([i32, ptr], ~name: "pair")
-  def data_type = llvm.ArrayType(16, i32)
-  def fn_type = llvm.FunctionType(i32, [i32, ptr])
+  def pair = llvm.Type.Struct([i32, ptr], ~name: "pair")
+  def data_type = llvm.Type.Array(16, i32)
+  def fn_type = llvm.Type.Function(i32, [i32, ptr])
   def functions = for Array (i in 0 .. count):
     mb.function("function_number_" +& i, fn_type)
   def nodes = Array.make(count, #false)

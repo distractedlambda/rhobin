@@ -31,7 +31,7 @@ language reference}.
   ~defn:
     def dl:
       DataLayout("e-m:e-i64:64-i128:128-f80:128-n8:16:32:64-S128")
-    def pair = StructType([i8, i64])
+    def pair = Type.Struct([i8, i64])
   ~repl:
     dl.alloc_size(pair)
     dl.abi_alignment(pair)
@@ -250,9 +250,9 @@ these.
   @examples(
     ~eval: llvm_eval
     ~repl:
-      def i36 = IntType(36)
+      def i36 = Type.Int(36)
       [dl.size_in_bits(i36), dl.store_size(i36), dl.alloc_size(i36)]
-      dl.alloc_size(VectorType(4, i32, ~scalable: #true))
+      dl.alloc_size(Type.Vector(4, i32, ~scalable: #true))
   )
 }
 
@@ -270,7 +270,7 @@ these.
 }
 
 @doc(
-  method (dl :: DataLayout).struct_layout(type :: StructType)
+  method (dl :: DataLayout).struct_layout(type :: Type.Struct)
     :: StructLayout
   class StructLayout(
     size :: Nat || ScalableSize,
@@ -292,6 +292,6 @@ these.
   @examples(
     ~eval: llvm_eval
     ~repl:
-      dl.struct_layout(StructType([i8, #'x86_fp80, i16]))
+      dl.struct_layout(Type.Struct([i8, #'x86_fp80, i16]))
   )
 }

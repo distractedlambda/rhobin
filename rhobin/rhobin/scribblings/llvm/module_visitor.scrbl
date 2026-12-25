@@ -163,7 +163,7 @@
   valid element type of an array (i.e., anything other than
   @rhombus(#'void), @rhombus(#'label), @rhombus(#'metadata),
   @rhombus(#'token), @rhombus(#'x86_amx), or a
-  @rhombus(FunctionType, ~class)), and the initializer must
+  @rhombus(Type.Function, ~class)), and the initializer must
   be of that type. A @rhombus(constant) variable is one
   whose value never changes. The @rhombus(section) refers to
   a section by name, and the @rhombus(comdat) to a comdat,
@@ -208,7 +208,7 @@
 @doc(
   method (mv :: ModuleVisitor).function(
     name :: maybe(Bytes || ReadableString),
-    type :: FunctionType,
+    type :: Type.Function,
     ~linkage: linkage :: Linkage = #'external,
     ~visibility: visibility :: Visibility = #'default,
     ~dll_storage: dll_storage :: DllStorage = #'default,
@@ -375,19 +375,19 @@ built with.}
 
 @doc(
   method (mv :: ModuleVisitor).int(
-    type :: IntType || VectorType,
+    type :: Type.Int || Type.Vector,
     value :: Int
   )
   method (mv :: ModuleVisitor).byte(
-    type :: ByteType || VectorType,
+    type :: Type.Byte || Type.Vector,
     value :: Int
   )
   method (mv :: ModuleVisitor).float(
-    type :: FloatType || VectorType,
+    type :: Type.Float || Type.Vector,
     bits :: Nat
   )
 ){
-  Visits an integer, a byte (see @rhombus(ByteType, ~class))
+  Visits an integer, a byte (see @rhombus(Type.Byte, ~class))
   whose bits are those of an integer, or a floating-point
   number, respectively; or, if the @rhombus(type) is a
   vector of such a type, a vector whose elements are all
@@ -421,7 +421,7 @@ built with.}
   floating-point, pointer, array, vector, or
   @rhombus(#'token) type, a struct type that is not opaque,
   or a target extension type that has a @tt{zeroinitializer}
-  (as described for @rhombus(TargetExtType, ~class)). The
+  (as described for @rhombus(Type.TargetExt, ~class)). The
   type of @tt{undef} or @tt{poison} cannot be
   @rhombus(#'void), @rhombus(#'label), @rhombus(#'metadata),
   or a function type.
@@ -429,7 +429,7 @@ built with.}
 
 @doc(
   method (mv :: ModuleVisitor).aggregate(
-    type :: StructType || ArrayType || VectorType,
+    type :: Type.Struct || Type.Array || Type.Vector,
     elements :: List.of(Value)
   )
 ){
@@ -443,7 +443,7 @@ built with.}
 
 @doc(
   method (mv :: ModuleVisitor).data(
-    type :: ArrayType || VectorType,
+    type :: Type.Array || Type.Vector,
     elements :: List.of(Nat)
   )
   method (mv :: ModuleVisitor).string(
@@ -560,7 +560,7 @@ built with.}
   the following:
 
   @rhombusblock(
-    def t = VectorType(4, i32, ~scalable: #true)
+    def t = Type.Vector(4, i32, ~scalable: #true)
     mv.const_shuffle_vector(
       mv.const_insert_element(
         mv.poison(t), mv.int(i32, 1), mv.int(i64, 0)),
@@ -571,7 +571,7 @@ built with.}
 
 @doc(
   method (mv :: ModuleVisitor).inline_asm(
-    type :: FunctionType,
+    type :: Type.Function,
     asm :: Bytes || ReadableString,
     constraints :: String = "",
     ~side_effects: side_effects :: Boolean = #false,

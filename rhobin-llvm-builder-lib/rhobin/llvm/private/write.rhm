@@ -89,12 +89,12 @@ fun write_types(w :~ bs.BitWriter, ts :~ Tables) :~ Void:
     | #'metadata: w.record(type_code_metadata)
     | #'token: w.record(type_code_token)
     | #'x86_amx: w.record(type_code_x86_amx)
-    | IntType(width): w.record(type_code_integer, [width])
-    | ByteType(width): w.record(type_code_byte, [width])
-    | PtrType(addrspace): w.record(type_code_opaque_pointer, [addrspace])
-    | t :: FunctionType:
+    | Type.Int(width): w.record(type_code_integer, [width])
+    | Type.Byte(width): w.record(type_code_byte, [width])
+    | Type.Ptr(addrspace): w.record(type_code_opaque_pointer, [addrspace])
+    | t :: Type.Function:
         w.record(type_code_function, [bit(t.vararg), & ids([t.ret, & t.params])])
-    | t :: StructType:
+    | t :: Type.Struct:
         match t.name
         | name :: Bytes: w.record(type_code_struct_name, string_fields(name))
         | ~else: #void
@@ -104,11 +104,11 @@ fun write_types(w :~ bs.BitWriter, ts :~ Tables) :~ Void:
               if t.name | type_code_struct_named | type_code_struct_anon,
               [bit(t.packed), & ids(elts)])
         | ~else: w.record(type_code_opaque, [0])
-    | ArrayType(n, element): w.record(type_code_array, [n, & ids([element])])
-    | t :: VectorType:
+    | Type.Array(n, element): w.record(type_code_array, [n, & ids([element])])
+    | t :: Type.Vector:
         w.record(
           type_code_vector, [t.length, & ids([t.element]), & if t.scalable | [1] | []])
-    | TargetExtType(name, types, ints):
+    | Type.TargetExt(name, types, ints):
         w.record(type_code_struct_name, string_fields(name))
         w.record(type_code_target_type, [types.length(), & ids(types), & ints])
   w.exit_block()

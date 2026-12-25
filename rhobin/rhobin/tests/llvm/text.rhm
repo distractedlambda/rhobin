@@ -16,7 +16,7 @@ def i1 = llvm.i1
 def i8 = llvm.i8
 def i32 = llvm.i32
 def i64 = llvm.i64
-def ptr = llvm.ptr
+def ptr = llvm.Type.Ptr()
 def void_fn = fn(#'void, [])
 
 // The text of the module that `build` makes by calling a visitor's methods.
@@ -151,7 +151,7 @@ check_text(
     mb.module_asm("nop")
     mb.global_variable("a b", i32)
     mb.global_variable(#"caf\303\251", i32)
-    mb.global_variable("q\"\\", llvm.StructType([i32], ~name: "s t"))
+    mb.global_variable("q\"\\", llvm.Type.Struct([i32], ~name: "s t"))
     mb.function("0", void_fn),
   "source_filename = \"\"",
   "",
@@ -171,12 +171,12 @@ check_text(
 // Structs that refer to each other, and opaque ones.
 check_text(
   fun(mb :: llvm.ModuleVisitor):
-    def inner = llvm.StructType([ptr, i8], ~name: "inner", ~packed: #true)
-    def outer = llvm.StructType([inner, llvm.ArrayType(2, inner)], ~name: "outer")
+    def inner = llvm.Type.Struct([ptr, i8], ~name: "inner", ~packed: #true)
+    def outer = llvm.Type.Struct([inner, llvm.Type.Array(2, inner)], ~name: "outer")
     mb.global_variable("x", outer)
-    mb.global_variable("y", llvm.StructType([inner, llvm.StructType([])]))
-    mb.global_variable("z", llvm.StructType(#false, ~name: "opaque"))
-    mb.global_variable("w", llvm.StructType(#false)),
+    mb.global_variable("y", llvm.Type.Struct([inner, llvm.Type.Struct([])]))
+    mb.global_variable("z", llvm.Type.Struct(#false, ~name: "opaque"))
+    mb.global_variable("w", llvm.Type.Struct(#false)),
   "source_filename = \"\"",
   "",
   "%inner = type <{ ptr, i8 }>",
@@ -378,10 +378,10 @@ check double(0x8000000000000000) ~is "double -0.0"
 check double(0x7E37E43C8800759C) ~is "double 1.0e+300"
 check constant(ptr, fun(p :: llvm.TextPrinter): p.null(ptr)) ~is "ptr null"
 check:
-  constant(llvm.ArrayType(3, i8), fun(p :: llvm.TextPrinter): p.string(#"a\"\n"))
+  constant(llvm.Type.Array(3, i8), fun(p :: llvm.TextPrinter): p.string(#"a\"\n"))
   ~is "[3 x i8] c\"a\\22\\0A\""
 block:
-  def v2 = llvm.VectorType(2, i32)
+  def v2 = llvm.Type.Vector(2, i32)
   check:
     constant(v2, fun(p :: llvm.TextPrinter): p.int(v2, -1))
     ~is "<2 x i32> splat (i32 -1)"
@@ -389,7 +389,7 @@ block:
     constant(v2, fun(p :: llvm.TextPrinter): p.data(v2, [1, 0xFFFFFFFF]))
     ~is "<2 x i32> <i32 1, i32 -1>"
   // Vector constant expressions.
-  def sv2 = llvm.VectorType(2, i32, ~scalable: #true)
+  def sv2 = llvm.Type.Vector(2, i32, ~scalable: #true)
   fun one(p :: llvm.TextPrinter):
     p.const_insert_element(p.poison(sv2), p.int(i32, 1), p.int(i64, 0))
   def one_text = "insertelement (<vscale x 2 x i32> poison, i32 1, i64 0)"
@@ -400,7 +400,7 @@ block:
   for ([mask, mask_text] in [[[0, 0], "<vscale x 2 x i32> zeroinitializer"],
                              [[#false, #false], "<vscale x 2 x i32> poison"],
                              [[0, 0, 0], "<vscale x 3 x i32> zeroinitializer"]]):
-    def t = llvm.VectorType((mask :: List).length(), i32, ~scalable: #true)
+    def t = llvm.Type.Vector((mask :: List).length(), i32, ~scalable: #true)
     check:
       constant(
         t, fun(p :: llvm.TextPrinter): p.const_shuffle_vector(one(p), p.poison(sv2), mask))
@@ -408,7 +408,7 @@ block:
              ++ ", <vscale x 2 x i32> poison, " ++ mask_text ++ ")")
   check:
     constant(
-      llvm.VectorType(3, i32),
+      llvm.Type.Vector(3, i32),
       fun(p :: llvm.TextPrinter):
         p.const_shuffle_vector(p.undef(v2), p.undef(v2), [3, #false, 0]))
     ~is ("<3 x i32> shufflevector (<2 x i32> undef, <2 x i32> undef,"
@@ -480,25 +480,25 @@ check:
 // Types
 
 check llvm.to_text(i32) ~is "i32"
-check llvm.to_text(llvm.ByteType(8)) ~is "b8"
+check llvm.to_text(llvm.Type.Byte(8)) ~is "b8"
 check llvm.to_text(#'x86_fp80) ~is "x86_fp80"
 check llvm.to_text(ptr) ~is "ptr"
-check llvm.to_text(llvm.PtrType(1)) ~is "ptr addrspace(1)"
+check llvm.to_text(llvm.Type.Ptr(1)) ~is "ptr addrspace(1)"
 check llvm.to_text(fn(#'void, [i32], ~vararg: #true)) ~is "void (i32, ...)"
 check llvm.to_text(fn(#'void, [], ~vararg: #true)) ~is "void (...)"
-check llvm.to_text(llvm.StructType([])) ~is "{}"
-check llvm.to_text(llvm.StructType([], ~packed: #true)) ~is "<{}>"
-check llvm.to_text(llvm.StructType([i32, ptr], ~packed: #true)) ~is "<{ i32, ptr }>"
-check llvm.to_text(llvm.VectorType(4, i8, ~scalable: #true)) ~is "<vscale x 4 x i8>"
+check llvm.to_text(llvm.Type.Struct([])) ~is "{}"
+check llvm.to_text(llvm.Type.Struct([], ~packed: #true)) ~is "<{}>"
+check llvm.to_text(llvm.Type.Struct([i32, ptr], ~packed: #true)) ~is "<{ i32, ptr }>"
+check llvm.to_text(llvm.Type.Vector(4, i8, ~scalable: #true)) ~is "<vscale x 4 x i8>"
 check:
-  llvm.to_text(llvm.TargetExtType("spirv.Image", [#'float], [1, 2]))
+  llvm.to_text(llvm.Type.TargetExt("spirv.Image", [#'float], [1, 2]))
   ~is "target(\"spirv.Image\", float, 1, 2)"
 // A named struct is its name, even within another type.
-check llvm.to_text(llvm.StructType([i32], ~name: "T")) ~is "%T"
+check llvm.to_text(llvm.Type.Struct([i32], ~name: "T")) ~is "%T"
 check:
-  llvm.to_text(llvm.ArrayType(0, llvm.StructType(#false, ~name: "a b")))
+  llvm.to_text(llvm.Type.Array(0, llvm.Type.Struct(#false, ~name: "a b")))
   ~is "[0 x %\"a b\"]"
-check llvm.to_text(llvm.StructType(#false)) ~is "opaque"
+check llvm.to_text(llvm.Type.Struct(#false)) ~is "opaque"
 
 //==============================================================================
 // Errors
@@ -511,7 +511,7 @@ check:
   text(fun(p :: llvm.TextPrinter): p.global_variable(#"a\0b", i32))
   ~throws values("llvm.TextPrinter", "a name with a NUL character cannot be written as text")
 check:
-  text(fun(p :: llvm.TextPrinter): p.global_variable("g", llvm.StructType([], ~name: #"a\0b")))
+  text(fun(p :: llvm.TextPrinter): p.global_variable("g", llvm.Type.Struct([], ~name: #"a\0b")))
   ~throws "a name with a NUL character cannot be written as text"
 check:
   text(fun(p :: llvm.TextPrinter): (define(p) :: llvm.FunctionVisitor).block(#"a\0b"))
@@ -528,8 +528,8 @@ check:
 check:
   text(
     fun(p :: llvm.TextPrinter):
-      p.global_variable("g", llvm.StructType([i32], ~name: "s"))
-      p.global_variable("h", llvm.StructType([i64], ~name: "s")))
+      p.global_variable("g", llvm.Type.Struct([i32], ~name: "s"))
+      p.global_variable("h", llvm.Type.Struct([i64], ~name: "s")))
   ~throws "struct name already has a different definition"
 
 // Attributes.
@@ -608,7 +608,7 @@ check:
   body(
     #'void, [],
     fun(p :: llvm.TextPrinter, fp :: llvm.FunctionVisitor):
-      fp.call_br(void_fn, p.null(llvm.PtrType(1)), [], fp.block()))
+      fp.call_br(void_fn, p.null(llvm.Type.Ptr(1)), [], fp.block()))
   ~throws "callbr's callee is not in the program address space"
 check:
   body(

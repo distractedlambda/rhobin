@@ -164,7 +164,7 @@ A @deftech{terminator} ends a block.
 
 @doc(
   method (fv :: FunctionVisitor).invoke(
-    type :: FunctionType,
+    type :: Type.Function,
     callee :: Value,
     args :: List.of(Value),
     normal :: Block,
@@ -188,7 +188,7 @@ A @deftech{terminator} ends a block.
 
 @doc(
   method (fv :: FunctionVisitor).call_br(
-    type :: FunctionType,
+    type :: Type.Function,
     callee :: Value,
     args :: List.of(Value),
     default :: Block,
@@ -486,7 +486,7 @@ A @deftech{terminator} ends a block.
 
 @doc(
   method (fv :: FunctionVisitor).call(
-    type :: FunctionType,
+    type :: Type.Function,
     callee :: Value,
     args :: List.of(Value),
     ~cc: cc :: CallingConv = #'ccc,

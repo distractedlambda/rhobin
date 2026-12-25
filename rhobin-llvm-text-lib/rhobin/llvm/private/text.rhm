@@ -154,7 +154,7 @@ fun float_text(t :~ Type, raw :~ Int) :~ String:
         | (m + pow2(mbits)) * rkt.expt(2, e - bias - mbits)
       "" ++ (if neg | "-" | "") ++ decimal_flonum(rkt.#{exact->inexact}(mag))
 
-fun int_text(t :~ IntType, v :~ Int) :~ String:
+fun int_text(t :~ Type.Int, v :~ Int) :~ String:
   if t.bits == 1
   | (if v bits.and 1 == 0 | "false" | "true")
   | to_string(wrap_signed(v, t.bits))
@@ -448,21 +448,21 @@ fun type_text(t :~ Type, struct_name :~ Function.of_arity(1)) :~ String:
   fun text(t :~ Type) :~ String:
     type_text(t, struct_name)
   match t
-  | IntType(width): "i" +& width
-  | ByteType(width): "b" +& width
-  | PtrType(0): "ptr"
-  | PtrType(addrspace): "ptr addrspace(" +& addrspace +& ")"
-  | f :: FunctionType:
+  | Type.Int(width): "i" +& width
+  | Type.Byte(width): "b" +& width
+  | Type.Ptr(0): "ptr"
+  | Type.Ptr(addrspace): "ptr addrspace(" +& addrspace +& ")"
+  | f :: Type.Function:
       def params = (for List (p in f.params): text(p)) ++ (if f.vararg | ["..."] | [])
       text(f.ret) ++ " (" ++ join(params, ", ") ++ ")"
-  | s :: StructType:
+  | s :: Type.Struct:
       if s.name || !s.elements
       | struct_name(s)
       | body_text(s, struct_name)
-  | ArrayType(n, element): "[" +& n +& " x " ++ text(element) ++ "]"
-  | v :: VectorType:
+  | Type.Array(n, element): "[" +& n +& " x " ++ text(element) ++ "]"
+  | v :: Type.Vector:
       "<" ++ (if v.scalable | "vscale x " | "") +& v.length +& " x " ++ text(v.element) ++ ">"
-  | TargetExtType(name, types, ints):
+  | Type.TargetExt(name, types, ints):
       def parts:
         [quoted_string(name)] ++ (for List (t in types): text(t))
           ++ (for List (n in ints): to_string(n))
@@ -470,7 +470,7 @@ fun type_text(t :~ Type, struct_name :~ Function.of_arity(1)) :~ String:
   | ~else: to_string(t)
 
 // The elements of a struct, in its definition or as a literal struct.
-fun body_text(s :~ StructType, struct_name :~ Function.of_arity(1)) :~ String:
+fun body_text(s :~ Type.Struct, struct_name :~ Function.of_arity(1)) :~ String:
   match s.elements
   | #false: "opaque"
   | elts:
@@ -482,7 +482,7 @@ fun body_text(s :~ StructType, struct_name :~ Function.of_arity(1)) :~ String:
 fun to_text(t :: Type) :: String:
   type_text(
     t,
-    fun(s :~ StructType):
+    fun(s :~ Type.Struct):
       match s.name
       | b :: Bytes: "%" ++ name_text(b)
       | ~else: "opaque")

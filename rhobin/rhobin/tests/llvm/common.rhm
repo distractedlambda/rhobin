@@ -138,8 +138,8 @@ fun disassemble(bstr :: Bytes) :: maybe(String):
 //==============================================================================
 // Building and decoding modules
 
-fun fn(ret, params, ~vararg: vararg = #false) :: llvm.FunctionType:
-  llvm.FunctionType(ret, params, ~vararg: vararg)
+fun fn(ret, params, ~vararg: vararg = #false) :: llvm.Type.Function:
+  llvm.Type.Function(ret, params, ~vararg: vararg)
 
 // The bitcode of the module that `build` makes with a builder.
 fun module(build :: Function.of_arity(1)) :: Bytes:
@@ -304,7 +304,7 @@ class FunctionRecorder(rec :: Calls):
       match returns
       | #'value: locals.name("%", kws.get(#'~name, #false))
       | #'call_result:
-          (args[0] :~ llvm.FunctionType).ret != #'void
+          (args[0] :~ llvm.Type.Function).ret != #'void
             && locals.name("%", kws.get(#'~name, #false))
       | ~else: #false
 

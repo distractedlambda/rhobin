@@ -438,20 +438,20 @@ fun type_id(who :~ String, ts :~ Tables, t :~ Type) :~ Int:
           type_id(who, ts, t)
           #void
         match t
-        | ft :: FunctionType:
+        | ft :: Type.Function:
             contained(ft.ret)
             for (p in ft.params): contained(p)
-        | StructType(elts :: List):
+        | Type.Struct(elts :: List):
             for (e in elts): contained(e)
-        | a :: ArrayType: contained(a.element)
-        | v :: VectorType: contained(v.element)
-        | tt :: TargetExtType:
+        | a :: Type.Array: contained(a.element)
+        | v :: Type.Vector: contained(v.element)
+        | tt :: Type.TargetExt:
             for (p in tt.types): contained(p)
         | ~else: #void
         ts.types.add(t)
       def id:
         match t
-        | StructType(_, ~name: name :: Bytes):
+        | Type.Struct(_, ~name: name :: Bytes):
             def k = name_key(name)
             match ts.struct_names.get(k, #false)
             | id :: Int:
@@ -678,7 +678,7 @@ fun const_int(who :~ String, ts :~ Tables, t :~ Type, v :~ Int) :~ Const:
 fun const_data(who :~ String, ts :~ Tables, t :~ Type, elements :~ List) :~ Const:
   if elements == []
   | const_null(who, ts, t)
-  | def is_splat = t is_a VectorType && int_width(t) && (for all (e in elements): e == elements[0])
+  | def is_splat = t is_a Type.Vector && int_width(t) && (for all (e in elements): e == elements[0])
     new_const(who, ts, t, cst_code_data, elements, ~int: is_splat && elements[0])
 
 // The constant for a shufflevector's mask, a vector of i32.
@@ -686,7 +686,7 @@ fun mask_constant(who :~ String, ts :~ Tables, mask :~ List, scalable :~ Boolean
   for (e in mask):
     when e && (e :~ Int) >= (1 bits.(<<) 31)
     | fail(who, "shufflevector mask element is too large", val("element", e))
-  def t = VectorType(mask.length(), i32, ~scalable: scalable)
+  def t = Type.Vector(mask.length(), i32, ~scalable: scalable)
   fun poison(t :~ Type) :~ Const:
     new_const(who, ts, t, cst_code_poison, [])
   cond
@@ -723,8 +723,8 @@ fun check_gep_indices(who :~ String, source :~ Type, indices :~ List.of(EValue))
     | fail(who, "GEP index is not an integer", val("index", v), val("type", v.ty))
     match t
     | _ when i == 0: t
-    | a :: ArrayType: a.element
-    | vt :: VectorType: vt.element
+    | a :: Type.Array: a.element
+    | vt :: Type.Vector: vt.element
     | ~else:
         // The index of a struct's element is a constant `i32` or a splat of one.
         def n:

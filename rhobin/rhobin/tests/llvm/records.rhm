@@ -15,7 +15,7 @@ def i1 = llvm.i1
 def i8 = llvm.i8
 def i32 = llvm.i32
 def i64 = llvm.i64
-def ptr = llvm.ptr
+def ptr = llvm.Type.Ptr()
 
 fun chars(s :: Bytes) :: List:
   for List (c in s): c
@@ -63,7 +63,7 @@ check_old(
 // A shufflevector's mask as an integer constant of a vector type, which LLVM
 // can represent splats with.
 block:
-  def v = llvm.VectorType(2, i32)
+  def v = llvm.Type.Vector(2, i32)
   check_old(
     function(
       v, [v],
@@ -93,7 +93,7 @@ block:
 check_old(
   module(
     fun(mb :: llvm.ModuleBuilder):
-      def t = llvm.VectorType(2, i32, ~scalable: #true)
+      def t = llvm.Type.Vector(2, i32, ~scalable: #true)
       def v = mb.poison(t)
       def g = mb.global_variable("g", i32)
       def address = mb.const_cast(#'ptrtoint, g, i64)
@@ -163,7 +163,7 @@ block:
     old_calls(
       type_module(i64),
       [[type_block_id_new], type_code_integer, fun(_): bs.Record(type_code_x86_mmx)])
-    ~is record_calls(type_module(llvm.VectorType(1, i64)))
+    ~is record_calls(type_module(llvm.Type.Vector(1, i64)))
 
 // The shorter records that older versions of LLVM wrote for debug information,
 // which leave out fields that are defaults here. Each has a node, made by a
@@ -361,9 +361,9 @@ for ([rows, what] in [
   check_malformed(module_bytes([version, types(& rows)]), what)
 // These are the errors of the types' constructors.
 for ([row, what] in [
-       [[type_code_array, 2, 0], "llvm.ArrayType: invalid element type of an array"],
-       [[type_code_function, 0, 0, 0], "llvm.FunctionType: invalid function parameter type"],
-       [[type_code_struct_anon, 0, 0], "llvm.StructType: invalid element type of a struct"]]):
+       [[type_code_array, 2, 0], "llvm.Type.Array: invalid element type of an array"],
+       [[type_code_function, 0, 0, 0], "llvm.Type.Function: invalid function parameter type"],
+       [[type_code_struct_anon, 0, 0], "llvm.Type.Struct: invalid element type of a struct"]]):
   check record_calls(module_bytes([version, types([type_code_void], row)])) ~throws what
 check_malformed(
   module_bytes([version, bc_block(type_block_id_new, [type_code_void])]),

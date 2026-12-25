@@ -14,112 +14,112 @@ def i8 = llvm.i8
 def i16 = llvm.i16
 def i32 = llvm.i32
 def i64 = llvm.i64
-def ptr = llvm.ptr
+def ptr = llvm.Type.Ptr()
 
-fun vec(n, t, ~scalable: scalable = #false) :: llvm.VectorType:
-  llvm.VectorType(n, t, ~scalable: scalable)
+fun vec(n, t, ~scalable: scalable = #false) :: llvm.Type.Vector:
+  llvm.Type.Vector(n, t, ~scalable: scalable)
 
 //==============================================================================
 // Types
 
 check:
   [i1, i8, i16, i32, i64, ptr]
-  ~is [llvm.IntType(1), llvm.IntType(8), llvm.IntType(16), llvm.IntType(32), llvm.IntType(64),
-       llvm.PtrType(0)]
-check llvm.IntType(1 bits.(<<) 23).bits ~is 1 bits.(<<) 23
-check llvm.IntType(0) ~throws "does not satisfy annotation"
-check llvm.IntType((1 bits.(<<) 23) + 1) ~throws "does not satisfy annotation"
-check llvm.ByteType(1 bits.(<<) 23).bits ~is 1 bits.(<<) 23
-check llvm.ByteType(0) ~throws "does not satisfy annotation"
-check llvm.ByteType(8) == i8 ~is #false
-check llvm.PtrType(0x1000000) ~throws "does not satisfy annotation"
+  ~is [llvm.Type.Int(1), llvm.Type.Int(8), llvm.Type.Int(16), llvm.Type.Int(32), llvm.Type.Int(64),
+       llvm.Type.Ptr(0)]
+check llvm.Type.Int(1 bits.(<<) 23).bits ~is 1 bits.(<<) 23
+check llvm.Type.Int(0) ~throws "does not satisfy annotation"
+check llvm.Type.Int((1 bits.(<<) 23) + 1) ~throws "does not satisfy annotation"
+check llvm.Type.Byte(1 bits.(<<) 23).bits ~is 1 bits.(<<) 23
+check llvm.Type.Byte(0) ~throws "does not satisfy annotation"
+check llvm.Type.Byte(8) == i8 ~is #false
+check llvm.Type.Ptr(0x1000000) ~throws "does not satisfy annotation"
 
-check llvm.FunctionType(#'void) ~is llvm.FunctionType(#'void, [], ~vararg: #false)
-check llvm.FunctionType(#'void, [#'metadata, #'token]).params ~is [#'metadata, #'token]
-check llvm.FunctionType(#'void, [#'bogus]) ~throws "does not satisfy annotation"
+check llvm.Type.Function(#'void) ~is llvm.Type.Function(#'void, [], ~vararg: #false)
+check llvm.Type.Function(#'void, [#'metadata, #'token]).params ~is [#'metadata, #'token]
+check llvm.Type.Function(#'void, [#'bogus]) ~throws "does not satisfy annotation"
 for (t in [#'label, #'metadata, fn(i32, [])]):
   check:
-    llvm.FunctionType(t)
-    ~throws values("llvm.FunctionType", "invalid function return type")
+    llvm.Type.Function(t)
+    ~throws values("llvm.Type.Function", "invalid function return type")
 for (t in [#'void, #'label, fn(i32, [])]):
-  check llvm.FunctionType(i32, [t]) ~throws "invalid function parameter type"
+  check llvm.Type.Function(i32, [t]) ~throws "invalid function parameter type"
 
 // Structs, whose names are byte strings.
-check llvm.StructType([i32], ~name: "λ") ~is llvm.StructType([i32], ~name: #"\xCE\xBB")
-check llvm.StructType([i32], ~name: "") ~is llvm.StructType([i32])
-check llvm.StructType([i32], ~name: "s") == llvm.StructType([i32]) ~is #false
-check llvm.StructType([i32], ~packed: #true) == llvm.StructType([i32]) ~is #false
-check llvm.StructType(#false) == llvm.StructType([]) ~is #false
-check llvm.StructType(#false, ~name: "s").elements ~is #false
-check llvm.StructType(#false, ~packed: #true) ~throws "opaque struct is packed"
-check llvm.StructType([#'x86_amx]).elements ~is [#'x86_amx]
+check llvm.Type.Struct([i32], ~name: "λ") ~is llvm.Type.Struct([i32], ~name: #"\xCE\xBB")
+check llvm.Type.Struct([i32], ~name: "") ~is llvm.Type.Struct([i32])
+check llvm.Type.Struct([i32], ~name: "s") == llvm.Type.Struct([i32]) ~is #false
+check llvm.Type.Struct([i32], ~packed: #true) == llvm.Type.Struct([i32]) ~is #false
+check llvm.Type.Struct(#false) == llvm.Type.Struct([]) ~is #false
+check llvm.Type.Struct(#false, ~name: "s").elements ~is #false
+check llvm.Type.Struct(#false, ~packed: #true) ~throws "opaque struct is packed"
+check llvm.Type.Struct([#'x86_amx]).elements ~is [#'x86_amx]
 for (t in [#'void, #'label, #'metadata, #'token, fn(i32, [])]):
   check:
-    llvm.StructType([i32, t])
-    ~throws values("llvm.StructType", "invalid element type of a struct")
-  check llvm.ArrayType(2, t) ~throws "invalid element type of an array"
-check llvm.ArrayType(2, #'x86_amx) ~throws "invalid element type of an array"
-check llvm.ArrayType(1 bits.(<<) 40, i8).length ~is 1 bits.(<<) 40
+    llvm.Type.Struct([i32, t])
+    ~throws values("llvm.Type.Struct", "invalid element type of a struct")
+  check llvm.Type.Array(2, t) ~throws "invalid element type of an array"
+check llvm.Type.Array(2, #'x86_amx) ~throws "invalid element type of an array"
+check llvm.Type.Array(1 bits.(<<) 40, i8).length ~is 1 bits.(<<) 40
 
 check vec(4, #'bfloat, ~scalable: #true).scalable ~is #true
-check vec(0xFFFFFFFF, llvm.ByteType(8)).length ~is 0xFFFFFFFF
+check vec(0xFFFFFFFF, llvm.Type.Byte(8)).length ~is 0xFFFFFFFF
 check vec(0, i32) ~throws "does not satisfy annotation"
 check vec(1 bits.(<<) 32, i32) ~throws "does not satisfy annotation"
-for (t in [#'void, #'x86_amx, llvm.ArrayType(2, i32)]):
+for (t in [#'void, #'x86_amx, llvm.Type.Array(2, i32)]):
   check vec(4, t) ~throws "does not satisfy annotation"
 
 check:
-  llvm.TargetExtType("spirv.Image", [#'void, i32], [0, 0xFFFFFFFF])
-  ~is llvm.TargetExtType("spirv.Image", [#'void, i32], [0, 0xFFFFFFFF])
-check llvm.TargetExtType("t", [], [0x100000000]) ~throws "does not satisfy annotation"
-check llvm.TargetExtType("t", [#'bogus]) ~throws "does not satisfy annotation"
+  llvm.Type.TargetExt("spirv.Image", [#'void, i32], [0, 0xFFFFFFFF])
+  ~is llvm.Type.TargetExt("spirv.Image", [#'void, i32], [0, 0xFFFFFFFF])
+check llvm.Type.TargetExt("t", [], [0x100000000]) ~throws "does not satisfy annotation"
+check llvm.Type.TargetExt("t", [#'bogus]) ~throws "does not satisfy annotation"
 // LLVM checks the number of parameters of some names.
-check llvm.TargetExtType("aarch64.svcount", [i32]) ~throws "wrong number of parameters"
-check llvm.TargetExtType("riscv.vector.tuple", [i32]) ~throws "wrong number of parameters"
-check llvm.TargetExtType("amdgcn.named.barrier", [], [1]).ints ~is [1]
-check llvm.TargetExtType("amdgcn.named.barrier") ~throws "wrong number of parameters"
-check llvm.TargetExtType("amdgpu.stridemark", [], [1, 2]) ~throws "wrong number of parameters"
+check llvm.Type.TargetExt("aarch64.svcount", [i32]) ~throws "wrong number of parameters"
+check llvm.Type.TargetExt("riscv.vector.tuple", [i32]) ~throws "wrong number of parameters"
+check llvm.Type.TargetExt("amdgcn.named.barrier", [], [1]).ints ~is [1]
+check llvm.Type.TargetExt("amdgcn.named.barrier") ~throws "wrong number of parameters"
+check llvm.Type.TargetExt("amdgpu.stridemark", [], [1, 2]) ~throws "wrong number of parameters"
 // Only some target extension types can be vector elements.
-check vec(2, llvm.TargetExtType("llvm.test.vectorelement")).length ~is 2
+check vec(2, llvm.Type.TargetExt("llvm.test.vectorelement")).length ~is 2
 check:
-  vec(2, llvm.TargetExtType("spirv.Event"))
+  vec(2, llvm.Type.TargetExt("spirv.Event"))
   ~throws "target extension type cannot be a vector element"
 
 // The sizes of target extension types, which are those of their layout types.
-def svcount = llvm.TargetExtType("aarch64.svcount")
-def tuple = llvm.TargetExtType("riscv.vector.tuple", [vec(4, i8, ~scalable: #true)], [3])
+def svcount = llvm.Type.TargetExt("aarch64.svcount")
+def tuple = llvm.Type.TargetExt("riscv.vector.tuple", [vec(4, i8, ~scalable: #true)], [3])
 check:
-  for List (t in [svcount, tuple, llvm.TargetExtType("riscv.vector.tuple", [vec(4, i8)], [3]),
-                  llvm.TargetExtType("spirv.Type", [], [1, 6, 16]),
-                  llvm.TargetExtType("spirv.Type", [], [1, 0, 16]),
-                  llvm.TargetExtType("spirv.Type"), llvm.TargetExtType("spirv.Literal"),
-                  llvm.TargetExtType("spirv.Event"), llvm.TargetExtType("dx.Padding", [], [5]),
-                  llvm.TargetExtType("dx.Layout"), llvm.TargetExtType("custom")]):
+  for List (t in [svcount, tuple, llvm.Type.TargetExt("riscv.vector.tuple", [vec(4, i8)], [3]),
+                  llvm.Type.TargetExt("spirv.Type", [], [1, 6, 16]),
+                  llvm.Type.TargetExt("spirv.Type", [], [1, 0, 16]),
+                  llvm.Type.TargetExt("spirv.Type"), llvm.Type.TargetExt("spirv.Literal"),
+                  llvm.Type.TargetExt("spirv.Event"), llvm.Type.TargetExt("dx.Padding", [], [5]),
+                  llvm.Type.TargetExt("dx.Layout"), llvm.Type.TargetExt("custom")]):
     data.layout_type(t)
   ~is [vec(16, i1, ~scalable: #true), vec(24, i8, ~scalable: #true), #'void,
-       llvm.ArrayType(3, i16), i32, #'void, #'void, ptr, llvm.ArrayType(5, i8), ptr, #'void]
+       llvm.Type.Array(3, i16), i32, #'void, #'void, ptr, llvm.Type.Array(5, i8), ptr, #'void]
 check:
-  for List (t in [i32, svcount, llvm.ArrayType(2, svcount), llvm.StructType([svcount]),
-                  llvm.StructType([tuple, tuple]), llvm.TargetExtType("wasm.funcref"),
-                  llvm.TargetExtType("amdgpu.stridemark"),
-                  llvm.StructType([llvm.TargetExtType("custom")]),
-                  llvm.StructType([vec(2, i8, ~scalable: #true), vec(2, i8, ~scalable: #true)]),
-                  llvm.StructType([vec(2, i8, ~scalable: #true), i8])]):
+  for List (t in [i32, svcount, llvm.Type.Array(2, svcount), llvm.Type.Struct([svcount]),
+                  llvm.Type.Struct([tuple, tuple]), llvm.Type.TargetExt("wasm.funcref"),
+                  llvm.Type.TargetExt("amdgpu.stridemark"),
+                  llvm.Type.Struct([llvm.Type.TargetExt("custom")]),
+                  llvm.Type.Struct([vec(2, i8, ~scalable: #true), vec(2, i8, ~scalable: #true)]),
+                  llvm.Type.Struct([vec(2, i8, ~scalable: #true), i8])]):
     [data.is_sized(t), data.is_scalable(t)]
   ~is [[#true, #false], [#true, #true], [#true, #true], [#false, #true], [#false, #true],
        [#true, #false], [#false, #false], [#false, #false], [#true, #true], [#false, #true]]
 
 // Types that have a zero.
 check:
-  for all (t in [i32, #'double, llvm.ByteType(8), ptr, llvm.StructType([i32]), vec(4, i32),
-                 llvm.ArrayType(2, i8), #'token, llvm.TargetExtType("spirv.Event"),
-                 llvm.TargetExtType("aarch64.svcount"), llvm.TargetExtType("wasm.externref"),
-                 vec(2, llvm.TargetExtType("llvm.test.vectorelement"))]):
+  for all (t in [i32, #'double, llvm.Type.Byte(8), ptr, llvm.Type.Struct([i32]), vec(4, i32),
+                 llvm.Type.Array(2, i8), #'token, llvm.Type.TargetExt("spirv.Event"),
+                 llvm.Type.TargetExt("aarch64.svcount"), llvm.Type.TargetExt("wasm.externref"),
+                 vec(2, llvm.Type.TargetExt("llvm.test.vectorelement"))]):
     data.has_zero(t)
   ~is #true
 check:
-  for any (t in [#'void, #'label, #'metadata, #'x86_amx, fn(i32, []), llvm.StructType(#false),
-                 llvm.TargetExtType("spirv.Image"), llvm.TargetExtType("custom")]):
+  for any (t in [#'void, #'label, #'metadata, #'x86_amx, fn(i32, []), llvm.Type.Struct(#false),
+                 llvm.Type.TargetExt("spirv.Image"), llvm.Type.TargetExt("custom")]):
     data.has_zero(t)
   ~is #false
 
@@ -128,18 +128,18 @@ check:
     data.aggregate_element_type(vec(2, i8), 1),
     data.aggregate_element_type(vec(2, i8), 2),
     data.aggregate_element_type(vec(2, i8, ~scalable: #true), 5),
-    data.aggregate_element_type(llvm.ArrayType(0, i8), 0),
-    data.aggregate_element_type(llvm.StructType([i8, i32], ~name: "s"), 1),
-    data.aggregate_element_type(llvm.StructType(#false), 0),
+    data.aggregate_element_type(llvm.Type.Array(0, i8), 0),
+    data.aggregate_element_type(llvm.Type.Struct([i8, i32], ~name: "s"), 1),
+    data.aggregate_element_type(llvm.Type.Struct(#false), 0),
     data.aggregate_element_type(i32, 0)]
   ~is [i8, #false, i8, #false, i32, #false, #false]
 
 // The types of instructions' results.
 block:
-  def p3 = llvm.PtrType(3)
+  def p3 = llvm.Type.Ptr(3)
   def nx4 = vec(4, #'float, ~scalable: #true)
-  def inner = llvm.StructType([llvm.ArrayType(2, i64), ptr], ~packed: #true)
-  def agg = llvm.StructType([i32, inner], ~name: "pair")
+  def inner = llvm.Type.Struct([llvm.Type.Array(2, i64), ptr], ~packed: #true)
+  def agg = llvm.Type.Struct([i32, inner], ~name: "pair")
   check:
     function(
       #'void, [ptr, p3, vec(4, ptr), i64, i32, vec(4, i64), nx4, agg, i1],
@@ -157,7 +157,7 @@ block:
                 vec(2, ptr, ~scalable: #true)],
                [fb.gep(i8, ps, [i]), vec(4, ptr)],
                [fb.gep(i8, p, []), ptr],
-               [fb.cmpxchg(p, x, x, #'seq_cst, #'seq_cst), llvm.StructType([i32, i1])],
+               [fb.cmpxchg(p, x, x, #'seq_cst, #'seq_cst), llvm.Type.Struct([i32, i1])],
                [fb.icmp(#'slt, x, x), i1],
                [fb.icmp(#'eq, iv, iv), vec(4, i1)],
                [fb.icmp(#'eq, ps, ps), vec(4, i1)],
@@ -177,11 +177,11 @@ block:
                [fb.select(c, p, p), ptr],
                [fb.phi(i32), i32],
                [fb.alloca(i64), ptr],
-               [fb.alloca(i64, ~addrspace: 5), llvm.PtrType(5)],
+               [fb.alloca(i64, ~addrspace: 5), llvm.Type.Ptr(5)],
                [fb.load(#'double, p), #'double],
                [fb.atomic_rmw(#'add, p, x, #'monotonic), i32],
-               [fb.landing_pad(llvm.StructType([ptr, i32]), ~cleanup: #true),
-                llvm.StructType([ptr, i32])],
+               [fb.landing_pad(llvm.Type.Struct([ptr, i32]), ~cleanup: #true),
+                llvm.Type.Struct([ptr, i32])],
                [fb.catch_pad(token), #'token],
                [fb.cleanup_pad(token), #'token],
                [fb.va_arg(i32, p), i32],

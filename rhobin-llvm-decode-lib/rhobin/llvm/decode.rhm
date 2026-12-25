@@ -465,7 +465,7 @@ fun visit_global(st :~ St, id :~ Int, g :~ GlobalRec) :~ Function.of_arity(0):
     | module_code_ifunc: visit_ifunc(st, g, r)
   g.handle := handle
   st.vals.set(id, handle)
-  st.vtys.set(id, PtrType(as))
+  st.vtys.set(id, Type.Ptr(as))
   visit_constants
 
 // GLOBALVAR: [strtab_offset, strtab_size, valty, flags, init+1, linkage,
@@ -530,7 +530,7 @@ fun visit_function(st :~ St, g :~ GlobalRec, r :~ bs.Record):
   fun opt(i :~ Int) :~ Int: if i < n | f[i] | 0
   def type:
     match type_at(st, f[2], "a function")
-    | t :: FunctionType: t
+    | t :: Type.Function: t
     | t: fail("function type is not a function type", val("type", t))
   g.type := type
   def cc :~ Int = f[3]
@@ -601,7 +601,7 @@ fun visit_alias(st :~ St, g :~ GlobalRec, r :~ bs.Record):
       ~partition: partition_of(st, f, 11))
   values(
     handle, as,
-    fun(): st.visitor.set_aliasee(handle, global_constant(st, f[4], PtrType(as), "an aliasee")))
+    fun(): st.visitor.set_aliasee(handle, global_constant(st, f[4], Type.Ptr(as), "an aliasee")))
 
 // IFUNC: [strtab_offset, strtab_size, valty, addrspace, resolver, linkage,
 // visibility, dso_local, partition_offset, partition_size]
@@ -623,7 +623,7 @@ fun visit_ifunc(st :~ St, g :~ GlobalRec, r :~ bs.Record):
   values(
     handle, as,
     fun():
-      st.visitor.set_resolver(handle, global_constant(st, f[4], PtrType(as), "an ifunc resolver")))
+      st.visitor.set_resolver(handle, global_constant(st, f[4], Type.Ptr(as), "an ifunc resolver")))
 
 //==============================================================================
 // Types
@@ -717,33 +717,33 @@ fun decode_type(r :~ bs.Record, name :~ maybe(Bytes), type_of :~ Function) :~ Ty
   | type_code_metadata: #'metadata
   | type_code_token: #'token
   | type_code_x86_amx: #'x86_amx
-  | type_code_x86_mmx: VectorType(1, i64)
-  | type_code_integer: IntType(width("integer"))
-  | type_code_byte: ByteType(width("byte"))
+  | type_code_x86_mmx: Type.Vector(1, i64)
+  | type_code_integer: Type.Int(width("integer"))
+  | type_code_byte: Type.Byte(width("byte"))
   | type_code_opaque_pointer:
       check_exact(r, 1, "pointer type")
-      PtrType(address_space(f[0], "pointer type"))
+      Type.Ptr(address_space(f[0], "pointer type"))
   | type_code_function:
       check_length(r, 2, "function type")
-      FunctionType(type_of(f[1]), refs(2), ~vararg: boolean_field(f[0], "vararg"))
+      Type.Function(type_of(f[1]), refs(2), ~vararg: boolean_field(f[0], "vararg"))
   | type_code_struct_anon || type_code_struct_named:
       check_length(r, 1, "struct type")
-      StructType(refs(1), ~packed: boolean_field(f[0], "packed"), ~name: name)
+      Type.Struct(refs(1), ~packed: boolean_field(f[0], "packed"), ~name: name)
   | type_code_opaque:
       check_exact(r, 1, "opaque struct type")
-      StructType(#false, ~name: name)
+      Type.Struct(#false, ~name: name)
   | type_code_array:
       check_exact(r, 2, "array type")
-      ArrayType(f[0], type_of(f[1]))
+      Type.Array(f[0], type_of(f[1]))
   | type_code_vector:
       check_length(r, 2, "vector type")
       unless f.length() <= 3
       | fail("vector type record has the wrong number of fields")
       def elt = type_of(f[1])
       unless (f[0] :~ Int) >= 1 && (f[0] :~ Int) <= mask32
-        && elt is_a (IntType || PtrType || FloatType || ByteType || TargetExtType)
+        && elt is_a (Type.Int || Type.Ptr || Type.Float || Type.Byte || Type.TargetExt)
       | fail("invalid vector type", val("length", f[0]), val("element type", elt))
-      VectorType(f[0], elt, ~scalable: f.length() > 2 && boolean_field(f[2], "scalable"))
+      Type.Vector(f[0], elt, ~scalable: f.length() > 2 && boolean_field(f[2], "scalable"))
   | type_code_target_type:
       // [ntypes, types..., ints...]
       check_length(r, 1, "target extension type")
@@ -755,7 +755,7 @@ fun decode_type(r :~ bs.Record, name :~ maybe(Bytes), type_of :~ Function) :~ Ty
           unless (f[i] :~ Int) <= mask32
           | fail("target extension type's integer parameter is too large", val("value", f[i]))
           f[i]
-      TargetExtType(
+      Type.TargetExt(
         match name | b :: Bytes: utf8_string(b, 0, b.length()) | ~else: "",
         build_list(nt, fun(i): type_of(f[1 + i])), ints)
   | type_code_pointer || type_code_function_old:
@@ -911,7 +911,7 @@ fun read_constants(st :~ St, b :~ bs.Block) :~ Void:
         | check_length(r, 1, "constants SETTYPE")
           def t = type_at(st, r.fields[0], "a constants SETTYPE record")
           match t
-          | #'void || #'label || #'metadata || (_ :: FunctionType):
+          | #'void || #'label || #'metadata || (_ :: Type.Function):
               fail("invalid type for constants", val("type", t))
           | ~else: t
         | st.vals.add(unvisited)
@@ -1024,9 +1024,9 @@ fun visit_constant(st :~ St, r :~ bs.Record, t :~ Type):
       unless has_zero(t)
       | fail("invalid type for a null constant", val("type", t))
       match t
-      | _ :: IntType: mv.int(t, 0)
-      | _ :: FloatType: mv.float(t, 0)
-      | _ :: ByteType: mv.byte(t, 0)
+      | _ :: Type.Int: mv.int(t, 0)
+      | _ :: Type.Float: mv.float(t, 0)
+      | _ :: Type.Byte: mv.byte(t, 0)
       | ~else: mv.null(t)
   | cst_code_undef: mv.undef(t)
   | cst_code_poison: mv.poison(t)
@@ -1067,12 +1067,12 @@ fun visit_constant(st :~ St, r :~ bs.Record, t :~ Type):
   | cst_code_aggregate:
       def expected:
         match t
-        | s :: StructType:
+        | s :: Type.Struct:
             match s.elements
             | elts :: List: elts.length()
             | ~else: fail("aggregate constant of an opaque struct", val("type", t))
-        | a :: ArrayType: a.length
-        | v :: VectorType when !v.scalable: v.length
+        | a :: Type.Array: a.length
+        | v :: Type.Vector when !v.scalable: v.length
         | ~else: fail("aggregate constant of a non-aggregate type", val("type", t))
       unless n == expected
       | fail(
@@ -1095,25 +1095,25 @@ fun visit_constant(st :~ St, r :~ bs.Record, t :~ Type):
         unless c is_a Int && (c :~ Int) < 256
         | fail("string constant element does not fit in a byte", val("element", c))
       match t
-      | a :: ArrayType when a.element == i8 && a.length == len:
+      | a :: Type.Array when a.element == i8 && a.length == len:
           def bstr = Bytes.make(len, 0)
           for (i in 0 .. n):
             bstr[i] := f[i]
           mv.string(bstr.snapshot())
       // LLVM writes arrays of `b8` as strings, too.
-      | a :: ArrayType when a.element == ByteType(8) && a.length == len:
+      | a :: Type.Array when a.element == Type.Byte(8) && a.length == len:
           mv.data(t, build_list(len, fun(i :~ Int): if i < n | f[i] | 0))
       | ~else: fail("string constant of the wrong type", val("type", t), val("length", len))
   | cst_code_data:
       def (len, elt):
         match t
-        | a :: ArrayType: values(a.length, a.element)
-        | v :: VectorType when !v.scalable: values(v.length, v.element)
+        | a :: Type.Array: values(a.length, a.element)
+        | v :: Type.Vector when !v.scalable: values(v.length, v.element)
         | ~else: fail("data constant of a non-sequential type", val("type", t))
       def w:
         match elt
-        | IntType(w) when w == 8 || w == 16 || w == 32 || w == 64: w
-        | ByteType(w) when w == 8 || w == 16 || w == 32 || w == 64: w
+        | Type.Int(w) when w == 8 || w == 16 || w == 32 || w == 64: w
+        | Type.Byte(w) when w == 8 || w == 16 || w == 32 || w == 64: w
         | #'half || #'bfloat: 16
         | #'float: 32
         | #'double: 64
@@ -1226,7 +1226,7 @@ fun visit_constant(st :~ St, r :~ bs.Record, t :~ Type):
       check_length(r, 4, "inline asm")
       def fnty:
         match type_at(st, f[0], "inline asm")
-        | ft :: FunctionType: ft
+        | ft :: Type.Function: ft
         | ty: fail("inline asm type is not a function type", val("type", ty))
       def flags :~ Int = f[1]
       unless flags < 16
@@ -1248,7 +1248,7 @@ fun visit_constant(st :~ St, r :~ bs.Record, t :~ Type):
       type_at(st, f[0], "a blockaddress")
       def g :~ GlobalRec:
         match f[1] is_a Int && (f[1] :~ Int) < st.globals.count && st.globals.get(f[1])
-        | g :: GlobalRec when g.type is_a FunctionType: g
+        | g :: GlobalRec when g.type is_a Type.Function: g
         | ~else:
             fail("blockaddress of a value that is not a function", val("value ID", f[1]))
       unless g.is_definition
@@ -1281,10 +1281,10 @@ fun visit_constant(st :~ St, r :~ bs.Record, t :~ Type):
       check_length(r, if full | 5 | 4, "ptrauth constant")
       fun pointer(id):
         def c = get(id)
-        unless type_of(id) is_a PtrType
+        unless type_of(id) is_a Type.Ptr
         | fail("ptrauth constant operand is not a pointer", val("type", type_of(id)))
         c
-      fun int_operand(id, it :~ IntType, what :~ String) :~ Int:
+      fun int_operand(id, it :~ Type.Int, what :~ String) :~ Int:
         match constant_int(st, id)
         | v :: Int when type_of(id) == it: v
         | ~else:
@@ -2264,7 +2264,7 @@ fun open_function(st :~ St, g :~ GlobalRec) :~ Void:
       unless i < nblocks
       | fail("invalid block index in a function's symbol table", val("block", i))
     // Parameters come after the module's values, all of which are known.
-    def nparams = (g.type :~ FunctionType).params.length()
+    def nparams = (g.type :~ Type.Function).params.length()
     def nmod = st.nvalues
     def param_names:
       build_list(nparams, fun(i): take_name(g, nmod + i))
@@ -2312,7 +2312,7 @@ fun visit_body(st :~ St, g :~ GlobalRec) :~ Void:
   match g.visitor
   | fv :: FunctionVisitor:
       def b :~ bs.Block = g.body
-      for (t in (g.type :~ FunctionType).params, i in 0 ..):
+      for (t in (g.type :~ Type.Function).params, i in 0 ..):
         st.add_value(fv.param(i), t)
       // The instructions' records; before them come the function's constants and
       // metadata.
@@ -2361,7 +2361,7 @@ fun visit_skipped_body(st :~ St, g :~ GlobalRec) :~ Void:
       r
   unless attached == []
   | // Value IDs in the function's metadata count its parameters and constants.
-    for (t in (g.type :~ FunctionType).params):
+    for (t in (g.type :~ Type.Function).params):
       st.add_value(#false, t)
     for (b in blocks):
       match b.id
@@ -2571,7 +2571,7 @@ fun visit_debug_record(
   #void
 
 // The explicit function type of a CALL or INVOKE record.
-fun call_type(st :~ St, r :~ bs.Record, invoke :~ Boolean) :~ FunctionType:
+fun call_type(st :~ St, r :~ bs.Record, invoke :~ Boolean) :~ Type.Function:
   def f = r.fields
   check_length(r, if invoke | 5 | 3, if invoke | "invoke" | "call")
   def cc :~ Int = f[1]
@@ -2586,11 +2586,11 @@ fun call_type(st :~ St, r :~ bs.Record, invoke :~ Boolean) :~ FunctionType:
   unless index < f.length()
   | fail("call record is too short")
   match type_at(st, f[index], "a call")
-  | t :: FunctionType: t
+  | t :: Type.Function: t
   | t: fail("call type is not a function type", val("type", t))
 
 // The explicit function type of a CALLBR record.
-fun callbr_type(st :~ St, r :~ bs.Record) :~ FunctionType:
+fun callbr_type(st :~ St, r :~ bs.Record) :~ Type.Function:
   def f = r.fields
   check_length(r, 4, "callbr")
   def cc :~ Int = f[1]
@@ -2600,7 +2600,7 @@ fun callbr_type(st :~ St, r :~ bs.Record) :~ FunctionType:
   unless index < f.length()
   | fail("callbr record is too short")
   match type_at(st, f[index], "a callbr")
-  | t :: FunctionType: t
+  | t :: Type.Function: t
   | t: fail("callbr type is not a function type", val("type", t))
 
 //==============================================================================
@@ -2630,7 +2630,7 @@ fun indexed_type(t :~ Type, f :~ Array, start :~ Int, what :~ String) :~ Type:
   | fail(what +& " has no indices")
   for values(t :~ Type = t) (j in start .. f.length()):
     def index = f[j]
-    when t is_a VectorType
+    when t is_a Type.Vector
     | fail(what +& " operand is a vector", val("type", t))
     aggregate_element_type(t, index)
       || fail(what +& " index is not valid for the type", val("index", index), val("type", t))
@@ -2754,7 +2754,7 @@ fun visit_instruction(
       def b = cx.v(vt)
       def mask = shuffle_mask(st, (cx.cur - cx.next()) bits.and mask32)
       cx.done()
-      cx.result := VectorType(mask.length(), vt.element, ~scalable: vt.scalable)
+      cx.result := Type.Vector(mask.length(), vt.element, ~scalable: vt.scalable)
       fv.shuffle_vector(a, b, mask, ~name: name, ~metadata: md)
   | func_code_inst_cmp2 || func_code_inst_cmp:
       def a = cx.vt()
@@ -2830,7 +2830,7 @@ fun visit_instruction(
       | fail("invalid invoke flags", val("flags", ccinfo))
       def normal = cx.block(cx.next())
       def unwind = cx.block(cx.next())
-      def fnty :~ FunctionType = cx.type(cx.next())
+      def fnty :~ Type.Function = cx.type(cx.next())
       def callee = cx.vt()
       def args = call_args(cx, fnty)
       cx.result := fnty.ret
@@ -2900,7 +2900,7 @@ fun visit_instruction(
         if f.length() == 5
         | address_space(f[4], "alloca")
         | alloca_addrspace(st)
-      cx.result := PtrType(as)
+      cx.result := Type.Ptr(as)
       fv.alloca(
         t, ~count: count, ~align: align, ~addrspace: as,
         ~inalloca: (packed bits.and 0x20) != 0, ~swifterror: (packed bits.and 0x80) != 0,
@@ -2973,7 +2973,7 @@ fun visit_instruction(
         "cmpxchg failure")
       def weak = boolean_field(cx.next(), "weak")
       def align = if cx.left() > 0 | alignment(cx.next(), "cmpxchg") | #false
-      cx.result := StructType([t, i1])
+      cx.result := Type.Struct([t, i1])
       fv.cmpxchg(
         p, c, n, success, failure, ~weak: weak, ~volatile: volatile, ~syncscope: ss,
         ~align: align, ~name: name, ~metadata: md)
@@ -3016,7 +3016,7 @@ fun visit_instruction(
           | fail("call has a fast-math flags field without flags")
           check_fast_math(fl)
         | Set{}
-      def fnty :~ FunctionType = cx.type(cx.next())
+      def fnty :~ Type.Function = cx.type(cx.next())
       def callee = cx.vt()
       def args = call_args(cx, fnty)
       def tail:
@@ -3090,7 +3090,7 @@ fun visit_instruction(
       unless n <= cx.left()
       | fail("callbr record is too short")
       def indirect = build_list(n, fun(_): cx.block(cx.next()))
-      def fnty :~ FunctionType = cx.type(cx.next())
+      def fnty :~ Type.Function = cx.type(cx.next())
       def callee = cx.vt()
       def callee_id = cx.last_id
       def args = call_args(cx, fnty)
@@ -3123,7 +3123,7 @@ def known_call_bits:
 
 // A call's arguments: the fixed ones by the function type's parameter types,
 // then varargs with their types.
-fun call_args(cx :~ Cx, fnty :~ FunctionType) :~ List:
+fun call_args(cx :~ Cx, fnty :~ Type.Function) :~ List:
   def fixed:
     for List (p in fnty.params):
       cx.v(p)

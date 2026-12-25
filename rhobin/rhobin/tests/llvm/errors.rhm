@@ -14,19 +14,19 @@ def i8 = llvm.i8
 def i16 = llvm.i16
 def i32 = llvm.i32
 def i64 = llvm.i64
-def ptr = llvm.ptr
+def ptr = llvm.Type.Ptr()
 def void_fn = fn(#'void, [])
 
-fun vec(n, t, ~scalable: scalable = #false) :: llvm.VectorType:
-  llvm.VectorType(n, t, ~scalable: scalable)
+fun vec(n, t, ~scalable: scalable = #false) :: llvm.Type.Vector:
+  llvm.Type.Vector(n, t, ~scalable: scalable)
 
-fun array(n, t) :: llvm.ArrayType:
-  llvm.ArrayType(n, t)
+fun array(n, t) :: llvm.Type.Array:
+  llvm.Type.Array(n, t)
 
-fun struct(ts, ~name: name = #false) :: llvm.StructType:
-  llvm.StructType(ts, ~name: name)
+fun struct(ts, ~name: name = #false) :: llvm.Type.Struct:
+  llvm.Type.Struct(ts, ~name: name)
 
-def opaque = llvm.StructType(#false, ~name: "opaque")
+def opaque = llvm.Type.Struct(#false, ~name: "opaque")
 
 // Calls `check_errors` with a module builder, and then checks that the calls that
 // failed left nothing in the module (which may have metadata for them).
@@ -205,8 +205,8 @@ with_module(
       check mb.poison(t) ~throws "invalid type for a constant"
       check mb.null(t) ~throws "type has no zero value"
     check mb.null(opaque) ~throws "type has no zero value"
-    check mb.null(llvm.TargetExtType("spirv.Image")) ~throws "type has no zero value"
-    check mb.null(llvm.TargetExtType("t")) ~throws "type has no zero value"
+    check mb.null(llvm.Type.TargetExt("spirv.Image")) ~throws "type has no zero value"
+    check mb.null(llvm.Type.TargetExt("t")) ~throws "type has no zero value"
     check mb.aggregate(opaque, []) ~throws "type has no aggregate constants"
     check:
       mb.aggregate(vec(1, i8, ~scalable: #true), [mb.int(i8, 0)])
@@ -221,7 +221,7 @@ with_module(
     check mb.data(array(1, i8), [256]) ~throws "element does not fit the element type"
     check mb.data(array(1, i1), [0]) ~throws "data constant has an unsupported element type"
     check:
-      mb.data(array(1, llvm.ByteType(24)), [0])
+      mb.data(array(1, llvm.Type.Byte(24)), [0])
       ~throws "data constant has an unsupported element type"
     check:
       mb.data(vec(1, i8, ~scalable: #true), [0])
@@ -248,7 +248,7 @@ with_module(
     check mb.const_gep(i8, p, [p]) ~throws "GEP index is not an integer"
     // LLVM 23 has no constant GEPs whose source type is a scalable target type.
     check:
-      mb.const_gep(struct([llvm.TargetExtType("aarch64.svcount")]), p, [])
+      mb.const_gep(struct([llvm.Type.TargetExt("aarch64.svcount")]), p, [])
       ~throws "source type is scalable"
     // Vector operations, whose operands LLVM's reader doesn't check.
     def v = mb.poison(vec(2, i32))
@@ -390,7 +390,7 @@ with_function(
       fb.call(void_fn, p, [], ~fast_math: {#'nnan})
       ~throws "call has fast-math flags, but not a floating-point type"
     // Unlike a literal struct, a named one can't have them.
-    def named = fn(llvm.StructType([#'float, #'float], ~name: "pair"), [])
+    def named = fn(llvm.Type.Struct([#'float, #'float], ~name: "pair"), [])
     check:
       fb.call(named, p, [], ~fast_math: {#'nnan})
       ~throws "call has fast-math flags, but not a floating-point type"
@@ -424,7 +424,7 @@ with_function(
 // Casts between types that their operations don't convert, with a valid one that
 // differs only slightly.
 block:
-  def ptr1 = llvm.PtrType(1)
+  def ptr1 = llvm.Type.Ptr(1)
   def casts:
     [
       [#'trunc, i32, i32, i16],
@@ -446,7 +446,7 @@ block:
       [#'bitcast, ptr, ptr1, vec(1, ptr)],
       [#'bitcast, vec(2, ptr), vec(1, ptr), vec(2, ptr)],
       [#'bitcast, vec(2, i32, ~scalable: #true), i64, vec(1, i64, ~scalable: #true)],
-      [#'bitcast, i32, struct([i32]), llvm.ByteType(32)]]
+      [#'bitcast, i32, struct([i32]), llvm.Type.Byte(32)]]
   with_function(
     [],
     fun(mb :: llvm.ModuleBuilder, fb :: llvm.FunctionBuilder):
@@ -519,7 +519,7 @@ block:
         check fb.alloca(t) ~throws "alloca of a type without a size"
       check fb.load(opaque, p) ~throws "load of a type without a size"
       check:
-        fb.load(llvm.TargetExtType("custom"), p)
+        fb.load(llvm.Type.TargetExt("custom"), p)
         ~throws "load of a type without a size"
       check fb.store(mb.undef(opaque), p) ~throws "store of a type without a size")
   // LLVM's reader accepts these, though not all of them satisfy its verifier.

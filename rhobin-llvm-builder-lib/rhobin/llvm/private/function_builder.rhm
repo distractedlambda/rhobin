@@ -61,7 +61,7 @@ fun check_that(who :~ String, ok, what :~ String, v :~ EValue) :~ Void:
   | fail(who, what, val("operand", v), val("type", v.ty))
 
 fun check_pointer(who :~ String, v :~ EValue, what :~ String) :~ Void:
-  check_that(who, v.ty is_a PtrType, what +& " is not a pointer", v)
+  check_that(who, v.ty is_a Type.Ptr, what +& " is not a pointer", v)
 
 // A value whose type has no use in the record.
 fun typed(who :~ String, body :~ Body, v, t :~ Type, what :~ String) :~ Rel:
@@ -131,7 +131,7 @@ fun element_type(who :~ String, t :~ Type, indices :~ List, what :~ String) :~ T
   when indices == []
   | fail(who, what +& " has no indices")
   for values(t :~ Type = t) (index :~ Int in indices):
-    when t is_a VectorType
+    when t is_a Type.Vector
     | fail(who, what +& " operand is a vector", val("type", t))
     (index <= mask32 && aggregate_element_type(t, index))
       || fail(who, what +& " index is not valid for the type", val("index", index), val("type", t))
@@ -210,7 +210,7 @@ fun fresh_local(
 
 // The fields of a call after its flags and destinations: its type, callee, and
 // arguments.
-fun call_fields(who :~ String, body :~ Body, t :~ FunctionType, callee, args :~ List) :~ List:
+fun call_fields(who :~ String, body :~ Body, t :~ Type.Function, callee, args :~ List) :~ List:
   def ts :~ Tables = body.tables
   def f:
     match callee
@@ -329,7 +329,7 @@ class FunctionBuilder(private body :~ Body):
   override method forward(type :: Type) :: Value:
     def who = "llvm.FunctionBuilder.forward"
     match type
-    | #'void || #'label || #'metadata || (_ :: FunctionType):
+    | #'void || #'label || #'metadata || (_ :: Type.Function):
         fail(who, "invalid type for a value", val("type", type))
     | ~else: #void
     def f = Forward(tables, type, type_id(who, tables, type), body)
@@ -461,7 +461,7 @@ class FunctionBuilder(private body :~ Body):
   ) :: False:
     def who = "llvm.FunctionBuilder.switch"
     def v = operand(who, body, value)
-    check_that(who, v.ty is_a IntType, "switch condition is not an integer", v)
+    check_that(who, v.ty is_a Type.Int, "switch condition is not an integer", v)
     def case_fields:
       for List:
         each [k, dest] in cases
@@ -491,7 +491,7 @@ class FunctionBuilder(private body :~ Body):
       ~terminator: #true)
 
   override method invoke(
-    type :: FunctionType,
+    type :: Type.Function,
     callee :: Value,
     args :: List.of(Value),
     normal :: Block,
@@ -515,7 +515,7 @@ class FunctionBuilder(private body :~ Body):
       ~terminator: #true)
 
   override method call_br(
-    type :: FunctionType,
+    type :: Type.Function,
     callee :: Value,
     args :: List.of(Value),
     default :: Block,
@@ -672,7 +672,7 @@ class FunctionBuilder(private body :~ Body):
     def who = "llvm.FunctionBuilder.icmp"
     def a = operand(who, body, lhs)
     check_that(
-      who, int_width(a.ty) || scalar_type(a.ty) is_a PtrType,
+      who, int_width(a.ty) || scalar_type(a.ty) is_a Type.Ptr,
       "icmp of values that are not integers or pointers", a)
     emit(
       who, body, func_code_inst_cmp2,
@@ -792,7 +792,7 @@ class FunctionBuilder(private body :~ Body):
     def who = "llvm.FunctionBuilder.alloca"
     check_sized(who, type, align, "alloca")
     def n = if count | operand(who, body, count) | const_int(who, tables, i32, 1)
-    check_that(who, n.ty is_a IntType, "alloca count is not an integer", n)
+    check_that(who, n.ty is_a Type.Int, "alloca count is not an integer", n)
     def a = encode_alignment(align)
     emit(
       who, body, func_code_inst_alloca,
@@ -803,7 +803,7 @@ class FunctionBuilder(private body :~ Body):
         addrspace,
       ],
       metadata,
-      ~type: PtrType(addrspace), ~name: name)
+      ~type: Type.Ptr(addrspace), ~name: name)
 
   override method load(
     type :: Type,
@@ -888,7 +888,7 @@ class FunctionBuilder(private body :~ Body):
         encode_alignment(align),
       ],
       metadata,
-      ~type: StructType([c.ty, i1]), ~name: name)
+      ~type: Type.Struct([c.ty, i1]), ~name: name)
 
   override method atomic_rmw(
     op :: RmwOp,
@@ -985,7 +985,7 @@ class FunctionBuilder(private body :~ Body):
     def who = "llvm.FunctionBuilder.extract_element"
     def v = operand(who, body, vec)
     def i = operand(who, body, index)
-    check_that(who, i.ty is_a IntType, "extractelement index is not an integer", i)
+    check_that(who, i.ty is_a Type.Int, "extractelement index is not an integer", i)
     emit(
       who, body, func_code_inst_extractelt, [v, i], metadata,
       ~type: vector_of(who, v.ty, "extractelement").element, ~name: name)
@@ -1000,7 +1000,7 @@ class FunctionBuilder(private body :~ Body):
     def who = "llvm.FunctionBuilder.insert_element"
     def v = operand(who, body, vec)
     def i = operand(who, body, index)
-    check_that(who, i.ty is_a IntType, "insertelement index is not an integer", i)
+    check_that(who, i.ty is_a Type.Int, "insertelement index is not an integer", i)
     def et = vector_of(who, v.ty, "insertelement").element
     emit(
       who, body, func_code_inst_insertelt, [v, typed(who, body, value, et, "an insertelement"), i],
@@ -1030,7 +1030,7 @@ class FunctionBuilder(private body :~ Body):
   // Calls and exception handling
 
   override method call(
-    type :: FunctionType,
+    type :: Type.Function,
     callee :: Value,
     args :: List.of(Value),
     ~cc: cc :: CallingConv = #'ccc,
@@ -1134,7 +1134,7 @@ fun check_finished(body :~ Body) :~ Void:
 fun new_function_builder(
   who :~ String, fn :~ Global, param_names :~ maybe(List),
 ) :~ FunctionBuilder:
-  def t :~ FunctionType = fn.value_type
+  def t :~ Type.Function = fn.value_type
   def n = t.params.length()
   def names :~ List = param_names || (for List (_ in 0 .. n): #false)
   unless names.length() == n

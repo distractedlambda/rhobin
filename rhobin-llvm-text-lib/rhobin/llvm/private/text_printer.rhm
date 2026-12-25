@@ -197,11 +197,11 @@ class State(out :~ Port.Output, demangle :~ maybe(Function)):
 
   // The text of a named or opaque struct, which is defined when it's first used.
   // Opaque structs without names are all the same.
-  method struct_name(s :~ StructType) :~ String:
+  method struct_name(s :~ Type.Struct) :~ String:
     def k = if s.name | name_key(s.name) | #false
     def text = "%" ++ (name(s.name) || "0")
     match structs.get(k, #false)
-    | other :: StructType:
+    | other :: Type.Struct:
         unless s == other
         | fail("struct name already has a different definition", val("name", s.name))
     | ~else:
@@ -275,14 +275,14 @@ fun atomic_text(o :~ Ordering, scope :~ String) :~ String:
 // The text of a number of a type, by its bits.
 fun number_text(t :~ Type, v :~ Int) :~ String:
   match t
-  | it :: IntType: int_text(it, v)
-  | ByteType(width): to_string(wrap_signed(v, width))
+  | it :: Type.Int: int_text(it, v)
+  | Type.Byte(width): to_string(wrap_signed(v, width))
   | ~else: float_text(t, v)
 
 fun null_text(t :~ Type) :~ String:
   match t
-  | _ :: (IntType || ByteType || FloatType): number_text(t, 0)
-  | _ :: PtrType: "null"
+  | _ :: (Type.Int || Type.Byte || Type.Float): number_text(t, 0)
+  | _ :: Type.Ptr: "null"
   | #'token: "none"
   | ~else: "zeroinitializer"
 
@@ -297,7 +297,7 @@ fun mask_text(st :~ State, mask :~ List, t :~ Type) :~ String:
         fail("a scalable shufflevector's mask is not all zero or poison", val("mask", mask))
     | ~else:
         "<" ++ join(for List (m in mask): if m | "i32 " +& m | "i32 poison", ", ") ++ ">"
-  st.type(VectorType(mask.length(), i32, ~scalable: scalable)) ++ " " ++ text
+  st.type(Type.Vector(mask.length(), i32, ~scalable: scalable)) ++ " " ++ text
 
 //==============================================================================
 // Functions
@@ -479,7 +479,7 @@ class TextFunctionPrinter(st :~ State, function :~ TGlobal, body :~ TBody):
     emit(#'void, #false, metadata, ["indirectbr ", tv(address), ", ", & labels(dests)])
 
   override method invoke(
-    ftype :: FunctionType,
+    ftype :: Type.Function,
     callee :: TValue,
     args :: List.of(TValue),
     normal :: TBlock,
@@ -498,7 +498,7 @@ class TextFunctionPrinter(st :~ State, function :~ TGlobal, body :~ TBody):
       ])
 
   override method call_br(
-    ftype :: FunctionType,
+    ftype :: Type.Function,
     callee :: TValue,
     args :: List.of(TValue),
     default :: TBlock,
@@ -657,7 +657,7 @@ class TextFunctionPrinter(st :~ State, function :~ TGlobal, body :~ TBody):
     ~metadata: metadata :: Attachments = {},
   ):
     emit(
-      PtrType(addrspace), name, metadata,
+      Type.Ptr(addrspace), name, metadata,
       [
         "alloca " ++ (if inalloca | "inalloca " | "") ++ (if swifterror | "swifterror " | ""),
         type(t), & if count | [", ", tv(count)] | [], align_text(align),
@@ -720,7 +720,7 @@ class TextFunctionPrinter(st :~ State, function :~ TGlobal, body :~ TBody):
     ~metadata: metadata :: Attachments = {},
   ):
     emit(
-      StructType([cmp.ty, i1]), name, metadata,
+      Type.Struct([cmp.ty, i1]), name, metadata,
       [
         "cmpxchg " ++ (if weak | "weak " | "") ++ (if volatile | "volatile " | ""),
         & st.tvalues([ptr, cmp, new]),
@@ -768,13 +768,13 @@ class TextFunctionPrinter(st :~ State, function :~ TGlobal, body :~ TBody):
     | _ :: TInlineAsm: st.program_as
     | ~else:
         match callee.ty
-        | PtrType(addrspace): addrspace
+        | Type.Ptr(addrspace): addrspace
         | t: fail("callee is not a pointer", val("type", t))
 
   // The parts of a call from its calling convention to its operand bundles.
   private method call_text(
     cc :~ CallingConv,
-    ftype :~ FunctionType,
+    ftype :~ Type.Function,
     callee :~ TValue,
     args :~ List,
     attributes :~ AttributeList,
@@ -803,7 +803,7 @@ class TextFunctionPrinter(st :~ State, function :~ TGlobal, body :~ TBody):
     ]
 
   override method call(
-    ftype :: FunctionType,
+    ftype :: Type.Function,
     callee :: TValue,
     args :: List.of(TValue),
     ~cc: cc :: CallingConv = #'ccc,
@@ -816,7 +816,7 @@ class TextFunctionPrinter(st :~ State, function :~ TGlobal, body :~ TBody):
   ):
     // The parser requires a `...` that says what the call does anyway.
     def forwards_varargs:
-      tail == #'musttail && (function.value_type :~ FunctionType).vararg
+      tail == #'musttail && (function.value_type :~ Type.Function).vararg
     emit(
       ftype.ret, name, metadata,
       [
@@ -998,7 +998,7 @@ class TextPrinter(private st :~ State):
         | fail("global value already exists", val("name", b))
         st.global_names.set(b, #true)
     | ~else: #void
-    def g = TGlobal(PtrType(addrspace), nm, Name("@", st.global_name(nm)), t, lines)
+    def g = TGlobal(Type.Ptr(addrspace), nm, Name("@", st.global_name(nm)), t, lines)
     list.add(g)
     g
 
@@ -1050,7 +1050,7 @@ class TextPrinter(private st :~ State):
 
   override method function(
     name :: maybe(bytes_like),
-    type :: FunctionType,
+    type :: Type.Function,
     ~linkage: linkage :: Linkage = #'external,
     ~visibility: visibility :: Visibility = #'default,
     ~dll_storage: dll_storage :: DllStorage = #'default,
@@ -1163,7 +1163,7 @@ class TextPrinter(private st :~ State):
   ) :: FunctionVisitor:
     when function.body
     | fail("function is already defined", val("name", function.nm))
-    def params = (function.value_type :~ FunctionType).params
+    def params = (function.value_type :~ Type.Function).params
     def names :~ List = param_names || (for List (_ in params): #false)
     unless names.length() == params.length()
     | fail(
@@ -1183,20 +1183,20 @@ class TextPrinter(private st :~ State):
   // A constant of a type from the text of a number, or a splat of it.
   private method number(t :~ Type, v :~ Int) :~ TValue:
     match t
-    | VectorType(_, element):
+    | Type.Vector(_, element):
         TValue(t, #false, "splat (" ++ st.type(element) ++ " " ++ number_text(element, v) ++ ")")
     | ~else:
         if t == i64
         | TInt64(t, #false, number_text(t, v), wrap_unsigned(v, 64))
         | TValue(t, #false, number_text(t, v))
 
-  override method int(type :: IntType || VectorType, value :: Int) :: TValue:
+  override method int(type :: Type.Int || Type.Vector, value :: Int) :: TValue:
     number(type, value)
 
-  override method float(type :: FloatType || VectorType, value :: Nat) :: TValue:
+  override method float(type :: Type.Float || Type.Vector, value :: Nat) :: TValue:
     number(type, value)
 
-  override method byte(type :: ByteType || VectorType, value :: Int) :: TValue:
+  override method byte(type :: Type.Byte || Type.Vector, value :: Int) :: TValue:
     number(type, value)
 
   override method null(type :: Type) :: TValue:
@@ -1209,31 +1209,31 @@ class TextPrinter(private st :~ State):
     TValue(type, #false, "poison")
 
   override method aggregate(
-    type :: StructType || ArrayType || VectorType,
+    type :: Type.Struct || Type.Array || Type.Vector,
     elements :: List.of(TValue),
   ) :: TValue:
     def elts = st.tvalues(elements)
     def text:
       match type
       | _ when elements == []: "zeroinitializer"
-      | s :: StructType: struct_pieces(s, elts)
-      | _ :: ArrayType: ["[", & elts, "]"]
+      | s :: Type.Struct: struct_pieces(s, elts)
+      | _ :: Type.Array: ["[", & elts, "]"]
       | ~else: ["<", & elts, ">"]
     TValue(type, #false, text)
 
-  override method data(type :: ArrayType || VectorType, elements :: List.of(Nat)) :: TValue:
-    def element = match type | ArrayType(_, t): t | VectorType(_, t): t
+  override method data(type :: Type.Array || Type.Vector, elements :: List.of(Nat)) :: TValue:
+    def element = match type | Type.Array(_, t): t | Type.Vector(_, t): t
     def text = st.type(element)
     def elts = join(for List (e in elements): text ++ " " ++ number_text(element, e), ", ")
     TValue(
       type, #false,
       cond
       | elements == []: "zeroinitializer"
-      | type is_a ArrayType: "[" ++ elts ++ "]"
+      | type is_a Type.Array: "[" ++ elts ++ "]"
       | ~else: "<" ++ elts ++ ">")
 
   override method string(bytes :: bytes_like) :: TValue:
-    TValue(ArrayType(bytes.length(), i8), #false, "c" ++ quoted(bytes))
+    TValue(Type.Array(bytes.length(), i8), #false, "c" ++ quoted(bytes))
 
   override method const_cast(op :: CastOp, value :: TValue, type :: Type) :: TValue:
     TValue(type, #false, [to_string(op) ++ " (", tv(value), " to ", st.type(type), ")"])
@@ -1282,7 +1282,7 @@ class TextPrinter(private st :~ State):
       ["shufflevector (", & st.tvalues([v1, v2]), ", ", mask_text(st, mask, v1.ty), ")"])
 
   override method inline_asm(
-    type :: FunctionType,
+    type :: Type.Function,
     asm :: bytes_like,
     constraints :: String = "",
     ~side_effects: side_effects :: Boolean = #false,
@@ -1291,7 +1291,7 @@ class TextPrinter(private st :~ State):
     ~can_throw: can_throw :: Boolean = #false,
   ) :: TValue:
     TInlineAsm(
-      ptr, #false,
+      Type.Ptr(), #false,
       "asm" ++ (if side_effects | " sideeffect" | "") ++ (if align_stack | " alignstack" | "")
         ++ (if intel_dialect | " inteldialect" | "") ++ (if can_throw | " unwind" | "")
         ++ " " ++ quoted(asm) ++ ", " ++ quoted_string(constraints))
@@ -1438,7 +1438,7 @@ fun unnamed_addr_before(u :~ UnnamedAddr) :~ String:
   | "": ""
   | s: s ++ " "
 
-fun struct_pieces(s :~ StructType, elts :~ List):
+fun struct_pieces(s :~ Type.Struct, elts :~ List):
   def l = if s.packed | "<{ " | "{ "
   def r = if s.packed | " }>" | " }"
   [l, & elts, r]

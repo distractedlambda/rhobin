@@ -50,7 +50,7 @@
     ~defn:
       // Declares the C++ function `int area(int)`.
       fun declare_area(mv):
-        mv.function("_Z4areai", FunctionType(i32, [i32]))
+        mv.function("_Z4areai", Type.Function(i32, [i32]))
         mv.finish()
     ~repl:
       declare_area(TextPrinter(Port.Output.current()))
@@ -70,9 +70,9 @@
   @examples(
     ~eval: llvm_eval
     ~repl:
-      to_text(VectorType(4, i32, ~scalable: #true))
-      to_text(StructType([i8, ptr]))
-      to_text(StructType([i8, ptr], ~name: "pair"))
+      to_text(Type.Vector(4, i32, ~scalable: #true))
+      to_text(Type.Struct([i8, Type.Ptr()]))
+      to_text(Type.Struct([i8, Type.Ptr()], ~name: "pair"))
   )
 }
 

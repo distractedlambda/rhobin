@@ -77,7 +77,7 @@ Passing it to @rhombus(decode), along with a module in which
   ~eval: llvm_eval
   ~defn:
     def calls_bytes:
-      def void_fn = FunctionType(#'void)
+      def void_fn = Type.Function(#'void)
       def out = Port.Output.open_bytes()
       def mb = ModuleBuilder(out)
       def [f, g, h]:

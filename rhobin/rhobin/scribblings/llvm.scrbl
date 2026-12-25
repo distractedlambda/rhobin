@@ -58,7 +58,7 @@ a bitcode file:
     def inc_bytes:
       def out = Port.Output.open_bytes()
       def mb = ModuleBuilder(out, ~source_filename: "inc.c")
-      def f = mb.function("inc", FunctionType(i32, [i32]))
+      def f = mb.function("inc", Type.Function(i32, [i32]))
       def fb = mb.define(f, ~param_names: ["x"])
       def [x] = fb.params
       fb.position_at_end(fb.block("entry"))

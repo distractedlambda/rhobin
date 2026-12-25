@@ -429,17 +429,17 @@ class DataLayout(
 
   private method min_bits(t :~ Type) :~ Nat:
     match t
-    | IntType(n): n
-    | ByteType(n): n
-    | PtrType(as): pointer(as).bits
-    | VectorType(n, e): n * min_bits(e)
-    | ArrayType(n, e):
+    | Type.Int(n): n
+    | Type.Byte(n): n
+    | Type.Ptr(as): pointer(as).bits
+    | Type.Vector(n, e): n * min_bits(e)
+    | Type.Array(n, e):
         def values(size, _) = min_alloc(e)
         8 * n * size
-    | s :: StructType:
+    | s :: Type.Struct:
         def values(size, _, _, _) = min_struct(s)
         8 * size
-    | tt :: TargetExtType: min_bits(layout_type(tt))
+    | tt :: Type.TargetExt: min_bits(layout_type(tt))
     | #'x86_amx: 8192
     | ~else: float_width(t) :~ PosInt
 
@@ -447,28 +447,28 @@ class DataLayout(
   // linear time.
   private method min_alloc(t :~ Type) :~ values(Nat, PosInt):
     match t
-    | ArrayType(n, e):
+    | Type.Array(n, e):
         def values(size, alignment) = min_alloc(e)
         values(n * size, alignment)
-    | s :: StructType:
+    | s :: Type.Struct:
         def values(size, alignment, _, _) = min_struct(s)
         if s.packed
         | values(size, 1)
         | def a = math.max(alignment, aggregate_abi)
           values(align_to(size, a), a)
-    | tt :: TargetExtType: min_alloc(layout_type(tt))
+    | tt :: Type.TargetExt: min_alloc(layout_type(tt))
     | ~else:
         def a = scalar_alignment(t, #false)
         values(align_to(bytes_for(min_bits(t)), a), a)
 
   // The size of a struct, its alignment (1 if it's packed), the offsets of its
   // elements, and whether it has padding.
-  private method min_struct(s :~ StructType) :~ values(Nat, PosInt, List.of(Nat), Boolean):
+  private method min_struct(s :~ Type.Struct) :~ values(Nat, PosInt, List.of(Nat), Boolean):
     // A scalable struct's elements are vectors of the same type, which LLVM
     // doesn't align.
     def scalable:
       match s.elements
-      | [v :: VectorType, & _]: v.scalable
+      | [v :: Type.Vector, & _]: v.scalable
       | ~else: #false
     def values(end, alignment, offsets, padded):
       for values(end = 0, alignment = 1, offsets :~ List = [], padded = #false) (
@@ -490,13 +490,13 @@ class DataLayout(
     fun of_int(n :~ PosInt) :~ PosInt:
       choose((for any (s in ints): s.bits >= n && s) || ints.last)
     match t
-    | IntType(n): of_int(n)
-    | ByteType(n): of_int(n)
-    | PtrType(as):
+    | Type.Int(n): of_int(n)
+    | Type.Byte(n): of_int(n)
+    | Type.Ptr(as):
         def p = pointer(as)
         if preferred | p.pref | p.abi
-    | tt :: TargetExtType: alignment(layout_type(tt), preferred)
-    | VectorType(_, e):
+    | tt :: Type.TargetExt: alignment(layout_type(tt), preferred)
+    | Type.Vector(_, e):
         def n = min_bits(t)
         // LLVM looks up the width modulo 2^32.
         unless n <= mask32
@@ -518,8 +518,8 @@ class DataLayout(
 
   private method alignment(t :~ Type, preferred :~ Boolean) :~ PosInt:
     match t
-    | a :: ArrayType: alignment(a.element, preferred)
-    | s :: StructType:
+    | a :: Type.Array: alignment(a.element, preferred)
+    | s :: Type.Struct:
         if s.packed && !preferred
         | 1
         | def values(_, a, _, _) = min_struct(s)
@@ -559,7 +559,7 @@ class DataLayout(
     check_sized(type)
     alignment(type, #true)
 
-  method struct_layout(type :: StructType) :: StructLayout:
+  method struct_layout(type :: Type.Struct) :: StructLayout:
     check_sized(type)
     def values(size, alignment, offsets :~ List.of(Nat), padded) = min_struct(type)
     def scalable = is_scalable(type)

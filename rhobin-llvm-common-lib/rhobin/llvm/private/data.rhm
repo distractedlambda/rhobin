@@ -17,22 +17,11 @@ export:
   Alignment
   AddressSpace
   Type
-  PrimitiveType
-  FloatType
-  IntType
-  ByteType
-  PtrType
-  FunctionType
-  StructType
-  ArrayType
-  VectorType
-  TargetExtType
   i1
   i8
   i16
   i32
   i64
-  ptr
   Attribute
   IntAttr
   StringAttr
@@ -116,9 +105,11 @@ fun name_key(name :~ String || Bytes) :~ Symbol:
 //==============================================================================
 // Types
 
-annot.delayed_declare Type
+// Implemented by the classes of types that have parameters, which extend
+// `Type` as a namespace, and so must come after it.
+interface ParameterizedType
 
-enum PrimitiveType
+enum Type
 | void
 | half
 | bfloat
@@ -131,9 +122,10 @@ enum PrimitiveType
 | metadata
 | token
 | x86_amx
+| ~is_a ParameterizedType
 
-// The floating-point members of `PrimitiveType`.
-enum FloatType
+// The floating-point types.
+enum Type.Float
 | half
 | bfloat
 | float
@@ -145,35 +137,40 @@ enum FloatType
 // LLVM's `IntegerType::MAX_INT_BITS`.
 def max_int_bits = 1 bits.(<<) 23
 
-class IntType(bits :: Int.in(1, max_int_bits))
+class Type.Int(bits :: Int.in(1, max_int_bits)):
+  implements ParameterizedType
 
 // A byte type, whose widths are limited like those of integer types (by
 // LLVM's `ByteType::MAX_BYTE_BITS`, which is `max_int_bits`).
-class ByteType(bits :: Int.in(1, max_int_bits))
+class Type.Byte(bits :: Int.in(1, max_int_bits)):
+  implements ParameterizedType
 
-class PtrType(addrspace :: AddressSpace = 0)
+class Type.Ptr(addrspace :: AddressSpace = 0):
+  implements ParameterizedType
 
-class FunctionType(
+class Type.Function(
   ret :: Type,
   params :: List.of(Type) = [],
   ~vararg: vararg :: Boolean = #false,
 ):
+  implements ParameterizedType
+
   constructor (
     ret :: Type,
     params :: List.of(Type) = [],
     ~vararg: vararg :: Boolean = #false,
   ):
     match ret
-    | #'label || #'metadata || (_ :: FunctionType):
+    | #'label || #'metadata || (_ :: Type.Function):
         invalid(
-          "llvm.FunctionType", "invalid function return type",
+          "llvm.Type.Function", "invalid function return type",
           error.val(~label: "type", ret))
     | ~else: #void
     for (p in params):
       match p
-      | #'void || #'label || (_ :: FunctionType):
+      | #'void || #'label || (_ :: Type.Function):
           invalid(
-            "llvm.FunctionType", "invalid function parameter type",
+            "llvm.Type.Function", "invalid function parameter type",
             error.val(~label: "type", p))
       | ~else: #void
     super(ret, params, ~vararg: vararg)
@@ -181,11 +178,13 @@ class FunctionType(
 // A struct, which is opaque if its `elements` are `#false`. A named
 // (identified) struct is a different type from other structs, whatever its
 // elements, and a module can't have two of the same name.
-class StructType(
+class Type.Struct(
   elements :: maybe(List.of(Type)) = [],
   ~packed: packed :: Boolean = #false,
   ~name: name :: maybe(bytes_like) = #false,
 ):
+  implements ParameterizedType
+
   constructor (
     elements :: maybe(List.of(Type)) = [],
     ~packed: packed :: Boolean = #false,
@@ -196,29 +195,33 @@ class StructType(
         for (e in elts):
           unless valid_element(e, #false)
           | invalid(
-              "llvm.StructType", "invalid element type of a struct",
+              "llvm.Type.Struct", "invalid element type of a struct",
               error.val(~label: "type", e))
     | ~else:
         when packed
-        | invalid("llvm.StructType", "opaque struct is packed")
+        | invalid("llvm.Type.Struct", "opaque struct is packed")
     super(elements, ~packed: packed, ~name: if name == #"" | #false | name)
 
-class ArrayType(length :: Nat, element :: Type):
+class Type.Array(length :: Nat, element :: Type):
+  implements ParameterizedType
+
   constructor (length :: Nat, element :: Type):
     unless valid_element(element, #true)
     | invalid(
-        "llvm.ArrayType", "invalid element type of an array",
+        "llvm.Type.Array", "invalid element type of an array",
         error.val(~label: "type", element))
     super(length, element)
 
 // A target extension type, whose name and parameters a target gives meaning
 // to. Like LLVM's `TargetExtType::checkParams`, the constructor checks the
 // number of parameters of the few names that LLVM 23 knows that of.
-class TargetExtType(
+class Type.TargetExt(
   name :: String,
   types :: List.of(Type) = [],
   ints :: List.of(Int.in(0, 0xFFFFFFFF)) = [],
 ):
+  implements ParameterizedType
+
   constructor (
     name :: String,
     types :: List.of(Type) = [],
@@ -235,7 +238,7 @@ class TargetExtType(
       | ~else: #true
     unless ok
     | invalid(
-        "llvm.TargetExtType", "wrong number of parameters for the target extension type",
+        "llvm.Type.TargetExt", "wrong number of parameters for the target extension type",
         error.val(~label: "name", name), error.val(~label: "type parameters", nt),
         error.val(~label: "integer parameters", ni))
     super(name, types, ints)
@@ -244,7 +247,7 @@ class TargetExtType(
 // types of its name (in `getTargetTypeInfo`): `#'zeroinit` (`HasZeroInit`,
 // i.e., it has a `zeroinitializer`) or `#'vector_element`
 // (`CanBeVectorElement`).
-fun target_property(t :~ TargetExtType, prop :~ Symbol) :~ Boolean:
+fun target_property(t :~ Type.TargetExt, prop :~ Symbol) :~ Boolean:
   def name = t.name
   match prop
   | #'zeroinit:
@@ -259,11 +262,11 @@ fun target_property(t :~ TargetExtType, prop :~ Symbol) :~ Boolean:
 // The type that gives a target extension type its size and alignment, as LLVM
 // 23's `getTargetTypeInfo` says: `#'void` if it has none. That's also the
 // answer for parameters that LLVM doesn't expect (which it only asserts).
-fun layout_type(t :~ TargetExtType) :~ Type:
+fun layout_type(t :~ Type.TargetExt) :~ Type:
   def name = t.name
   fun padding() :~ Type:
     match t.ints
-    | [n, & _]: ArrayType(n, i8)
+    | [n, & _]: Type.Array(n, i8)
     | ~else: #'void
   match name
   | "spirv.Type":
@@ -273,51 +276,48 @@ fun layout_type(t :~ TargetExtType) :~ Type:
           | size == 0 || align == 0: i32
           | align <= max_int_bits:
               // LLVM multiplies 32-bit numbers.
-              ArrayType(((size * 8) bits.and mask32) div align, IntType(align))
+              Type.Array(((size * 8) bits.and mask32) div align, Type.Int(align))
           | ~else: #'void
       | ~else: #'void
   | "spirv.IntegralConstant" || "spirv.Literal": #'void
   | "spirv.Padding" || "dx.Padding": padding()
-  | "aarch64.svcount": VectorType(16, i1, ~scalable: #true)
+  | "aarch64.svcount": Type.Vector(16, i1, ~scalable: #true)
   | "riscv.vector.tuple":
       match t.types
-      | [v :: VectorType] when v.scalable:
+      | [v :: Type.Vector] when v.scalable:
           // LLVM multiplies 32-bit numbers. (8 is `RVVBytesPerBlock`.)
           def n = (math.max(v.length, 8) * t.ints[0]) bits.and mask32
-          if n == 0 | #'void | VectorType(n, i8, ~scalable: #true)
+          if n == 0 | #'void | Type.Vector(n, i8, ~scalable: #true)
       | ~else: #'void
-  | "amdgcn.named.barrier": VectorType(4, i32)
+  | "amdgcn.named.barrier": Type.Vector(4, i32)
   | "llvm.test.vectorelement": i32
-  | "wasm.funcref" || "wasm.externref": ptr
+  | "wasm.funcref" || "wasm.externref": Type.Ptr()
   | ~else:
-      if name.starts_with("spirv.") || name.starts_with("dx.") | ptr | #'void
+      if name.starts_with("spirv.") || name.starts_with("dx.") | Type.Ptr() | #'void
 
-class VectorType(
+class Type.Vector(
   length :: Int.in(1, 0xFFFFFFFF),
-  element :: IntType || PtrType || FloatType || ByteType || TargetExtType,
+  element :: Type.Int || Type.Ptr || Type.Float || Type.Byte || Type.TargetExt,
   ~scalable: scalable :: Boolean = #false,
 ):
+  implements ParameterizedType
+
   constructor (
     length :: Int.in(1, 0xFFFFFFFF),
-    element :: IntType || PtrType || FloatType || ByteType || TargetExtType,
+    element :: Type.Int || Type.Ptr || Type.Float || Type.Byte || Type.TargetExt,
     ~scalable: scalable :: Boolean = #false,
   ):
-    when element is_a TargetExtType && !target_property(element, #'vector_element)
+    when element is_a Type.TargetExt && !target_property(element, #'vector_element)
     | invalid(
-        "llvm.VectorType", "target extension type cannot be a vector element",
+        "llvm.Type.Vector", "target extension type cannot be a vector element",
         error.val(~label: "element", element))
     super(length, element, ~scalable: scalable)
 
-annot.delayed_complete Type:
-  IntType || PtrType || FunctionType || StructType || ArrayType || VectorType || ByteType
-    || TargetExtType || PrimitiveType
-
-def i1 = IntType(1)
-def i8 = IntType(8)
-def i16 = IntType(16)
-def i32 = IntType(32)
-def i64 = IntType(64)
-def ptr = PtrType()
+def i1 = Type.Int(1)
+def i8 = Type.Int(8)
+def i16 = Type.Int(16)
+def i32 = Type.Int(32)
+def i64 = Type.Int(64)
 
 //==============================================================================
 // Properties of types
@@ -329,14 +329,14 @@ def ptr = PtrType()
 // elements are also those of global variables and of loads and stores.
 fun valid_element(t :~ Type, array :~ Boolean) :~ Boolean:
   match t
-  | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
+  | #'void || #'label || #'metadata || #'token || (_ :: Type.Function): #false
   | #'x86_amx: !array
   | ~else: #true
 
 // The element type of a vector type, or else the type itself.
 fun scalar_type(t :~ Type) :~ Type:
   match t
-  | v :: VectorType: v.element
+  | v :: Type.Vector: v.element
   | ~else: t
 
 // The width of a floating-point (or floating-point vector) type, or `#false`
@@ -354,22 +354,22 @@ fun float_width(t :~ Type) :~ maybe(PosInt):
 // types.
 fun int_width(t :~ Type) :~ maybe(PosInt):
   match scalar_type(t)
-  | it :: IntType: it.bits
+  | it :: Type.Int: it.bits
   | ~else: #false
 
 // The width of a byte (or byte vector) type, or `#false` for other types.
 fun byte_width(t :~ Type) :~ maybe(PosInt):
   match scalar_type(t)
-  | bt :: ByteType: bt.bits
+  | bt :: Type.Byte: bt.bits
   | ~else: #false
 
 // Whether a type has a zero value (`zeroinitializer`, `null`, `none`, or 0).
 fun has_zero(t :~ Type) :~ Boolean:
   match t
-  | _ :: (IntType || FloatType || ByteType || PtrType || ArrayType || VectorType): #true
+  | _ :: (Type.Int || Type.Float || Type.Byte || Type.Ptr || Type.Array || Type.Vector): #true
   | #'token: #true
-  | s :: StructType: s.elements && #true
-  | tt :: TargetExtType: target_property(tt, #'zeroinit)
+  | s :: Type.Struct: s.elements && #true
+  | tt :: Type.TargetExt: target_property(tt, #'zeroinit)
   | ~else: #false
 
 // Whether a type is scalable, as LLVM's `Type::isScalableTy` says: a scalable
@@ -377,21 +377,21 @@ fun has_zero(t :~ Type) :~ Boolean:
 // containing one.
 fun is_scalable(t :~ Type) :~ Boolean:
   match t
-  | v :: VectorType: v.scalable
-  | tt :: TargetExtType: is_scalable(layout_type(tt))
-  | a :: ArrayType: is_scalable(a.element)
-  | StructType(elts :: List): for any (e in elts): is_scalable(e)
+  | v :: Type.Vector: v.scalable
+  | tt :: Type.TargetExt: is_scalable(layout_type(tt))
+  | a :: Type.Array: is_scalable(a.element)
+  | Type.Struct(elts :: List): for any (e in elts): is_scalable(e)
   | ~else: #false
 
 // Whether a type has a size, as LLVM's `Type::isSized` says.
 fun is_sized(t :~ Type) :~ Boolean:
   match t
-  | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
-  | a :: ArrayType: is_sized(a.element)
-  | tt :: TargetExtType: is_sized(layout_type(tt))
-  | StructType([e :: VectorType, & rest]) when e.scalable && (for all (r in rest): r == e): #true
-  | StructType(elts :: List): for all (e in elts): !is_scalable(e) && is_sized(e)
-  | _ :: StructType: #false
+  | #'void || #'label || #'metadata || #'token || (_ :: Type.Function): #false
+  | a :: Type.Array: is_sized(a.element)
+  | tt :: Type.TargetExt: is_sized(layout_type(tt))
+  | Type.Struct([e :: Type.Vector, & rest]) when e.scalable && (for all (r in rest): r == e): #true
+  | Type.Struct(elts :: List): for all (e in elts): !is_scalable(e) && is_sized(e)
+  | _ :: Type.Struct: #false
   | ~else: #true
 
 // Whether a type can carry fast-math flags on a phi, select, or call
@@ -399,8 +399,8 @@ fun is_sized(t :~ Type) :~ Boolean:
 // literal ones can.
 fun is_fp_math_type(t :~ Type) :~ Boolean:
   match t
-  | StructType([e, & rest], ~name: #false): float_width(e) && (for all (r in rest): r == e)
-  | a :: ArrayType: is_fp_math_type(a.element) && a.element !is_a StructType
+  | Type.Struct([e, & rest], ~name: #false): float_width(e) && (for all (r in rest): r == e)
+  | a :: Type.Array: is_fp_math_type(a.element) && a.element !is_a Type.Struct
   | ~else: float_width(t) && #true
 
 //==============================================================================
@@ -409,7 +409,7 @@ fun is_fp_math_type(t :~ Type) :~ Boolean:
 // The type of the comparison of two values of a type.
 fun cmp_result_type(t :~ Type) :~ Type:
   match t
-  | v :: VectorType: VectorType(v.length, i1, ~scalable: v.scalable)
+  | v :: Type.Vector: Type.Vector(v.length, i1, ~scalable: v.scalable)
   | ~else: i1
 
 // The type of an aggregate's element at `index`, or `#false` if `t` is not an
@@ -417,9 +417,9 @@ fun cmp_result_type(t :~ Type) :~ Type:
 // a scalable vector is a minimum, so any index of one is accepted.
 fun aggregate_element_type(t :~ Type, index :~ Nat) :~ maybe(Type):
   match t
-  | a :: ArrayType: index < a.length && a.element
-  | v :: VectorType: (v.scalable || index < v.length) && v.element
-  | StructType(elts :: List): index < elts.length() && elts[index]
+  | a :: Type.Array: index < a.length && a.element
+  | v :: Type.Vector: (v.scalable || index < v.length) && v.element
+  | Type.Struct(elts :: List): index < elts.length() && elts[index]
   | ~else: #false
 
 // The type of a GEP's result, given the types of its base and indices: a
@@ -427,11 +427,11 @@ fun aggregate_element_type(t :~ Type, index :~ Nat) :~ maybe(Type):
 // index is a vector.
 fun gep_result_type(who :~ String, base_type :~ Type, index_types :~ List) :~ Type:
   match base_type
-  | VectorType(_, _ :: PtrType): base_type
-  | p :: PtrType:
+  | Type.Vector(_, _ :: Type.Ptr): base_type
+  | p :: Type.Ptr:
       (for any (t in index_types):
          match t
-         | v :: VectorType: VectorType(v.length, p, ~scalable: v.scalable)
+         | v :: Type.Vector: Type.Vector(v.length, p, ~scalable: v.scalable)
          | ~else: #false)
         || p
   | ~else:
@@ -440,17 +440,17 @@ fun gep_result_type(who :~ String, base_type :~ Type, index_types :~ List) :~ Ty
         error.val(~label: "type", base_type))
 
 // The type of a vector operand of `what`.
-fun vector_of(who :~ String, t :~ Type, what :~ String) :~ VectorType:
+fun vector_of(who :~ String, t :~ Type, what :~ String) :~ Type.Vector:
   match t
-  | v :: VectorType: v
+  | v :: Type.Vector: v
   | ~else: invalid(who, what +& " operand is not a vector", error.val(~label: "type", t))
 
 // The type of a shufflevector's result, given the type of its first operand.
-fun shuffle_result_type(who :~ String, t :~ Type, mask :~ List) :~ VectorType:
+fun shuffle_result_type(who :~ String, t :~ Type, mask :~ List) :~ Type.Vector:
   def v = vector_of(who, t, "shufflevector")
   when mask.length() == 0
   | invalid(who, "shufflevector mask is empty")
-  VectorType(mask.length(), v.element, ~scalable: v.scalable)
+  Type.Vector(mask.length(), v.element, ~scalable: v.scalable)
 
 //==============================================================================
 // Which types operations take
@@ -464,30 +464,30 @@ fun binary_op_fits(op :~ BinaryOp, t :~ Type) :~ Boolean:
 fun cast_fits(op :~ CastOp, from :~ Type, to :~ Type) :~ Boolean:
   def same_shape:
     match from
-    | v :: VectorType:
+    | v :: Type.Vector:
         match to
-        | w :: VectorType: v.length == w.length && v.scalable == w.scalable
+        | w :: Type.Vector: v.length == w.length && v.scalable == w.scalable
         | ~else: #false
-    | ~else: to !is_a VectorType
+    | ~else: to !is_a Type.Vector
   fun is_one(t :~ Type) :~ Boolean:
     match t
-    | v :: VectorType: v.length == 1 && !v.scalable
+    | v :: Type.Vector: v.length == 1 && !v.scalable
     | ~else: #true
   // The bits of a value as LLVM's `Type::getPrimitiveSizeInBits` counts them
   // (those of a scalable vector being a multiple of this).
   fun size(t :~ Type) :~ Int:
     def w = int_width(t) || float_width(t) || byte_width(t) || (if t == #'x86_amx | 8192 | 0)
     match t
-    | v :: VectorType: v.length * w
+    | v :: Type.Vector: v.length * w
     | ~else: w
   fun is_scalable_vector(t :~ Type) :~ Boolean:
     match t
-    | v :: VectorType: v.scalable
+    | v :: Type.Vector: v.scalable
     | ~else: #false
   // The address space of a pointer or vector of pointers, or `#false`.
   fun pointer(t :~ Type) :~ maybe(Int):
     match scalar_type(t)
-    | p :: PtrType: p.addrspace
+    | p :: Type.Ptr: p.addrspace
     | ~else: #false
   def from_as = pointer(from)
   def to_as = pointer(to)
@@ -514,10 +514,10 @@ fun cast_fits(op :~ CastOp, from :~ Type, to :~ Type) :~ Boolean:
             from_as == to_as
               && any(
                    same_shape,
-                   !(from is_a VectorType && to is_a VectorType) && is_one(from) && is_one(to))
+                   !(from is_a Type.Vector && to is_a Type.Vector) && is_one(from) && is_one(to))
         | from_as: byte_width(to)
         | to_as: byte_width(from)
-        | from is_a (StructType || ArrayType) || to is_a (StructType || ArrayType): #false
+        | from is_a (Type.Struct || Type.Array) || to is_a (Type.Struct || Type.Array): #false
         | ~else: size(from) == size(to) && is_scalable_vector(from) == is_scalable_vector(to)
   ok && #true
 

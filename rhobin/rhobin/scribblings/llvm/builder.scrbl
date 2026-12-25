@@ -57,7 +57,7 @@ definition), which LLVM's verifier (e.g., @tt{opt
     // Defines `sum`, which adds up the numbers below a
     // positive `n`.
     fun define_sum(mb):
-      def f = mb.function("sum", FunctionType(i32, [i32]))
+      def f = mb.function("sum", Type.Function(i32, [i32]))
       def fb = mb.define(f, ~param_names: ["n"])
       def [n] = fb.params
       def entry = fb.block("entry")

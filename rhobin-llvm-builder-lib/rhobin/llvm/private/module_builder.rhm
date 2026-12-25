@@ -115,7 +115,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     record :~ Function,
   ) :~ Global:
     def nm = name != #"" && name
-    def pt = PtrType(addrspace)
+    def pt = Type.Ptr(addrspace)
     def g = Global(tables, pt, type_id(who, tables, pt), code, nm, t, record)
     match nm
     | b :: Bytes:
@@ -183,7 +183,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
 
   override method function(
     name :: maybe(bytes_like),
-    type :: FunctionType,
+    type :: Type.Function,
     ~linkage: linkage :: Linkage = #'external,
     ~visibility: visibility :: Visibility = #'default,
     ~dll_storage: dll_storage :: DllStorage = #'default,
@@ -347,7 +347,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     | ~else:
         def g:
           global_variable(
-            name && fresh_name(name), ArrayType(contents.length(), i8),
+            name && fresh_name(name), Type.Array(contents.length(), i8),
             ~constant: #true, ~linkage: #'private, ~unnamed_addr: #'global, ~alignment: 1,
             ~dso_local: #true, ~addrspace: addrspace)
         set_initializer(g, string(contents))
@@ -358,19 +358,19 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
   //----------------------------------------------------------------------------
   // Constants
 
-  override method int(type :: IntType || VectorType, value :: Int) :: Value:
+  override method int(type :: Type.Int || Type.Vector, value :: Int) :: Value:
     def who = "llvm.ModuleBuilder.int"
     unless int_width(type)
     | fail(who, "type is not an integer or integer vector type", val("type", type))
     const_int(who, tables, type, value)
 
-  override method byte(type :: ByteType || VectorType, value :: Int) :: Value:
+  override method byte(type :: Type.Byte || Type.Vector, value :: Int) :: Value:
     def who = "llvm.ModuleBuilder.byte"
     unless byte_width(type)
     | fail(who, "type is not a byte or byte vector type", val("type", type))
     const_int(who, tables, type, value)
 
-  override method float(type :: FloatType || VectorType, value :: Nat) :: Value:
+  override method float(type :: Type.Float || Type.Vector, value :: Nat) :: Value:
     def who = "llvm.ModuleBuilder.float"
     def width:
       float_width(type)
@@ -393,7 +393,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
 
   private method no_value(who :~ String, type :~ Type, code :~ Int) :~ Value:
     match type
-    | #'void || #'label || #'metadata || (_ :: FunctionType):
+    | #'void || #'label || #'metadata || (_ :: Type.Function):
         fail(who, "invalid type for a constant", val("type", type))
     | ~else: new_const(who, tables, type, code, [])
 
@@ -404,16 +404,16 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     no_value("llvm.ModuleBuilder.poison", type, cst_code_poison)
 
   override method aggregate(
-    type :: StructType || ArrayType || VectorType,
+    type :: Type.Struct || Type.Array || Type.Vector,
     elements :: List.of(Value),
   ) :: Value:
     def who = "llvm.ModuleBuilder.aggregate"
     def n = elements.length()
     def expected:
       match type
-      | StructType(elts :: List): elts.length()
-      | ArrayType(length, _): length
-      | VectorType(length, _, ~scalable: #false): length
+      | Type.Struct(elts :: List): elts.length()
+      | Type.Array(length, _): length
+      | Type.Vector(length, _, ~scalable: #false): length
       | ~else: fail(who, "type has no aggregate constants", val("type", type))
     unless n == expected
     | fail(
@@ -430,22 +430,22 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
         c
     if n == 0
     | const_null(who, tables, type)
-    | def int = type is_a VectorType && constant_int(consts[0])
+    | def int = type is_a Type.Vector && constant_int(consts[0])
       new_const(
         who, tables, type, cst_code_aggregate, consts,
         ~int: int && (for all (c in consts): constant_int(c) == int) && int)
 
-  override method data(type :: ArrayType || VectorType, elements :: List.of(Nat)) :: Value:
+  override method data(type :: Type.Array || Type.Vector, elements :: List.of(Nat)) :: Value:
     def who = "llvm.ModuleBuilder.data"
     def (length, element):
       match type
-      | ArrayType(n, t): values(n, t)
-      | VectorType(n, t, ~scalable: #false): values(n, t)
+      | Type.Array(n, t): values(n, t)
+      | Type.Vector(n, t, ~scalable: #false): values(n, t)
       | ~else: fail(who, "scalable vectors have no data constants", val("type", type))
     def width:
       match element
-      | IntType(w) when w in [8, 16, 32, 64]: w
-      | ByteType(w) when w in [8, 16, 32, 64]: w
+      | Type.Int(w) when w in [8, 16, 32, 64]: w
+      | Type.Byte(w) when w in [8, 16, 32, 64]: w
       | #'half || #'bfloat || #'float || #'double: float_width(element)
       | ~else: fail(who, "data constant has an unsupported element type", val("type", type))
     unless elements.length() == length
@@ -465,7 +465,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     | c :: Const: c
     | ~else:
         def n = bytes.length()
-        def t = ArrayType(n, i8)
+        def t = Type.Array(n, i8)
         def c:
           if n == 0
           | const_null(who, tables, t)
@@ -543,7 +543,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
 
   private method vector_index(who :~ String, index) :~ EValue:
     def i = as_constant(who, tables, index)
-    unless i.ty is_a IntType
+    unless i.ty is_a Type.Int
     | fail(who, "index is not an integer", val("index", i), val("type", i.ty))
     i
 
@@ -592,7 +592,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
 
   // Inline assembly, which can only be the callee of a call.
   override method inline_asm(
-    type :: FunctionType,
+    type :: Type.Function,
     asm :: bytes_like,
     constraints :: String = "",
     ~side_effects: side_effects :: Boolean = #false,
@@ -604,7 +604,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     fun chars(b :~ Bytes) :~ List:
       [b.length(), & for List (c in b): c]
     new_const(
-      who, tables, ptr, cst_code_inlineasm,
+      who, tables, Type.Ptr(), cst_code_inlineasm,
       [
         type_id(who, tables, type),
         bit(side_effects) + 2 * bit(align_stack) + 4 * bit(intel_dialect) + 8 * bit(can_throw),
@@ -645,8 +645,8 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
   ) :: Value:
     def who = "llvm.ModuleBuilder.ptr_auth"
     fun as_pointer(v, what :~ String) :~ EValue:
-      def c = if v | as_constant(who, tables, v) | const_null(who, tables, ptr)
-      unless c.ty is_a PtrType
+      def c = if v | as_constant(who, tables, v) | const_null(who, tables, Type.Ptr())
+      unless c.ty is_a Type.Ptr
       | fail(who, what +& " is not a pointer", val("type", c.ty))
       c
     def p = as_pointer(pointer, "value")

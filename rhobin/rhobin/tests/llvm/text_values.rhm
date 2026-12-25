@@ -25,7 +25,7 @@ import:
 def i8 = llvm.i8
 def i32 = llvm.i32
 def i64 = llvm.i64
-def ptr = llvm.ptr
+def ptr = llvm.Type.Ptr()
 def void_fn = fn(#'void, [])
 
 def have_tools = find_tool("llvm-as") && find_tool("llvm-dis") && #true
@@ -230,7 +230,7 @@ block:
                [#'dereferenceable_or_null, [1, all_ones]]]):
           for (v in vs): declare(mb, llvm.IntAttr(kind, v), ~param: kind)
         for (k in [#'byref, #'byval, #'elementtype, #'inalloca, #'preallocated, #'sret]):
-          declare(mb, llvm.TypeAttr(k, llvm.StructType([i32, ptr])), ~param: k)
+          declare(mb, llvm.TypeAttr(k, llvm.Type.Struct([i32, ptr])), ~param: k)
         declare(
           mb, llvm.RangeListAttr(#'initializes, 64, [Pair(-8, 0), Pair(4, 8)]),
           ~param: #'initializes))
@@ -275,16 +275,16 @@ check:
         mb.module_asm(n ++ "\n", ~target_cpu: n, ~target_features: n)
         mb.comdat(n)
         mb.named_metadata(n, [node, mb.di_file(n, n, ~source: n)])
-        def t = llvm.StructType([i32], ~name: n)
+        def t = llvm.Type.Struct([i32], ~name: n)
         def g = mb.global_variable(n, t, ~comdat: n, ~section: n, ~partition: n)
         mb.set_initializer(g, mb.null(t))
         mb.attach_metadata(g, n, node)
         def s = n.utf8_bytes()
-        def sg = mb.global_variable(#false, llvm.ArrayType(s.length(), i8), ~comdat: "")
+        def sg = mb.global_variable(#false, llvm.Type.Array(s.length(), i8), ~comdat: "")
         mb.set_initializer(sg, mb.string(s))
         def f:
           mb.function(
-            #false, fn(#'void, [i32, llvm.TargetExtType(n, [i32], [3])]),
+            #false, fn(#'void, [i32, llvm.Type.TargetExt(n, [i32], [3])]),
             ~gc: n, ~section: n, ~partition: n,
             ~attributes:
               llvm.AttributeList(
@@ -314,7 +314,7 @@ for (t in [#'half, #'bfloat]):
   check:
     difference(
       fun(mb :: llvm.ModuleVisitor):
-        constant(mb, mb.data(llvm.ArrayType(0x10000, t), (0 .. 0x10000).to_list())))
+        constant(mb, mb.data(llvm.Type.Array(0x10000, t), (0 .. 0x10000).to_list())))
     ~is #false
 
 // Of the other formats, zeros, the least and greatest denormals and normals,
@@ -354,10 +354,10 @@ check:
       for (w in [1, 2, 7, 8, 16, 31, 32, 33, 64, 65, 127, 128, 129, 1000]):
         def limit = 1 bits.(<<) w
         for (v in [0, 1, limit - 1, limit div 2, limit div 2 - 1, random_bits(rnd, w)]):
-          constant(mb, mb.int(llvm.IntType(w), v))
-          constant(mb, mb.byte(llvm.ByteType(w), v))
-          constant(mb, mb.int(llvm.VectorType(4, llvm.IntType(w)), v))
-          constant(mb, mb.byte(llvm.VectorType(4, llvm.ByteType(w)), v)))
+          constant(mb, mb.int(llvm.Type.Int(w), v))
+          constant(mb, mb.byte(llvm.Type.Byte(w), v))
+          constant(mb, mb.int(llvm.Type.Vector(4, llvm.Type.Int(w)), v))
+          constant(mb, mb.byte(llvm.Type.Vector(4, llvm.Type.Byte(w)), v)))
   ~is []
 
 //==============================================================================
@@ -599,15 +599,15 @@ fun random_module(mb :: llvm.ModuleVisitor, rnd :: Random):
       | used.add([space, n])
         n
     | #false
-  def scalars = llvm.StructType([ptr, i8], ~packed: #true, ~name: fresh(#'struct))
+  def scalars = llvm.Type.Struct([ptr, i8], ~packed: #true, ~name: fresh(#'struct))
   def nested:
-    llvm.StructType(
-      [i32, scalars, llvm.StructType([], ~name: fresh(#'struct))], ~name: fresh(#'struct))
-  def opaque = llvm.StructType(#false, ~name: fresh(#'struct))
+    llvm.Type.Struct(
+      [i32, scalars, llvm.Type.Struct([], ~name: fresh(#'struct))], ~name: fresh(#'struct))
+  def opaque = llvm.Type.Struct(#false, ~name: fresh(#'struct))
   mb.global_variable(fresh(#'global), opaque)
   def variables = for List (_ in 0 .. 4): mb.global_variable(fresh(#'global), ptr)
   // The first function is only declared.
-  def types :: List.of(llvm.FunctionType):
+  def types :: List.of(llvm.Type.Function):
     for List (_ in 0 .. 5):
       fn(pick(rnd, [i32, #'void]), for List (_ in 0 .. rnd.random(4)): i32)
   def functions = for List (t in types): mb.function(fresh(#'global), t)
