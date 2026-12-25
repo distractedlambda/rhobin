@@ -1,7 +1,9 @@
 #lang rhombus/scribble/manual
 
 @(import:
+    "../table.rhm" open
     meta_label:
+      rhobin/x86/operand open
       rhobin/x86/register open
       rhombus open)
 
@@ -18,13 +20,6 @@
 @docmodule(~open, rhobin/x86/register)
 
 @doc(
-  class Register(
-    name :: String,
-    kind :: RegisterKind,
-    number :: Int,
-    size :: Int,
-  )
-  method (reg :: Register).to_string() :: String
   enum RegisterKind
   | gpr
   | gpr_high
@@ -40,57 +35,65 @@
   | ip
   | no_index
 ){
-  A register, with its @rhombus(name) (as Intel syntax
-  spells it, such as @rhombus("rax"), @rhombus("r8d"), or
-  @rhombus("st(1)")), its @rhombus(kind), its
-  @rhombus(number) as an instruction encodes it, and its
-  @rhombus(size) in bits. The @rhombus(Register.to_string)
-  method produces its @rhombus(name); as a value, a register
-  prints with a @tt{%} in front, as in AT&T syntax, such as
-  @tt{%rax}.
+  A kind of register:
+
+  @table(
+    [@elem{Kind}, @elem{Registers}, @elem{Numbers}, @elem{Bits}],
+    [@rhombus(#'gpr), @elem{general-purpose, such as @tt{rax}, @tt{r9d}, @tt{si}, or @tt{spl}}, @elem{0 to 15}, @elem{64, 32, 16, or 8}],
+    [@rhombus(#'gpr_high), @elem{@tt{ah}, @tt{ch}, @tt{dh}, and @tt{bh}}, @elem{4 to 7}, @elem{8}],
+    [@rhombus(#'segment), @elem{@tt{es}, @tt{cs}, @tt{ss}, @tt{ds}, @tt{fs}, and @tt{gs}}, @elem{0 to 5}, @elem{16}],
+    [@rhombus(#'control), @elem{@tt{cr0} through @tt{cr15}}, @elem{0 to 15}, @elem{64}],
+    [@rhombus(#'debug), @elem{@tt{dr0} through @tt{dr15}}, @elem{0 to 15}, @elem{64}],
+    [@rhombus(#'x87), @elem{@tt{st(0)} through @tt{st(7)}, the x87 stack}, @elem{0 to 7}, @elem{80}],
+    [@rhombus(#'mmx), @elem{@tt{mm0} through @tt{mm7}}, @elem{0 to 7}, @elem{64}],
+    [@rhombus(#'xmm), @elem{@tt{xmm0} through @tt{xmm31}}, @elem{0 to 31}, @elem{128}],
+    [@rhombus(#'ymm), @elem{@tt{ymm0} through @tt{ymm31}}, @elem{0 to 31}, @elem{256}],
+    [@rhombus(#'zmm), @elem{@tt{zmm0} through @tt{zmm31}}, @elem{0 to 31}, @elem{512}],
+    [@rhombus(#'mask), @elem{@tt{k0} through @tt{k7}, AVX-512's mask registers}, @elem{0 to 7}, @elem{64}],
+    [@rhombus(#'ip), @elem{@tt{rip} and @tt{eip}, the instruction pointer}, @elem{0}, @elem{64 or 32}],
+    [@rhombus(#'no_index), @elem{@tt{riz} and @tt{eiz}}, @elem{4}, @elem{64 or 32}],
+  )
+
+  An 8-bit register numbered 4 through 7 is @tt{spl},
+  @tt{bpl}, @tt{sil}, or @tt{dil} if its kind is
+  @rhombus(#'gpr). The registers of the kind
+  @rhombus(#'gpr_high) have the same numbers, as an
+  instruction without a REX prefix encodes them.
+
+  The last two kinds occur only in a
+  @rhombus(Memory, ~class): the instruction pointer as its
+  base, and @tt{riz} or @tt{eiz}, a pseudo-register that
+  stands for a SIB byte without an index, as its index.
+}
+
+@doc(
+  class Register(
+    name :: String,
+    kind :: RegisterKind,
+    number :: Int,
+    size :: Int,
+  )
+){
+  A register:
+  @itemlist(
+    @item{@rhombus(name) is its name as Intel syntax spells
+    it, such as @rhombus("rax"), @rhombus("r8d"), or
+    @rhombus("st(1)").},
+
+    @item{@rhombus(kind) is its kind, which determines the
+    others' ranges, as in the table above.},
+
+    @item{@rhombus(number) is its number, as an instruction
+    encodes it.},
+
+    @item{@rhombus(size) is its size in bits.})
+
+  As a value, a register prints with a @tt{%} in front, as
+  in AT&T syntax.
 
   The decoder produces one preallocated register for each
-  name (so that decoding allocates none), but registers
-  compare structurally with @rhombus(==) all the same. The
-  kinds are:
-  @itemlist(
-    @item{@rhombus(#'gpr): a general-purpose register, of
-    64, 32, 16, or 8 bits, numbered from 0 to 15 (such as
-    @tt{rax}, @tt{r9d}, @tt{si}, or @tt{spl}), where an
-    8-bit register numbered 4 through 7 is @tt{spl},
-    @tt{bpl}, @tt{sil}, or @tt{dil};},
-
-    @item{@rhombus(#'gpr_high): one of @tt{ah}, @tt{ch},
-    @tt{dh}, and @tt{bh}, which are numbered 4 through 7, as
-    an instruction without a REX prefix encodes them;},
-
-    @item{@rhombus(#'segment): a segment register (@tt{es},
-    @tt{cs}, @tt{ss}, @tt{ds}, @tt{fs}, or @tt{gs}, numbered
-    0 through 5), of 16 bits;},
-
-    @item{@rhombus(#'control) and @rhombus(#'debug): one of
-    @tt{cr0} through @tt{cr15} or of @tt{dr0} through
-    @tt{dr15};},
-
-    @item{@rhombus(#'x87): one of the x87 stack registers,
-    @tt{st(0)} through @tt{st(7)}, of 80 bits;},
-
-    @item{@rhombus(#'mmx): one of @tt{mm0} through
-    @tt{mm7};},
-
-    @item{@rhombus(#'xmm), @rhombus(#'ymm), and
-    @rhombus(#'zmm): a vector register of 128, 256, or 512
-    bits, numbered from 0 to 31;},
-
-    @item{@rhombus(#'mask): one of AVX-512's mask registers,
-    @tt{k0} through @tt{k7};},
-
-    @item{@rhombus(#'ip): the instruction pointer, @tt{rip}
-    or @tt{eip}, as the base of a memory operand; and},
-
-    @item{@rhombus(#'no_index): @tt{riz} or @tt{eiz}, the
-    pseudo-register that stands for a SIB byte without an
-    index, as the index of a memory operand.})
+  name, so decoding allocates none. Registers nevertheless
+  compare structurally with @rhombus(==).
 
   @examples(
     ~eval: x86_eval
@@ -98,15 +101,26 @@
       def r = register_by_name("r8d")
       r
       [r.kind, r.number, r.size]
-      register_by_name("xmm17").number
       r == Register("r8d", #'gpr, 8, 32)
   )
 }
 
 @doc(
+  method (reg :: Register).to_string() :: String
+){
+  Returns the register's name, without a @tt{%}.
+}
+
+@doc(
   fun register_by_name(name :: String) :: maybe(Register)
 ){
-  Produces the register named @rhombus(name) (without a
-  @tt{%}), such as @rhombus("rax") or @rhombus("st(1)"), or
-  @rhombus(#false) if there is no such register.
+  Returns the register with the @rhombus(name), which has no
+  @tt{%}, or @rhombus(#false) if there is no such register.
+
+  @examples(
+    ~eval: x86_eval
+    ~repl:
+      register_by_name("st(1)")
+      register_by_name("%rax")
+  )
 }
