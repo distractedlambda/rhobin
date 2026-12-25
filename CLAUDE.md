@@ -92,7 +92,7 @@ call it directly. Follow these rules in a new visitor:
 
 ### Writing docs
 
-`llvm.scrbl` and `llvm/` are the model; the other libraries' sections predate these conventions.
+All the libraries' sections follow these conventions; `llvm.scrbl` and `llvm/` are the fullest example.
 
 - Keep the guide and the reference apart: `<name>.scrbl` is a short overview that includes
   `<name>/guide.scrbl` (one page of worked examples) and `<name>/reference.scrbl` (a table of the
@@ -107,6 +107,8 @@ call it directly. Follow these rules in a new visitor:
   use short paragraphs, a list for requirements on several arguments, and a `@table` (from
   `scribblings/table.rhm`) for what maps one thing to another. Say what's common to many entries
   once, in the section's introduction.
+- Write a command-line flag as `@tt{-@""-flag}`: a plain `--` is rendered as an en dash, and
+  `@literal` inside `@tt` loses the monospace font.
 - Avoid `@margin_note`, which floats into the next entry or heading, and don't rely on comments in
   `@examples`, which aren't rendered.
 
