@@ -1,9 +1,6 @@
 #lang rhombus/scribble/manual
 
-@title{Rhobin: Native Binaries in Rhombus}
-
-@margin_note{This is a work-in-progress; expect missing
-features, sharp edges, and frequent breaking changes!}
+@title(~category: #'experimental){Rhobin: Native Binaries in Rhombus}
 
 Rhobin is a collection of
 @docref(ModulePath'lib("rhombus/scribblings/main/rhombus.scrbl")')

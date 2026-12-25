@@ -1,9 +1,6 @@
 # Rhobin: Native Binaries in Rhombus
 Rhobin is a collection of [Rhombus][1] libraries for working with native binaries.
 
-## Status
-Rhobin is a work-in-progress, and APIs will change without notice.
-
 ## Installation
 Rhobin requires Rhombus 1.1 or later, on Racket 9.3 or later.
 
