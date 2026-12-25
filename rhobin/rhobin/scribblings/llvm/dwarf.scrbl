@@ -2,6 +2,7 @@
 
 @(import:
     meta_label:
+      rhobin/llvm/debug_info open
       rhobin/llvm/dwarf open
       rhombus open)
 
@@ -9,38 +10,159 @@
 
 @docmodule(~open, rhobin/llvm/dwarf)
 
-The DWARF enumerations (@rhombus(DwarfTag, ~annot),
-@rhombus(DwarfLang, ~annot), @rhombus(DwarfLName, ~annot),
-@rhombus(DwarfEncoding, ~annot), and
-@rhombus(DwarfCC, ~annot)) name the constants that LLVM 23's
-@filepath{Dwarf.def} names, without their prefixes (e.g.,
-@rhombus(#'pointer_type) for @tt{DW_TAG_pointer_type}, and
-@rhombus(#'C_plus_plus) for @tt{DW_LANG_C_plus_plus}); other
+These enumerations are for the arguments of the methods for
+debug information (see @secref("llvm-debug-info")).
+
+Each symbol is the name of a constant without its prefix,
+such as @rhombus(#'pointer_type) for
+@tt{DW_TAG_pointer_type}, or @rhombus(#'C_plus_plus) for
+@tt{DW_LANG_C_plus_plus}. The larger enumerations name the
+constants that LLVM 23's @filepath{Dwarf.def} names. Other
 constants are represented by their numbers, within the range
 of the field that holds them.
 
+@//=============================================================================
+@section(~tag: "llvm-dwarf-languages"){Source Languages}
+
 @doc(
-  enum DwarfMacinfo
+  enum DwarfLang
+  | ~is_a Int.in(0, 0xFFFFFFFF)
+  | C89
+  | C
+  | Ada83
+  | C_plus_plus
+  | Cobol74
+  | Cobol85
+  | Fortran77
+  | Fortran90
+  | Pascal83
+  | Modula2
+  | Java
+  | C99
+  | Ada95
+  | Fortran95
+  | PLI
+  | ObjC
+  | ObjC_plus_plus
+  | UPC
+  | D
+  | Python
+  | OpenCL
+  | Go
+  | Modula3
+  | Haskell
+  | C_plus_plus_03
+  | C_plus_plus_11
+  | OCaml
+  | Rust
+  | C11
+  | Swift
+  | Julia
+  | Dylan
+  | C_plus_plus_14
+  | Fortran03
+  | Fortran08
+  | RenderScript
+  | BLISS
+  | Kotlin
+  | Zig
+  | Crystal
+  | C_plus_plus_17
+  | C_plus_plus_20
+  | C17
+  | Fortran18
+  | Ada2005
+  | Ada2012
+  | HIP
+  | Assembly
+  | C_sharp
+  | Mojo
+  | GLSL
+  | GLSL_ES
+  | HLSL
+  | OpenCL_CPP
+  | CPP_for_OpenCL
+  | SYCL
+  | Metal
+  | Ruby
+  | Move
+  | Hylo
+  | Mips_Assembler
+  | GOOGLE_RenderScript
+  | BORLAND_Delphi
+){
+  An unversioned source language (a
+  @tt{DW_LANG_@italic{...}}). It is the
+  @rhombus(language, ~datum) of a
+  @rhombus(DebugInfoVisitor.di_compile_unit), and then at
+  most @rhombus(0xFFFF), or the
+  @rhombus(runtime_lang, ~datum) of a
+  @rhombus(DebugInfoVisitor.di_composite_type).
+}
+
+@doc(
+  enum DwarfLName
   | ~is_a Int.in(0, 0xFFFF)
-  | define
-  | undef
-  | start_file
-  | end_file
-  | vendor_ext
-  enum DwarfEnumKind
-  | ~is_a Int.in(0, 0xFFFFFFFE)
-  | Closed
-  | Open
+  | Ada
+  | BLISS
+  | C
+  | C_plus_plus
+  | Cobol
+  | Crystal
+  | D
+  | Dylan
+  | Fortran
+  | Go
+  | Haskell
+  | Java
+  | Julia
+  | Kotlin
+  | Modula2
+  | Modula3
+  | ObjC
+  | ObjC_plus_plus
+  | OCaml
+  | OpenCL_C
+  | Pascal
+  | PLI
+  | Python
+  | RenderScript
+  | Rust
+  | Swift
+  | UPC
+  | Zig
+  | Assembly
+  | C_sharp
+  | Mojo
+  | GLSL
+  | GLSL_ES
+  | HLSL
+  | OpenCL_CPP
+  | CPP_for_OpenCL
+  | SYCL
+  | Ruby
+  | Move
+  | Hylo
+  | HIP
+  | Metal
+){
+  A versioned source-language name (a
+  @tt{DW_LNAME_@italic{...}}, as of DWARF 6). It is the
+  @rhombus(source_language_name, ~datum) of a
+  @rhombus(DebugInfoVisitor.di_compile_unit).
+}
+
+@doc(
   enum DwarfDialect
   | simt
   | tile
 ){
-  The type of a macro (a @tt{DW_MACINFO_@italic{...}}), the
-  kind of an enumeration, as of Swift (a
-  @tt{DW_APPLE_ENUM_KIND_@italic{...}}), and the dialect of
-  a compile unit's language (a
+  The dialect of a compile unit's language (a
   @tt{DW_LLVM_LANG_DIALECT_@italic{...}}).
 }
+
+@//=============================================================================
+@section(~tag: "llvm-dwarf-tags"){Tags}
 
 @doc(
   enum DwarfTag
@@ -161,134 +283,12 @@ of the field that holds them.
   | BORLAND_Delphi_set
   | BORLAND_Delphi_variant
 ){
-  A DWARF tag (a @tt{DW_TAG_@italic{...}}), such as the
-  @rhombus(tag) of a type.
+  A tag (a @tt{DW_TAG_@italic{...}}), such as that of a
+  type.
 }
 
-@doc(
-  enum DwarfLang
-  | ~is_a Int.in(0, 0xFFFFFFFF)
-  | C89
-  | C
-  | Ada83
-  | C_plus_plus
-  | Cobol74
-  | Cobol85
-  | Fortran77
-  | Fortran90
-  | Pascal83
-  | Modula2
-  | Java
-  | C99
-  | Ada95
-  | Fortran95
-  | PLI
-  | ObjC
-  | ObjC_plus_plus
-  | UPC
-  | D
-  | Python
-  | OpenCL
-  | Go
-  | Modula3
-  | Haskell
-  | C_plus_plus_03
-  | C_plus_plus_11
-  | OCaml
-  | Rust
-  | C11
-  | Swift
-  | Julia
-  | Dylan
-  | C_plus_plus_14
-  | Fortran03
-  | Fortran08
-  | RenderScript
-  | BLISS
-  | Kotlin
-  | Zig
-  | Crystal
-  | C_plus_plus_17
-  | C_plus_plus_20
-  | C17
-  | Fortran18
-  | Ada2005
-  | Ada2012
-  | HIP
-  | Assembly
-  | C_sharp
-  | Mojo
-  | GLSL
-  | GLSL_ES
-  | HLSL
-  | OpenCL_CPP
-  | CPP_for_OpenCL
-  | SYCL
-  | Metal
-  | Ruby
-  | Move
-  | Hylo
-  | Mips_Assembler
-  | GOOGLE_RenderScript
-  | BORLAND_Delphi
-){
-  An unversioned DWARF source language (a
-  @tt{DW_LANG_@italic{...}}), which is the
-  @rhombus(language) of a compile unit (and then at most
-  @rhombus(0xFFFF)) or the @rhombus(runtime_lang) of a
-  composite type.
-}
-
-@doc(
-  enum DwarfLName
-  | ~is_a Int.in(0, 0xFFFF)
-  | Ada
-  | BLISS
-  | C
-  | C_plus_plus
-  | Cobol
-  | Crystal
-  | D
-  | Dylan
-  | Fortran
-  | Go
-  | Haskell
-  | Java
-  | Julia
-  | Kotlin
-  | Modula2
-  | Modula3
-  | ObjC
-  | ObjC_plus_plus
-  | OCaml
-  | OpenCL_C
-  | Pascal
-  | PLI
-  | Python
-  | RenderScript
-  | Rust
-  | Swift
-  | UPC
-  | Zig
-  | Assembly
-  | C_sharp
-  | Mojo
-  | GLSL
-  | GLSL_ES
-  | HLSL
-  | OpenCL_CPP
-  | CPP_for_OpenCL
-  | SYCL
-  | Ruby
-  | Move
-  | Hylo
-  | HIP
-  | Metal
-){
-  A versioned DWARF source-language name (a
-  @tt{DW_LNAME_@italic{...}}, as of DWARF 6), which is the
-  @rhombus(source_language_name) of a compile unit.
-}
+@//=============================================================================
+@section(~tag: "llvm-dwarf-types"){Properties of Types and Macros}
 
 @doc(
   enum DwarfEncoding
@@ -359,4 +359,26 @@ of the field that holds them.
 ){
   The calling convention of a subroutine type (a
   @tt{DW_CC_@italic{...}}).
+}
+
+@doc(
+  enum DwarfEnumKind
+  | ~is_a Int.in(0, 0xFFFFFFFE)
+  | Closed
+  | Open
+){
+  The kind of an enumeration, as of Swift (a
+  @tt{DW_APPLE_ENUM_KIND_@italic{...}}).
+}
+
+@doc(
+  enum DwarfMacinfo
+  | ~is_a Int.in(0, 0xFFFF)
+  | define
+  | undef
+  | start_file
+  | end_file
+  | vendor_ext
+){
+  The type of a macro (a @tt{DW_MACINFO_@italic{...}}).
 }

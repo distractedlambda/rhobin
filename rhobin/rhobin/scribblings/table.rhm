@@ -1,0 +1,15 @@
+#lang rhombus/static
+
+import:
+  rhombus/scribble/manual open
+
+export:
+  table
+
+// A table whose first row is a heading, set off by a line.
+fun table(heading :: List, row :: List, ...):
+  tabular(
+    ~sep: hspace(2),
+    ~column_properties: [#'baseline],
+    ~row_properties: [#'#{bottom-border}, []],
+    [heading.map(bold), row, ...])

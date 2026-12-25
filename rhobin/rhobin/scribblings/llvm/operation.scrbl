@@ -15,7 +15,12 @@
 
 These enumerations and data describe the operations of
 instructions (see @secref("llvm-instructions")) and of
-constant expressions (see @secref("llvm-constants")).
+constant expressions (see
+@secref("llvm-constants-expressions")). Unless noted
+otherwise, each symbol is the keyword of textual IR.
+
+@//=============================================================================
+@section(~tag: "llvm-operation-arithmetic"){Arithmetic and Conversions}
 
 @doc(
   enum BinaryOp
@@ -37,15 +42,22 @@ constant expressions (see @secref("llvm-constants")).
   | fmul
   | fdiv
   | frem
+){
+  An operation of @rhombus(FunctionVisitor.binary) or
+  @rhombus(ModuleVisitor.const_binary). The last five are
+  the floating-point operations.
+}
+
+@doc(
   enum BinaryFlag
   | nuw
   | nsw
   | exact
   | disjoint
 ){
-  A binary operation of @rhombus(FunctionVisitor.binary) or
-  @rhombus(ModuleVisitor.const_binary), where the last five
-  are the floating-point operations, and its flags.
+  A flag of a binary operation.
+  @rhombus(FunctionVisitor.binary) lists the operations that
+  allow each.
 }
 
 @doc(
@@ -64,13 +76,19 @@ constant expressions (see @secref("llvm-constants")).
   | bitcast
   | addrspacecast
   | ptrtoaddr
+){
+  An operation of @rhombus(FunctionVisitor.cast) or
+  @rhombus(ModuleVisitor.const_cast).
+}
+
+@doc(
   enum CastFlag
   | nuw
   | nsw
   | nneg
 ){
-  A cast operation of @rhombus(FunctionVisitor.cast) or
-  @rhombus(ModuleVisitor.const_cast), and its flags.
+  A flag of a cast. @rhombus(FunctionVisitor.cast) lists the
+  operations that allow each.
 }
 
 @doc(
@@ -83,21 +101,12 @@ constant expressions (see @secref("llvm-constants")).
   | contract
   | afn
 ){
-  A fast-math flag; the @tt{fast} keyword of textual IR
+  A fast-math flag. The @tt{fast} keyword of textual IR
   stands for all of them.
 }
 
-@doc(
-  enum GepFlag
-  | inbounds
-  | nusw
-  | nuw
-){
-  A flag of @rhombus(FunctionVisitor.gep) or
-  @rhombus(ModuleVisitor.const_gep). LLVM considers
-  @rhombus(#'inbounds) to imply @rhombus(#'nusw), so
-  @rhombus(decode) never gives both.
-}
+@//=============================================================================
+@section(~tag: "llvm-operation-comparisons"){Comparisons}
 
 @doc(
   enum ICmpPredicate
@@ -111,6 +120,11 @@ constant expressions (see @secref("llvm-constants")).
   | sge
   | slt
   | sle
+){
+  A predicate of @rhombus(FunctionVisitor.icmp).
+}
+
+@doc(
   enum FCmpPredicate
   | false
   | oeq
@@ -129,8 +143,44 @@ constant expressions (see @secref("llvm-constants")).
   | une
   | true
 ){
-  The predicate of @rhombus(FunctionVisitor.icmp) or
-  @rhombus(FunctionVisitor.fcmp), respectively.
+  A predicate of @rhombus(FunctionVisitor.fcmp).
+}
+
+@//=============================================================================
+@section(~tag: "llvm-operation-memory"){Memory}
+
+@doc(
+  enum GepFlag
+  | inbounds
+  | nusw
+  | nuw
+){
+  A flag of @rhombus(FunctionVisitor.gep) or
+  @rhombus(ModuleVisitor.const_gep). LLVM considers
+  @rhombus(#'inbounds) to imply @rhombus(#'nusw), so
+  @rhombus(decode) never gives both.
+}
+
+@doc(
+  class InRange(
+    start :: Int,
+    end :: Int,
+    ~bits: bits :: Int.in(1, 8388608) = 64)
+){
+  The @tt{inrange(@italic{start}, @italic{end})} of a GEP
+  constant expression (see
+  @rhombus(ModuleVisitor.const_gep)).
+
+  The bounds are signed integers of @rhombus(bits) bits,
+  which should be the index width of the address space of
+  the GEP's base (see @rhombus(DataLayout.index_width)). The
+  constructor fails with an error unless the @rhombus(start)
+  is less than the @rhombus(end) and both fit that width.
+
+  LLVM itself represents an @tt{inrange} as a
+  @tt{ConstantRange}, which can also be empty or wrap
+  around. Textual IR cannot express such ranges, and neither
+  can this library.
 }
 
 @doc(
@@ -174,8 +224,11 @@ constant expressions (see @secref("llvm-constants")).
   | fmaximumnum
   | fminimumnum
 ){
-  The operation of @rhombus(FunctionVisitor.atomic_rmw).
+  An operation of @rhombus(FunctionVisitor.atomic_rmw).
 }
+
+@//=============================================================================
+@section(~tag: "llvm-operation-calls"){Calls}
 
 @doc(
   enum TailKind
@@ -186,26 +239,4 @@ constant expressions (see @secref("llvm-constants")).
 ){
   The tail-call marker of a @rhombus(FunctionVisitor.call),
   or @rhombus(#'none) if it has none.
-}
-
-@doc(
-  class InRange(
-    start :: Int,
-    end :: Int,
-    ~bits: bits :: Int.in(1, 8388608) = 64)
-){
-  The @tt{inrange(@italic{start}, @italic{end})} of a GEP
-  constant expression (see
-  @rhombus(ModuleVisitor.const_gep)). The bounds are signed
-  integers of @rhombus(bits) bits, which should be the index
-  width of the address space of the GEP's base (as the
-  module's data layout gives it; see
-  @rhombus(DataLayout.index_width)). The constructor fails
-  with an error unless the @rhombus(start) is less than the
-  @rhombus(end) and both fit that width.
-
-  @margin_note{LLVM itself represents an @tt{inrange} as a
-  @tt{ConstantRange}, which can also be empty or wrap
-  around; textual IR cannot express such ranges, however,
-  and neither can this library.}
 }

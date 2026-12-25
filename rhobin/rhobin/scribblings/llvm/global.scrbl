@@ -2,6 +2,7 @@
 
 @(import:
     meta_label:
+      rhobin/llvm/function_visitor open
       rhobin/llvm/global open
       rhobin/llvm/module_visitor open
       rhombus open)
@@ -12,9 +13,11 @@
 
 These enumerations and annotations are for the arguments of
 the methods that visit global values (see
-@secref("llvm-globals")). The calling conventions are also
-those of calls, and the alignments also those of memory
-accesses.
+@secref("llvm-globals")). Unless noted otherwise, each
+symbol is the keyword of textual IR.
+
+@//=============================================================================
+@section(~tag: "llvm-global-linkage"){Linkage and Visibility}
 
 @doc(
   enum Linkage
@@ -29,31 +32,26 @@ accesses.
   | weak_odr
   | linkonce
   | linkonce_odr
+){
+  A global value's linkage.
+}
+
+@doc(
   enum Visibility
   | default
   | hidden
   | protected
+){
+  A global value's visibility.
+}
+
+@doc(
   enum DllStorage
   | default
   | dllimport
   | dllexport
-  enum ThreadLocal
-  | none
-  | general
-  | localdynamic
-  | initialexec
-  | localexec
-  enum UnnamedAddr
-  | none
-  | global
-  | local
 ){
-  A global value's linkage, visibility, DLL storage class,
-  thread-local model (where @rhombus(#'general) corresponds
-  to plain @tt{thread_local} in textual IR, and
-  @rhombus(#'none) to a variable that is not thread-local),
-  and significance of its address (@tt{unnamed_addr} or
-  @tt{local_unnamed_addr}), respectively.
+  A global value's DLL storage class.
 }
 
 @doc(
@@ -68,6 +66,84 @@ accesses.
   linker chooses among comdats of the same name (see
   @rhombus(ModuleVisitor.comdat)).
 }
+
+@//=============================================================================
+@section(~tag: "llvm-global-addresses"){Addresses and Storage}
+
+@doc(
+  annot.macro 'Alignment'
+){
+  Satisfied by a power of two that is at most
+  2@superscript{32}, the largest alignment that LLVM
+  supports. This is also the annotation for the alignments
+  of memory accesses.
+}
+
+@doc(
+  enum UnnamedAddr
+  | none
+  | global
+  | local
+){
+  Whether the address of a global value is significant:
+  always (@rhombus(#'none)), nowhere (@rhombus(#'global),
+  for @tt{unnamed_addr}), or not within the module
+  (@rhombus(#'local), for @tt{local_unnamed_addr}).
+}
+
+@doc(
+  enum ThreadLocal
+  | none
+  | general
+  | localdynamic
+  | initialexec
+  | localexec
+){
+  A thread-local model, or @rhombus(#'none) for a variable
+  that is not thread-local. The model @rhombus(#'general)
+  corresponds to plain @tt{thread_local} in textual IR, and
+  the others are its arguments, as in
+  @tt{thread_local(initialexec)}.
+}
+
+@doc(
+  enum CodeModel
+  | tiny
+  | small
+  | kernel
+  | medium
+  | large
+){
+  The code model of a global variable, as in @tt{code_model
+  "large"}.
+}
+
+@doc(
+  enum SanitizerFlag
+  | no_sanitize_address
+  | no_sanitize_hwaddress
+  | sanitize_memtag
+  | sanitize_address_dyninit
+){
+  A flag of a global variable's sanitizer metadata:
+  @itemlist(
+    @item{@rhombus(#'no_sanitize_address) exempts it from
+    instrumentation by AddressSanitizer.},
+
+    @item{@rhombus(#'no_sanitize_hwaddress) exempts it from
+    instrumentation by HWAddressSanitizer.},
+
+    @item{@rhombus(#'sanitize_memtag) subjects it to memory
+    tagging.},
+
+    @item{@rhombus(#'sanitize_address_dyninit) marks it as
+    dynamically initialized in the sense of C++, so that
+    AddressSanitizer checks it for violations of the
+    one-definition rule.})
+}
+
+@//=============================================================================
+@section(~tag: "llvm-calling-conventions"){Calling Conventions}
 
 @doc(
   enum CallingConv
@@ -130,33 +206,7 @@ accesses.
   | cheriot_compartmentcalleecc
   | cheriot_librarycallcc
 ){
-  A calling convention, where each enumerated symbol is the
-  convention's name in textual IR; other conventions are
-  represented by their numbers (as in @tt{cc 1023}).
-}
-
-@doc(
-  annot.macro 'Alignment'
-){
-  Satisfied by a power of two that is at most
-  2@superscript{32}, the largest alignment that LLVM
-  supports.
-}
-
-@doc(
-  enum SanitizerFlag
-  | no_sanitize_address
-  | no_sanitize_hwaddress
-  | sanitize_memtag
-  | sanitize_address_dyninit
-  enum CodeModel
-  | tiny
-  | small
-  | kernel
-  | medium
-  | large
-){
-  The flags of a global variable's sanitizer metadata, and
-  the code models that it can have, each named as in textual
-  IR (see @rhombus(ModuleVisitor.global_variable)).
+  The calling convention of a function or call. A convention
+  that has no name in textual IR is represented by its
+  number (as in @tt{cc 1023}).
 }

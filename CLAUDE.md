@@ -20,7 +20,8 @@ Racket package:
 - All the public modules are `rhobin/<name>/<module>`, documented as imported with `open`, each on a
   page of its own (`scribblings/<name>/<module>.scrbl`). When adding one, add it to
   `rhobin/<name>.rhm` and to the list in `tests/modules.rhm` (which checks that nothing is missing,
-  and that no two modules of a library export the same name), and to `<name>.scrbl`. In a page's
+  and that no two modules of a library export the same name), and to `<name>.scrbl` (or
+  `<name>/reference.scrbl`, if there is one). In a page's
   `meta_label` imports, list the modules that it refers to rather than `rhobin/<name>`, since
   references such as `ModuleVisitor.int` have no link through a reexport.
 - `rhobin-common-lib/`: internal helpers shared by the libraries (`rhobin/common/*`), such as
@@ -88,6 +89,26 @@ call it directly. Follow these rules in a new visitor:
 5. Test it in `rhobin/rhobin/tests/<name>/`, and add it to `tests/modules.rhm`.
 6. Install the packages alongside the others (`raco pkg install --auto rhobin-<name>-<part>-lib/ ...
    rhobin-<name>-lib/`) and list them in `README.md`.
+
+### Writing docs
+
+`llvm.scrbl` and `llvm/` are the model; the other libraries' sections predate these conventions.
+
+- Keep the guide and the reference apart: `<name>.scrbl` is a short overview that includes
+  `<name>/guide.scrbl` (one page of worked examples) and `<name>/reference.scrbl` (a table of the
+  modules and their packages, then a page for each module). Explain how to use something in the
+  guide, and what it does in the reference, where examples only show a result.
+- Order the reference from what everything shares (a page on the visitors' conventions), to the
+  visitors, what reads and writes, and plain data. Within a page, define things before what refers
+  to them, and group entries into sections by topic.
+- Give each method its own `@doc` entry, except for a few that are best described together (such as
+  `load` and `store`), and don't describe several with "respectively".
+- Start an entry with one sentence that says what it is, with its textual form in parentheses. Then
+  use short paragraphs, a list for requirements on several arguments, and a `@table` (from
+  `scribblings/table.rhm`) for what maps one thing to another. Say what's common to many entries
+  once, in the section's introduction.
+- Avoid `@margin_note`, which floats into the next entry or heading, and don't rely on comments in
+  `@examples`, which aren't rendered.
 
 ## Building and testing
 

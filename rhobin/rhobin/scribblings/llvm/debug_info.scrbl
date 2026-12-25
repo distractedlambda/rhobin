@@ -1,6 +1,7 @@
 #lang rhombus/scribble/manual
 
 @(import:
+    "../table.rhm" open
     meta_label:
       rhobin/llvm/debug_info open
       rhobin/llvm/decode open
@@ -15,64 +16,20 @@
 
 Debug information (as produced by @tt{clang -g}) is metadata
 in the form of @deftech{specialized nodes}, such as
-@tt{!DISubprogram(...)} and @tt{!DILocation(...)} in textual
-IR, each of which is visited by the method of the same name
-in snake case (e.g.,
-@rhombus(DebugInfoVisitor.di_subprogram)). The result stands
-for the node, like that of @rhombus(ModuleVisitor.md_tuple);
-in particular, the @tt{!dbg} attachments of global variables
-and functions are ordinary attachments, of the kind
-@rhombus("dbg"). @secref("llvm-debug") describes the debug
-locations and debug records of instructions.
+@tt{!DISubprogram(...)} and @tt{!DILocation(...)}. Each is
+visited by the method of the same name in snake case (e.g.,
+@rhombus(DebugInfoVisitor.di_subprogram)), whose result
+stands for the node, like that of
+@rhombus(ModuleVisitor.md_tuple).
 
-The arguments of each method correspond to the fields of the
-node in textual IR, in snake case (e.g.,
-@rhombus(inlined_at) for @tt{inlinedAt}); the fields that
-textual IR requires are positional arguments, and the others
-are keyword arguments, whose defaults are LLVM's. More
-specifically:
+The code of a module refers to these nodes in two ways:
 @itemlist(
-  @item{An argument without an annotation is metadata, as
-  for @rhombus(ModuleVisitor.md_tuple), with
-  @rhombus(#false) for @tt{null}. Textual IR spells most of
-  them as @tt{!@italic{n}}, but some (such as
-  @tt{extraData}) can also be constants, and some (such as
-  the scopes and base types of types) can also be strings,
-  which identify types by their @tt{identifier}s.},
+  @item{A global variable or function has a @rhombus("dbg")
+  attachment, which is visited by
+  @rhombus(ModuleVisitor.attach_metadata).},
 
-  @item{Sizes and offsets, as well as the bounds of
-  subranges other than generic ones, are metadata, so that
-  they can also be variables or expressions; but an integer
-  is also allowed, and stands for a @tech{constant} of type
-  @tt{i64}, as in @rhombus(~size: 32) for @tt{size: 32}.
-  @rhombus(decode) gives such a constant as the result of
-  @rhombus(ModuleVisitor.int).},
-
-  @item{A field that LLVM keeps as a string is a byte string
-  (or a string), where @rhombus(#"") means @tt{null}; LLVM
-  keeps such strings canonical, i.e., null rather than
-  empty. The @rhombus(~source) of a file is an exception,
-  since it distinguishes an empty file from none.},
-
-  @item{Other numbers are natural numbers of at most 32
-  bits, unless their annotations say otherwise; DWARF
-  constants (such as tags) are symbols where LLVM names them
-  (see @secref("llvm-dwarf")), and flags are sets of symbols
-  (see @secref("llvm-debug-info-enums")).})
-
-Each node is uniqued, unless its @rhombus(~distinct)
-argument is @rhombus(#true) (for @tt{distinct
-!DI@italic{...}(...)}), except that compile units and
-assignment IDs are always distinct, and the definition of a
-subprogram must be.
-
-Unlike the other methods of a
-@rhombus(ModuleVisitor, ~class), these check their arguments
-as described below, and fail with an error, whether or not a
-visitor overrides them.@margin_note{Overriding one of them
-replaces its checks as well.} Nothing checks that a node
-refers to nodes of the right kinds, which LLVM's verifier
-(e.g., @tt{opt -passes=verify}) reports.
+  @item{An instruction has a debug location and debug
+  records, which @secref("llvm-debug") describes.})
 
 @doc(
   class DebugInfoVisitor():
@@ -82,10 +39,66 @@ refers to nodes of the right kinds, which LLVM's verifier
   the methods for debug information. A visitor for a module
   extends @rhombus(ModuleVisitor, ~class) rather than this
   class, since @rhombus(decode) requires one.
+
+  Unlike other methods, these check their arguments in every
+  visitor, unless it overrides them, which replaces their
+  checks as well. Nothing checks that a node refers to nodes
+  of the right kinds, which LLVM's verifier (e.g., @tt{opt
+  -passes=verify}) reports.
 }
 
 @//=============================================================================
-@section(~tag: "llvm-debug-info-scopes"){Compile Units, Files, and Scopes}
+@section(~tag: "llvm-debug-info-arguments"){Arguments}
+
+The arguments of each method are the fields of the node in
+textual IR, in snake case (e.g., @rhombus(inlined_at) for
+@tt{inlinedAt}). Fields that textual IR requires are
+positional arguments. The others are keyword arguments,
+whose defaults are LLVM's.
+
+The annotation of an argument shows what kind of field it
+is:
+@itemlist(
+  @item{@bold{Metadata}: an argument without an annotation,
+  as for @rhombus(ModuleVisitor.md_tuple), with
+  @rhombus(#false) for @tt{null}. It is usually a node, but
+  some fields (such as @tt{extraData}) can also be
+  constants, and some (such as the scopes and base types of
+  types) can also be strings, which identify types by their
+  @tt{identifier}s.},
+
+  @item{@bold{Sizes, offsets, and bounds}: also without an
+  annotation, since they are metadata that can be variables
+  or expressions. They can also be integers, which stand for
+  @tech{constants} of type @tt{i64}, as in
+  @rhombus(~size: 32) for @tt{size: 32}. @rhombus(decode)
+  gives such a constant as the result of
+  @rhombus(ModuleVisitor.int). The bounds of generic
+  subranges are an exception, and cannot be integers.},
+
+  @item{@bold{Strings}: byte strings or strings, where
+  @rhombus(#"") means @tt{null}. LLVM keeps such strings
+  null rather than empty. The @rhombus(~source) of a file is
+  an exception, since it distinguishes an empty file from
+  none.},
+
+  @item{@bold{Numbers}: natural numbers of at most 32 bits,
+  unless their annotations say otherwise.},
+
+  @item{@bold{DWARF constants}, such as tags: symbols where
+  LLVM names them, and otherwise numbers (see
+  @secref("llvm-dwarf")).},
+
+  @item{@bold{Flags}: sets of symbols (see
+  @secref("llvm-debug-info-enums")).})
+
+Every node is uniqued, unless its @rhombus(~distinct)
+argument is @rhombus(#true) (for @tt{distinct
+!DI@italic{...}(...)}). Compile units and assignment IDs are
+always distinct, and the definition of a subprogram must be.
+
+@//=============================================================================
+@section(~tag: "llvm-debug-info-units"){Compile Units and Files}
 
 @doc(
   method (dv :: DebugInfoVisitor).di_compile_unit(
@@ -115,22 +128,28 @@ refers to nodes of the right kinds, which LLVM's verifier
   )
 ){
   Visits a compile unit (@tt{!DICompileUnit(...)}), which is
-  always distinct. The @rhombus(enums),
-  @rhombus(retained_types), @rhombus(globals),
-  @rhombus(imports), and @rhombus(macros) are tuples of the
-  corresponding nodes, and the @rhombus(flags) is the string
-  of command-line flags (not DIFlags).
+  always distinct.
 
-  The source language is either an unversioned DWARF
-  language (the @rhombus(language), such as @rhombus(#'C11))
-  or a versioned name (the @rhombus(source_language_name),
-  such as @rhombus(#'C), with its
-  @rhombus(source_language_version), as in DWARF 6), exactly
-  one of which is required. Moreover, the
-  @rhombus(language), if any, must be at most
-  @rhombus(0xFFFF), and the
-  @rhombus(source_language_version) must be 0 without a
-  @rhombus(source_language_name).
+  @itemlist(
+    @item{The source language is either an unversioned
+    @rhombus(language), such as @rhombus(#'C11), or a
+    @rhombus(source_language_name), such as @rhombus(#'C),
+    with a @rhombus(source_language_version), as in DWARF 6.
+    Exactly one of the @rhombus(language) and the
+    @rhombus(source_language_name) is required.},
+
+    @item{The @rhombus(language) must be at most
+    @rhombus(0xFFFF), and the
+    @rhombus(source_language_version) must be 0 without a
+    @rhombus(source_language_name).},
+
+    @item{The @rhombus(enums), @rhombus(retained_types),
+    @rhombus(globals), @rhombus(imports), and
+    @rhombus(macros) are tuples of the corresponding
+    nodes.},
+
+    @item{The @rhombus(flags) are the string of command-line
+    flags (not DIFlags).})
 }
 
 @doc(
@@ -143,14 +162,62 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a source file (@tt{!DIFile(...)}). A checksum has
-  both a kind and a value, or neither; a
-  @rhombus(checksum_kind) without a @rhombus(checksum) (or
-  vice versa) is an error. Unlike other strings, the
-  @rhombus(source) (the file's contents, as embedded with
-  @tt{clang -gembed-source}) distinguishes @rhombus(#"") (an
-  empty file) from @rhombus(#false) (none).
+  Visits a source file (@tt{!DIFile(...)}).
+
+  The @rhombus(checksum_kind) and the @rhombus(checksum)
+  must be given either both or not at all.
+
+  The @rhombus(source) is the file's contents, as embedded
+  with @tt{clang -gembed-source}, where @rhombus(#"") is an
+  empty file and @rhombus(#false) is none.
 }
+
+@doc(
+  method (dv :: DebugInfoVisitor).di_imported_entity(
+    tag :: DwarfTag,
+    scope,
+    ~entity: entity = #false,
+    ~file: file = #false,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~name: name :: Bytes || ReadableString = #"",
+    ~elements: elements = #false,
+    ~distinct: distinct :: Boolean = #false
+  )
+){
+  Visits an imported entity (@tt{!DIImportedEntity(...)}),
+  such as a C++ @tt{using} declaration or directive,
+  depending on its @rhombus(tag).
+}
+
+@doc(
+  method (dv :: DebugInfoVisitor).di_macro(
+    type :: DwarfMacinfo,
+    name :: Bytes || ReadableString,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~value: value :: Bytes || ReadableString = #"",
+    ~distinct: distinct :: Boolean = #false
+  )
+){
+  Visits a macro definition or undefinition
+  (@tt{!DIMacro(...)}), depending on its @rhombus(type).
+}
+
+@doc(
+  method (dv :: DebugInfoVisitor).di_macro_file(
+    file,
+    ~type: type :: DwarfMacinfo = #'start_file,
+    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
+    ~nodes: nodes = #false,
+    ~distinct: distinct :: Boolean = #false
+  )
+){
+  Visits the macros of an included file
+  (@tt{!DIMacroFile(...)}), whose @rhombus(nodes) are a
+  tuple of them.
+}
+
+@//=============================================================================
+@section(~tag: "llvm-debug-info-scopes"){Subprograms and Scopes}
 
 @doc(
   method (dv :: DebugInfoVisitor).di_subprogram(
@@ -177,21 +244,25 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a subprogram (@tt{!DISubprogram(...)}), i.e., a
-  function, which is attached to the function that it
-  describes (as @rhombus("dbg")) when it is a definition.
-  The @rhombus(type) is its
-  @rhombus(DebugInfoVisitor.di_subroutine_type); the
-  @rhombus(sp_flags) are its subprogram-specific flags
-  (@tt{spFlags}), which subsume the @tt{isLocal},
-  @tt{isDefinition}, @tt{isOptimized}, and @tt{virtuality}
-  fields that textual IR also accepts; and the
-  @rhombus(retained_nodes) are the local variables, labels,
-  and the like that it keeps.
+  Visits a subprogram, i.e., a function
+  (@tt{!DISubprogram(...)}). A definition is attached to the
+  function that it describes, as @rhombus("dbg").
 
-  A definition, whose @rhombus(sp_flags) include
-  @rhombus(#'definition), must be distinct (as LLVM
-  requires).
+  @itemlist(
+    @item{The @rhombus(type) is its
+    @rhombus(DebugInfoVisitor.di_subroutine_type).},
+
+    @item{The @rhombus(sp_flags) (@tt{spFlags}) are the
+    flags that are specific to subprograms. They subsume the
+    @tt{isLocal}, @tt{isDefinition}, @tt{isOptimized}, and
+    @tt{virtuality} fields that textual IR also accepts.},
+
+    @item{The @rhombus(retained_nodes) are the local
+    variables, labels, and the like that it keeps.},
+
+    @item{A definition, whose @rhombus(sp_flags) include
+    @rhombus(#'definition), must be @rhombus(distinct), as
+    LLVM requires.})
 }
 
 @doc(
@@ -202,6 +273,11 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~column: column :: Int.in(0, 0xFFFF) = 0,
     ~distinct: distinct :: Boolean = #false
   )
+){
+  Visits a lexical block (@tt{!DILexicalBlock(...)}).
+}
+
+@doc(
   method (dv :: DebugInfoVisitor).di_lexical_block_file(
     scope,
     discriminator :: Int.in(0, 0xFFFFFFFF),
@@ -209,9 +285,8 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a lexical block (@tt{!DILexicalBlock(...)}), or a
-  part of one in another file or with a discriminator
-  (@tt{!DILexicalBlockFile(...)}).
+  Visits a part of a lexical block that is in another file
+  or has a discriminator (@tt{!DILexicalBlockFile(...)}).
 }
 
 @doc(
@@ -221,6 +296,12 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~export_symbols: export_symbols :: Boolean = #false,
     ~distinct: distinct :: Boolean = #false
   )
+){
+  Visits a namespace (@tt{!DINamespace(...)}). The
+  @rhombus(export_symbols) flag is for an inline namespace.
+}
+
+@doc(
   method (dv :: DebugInfoVisitor).di_module(
     scope,
     name :: Bytes || ReadableString,
@@ -232,6 +313,12 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~is_decl: is_decl :: Boolean = #false,
     ~distinct: distinct :: Boolean = #false
   )
+){
+  Visits a module, as of Clang or Fortran
+  (@tt{!DIModule(...)}).
+}
+
+@doc(
   method (dv :: DebugInfoVisitor).di_common_block(
     scope,
     ~declaration: declaration = #false,
@@ -241,10 +328,7 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a namespace (@tt{!DINamespace(...)}), where
-  @rhombus(export_symbols) is for an inline namespace; a
-  module (@tt{!DIModule(...)}), as of Clang or Fortran; or a
-  Fortran common block (@tt{!DICommonBlock(...)}).
+  Visits a Fortran common block (@tt{!DICommonBlock(...)}).
 }
 
 @//=============================================================================
@@ -265,6 +349,12 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~flags: flags :: Set.of(DIFlag) = Set{},
     ~distinct: distinct :: Boolean = #false
   )
+){
+  Visits a basic type, such as @tt{int}
+  (@tt{!DIBasicType(...)}).
+}
+
+@doc(
   method (dv :: DebugInfoVisitor).di_fixed_point_type(
     ~tag: tag :: DwarfTag = #'base_type,
     ~name: name :: Bytes || ReadableString = #"",
@@ -283,6 +373,22 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~denominator_bits: denominator_bits :: maybe(Int.in(1, 8388608)) = #false,
     ~distinct: distinct :: Boolean = #false
   )
+){
+  Visits a fixed-point type, as of Ada
+  (@tt{!DIFixedPointType(...)}). Its @rhombus(kind)
+  determines which arguments give its scale (see
+  @rhombus(DIFixedPointKind, ~annot)).
+
+  The @rhombus(numerator) and @rhombus(denominator) are
+  integers of a width, as LLVM keeps them (its @tt{APInt}s),
+  and the width is part of the node. By default, it is the
+  least width that holds the integer as a signed number,
+  which is also what @tt{llvm-as} gives it. The integer must
+  fit the width, either as a signed or as an unsigned
+  number.
+}
+
+@doc(
   method (dv :: DebugInfoVisitor).di_string_type(
     ~tag: tag :: DwarfTag = #'string_type,
     ~name: name :: Bytes || ReadableString = #"",
@@ -295,19 +401,8 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a basic type (@tt{!DIBasicType(...)}), such as
-  @tt{int}; a fixed-point type
-  (@tt{!DIFixedPointType(...)}), as of Ada; or a string type
-  (@tt{!DIStringType(...)}), as of Fortran.
-
-  The @rhombus(numerator) and @rhombus(denominator) of a
-  rational fixed-point type are integers of a width, as LLVM
-  keeps them (its @tt{APInt}s). The width is part of the
-  node; by default, it is the least width that holds the
-  integer as a signed number, which is also what
-  @tt{llvm-as} gives it. An integer that does not fit the
-  width (either as a signed or as an unsigned number) is an
-  error.
+  Visits a string type, as of Fortran
+  (@tt{!DIStringType(...)}).
 }
 
 @doc(
@@ -329,20 +424,21 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a type derived from another
-  (@tt{!DIDerivedType(...)}), which is its
-  @rhombus(base_type); depending on its tag, it is a
-  pointer, reference, @tt{typedef}, qualified type, member,
-  inheritance, or the like. The
-  @rhombus(dwarf_address_space), if any, is that of the
+  Visits a type derived from its @rhombus(base_type)
+  (@tt{!DIDerivedType(...)}). Depending on its
+  @rhombus(tag), it is a pointer, reference, @tt{typedef},
+  qualified type, member, inheritance, or the like.
+
+  The @rhombus(dwarf_address_space), if any, is that of the
   memory that a pointer refers to.
 
   The @rhombus(ptr_auth) is the pointer-authentication data
-  of an @rhombus(#'LLVM_ptrauth_type) (whose fields are the
-  @tt{ptrAuth@italic{...}} fields of textual IR), which LLVM
-  keeps @italic{in place of} the alignment; accordingly,
-  pointer-authentication data with another tag is an error,
-  and so is an alignment other than 0 with that tag.
+  of a type whose @rhombus(tag) is
+  @rhombus(#'LLVM_ptrauth_type) (the
+  @tt{ptrAuth@italic{...}} fields of textual IR). LLVM keeps
+  it @italic{in place of} the alignment, so it is an error
+  with another tag, and so is an @rhombus(align) other than
+  0 with that tag.
 }
 
 @doc(
@@ -375,14 +471,17 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a composite type (@tt{!DICompositeType(...)}):
-  depending on its tag, a structure, class, union,
-  enumeration, array, variant part, or the like, whose
-  @rhombus(elements) is a tuple of its members, enumerators,
-  or subranges. The @rhombus(identifier), if any, is a name
-  of the type that is unique across a program (such as the
-  mangled name of a C++ class), by which other nodes can
-  refer to it as a string.
+  Visits a composite type (@tt{!DICompositeType(...)}).
+  Depending on its @rhombus(tag), it is a structure, class,
+  union, enumeration, array, variant part, or the like.
+
+  The @rhombus(elements) are a tuple of its members,
+  enumerators, or subranges.
+
+  The @rhombus(identifier), if any, is a name of the type
+  that is unique across a program, such as the mangled name
+  of a C++ class. Other nodes can refer to the type by it,
+  as a string.
 }
 
 @doc(
@@ -394,26 +493,12 @@ refers to nodes of the right kinds, which LLVM's verifier
   )
 ){
   Visits the type of a subprogram
-  (@tt{!DISubroutineType(...)}), whose @rhombus(types) is a
+  (@tt{!DISubroutineType(...)}). The @rhombus(types) are a
   tuple of its result type (or @rhombus(#false) for
   @tt{void}) followed by its parameters' types.
 }
 
 @doc(
-  method (dv :: DebugInfoVisitor).di_subrange(
-    ~count: count = #false,
-    ~lower_bound: lower_bound = #false,
-    ~upper_bound: upper_bound = #false,
-    ~stride: stride = #false,
-    ~distinct: distinct :: Boolean = #false
-  )
-  method (dv :: DebugInfoVisitor).di_generic_subrange(
-    ~count: count = #false,
-    ~lower_bound: lower_bound = #false,
-    ~upper_bound: upper_bound = #false,
-    ~stride: stride = #false,
-    ~distinct: distinct :: Boolean = #false
-  )
   method (dv :: DebugInfoVisitor).di_subrange_type(
     ~name: name :: Bytes || ReadableString = #"",
     ~file: file = #false,
@@ -430,12 +515,40 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
+  Visits a subrange type, as of Ada or Pascal
+  (@tt{!DISubrangeType(...)}). Each bound is a variable, an
+  expression, or an integer.
+}
+
+@//=============================================================================
+@section(~tag: "llvm-debug-info-type-parts"){Parts of Types}
+
+@doc(
+  method (dv :: DebugInfoVisitor).di_subrange(
+    ~count: count = #false,
+    ~lower_bound: lower_bound = #false,
+    ~upper_bound: upper_bound = #false,
+    ~stride: stride = #false,
+    ~distinct: distinct :: Boolean = #false
+  )
+){
   Visits a subrange of an array type
-  (@tt{!DISubrange(...)}), a generic one, whose bounds are
-  expressions (@tt{!DIGenericSubrange(...)}), or a subrange
-  type, as of Ada or Pascal (@tt{!DISubrangeType(...)}).
-  Each bound is a variable, an expression, or (other than
-  for a generic subrange) an integer.
+  (@tt{!DISubrange(...)}). Each bound is a variable, an
+  expression, or an integer.
+}
+
+@doc(
+  method (dv :: DebugInfoVisitor).di_generic_subrange(
+    ~count: count = #false,
+    ~lower_bound: lower_bound = #false,
+    ~upper_bound: upper_bound = #false,
+    ~stride: stride = #false,
+    ~distinct: distinct :: Boolean = #false
+  )
+){
+  Visits a subrange of an array type whose bounds are
+  variables or expressions, but not integers
+  (@tt{!DIGenericSubrange(...)}).
 }
 
 @doc(
@@ -448,10 +561,10 @@ refers to nodes of the right kinds, which LLVM's verifier
   )
 ){
   Visits an enumerator of an enumeration
-  (@tt{!DIEnumerator(...)}), whose @rhombus(value) is an
-  integer of a width, as for the numerator of a fixed-point
-  type. Clang gives an enumerator the width of its
-  enumeration's underlying type.
+  (@tt{!DIEnumerator(...)}). The @rhombus(value) is an
+  integer of a width, as for the numerator of a
+  @rhombus(DebugInfoVisitor.di_fixed_point_type). Clang
+  gives it the width of the enumeration's underlying type.
 }
 
 @doc(
@@ -461,6 +574,12 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~defaulted: defaulted :: Boolean = #false,
     ~distinct: distinct :: Boolean = #false
   )
+){
+  Visits a template type parameter
+  (@tt{!DITemplateTypeParameter(...)}).
+}
+
+@doc(
   method (dv :: DebugInfoVisitor).di_template_value_parameter(
     value,
     ~tag: tag :: DwarfTag = #'template_value_parameter,
@@ -470,10 +589,9 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a template type parameter
-  (@tt{!DITemplateTypeParameter(...)}) or a template value
-  parameter (@tt{!DITemplateValueParameter(...)}), which,
-  depending on its tag, can also be a template template
+  Visits a template value parameter
+  (@tt{!DITemplateValueParameter(...)}). Depending on its
+  @rhombus(tag), it can also be a template template
   parameter or a parameter pack.
 }
 
@@ -494,7 +612,7 @@ refers to nodes of the right kinds, which LLVM's verifier
 }
 
 @//=============================================================================
-@section(~tag: "llvm-debug-info-variables"){Variables, Locations, and Other Nodes}
+@section(~tag: "llvm-debug-info-variables"){Variables and Labels}
 
 @doc(
   method (dv :: DebugInfoVisitor).di_global_variable(
@@ -512,18 +630,23 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~annotations: annotations = #false,
     ~distinct: distinct :: Boolean = #false
   )
+){
+  Visits a global variable (@tt{!DIGlobalVariable(...)}).
+}
+
+@doc(
   method (dv :: DebugInfoVisitor).di_global_variable_expression(
     var,
     expr,
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a global variable (@tt{!DIGlobalVariable(...)}), or
-  the pairing of one with an expression for its value or
-  location (@tt{!DIGlobalVariableExpression(...)}), which is
+  Visits the pairing of a global variable with an expression
+  for its value or location
+  (@tt{!DIGlobalVariableExpression(...)}). This pairing is
   what a global variable has as its @rhombus("dbg")
   attachment, and what a compile unit lists among its
-  globals.
+  @rhombus(globals, ~datum).
 }
 
 @doc(
@@ -539,6 +662,13 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~annotations: annotations = #false,
     ~distinct: distinct :: Boolean = #false
   )
+){
+  Visits a local variable (@tt{!DILocalVariable(...)}). It
+  is the parameter numbered @rhombus(arg) (from 1), unless
+  @rhombus(arg) is 0.
+}
+
+@doc(
   method (dv :: DebugInfoVisitor).di_label(
     scope,
     name :: Bytes || ReadableString,
@@ -550,11 +680,11 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a local variable (@tt{!DILocalVariable(...)}),
-  which is the parameter numbered @rhombus(arg) (from 1)
-  unless @rhombus(arg) is 0, or a label
-  (@tt{!DILabel(...)}).
+  Visits a label (@tt{!DILabel(...)}).
 }
+
+@//=============================================================================
+@section(~tag: "llvm-debug-info-locations"){Locations, Expressions, and Other Nodes}
 
 @doc(
   method (dv :: DebugInfoVisitor).di_location(
@@ -568,17 +698,18 @@ refers to nodes of the right kinds, which LLVM's verifier
     ~distinct: distinct :: Boolean = #false
   )
 ){
-  Visits a source location (@tt{!DILocation(...)}) within a
-  @rhombus(scope), which must be a node; the
-  @rhombus(inlined_at) is the location into which the scope
-  was inlined, if any. The @rhombus(atom_group) and
+  Visits a source location within a @rhombus(scope), which
+  must be a node (@tt{!DILocation(...)}).
+
+  The @rhombus(inlined_at) is the location into which the
+  scope was inlined, if any. The @rhombus(atom_group) and
   @rhombus(atom_rank) are those of ``key instructions''.
 
-  The debug location of an instruction is not such a node in
-  bitcode, and is visited by
-  @rhombus(FunctionVisitor.set_debug_loc) instead; but the
+  In bitcode, the debug location of an instruction is not
+  such a node, and is visited by
+  @rhombus(FunctionVisitor.set_debug_loc) instead. The
   @rhombus(inlined_at) of another location and the location
-  of a debug record are.
+  of a debug record are such nodes.
 }
 
 @doc(
@@ -589,48 +720,9 @@ refers to nodes of the right kinds, which LLVM's verifier
 ){
   Visits a DWARF expression (@tt{!DIExpression(...)}), whose
   @rhombus(elements) are its operations and their operands,
-  as numbers; for instance, @tt{!DIExpression(DW_OP_constu,
+  as numbers. For instance, @tt{!DIExpression(DW_OP_constu,
   42, DW_OP_stack_value)} has the elements
   @rhombus([0x10, 42, 0x9F]).
-}
-
-@doc(
-  method (dv :: DebugInfoVisitor).di_imported_entity(
-    tag :: DwarfTag,
-    scope,
-    ~entity: entity = #false,
-    ~file: file = #false,
-    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
-    ~name: name :: Bytes || ReadableString = #"",
-    ~elements: elements = #false,
-    ~distinct: distinct :: Boolean = #false
-  )
-){
-  Visits an imported entity (@tt{!DIImportedEntity(...)}),
-  such as a C++ @tt{using} declaration or directive,
-  depending on its tag.
-}
-
-@doc(
-  method (dv :: DebugInfoVisitor).di_macro(
-    type :: DwarfMacinfo,
-    name :: Bytes || ReadableString,
-    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
-    ~value: value :: Bytes || ReadableString = #"",
-    ~distinct: distinct :: Boolean = #false
-  )
-  method (dv :: DebugInfoVisitor).di_macro_file(
-    file,
-    ~type: type :: DwarfMacinfo = #'start_file,
-    ~line: line :: Int.in(0, 0xFFFFFFFF) = 0,
-    ~nodes: nodes = #false,
-    ~distinct: distinct :: Boolean = #false
-  )
-){
-  Visits a macro definition or undefinition
-  (@tt{!DIMacro(...)}), or the macros of an included file
-  (@tt{!DIMacroFile(...)}), whose @rhombus(nodes) is a tuple
-  of them.
 }
 
 @doc(
@@ -638,8 +730,8 @@ refers to nodes of the right kinds, which LLVM's verifier
 ){
   Visits an assignment ID (@tt{distinct !DIAssignID()}),
   which links stores to the debug records of the assignments
-  that they implement, and is attached to the former (as
-  @rhombus("DIAssignID")). It is always distinct, and has no
+  that they implement. It is attached to the stores, as
+  @rhombus("DIAssignID"). It is always distinct, and has no
   fields.
 }
 
@@ -696,22 +788,28 @@ refers to nodes of the right kinds, which LLVM's verifier
   | name_is_simplified
 ){
   A flag of a node's @tt{flags} (a @tt{DIFlag@italic{...}}
-  of textual IR, in snake case), where an unnamed bit is a
-  number (its power of two). The accessibility
-  (@rhombus(#'private), @rhombus(#'protected), and
-  @rhombus(#'public)) and the representation of pointers to
-  members (@rhombus(#'single_inheritance),
-  @rhombus(#'multiple_inheritance), and
-  @rhombus(#'virtual_inheritance)) are fields of two bits
-  each, so a set of flags has at most one of each group;
+  of textual IR, in snake case). A bit that LLVM does not
+  name is a number (its power of two).
+
+  A set of flags that breaks one of these rules is an error:
+  @itemlist(
+    @item{It has at most one accessibility:
+    @rhombus(#'private), @rhombus(#'protected), or
+    @rhombus(#'public).},
+
+    @item{It has at most one representation of pointers to
+    members: @rhombus(#'single_inheritance),
+    @rhombus(#'multiple_inheritance), or
+    @rhombus(#'virtual_inheritance).},
+
+    @item{A number in it is a bit that LLVM does not name,
+    other than bit 21. Older versions of LLVM used that bit
+    for what is now the @rhombus(#'main_subprogram) of
+    @rhombus(DISPFlag, ~annot), and LLVM's reader moves it
+    there.})
+
   LLVM's @tt{DIFlagIndirectVirtualBase} is the combination
   of @rhombus(#'fwd_decl) and @rhombus(#'virtual).
-
-  A number in a set must be one of the bits that LLVM does
-  not name, other than bit 21: older versions of LLVM used
-  that bit for what is now the @rhombus(#'main_subprogram)
-  of @rhombus(DISPFlag, ~annot), and LLVM's reader moves it
-  there. A set that breaks these rules is an error.
 }
 
 @doc(
@@ -730,9 +828,9 @@ refers to nodes of the right kinds, which LLVM's verifier
   | objc_direct
 ){
   A flag of a subprogram's @tt{spFlags} (a
-  @tt{DISPFlag@italic{...}} of textual IR, in snake case),
-  where, as for @rhombus(DIFlag, ~annot), an unnamed bit is
-  a number.
+  @tt{DISPFlag@italic{...}} of textual IR, in snake case).
+  As for @rhombus(DIFlag, ~annot), an unnamed bit is a
+  number.
 }
 
 @doc(
@@ -741,15 +839,20 @@ refers to nodes of the right kinds, which LLVM's verifier
   | full_debug
   | line_tables_only
   | debug_directives_only
+){
+  The kind of debug information that a compile unit emits
+  (its @tt{emissionKind}).
+}
+
+@doc(
   enum DINameTableKind
   | default
   | gnu
   | none
   | apple
 ){
-  The kind of debug information that a compile unit emits
-  (its @tt{emissionKind}), and the kind of its name table
-  (its @tt{nameTableKind}).
+  The kind of a compile unit's name table (its
+  @tt{nameTableKind}).
 }
 
 @doc(
@@ -757,16 +860,29 @@ refers to nodes of the right kinds, which LLVM's verifier
   | md5
   | sha1
   | sha256
+){
+  The kind of a file's checksum (@tt{CSK_MD5},
+  @tt{CSK_SHA1}, or @tt{CSK_SHA256}).
+}
+
+@doc(
   enum DIFixedPointKind
   | binary
   | decimal
   | rational
 ){
-  The kind of a file's checksum (@tt{CSK_MD5},
-  @tt{CSK_SHA1}, or @tt{CSK_SHA256}), and the kind of a
-  fixed-point type, whose scale is 2 or 10 to the power of
-  its @rhombus(factor), or its @rhombus(numerator) over its
-  @rhombus(denominator).
+  The kind of a fixed-point type, which determines its
+  scale:
+  @itemlist(
+    @item{@rhombus(#'binary): 2 to the power of its
+    @rhombus(factor, ~datum);},
+
+    @item{@rhombus(#'decimal): 10 to the power of its
+    @rhombus(factor, ~datum); or},
+
+    @item{@rhombus(#'rational): its
+    @rhombus(numerator, ~datum) over its
+    @rhombus(denominator, ~datum).})
 }
 
 @doc(
@@ -780,7 +896,8 @@ refers to nodes of the right kinds, which LLVM's verifier
   The pointer-authentication data of a
   @rhombus(DebugInfoVisitor.di_derived_type), whose fields
   are the @tt{ptrAuth@italic{...}} fields of textual IR.
-  Bitcode represents the absence of the data as 0, so the
-  constructor fails with an error if all the fields are zero
-  (or @rhombus(#false)).
+
+  The constructor fails with an error if all the fields are
+  zero (or @rhombus(#false)), since bitcode represents the
+  absence of the data as 0.
 }

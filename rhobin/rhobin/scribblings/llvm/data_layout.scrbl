@@ -1,6 +1,7 @@
 #lang rhombus/scribble/manual
 
 @(import:
+    "../table.rhm" open
     meta_label:
       rhobin/llvm/data_layout open
       rhobin/llvm/global open
@@ -39,7 +40,7 @@ language reference}.
 )
 
 @//=============================================================================
-@section(~tag: "llvm-data-layout-strings"){Layouts}
+@section(~tag: "llvm-data-layout-strings"){Layouts and Strings}
 
 @doc(
   class DataLayout():
@@ -51,19 +52,15 @@ language reference}.
   constructor fails with an error if LLVM would reject the
   string.
 
-  Data layouts compare with @rhombus(==) by what they say, not
-  by how the string says it.
+  Data layouts compare with @rhombus(==) by what they say,
+  not by how the string says it.
 }
 
 @doc(
   method (dl :: DataLayout).to_layout_string() :: String
 ){
   Returns a string that specifies the data layout, with all
-  defaults made explicit. Only what has no notation is left
-  out: that there is no name mangling (@tt{m}), native
-  integer width (@tt{n}), stack alignment (@tt{S}), or
-  alignment of function pointers (@tt{F}), and that vectors
-  are not aligned like their elements (@tt{ve}).
+  defaults made explicit:
 
   @examples(
     ~eval: llvm_eval
@@ -71,74 +68,149 @@ language reference}.
       DataLayout().to_layout_string()
   )
 
-  @margin_note{When LLVM reads a module, it upgrades the data
-  layouts that its older versions used for some targets,
-  recognizing them by their text. The result is written so
-  that LLVM accepts it and keeps the layouts of current
-  targets, but an old layout for AMDGPU, SPIR-V, or 32-bit
-  Windows may not be upgraded as the original string would
-  be. For the same reason, the preferred alignment of
-  @tt{i64} is left out if it and the ABI alignment are 64
-  bits and there is no @tt{i128}.}
-}
+  Only what has no notation is left out: that there is no
+  name mangling (@tt{m}), native integer width (@tt{n}),
+  stack alignment (@tt{S}), or alignment of function
+  pointers (@tt{F}), and that vectors are not aligned like
+  their elements (@tt{ve}).
 
-@doc(
-  property (dl :: DataLayout).big_endian :: Boolean
-  property (dl :: DataLayout).mangling :: maybe(Mangling)
-  property (dl :: DataLayout).legal_int_widths :: List.of(Nat)
-  method (dl :: DataLayout).is_legal_int(width :: PosInt)
-    :: Boolean
-  property (dl :: DataLayout).stack_alignment
-    :: maybe(Alignment)
-  property (dl :: DataLayout).function_ptr_alignment
-    :: maybe(Alignment)
-  property (dl :: DataLayout).function_ptr_alignment_kind
-    :: FunctionPtrAlignmentKind
-  property (dl :: DataLayout).vectors_element_aligned
-    :: Boolean
-){
-  What the data layout says of a target, other than of its
-  address spaces and types: whether it is big-endian
-  (@tt{E}), how it mangles names (@tt{m}), the widths of its
-  native integers (@tt{n}), the natural alignment of its
-  stack (@tt{S}), the alignment of function pointers and what
-  that is relative to (@tt{F}), and whether vectors are
-  aligned like their elements by default (@tt{ve}).
-  Alignments are in bytes, and are @rhombus(#false) if the
-  data layout does not give them.
+  The string is written so that LLVM keeps the layouts of
+  current targets. When LLVM reads a module, it upgrades the
+  data layouts that its older versions used for some
+  targets, recognizing them by their text. This has two
+  consequences:
+  @itemlist(
+    @item{The preferred alignment of @tt{i64} is also left
+    out if it and the ABI alignment are 64 bits and there is
+    no @tt{i128}.},
 
-  LLVM keeps only the low 8 bits of the width of a native
-  integer, and so does this library, so that a width of 256
-  counts as 0.
-}
-
-@doc(
-  enum Mangling
-  | elf
-  | goff
-  | macho
-  | mips
-  | win_coff
-  | win_coff_x86
-  | xcoff
-){
-  The ways to mangle names, which are written @tt{e},
-  @tt{l}, @tt{o}, @tt{m}, @tt{w}, @tt{x}, and @tt{a},
-  respectively.
-}
-
-@doc(
-  enum FunctionPtrAlignmentKind
-  | independent
-  | multiple_of_function
-){
-  Whether the alignment of function pointers is independent
-  of that of functions (@tt{Fi}, which is also the default),
-  or a multiple of it (@tt{Fn}).
+    @item{An old layout for AMDGPU, SPIR-V, or 32-bit
+    Windows may not be upgraded as the original string would
+    be.})
 }
 
 @//=============================================================================
-@section(~tag: "llvm-data-layout-address-spaces"){Address Spaces}
+@section(~tag: "llvm-data-layout-types"){Sizes and Alignments}
+
+These methods give the same answers as LLVM, except that
+they fail with an error where LLVM's arithmetic would
+overflow and give a wrong answer:
+@itemlist(
+  @item{when a size does not fit in 64 bits; or},
+
+  @item{for the alignment (and hence the allocation size) of
+  a vector whose width in bits does not fit in 32.})
+
+They also fail with an error if the type does not have a
+size. The types without one are
+@itemlist(
+  @item{@rhombus(#'void), @rhombus(#'label),
+  @rhombus(#'metadata), and @rhombus(#'token);},
+
+  @item{function types and opaque structs;},
+
+  @item{some target extension types (see
+  @rhombus(Type.TargetExt, ~class));},
+
+  @item{structs with a scalable element, unless all elements
+  are the same scalable vector type; and},
+
+  @item{arrays and structs of any of these.})
+
+@doc(
+  method (dl :: DataLayout).size_in_bits(type :: Type)
+    :: Nat || ScalableSize
+  method (dl :: DataLayout).store_size(type :: Type)
+    :: Nat || ScalableSize
+  method (dl :: DataLayout).alloc_size(type :: Type)
+    :: Nat || ScalableSize
+){
+  The size of a type in three senses:
+  @table(
+    [@elem{Method}, @elem{Unit}, @elem{What it measures}],
+    [@rhombus(size_in_bits, ~datum), @elem{bits}, @elem{what holds a value of the type}],
+    [@rhombus(store_size, ~datum), @elem{bytes}, @elem{what storing a value can overwrite}],
+    [@rhombus(alloc_size, ~datum), @elem{bytes}, @elem{from one element to the next in an array, including any padding that aligns them}],
+  )
+
+  @examples(
+    ~eval: llvm_eval
+    ~repl:
+      def i36 = Type.Int(36)
+      [dl.size_in_bits(i36), dl.store_size(i36), dl.alloc_size(i36)]
+      dl.alloc_size(Type.Vector(4, i32, ~scalable: #true))
+  )
+}
+
+@doc(
+  class ScalableSize(min :: Nat)
+){
+  The size of a scalable type (or an offset in one), which
+  is @rhombus(min) times a factor that is known only at run
+  time (@tt{vscale}). The size of any other type is an
+  integer.
+}
+
+@doc(
+  method (dl :: DataLayout).abi_alignment(type :: Type)
+    :: Alignment
+){
+  The minimum alignment that the ABI requires of a type, in
+  bytes. LLVM uses it for a load or store that has no
+  alignment of its own.
+}
+
+@doc(
+  method (dl :: DataLayout).preferred_alignment(type :: Type)
+    :: Alignment
+){
+  The alignment of a type that is preferred where there is a
+  choice, in bytes. LLVM uses it for an alloca that has no
+  alignment of its own.
+}
+
+@doc(
+  method (dl :: DataLayout).struct_layout(type :: Type.Struct)
+    :: StructLayout
+  class StructLayout(
+    size :: Nat || ScalableSize,
+    alignment :: Alignment,
+    offsets :: List.of(Nat || ScalableSize),
+    has_padding :: Boolean)
+){
+  The layout of a struct:
+  @itemlist(
+    @item{its @rhombus(size) and @rhombus(alignment), in
+    bytes;},
+
+    @item{the @rhombus(offsets) of its elements, in bytes;
+    and},
+
+    @item{whether it has padding between its elements or
+    after them (but not whether an element itself has
+    padding).})
+
+  As in LLVM, the @rhombus(size) and @rhombus(alignment) are
+  those that the elements require. If the data layout has a
+  larger minimum alignment for aggregates (@tt{a}), only
+  @rhombus(DataLayout.alloc_size) and
+  @rhombus(DataLayout.abi_alignment) take that into account.
+
+  @examples(
+    ~eval: llvm_eval
+    ~repl:
+      dl.struct_layout(Type.Struct([i8, #'x86_fp80, i16]))
+  )
+}
+
+@//=============================================================================
+@section(~tag: "llvm-data-layout-address-spaces"){Address Spaces and Pointers}
+
+As in LLVM, an address space that the data layout does not
+specify is like address space @rhombus(0). For the
+alignments of a pointer, see
+@rhombus(DataLayout.abi_alignment) and
+@rhombus(DataLayout.preferred_alignment).
 
 @doc(
   property (dl :: DataLayout).program_addrspace
@@ -156,20 +228,26 @@ language reference}.
   method (dl :: DataLayout).pointer_width(
     addrspace :: Int.in(0, 0xFFFFFF) = 0
   ) :: PosInt
+){
+  The width in bits of a pointer into an address space.
+}
+
+@doc(
   method (dl :: DataLayout).index_width(
     addrspace :: Int.in(0, 0xFFFFFF) = 0
   ) :: PosInt
+){
+  The width in bits of the indices (and addresses) in an
+  address space.
+}
+
+@doc(
   method (dl :: DataLayout).null_pointer_value(
     addrspace :: Int.in(0, 0xFFFFFF) = 0
   ) :: Nat
 ){
-  The width in bits of a pointer into an address space and of
-  the indices (and addresses) in it, and the bits of its null
-  pointer, as an integer. As in LLVM, an address space that
-  the data layout does not specify is like address space
-  @rhombus(0), here and in the following methods. For the
-  alignments of a pointer, see
-  @rhombus(DataLayout.abi_alignment).
+  The bits of the null pointer of an address space, as an
+  integer.
 }
 
 @doc(
@@ -183,115 +261,112 @@ language reference}.
     addrspace :: Int.in(0, 0xFFFFFF)
   ) :: Boolean
 ){
-  Whether the bits of a pointer into an address space can
-  change (@tt{pu} or @tt{ni}), whether it has state outside of
-  those bits (@tt{pe}), and whether it is something other than
-  an integer address; that is, whether it has either of these
-  properties or is wider than an index.
+  Whether pointers into an address space are unusual:
+  @itemlist(
+    @item{their bits can change (@tt{pu} or @tt{ni});},
+
+    @item{they have state outside of those bits (@tt{pe});
+    or},
+
+    @item{they are something other than integer addresses,
+    which means that they have either of these properties or
+    are wider than an index.})
 }
 
 @doc(
   method (dl :: DataLayout).addrspace_name(
     addrspace :: Int.in(0, 0xFFFFFF)
   ) :: maybe(String)
+){
+  The name that the data layout gives an address space, or
+  @rhombus(#false) if it has none.
+}
+
+@doc(
   method (dl :: DataLayout).named_addrspace(
     name :: ReadableString
   ) :: maybe(Int.in(0, 0xFFFFFF))
 ){
-  The name that the data layout gives an address space, and
-  the address space with a name, or @rhombus(#false) if there
-  is none.
+  The address space with a name, or @rhombus(#false) if
+  there is none.
 }
 
 @//=============================================================================
-@section(~tag: "llvm-data-layout-types"){Sizes and Alignments}
+@section(~tag: "llvm-data-layout-properties"){Other Properties}
 
-These methods give the same answers as LLVM, except that they
-fail with an error, rather than return a wrong answer, where
-LLVM's arithmetic would overflow: when a size does not fit in
-64 bits, or for the alignment (and hence the allocation size)
-of a vector whose width in bits does not fit in 32.
-
-They also fail with an error if the type does not have a
-size. The types without one are @rhombus(#'void),
-@rhombus(#'label), @rhombus(#'metadata), @rhombus(#'token),
-function types, opaque structs, some target extension types,
-structs with a scalable element (unless all elements are the
-same scalable vector type), and arrays and structs of any of
-these.
+Alignments are in bytes, and are @rhombus(#false) if the
+data layout does not give them.
 
 @doc(
-  class ScalableSize(min :: Nat)
+  property (dl :: DataLayout).big_endian :: Boolean
 ){
-  The size of a scalable type (or an offset in one), which is
-  @rhombus(min) times a factor that is known only at run time
-  (@tt{vscale}). The size of any other type is an integer.
+  Whether the target is big-endian (@tt{E}).
 }
 
 @doc(
-  method (dl :: DataLayout).size_in_bits(type :: Type)
-    :: Nat || ScalableSize
-  method (dl :: DataLayout).store_size(type :: Type)
-    :: Nat || ScalableSize
-  method (dl :: DataLayout).alloc_size(type :: Type)
-    :: Nat || ScalableSize
+  property (dl :: DataLayout).stack_alignment
+    :: maybe(Alignment)
 ){
-  The size of a type in three senses:
-  @itemlist(
-    @item{the number of bits that hold a value of the type;},
-
-    @item{the number of @italic{bytes} that storing a value
-    of the type can overwrite; and},
-
-    @item{the number of @italic{bytes} from one element of
-    the type to the next in an array, including any padding
-    that aligns them.})
-
-  @examples(
-    ~eval: llvm_eval
-    ~repl:
-      def i36 = Type.Int(36)
-      [dl.size_in_bits(i36), dl.store_size(i36), dl.alloc_size(i36)]
-      dl.alloc_size(Type.Vector(4, i32, ~scalable: #true))
-  )
+  The natural alignment of the stack (@tt{S}).
 }
 
 @doc(
-  method (dl :: DataLayout).abi_alignment(type :: Type)
-    :: Alignment
-  method (dl :: DataLayout).preferred_alignment(type :: Type)
-    :: Alignment
+  property (dl :: DataLayout).legal_int_widths :: List.of(Nat)
+  method (dl :: DataLayout).is_legal_int(width :: PosInt)
+    :: Boolean
 ){
-  The minimum alignment that the ABI requires of a type, and
-  the alignment that is preferred where there is a choice, in
-  bytes. LLVM uses the former for a load or store and the
-  latter for an alloca, if the instruction has no alignment of
-  its own.
+  The widths of the target's native integers (@tt{n}), and
+  whether a width is one of them.
+
+  LLVM keeps only the low 8 bits of the width of a native
+  integer, and so does this library, so that a width of 256
+  counts as 0.
 }
 
 @doc(
-  method (dl :: DataLayout).struct_layout(type :: Type.Struct)
-    :: StructLayout
-  class StructLayout(
-    size :: Nat || ScalableSize,
-    alignment :: Alignment,
-    offsets :: List.of(Nat || ScalableSize),
-    has_padding :: Boolean)
+  property (dl :: DataLayout).vectors_element_aligned
+    :: Boolean
 ){
-  The layout of a struct: its size and alignment, the offset
-  of each element, all in bytes, and whether there is padding
-  between its elements or after them (but not whether an
-  element itself has padding).
+  Whether vectors are aligned like their elements by default
+  (@tt{ve}).
+}
 
-  As in LLVM, the @rhombus(size) and @rhombus(alignment) are
-  those that the elements require. If the data layout has a
-  larger minimum alignment for aggregates (@tt{a}), only
-  @rhombus(DataLayout.alloc_size) and
-  @rhombus(DataLayout.abi_alignment) take that into account.
+@doc(
+  property (dl :: DataLayout).function_ptr_alignment
+    :: maybe(Alignment)
+  property (dl :: DataLayout).function_ptr_alignment_kind
+    :: FunctionPtrAlignmentKind
+  enum FunctionPtrAlignmentKind
+  | independent
+  | multiple_of_function
+){
+  The alignment of function pointers (@tt{F}), and whether
+  it is independent of that of functions (@tt{Fi}, which is
+  also the default) or a multiple of it (@tt{Fn}).
+}
 
-  @examples(
-    ~eval: llvm_eval
-    ~repl:
-      dl.struct_layout(Type.Struct([i8, #'x86_fp80, i16]))
+@doc(
+  property (dl :: DataLayout).mangling :: maybe(Mangling)
+  enum Mangling
+  | elf
+  | goff
+  | macho
+  | mips
+  | win_coff
+  | win_coff_x86
+  | xcoff
+){
+  How the target mangles names (@tt{m}), or @rhombus(#false)
+  if the data layout does not say. The ways are written as
+  follows:
+  @table(
+    [@elem{Symbol}, @elem{Notation}],
+    [@rhombus(#'elf), @tt{e}],
+    [@rhombus(#'goff), @tt{l}],
+    [@rhombus(#'macho), @tt{o}],
+    [@rhombus(#'mips), @tt{m}],
+    [@rhombus(#'win_coff), @tt{w}],
+    [@rhombus(#'win_coff_x86), @tt{x}],
+    [@rhombus(#'xcoff), @tt{a}],
   )
 }
