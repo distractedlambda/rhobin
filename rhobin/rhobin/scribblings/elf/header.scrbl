@@ -1,6 +1,7 @@
 #lang rhombus/scribble/manual
 
 @(import:
+    "../table.rhm" open
     meta_label:
       rhobin/elf/header open
       rhobin/elf/visitor open
@@ -17,13 +18,18 @@ These enumerations are for the arguments of
   enum Class
   | elf32
   | elf64
+){
+  An object's word size (@tt{ELFCLASS32} or
+  @tt{ELFCLASS64}).
+}
+
+@doc(
   enum ByteOrder
   | little
   | big
 ){
-  An object's word size (@tt{ELFCLASS32} or
-  @tt{ELFCLASS64}) and byte order (@tt{ELFDATA2LSB} or
-  @tt{ELFDATA2MSB}), respectively.
+  An object's byte order (@tt{ELFDATA2LSB} or
+  @tt{ELFDATA2MSB}).
 }
 
 @doc(
@@ -48,11 +54,12 @@ These enumerations are for the arguments of
   | cloudabi
   | standalone
 ){
-  An operating system or ABI (@tt{EI_OSABI}), where each
-  enumerated symbol corresponds to the @tt{ELFOSABI_}
-  constant of the same name (in uppercase).
+  An operating system or ABI (@tt{EI_OSABI}). Each symbol
+  stands for the @tt{ELFOSABI_} constant of the same name,
+  in uppercase.
+
   Architecture-specific values (@rhombus(64) and up, except
-  for @rhombus(#'standalone)) are represented as numbers.
+  for @rhombus(#'standalone)) are numbers.
 }
 
 @doc(
@@ -91,10 +98,15 @@ These enumerations are for the arguments of
   | csky
   | loongarch
 ){
-  A machine architecture (@tt{e_machine}), where each
-  enumerated symbol corresponds to the @tt{EM_} constant of
-  the same name (in uppercase), with the exceptions of
-  @rhombus(#'x86) for @tt{EM_386}, @rhombus(#'m68k) for
-  @tt{EM_68K}, @rhombus(#'m88k) for @tt{EM_88K}, and
-  @rhombus(#'i860) for @tt{EM_860}.
+  A machine architecture (@tt{e_machine}). Each symbol
+  stands for the @tt{EM_} constant of the same name, in
+  uppercase, with these exceptions:
+
+  @table(
+    [@elem{Symbol}, @elem{Constant}],
+    [@rhombus(#'x86), @tt{EM_386}],
+    [@rhombus(#'m68k), @tt{EM_68K}],
+    [@rhombus(#'m88k), @tt{EM_88K}],
+    [@rhombus(#'i860), @tt{EM_860}],
+  )
 }

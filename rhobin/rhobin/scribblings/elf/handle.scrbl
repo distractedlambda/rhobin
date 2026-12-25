@@ -13,16 +13,30 @@
 
 A @deftech(~key: "ELF handle"){handle} is a small object
 that a method of an @rhombus(ObjectBuilder, ~class) returns,
-to stand for the section or symbol that the method added,
-and to pass to other methods of the same builder.
+to stand for the section or symbol that the method added. It
+can be used only with the builder that it came from.
 
 @doc(
   interface Section
+){
+  The @tech(~key: "ELF handle"){handle} of a section, of any
+  kind.
+}
+
+@doc(
   property (s :: Section).name :: ImmutableBytes
+){
+  The section's name.
+}
+
+@doc(
   interface Symbol
+){
+  The @tech(~key: "ELF handle"){handle} of a symbol.
+}
+
+@doc(
   property (s :: Symbol).name :: ImmutableBytes
 ){
-  The @tech(~key: "ELF handle"){handles} that stand for a
-  section (of any kind) and for a symbol, respectively, and
-  their names.
+  The symbol's name.
 }

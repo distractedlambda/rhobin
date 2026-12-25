@@ -60,11 +60,15 @@ visit sections.
   | gnu_verneed
   | gnu_versym
 ){
-  A section type (@tt{sh_type}), where each enumerated
-  symbol corresponds to the @tt{SHT_} constant of the same
-  name (in uppercase). Processor-specific types
-  (@rhombus(0x70000000) through @rhombus(0x7FFFFFFF)), whose
-  meanings vary by machine, are represented as numbers.
+  A section type (@tt{sh_type}). Each symbol stands for the
+  @tt{SHT_} constant of the same name, in uppercase (except
+  that ELF writes @tt{SHT_GNU_verdef},
+  @tt{SHT_GNU_verneed}, and @tt{SHT_GNU_versym} partly in
+  lowercase).
+
+  Processor-specific types (@rhombus(0x70000000) through
+  @rhombus(0x7FFFFFFF)), whose meanings vary by machine, are
+  numbers.
 }
 
 @doc(
@@ -84,9 +88,10 @@ visit sections.
   | gnu_retain
   | exclude
 ){
-  A section flag (a bit of @tt{sh_flags}), where each
-  enumerated symbol corresponds to the @tt{SHF_} constant of
-  the same name (in uppercase). Other flags (including
-  processor-specific ones) are represented as numbers with
-  exactly one bit set.
+  A section flag (a bit of @tt{sh_flags}). Each symbol
+  stands for the @tt{SHF_} constant of the same name, in
+  uppercase.
+
+  Other flags, including processor-specific ones, are
+  numbers with exactly one bit set.
 }

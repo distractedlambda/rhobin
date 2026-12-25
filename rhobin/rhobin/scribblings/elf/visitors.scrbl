@@ -4,110 +4,85 @@
     meta_label:
       rhobin/elf/builder open
       rhobin/elf/decode open
-      rhobin/elf/symbol open
+      rhobin/elf/handle open
+      rhobin/elf/header open
       rhobin/elf/visitor open
-      rhombus open)
+      rhombus open:
+        except: Symbol)
 
-@(def elf_eval = make_rhombus_eval())
-
-@examples(
-  ~eval: elf_eval
-  ~hidden:
-    import:
-      rhobin/elf/builder open
-      rhobin/elf/decode open
-      rhobin/elf/visitor open
-)
-
-@title(~tag: "elf-visitors"){Visitors}
+@title(~tag: "elf-visitors"){Visitor Conventions}
 
 A @deftech(~key: "ELF visitor"){visitor} is an instance of
 @rhombus(ObjectVisitor, ~class), whose methods visit the
-parts of an object, other than relocations; those of each
-section are visited by the methods of a
-@rhombus(RelocationVisitor, ~class), which the object's
-visitor returns from its @rhombus(ObjectVisitor.relocations)
-method. By default, every method does nothing and returns
-@rhombus(#false), so a subclass needs to override only the
-ones that matter to it.
+parts of an object. The relocations of each section are
+visited by a @rhombus(RelocationVisitor, ~class), which
+@rhombus(ObjectVisitor.relocations) returns.
 
-What a method returns stands for the section or symbol that
-it visited, and is passed back wherever something refers to
-that; that is, the result of @rhombus(ObjectVisitor.section)
-for a @tt{.text} section is what
-@rhombus(ObjectVisitor.symbol) later receives as the
-@rhombus(~section) of a symbol that is defined there. The
-results of other methods are ignored. Each visitor chooses
-its own representation: for a builder, it is a
-@tech(~key: "ELF handle"){handle}, and for a visitor that
-has no use for sections or symbols, it can be
+This section describes what all of their methods have in
+common. See @secref("elf-guide-reading") for an example of a
+visitor.
+
+@//=============================================================================
+@section(~tag: "elf-visitor-results"){Results}
+
+By default, every method does nothing and returns
+@rhombus(#false), except that the @rhombus(finish, ~datum)
+methods return @rhombus(#void). A subclass needs to override
+only the ones that matter to it.
+
+What a method returns for a section or symbol stands for it,
+and is passed back wherever something refers to it. For
+example, the result of @rhombus(ObjectVisitor.section) for a
+@tt{.text} section is what @rhombus(ObjectVisitor.symbol)
+later receives as the @rhombus(~section) of a symbol that is
+defined there.
+
+The results of other methods are ignored, other than those
+of @rhombus(ObjectVisitor.relocations) and
+@rhombus(ObjectVisitor.finish).
+
+Each visitor chooses its own representation. For a builder,
+it is a @tech(~key: "ELF handle"){handle}. For a visitor
+that has no use for sections or symbols, it can be
 @rhombus(#false) for everything.
 
-For example, the following visitor lists the relocations of
-an object, with the names of the sections that they apply to
-and of the symbols that they refer to. It represents each
-section and symbol by its name.
+@//=============================================================================
+@section(~tag: "elf-visitor-checks"){Annotations and Requirements}
 
-@examples(
-  ~eval: elf_eval
-  ~defn:
-    class TargetLister(target, found :: MutableList):
-      extends RelocationVisitor
-      override method relocation(offset, type, symbol, addend):
-        found.add([target, offset, type, symbol, addend])
-    class RelocationLister():
-      extends ObjectVisitor
-      field found :: MutableList: MutableList()
-      override method section(name, ~& options): name
-      override method symbol(table, name, ~& options): name
-      override method relocations(section, symbol_table, target):
-        TargetLister(target, found)
-      override method finish(): found.snapshot()
-)
+The annotation of a method's argument is what an
+@rhombus(ObjectBuilder, ~class) requires, and what
+@rhombus(decode) passes. The methods of
+@rhombus(ObjectVisitor, ~class) and
+@rhombus(RelocationVisitor, ~class) themselves accept
+anything.
 
-Passing it to @rhombus(decode), along with an object that
-has a call of @tt{puts}:
+The exceptions are the annotations
+@rhombus(Section, ~annot) and @rhombus(Symbol, ~annot),
+which are for arguments that other methods returned. A
+builder requires them, but another visitor receives whatever
+it chose to return.
 
-@examples(
-  ~eval: elf_eval
-  ~defn:
-    def call_bytes:
-      def out = Port.Output.open_bytes()
-      def b = ObjectBuilder(out)
-      b.set_header(#'aarch64)
-      def text:
-        b.section(
-          ".text", ~flags: {#'alloc, #'execinstr}, ~alignment: 4,
-          // b .
-          ~content: #"\x00\x00\x00\x14")
-      def rela = b.relocation_section(".rela.text", ~alignment: 8)
-      def symtab = b.symbol_table(".symtab", ~alignment: 8)
-      def puts = b.symbol(symtab, "puts", ~binding: #'global)
-      def rb = b.relocations(rela, symtab, text)
-      rb.relocation(0, 282, puts) // R_AARCH64_JUMP26
-      rb.finish()
-      b.finish()
-      out.get_bytes()
-  ~repl:
-    decode(call_bytes, RelocationLister())
-)
+Where the description of a method says that something
+``must'' hold, a builder fails with an error if it does not,
+and other visitors check nothing.
 
 @//=============================================================================
 @section(~tag: "elf-order"){Order}
 
 A section or symbol is visited before whatever refers to it.
-Since sections can refer to each other in any order, all
-sections are visited first, and what they refer to is
-visited by other methods, later. More specifically,
-@rhombus(decode) visits the parts of an object in this
-order:
+Since sections can refer to each other in any order, all of
+them are visited first, and their references later, by other
+methods.
+
+More specifically, @rhombus(decode) visits the parts of an
+object in this order:
 @itemlist(
+  ~style: #'ordered,
   @item{the header, with
   @rhombus(ObjectVisitor.set_header);},
 
-  @item{all sections, in the order of the file (without the
-  ``null'' section that comes first in ELF), each with the
-  method for its kind;},
+  @item{all sections, in the order of the file, each with
+  the method for its kind;},
 
   @item{the references between sections, with
   @rhombus(ObjectVisitor.set_section_names),
@@ -115,37 +90,52 @@ order:
   @rhombus(ObjectVisitor.set_string_table), and
   @rhombus(ObjectVisitor.set_symbol_table);},
 
-  @item{the symbols of each symbol table, in order (without
-  the ``null'' symbol), with
+  @item{the symbols of each symbol table, in order, with
   @rhombus(ObjectVisitor.symbol);},
 
   @item{the contents of section groups, with
-  @rhombus(ObjectVisitor.set_group); and},
+  @rhombus(ObjectVisitor.set_group);},
 
   @item{the relocations of each relocation section, with
   @rhombus(ObjectVisitor.relocations) and the methods of the
-  @rhombus(RelocationVisitor, ~class) that it returns.})
+  @rhombus(RelocationVisitor, ~class) that it returns; and},
 
-An @rhombus(ObjectBuilder, ~class) does not require exactly
-this order: other than that the header comes first, a
-compiler can visit things in any order in which something is
-visited before what refers to it, and can add the
-relocations of several sections at the same time.
+  @item{the end, with @rhombus(ObjectVisitor.finish).})
+
+The ``null'' section and symbols, which come first in an ELF
+file and its symbol tables, are not visited.
+
+A caller of a builder need not follow this order. The header
+comes first, but after that, it can visit things in any
+order in which a section or symbol comes before what refers
+to it, and can add the relocations of several sections at
+the same time.
 
 @//=============================================================================
 @section(~tag: "elf-names"){Names}
 
-Names are byte strings rather than strings, since ELF gives
-them no particular encoding (in particular, it does not
-require them to be UTF-8). A visitor always receives an
-@rhombus(ImmutableBytes, ~annot) from @rhombus(decode),
-exactly as it is in the file, which is @rhombus(#"") for a
-section or symbol without a name. For convenience, however,
-wherever an annotation below says
-@rhombus(Bytes || ReadableString, ~annot), a builder accepts
-a mutable byte string (which it copies) or a string (which
-it encodes as UTF-8), too.
+A section or symbol is visited with its name, which is
+@rhombus(#"") if it has none. The contents of a string table
+are not visited, since they are whichever names belong in it
+(see @rhombus(ObjectVisitor.string_table)).
 
-String tables are not visited as such. Instead, a section or
-symbol is visited with its name, and the contents of a
-string table are whichever names belong in it.
+ELF gives names no particular encoding, so they are byte
+strings. A visitor receives them from @rhombus(decode) as
+@rhombus(ImmutableBytes, ~annot), exactly as they are in the
+file. Where an annotation says
+@rhombus(Bytes || ReadableString, ~annot), a builder also
+accepts a mutable byte string, which it copies, or a string,
+which it encodes as UTF-8. A name must not contain a NUL
+character.
+
+@//=============================================================================
+@section(~tag: "elf-enumerations"){Enumerations}
+
+Many ELF fields hold a value from an open-ended set of
+constants. Each such field has an enumeration, such as
+@rhombus(Machine, ~annot), that names common values as
+symbols, but that is also satisfied by any other number that
+fits in the field.
+
+The decoder passes a symbol wherever one is defined, and a
+number otherwise.
