@@ -12,7 +12,11 @@
 
 These annotations and classes are for the arguments of the
 methods that visit load commands (see
-@secref("macho-commands")).
+@secref("macho-commands")). See @secref("macho-open-enums")
+for the enumerations that also allow numbers.
+
+@//=============================================================================
+@section(~tag: "macho-command-build"){Build Information}
 
 @doc(
   class Version(
@@ -22,16 +26,6 @@ methods that visit load commands (see
   )
 ){
   A version number, which Mach-O packs into 32 bits.
-}
-
-@doc(
-  class BuildTool(
-    ~tool: tool :: Tool,
-    ~version: version :: Version,
-  )
-){
-  A tool that built an object, and its version, as visited
-  by @rhombus(ObjectVisitor.build_version).
 }
 
 @doc(
@@ -51,6 +45,14 @@ methods that visit load commands (see
   | visionossimulator
   | firmware
   | sepos
+){
+  A platform that an object is built for, for
+  @rhombus(ObjectVisitor.build_version). Each symbol
+  corresponds to the @tt{PLATFORM_} constant of the same
+  name, in uppercase.
+}
+
+@doc(
   enum Tool
   | ~is_a Int.in(0, 0xFFFFFFFF)
   | clang
@@ -65,10 +67,19 @@ methods that visit load commands (see
   | gpuarchiver
   | metal_framework
 ){
-  A platform and a build tool, respectively, as visited by
-  @rhombus(ObjectVisitor.build_version), where each
-  enumerated symbol corresponds to the @tt{PLATFORM_} or
-  @tt{TOOL_} constant of the same name (in uppercase).
+  The kind of a @rhombus(BuildTool, ~class). Each symbol
+  corresponds to the @tt{TOOL_} constant of the same name,
+  in uppercase.
+}
+
+@doc(
+  class BuildTool(
+    ~tool: tool :: Tool,
+    ~version: version :: Version,
+  )
+){
+  A tool that built an object, and its version, for
+  @rhombus(ObjectVisitor.build_version).
 }
 
 @doc(
@@ -79,9 +90,12 @@ methods that visit load commands (see
   | watchos
 ){
   A platform that has a load command of its own for the
-  minimum OS version, as visited by
+  minimum OS version, for
   @rhombus(ObjectVisitor.version_min).
 }
+
+@//=============================================================================
+@section(~tag: "macho-command-types"){Command Types}
 
 @doc(
   enum CommandType
@@ -142,9 +156,9 @@ methods that visit load commands (see
   | fileset_entry
   | atom_info
 ){
-  A load command's type (@tt{cmd}), as visited by
+  A load command's type (@tt{cmd}), for
   @rhombus(ObjectVisitor.link_edit_data) and
-  @rhombus(ObjectVisitor.raw_command), where each enumerated
-  symbol corresponds to the @tt{LC_} constant of the same
-  name (in uppercase).
+  @rhombus(ObjectVisitor.raw_command). Each symbol
+  corresponds to the @tt{LC_} constant of the same name, in
+  uppercase.
 }

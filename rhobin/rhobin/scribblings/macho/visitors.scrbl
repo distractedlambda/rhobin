@@ -3,113 +3,78 @@
 @(import:
     meta_label:
       rhobin/macho/builder open
-      rhobin/macho/command open
       rhobin/macho/decode open
+      rhobin/macho/handle open
       rhobin/macho/header open
-      rhobin/macho/symbol open
       rhobin/macho/visitor open
-      rhombus open)
+      rhombus open:
+        except: Symbol)
 
-@(def macho_eval = make_rhombus_eval())
-
-@examples(
-  ~eval: macho_eval
-  ~hidden:
-    import:
-      rhobin/macho/builder open
-      rhobin/macho/command open
-      rhobin/macho/decode open
-      rhobin/macho/visitor open
-)
-
-@title(~tag: "macho-visitors"){Visitors}
+@title(~tag: "macho-visitors"){Visitor Conventions}
 
 A @deftech(~key: "Mach-O visitor"){visitor} is an instance
 of @rhombus(ObjectVisitor, ~class), whose methods visit the
-parts of an object, other than relocations; those of each
-section are visited by the methods of a
-@rhombus(RelocationVisitor, ~class), which the object's
-visitor returns from its
-@rhombus(ObjectVisitor.relocations) method. By default,
-every method does nothing and returns @rhombus(#false), so a
-subclass needs to override only the ones that matter to it.
+parts of an object. The relocations of each section are
+visited by a @rhombus(RelocationVisitor, ~class), which
+@rhombus(ObjectVisitor.relocations) returns.
 
-What a method returns stands for the segment, section, or
-symbol that it visited, and is passed back wherever
-something refers to that; for example, the result of
-@rhombus(ObjectVisitor.section) is what
+This section describes what all of their methods have in
+common.
+
+@//=============================================================================
+@section(~tag: "macho-visitor-results"){Results}
+
+By default, every method does nothing and returns
+@rhombus(#false), except that the @rhombus(finish, ~datum)
+methods return @rhombus(#void).
+
+What a method returns for a segment, section, or symbol
+stands for the thing that it visited, and is passed back
+wherever something refers to that. For example, the result
+of @rhombus(ObjectVisitor.section) is what
 @rhombus(ObjectVisitor.symbol) later receives as the
-@rhombus(section, ~datum) of a symbol that the section
-defines. The results of other methods are ignored. Each
-visitor chooses its own representation: for a builder, it is
-a @tech(~key: "Mach-O handle"){handle}, and for a visitor
+@rhombus(~section) of a symbol that the section defines.
+
+The results of other methods are ignored, other than those
+of @rhombus(ObjectVisitor.relocations) and
+@rhombus(ObjectVisitor.finish).
+
+Each visitor chooses its own representation. For a builder,
+it is a @tech(~key: "Mach-O handle"){handle}. For a visitor
 that has no use for references, it can be @rhombus(#false)
 for everything.
 
-For example, the following visitor finds the symbols that
-each section's relocations refer to. It represents sections
-and symbols by their names.
+@//=============================================================================
+@section(~tag: "macho-visitor-checks"){Annotations and Requirements}
 
-@examples(
-  ~eval: macho_eval
-  ~defn:
-    class References(names :: MutableSet):
-      extends RelocationVisitor
-      override method symbol_relocation(
-        offset, type, length, symbol, pc_relative = #false,
-      ):
-        names.add(symbol)
-    class ReferenceFinder():
-      extends ObjectVisitor
-      field found :: MutableMap: MutableMap{}
-      override method section(
-        segment, segment_name, name, ~& options,
-      ):
-        name
-      override method symbol(name, ~& options):
-        name
-      override method relocations(section):
-        found[section] := MutableSet{}
-        References(found[section])
-      override method finish():
-        for Map (values(name, refs :: MutableSet) in found):
-          values(name, refs.snapshot())
-)
+The annotation of a method's argument is what an
+@rhombus(ObjectBuilder, ~class) requires, and what
+@rhombus(decode) passes. The methods of
+@rhombus(ObjectVisitor, ~class) and
+@rhombus(RelocationVisitor, ~class) themselves accept
+anything.
 
-Passing it to @rhombus(decode), along with an object whose
-code calls @tt{_puts}:
+The exceptions are @rhombus(Segment, ~annot),
+@rhombus(Section, ~annot), and @rhombus(Symbol, ~annot),
+which are for arguments that other methods returned. A
+builder requires them, but another visitor receives whatever
+it chose to return.
 
-@examples(
-  ~eval: macho_eval
-  ~defn:
-    def call_bytes:
-      def out = Port.Output.open_bytes()
-      def b = ObjectBuilder(out)
-      b.set_header(#'arm64)
-      def text:
-        b.section(
-          b.segment(), "__TEXT", "__text",
-          ~attributes: {#'pure_instructions},
-          ~content: #"\0\0\0\x14") // b _puts
-      b.symbol("_f", ~section: text, ~external: #true)
-      def puts = b.symbol("_puts", ~external: #true)
-      def rb = b.relocations(text)
-      rb.symbol_relocation(0, 2, 2, puts, #true) // ARM64_RELOC_BRANCH26
-      b.finish()
-      out.get_bytes()
-  ~repl:
-    decode(call_bytes, ReferenceFinder())
-)
+Where the description of a method says that something
+``must'' hold, a builder fails with an error if it does not.
+Other visitors check nothing.
 
 @//=============================================================================
 @section(~tag: "macho-order"){Order}
 
-Since the arguments of a method are the results of other
-calls, a thing is visited before whatever refers to it. More
-specifically, @rhombus(decode) visits the parts of an object
-in this order:
+A thing is visited before whatever refers to it, since the
+arguments of a method are the results of other calls.
+
+More specifically, @rhombus(decode) visits the parts of an
+object in this order:
 @itemlist(
-  @item{the header, by
+  ~style: #'ordered,
+  @item{the header, with
   @rhombus(ObjectVisitor.set_header);},
 
   @item{the @tech{load commands}, in the order of the file,
@@ -117,39 +82,53 @@ in this order:
 
   @item{the entries of the symbol table, in order;},
 
-  @item{the indirect symbols of each section that has any;},
+  @item{the indirect symbols of each section that has any,
+  with @rhombus(ObjectVisitor.set_indirect_symbols);},
 
-  @item{the relocations of each section that has any; and},
+  @item{the relocations of each section that has any, with
+  @rhombus(ObjectVisitor.relocations) and the methods of the
+  @rhombus(RelocationVisitor, ~class) that it returns; and},
 
-  @item{the end of the object, by
+  @item{the end of the object, with
   @rhombus(ObjectVisitor.finish).})
 
-A builder needs the header first, but otherwise accepts any
-order in which a thing comes before what refers to it. In
-particular, a compiler can add to several sections'
-relocations, or add symbols, as it goes.
+A caller of a builder need not follow this order. The header
+must come first, but it can then visit things in any order
+in which a thing comes before what refers to it. In
+particular, a compiler can add symbols, and relocations of
+several sections, as it goes.
 
 @//=============================================================================
-@section(~tag: "macho-names"){Names and Other Values}
+@section(~tag: "macho-names"){Names and Contents}
 
-Names (of symbols, sections, and segments) and linker
-options are byte strings rather than strings, since Mach-O
-gives them no particular encoding (in particular, it does
-not require them to be UTF-8). A visitor always receives an
-@rhombus(ImmutableBytes, ~annot) from @rhombus(decode),
-exactly as it is in the file. For convenience, however,
-wherever an annotation below says
-@rhombus(Bytes || ReadableString, ~annot), the builder
-accepts a mutable byte string (which it copies) or a string
-(which it encodes as UTF-8), too. Similarly, the contents of
-sections and commands are always an
-@rhombus(ImmutableBytes, ~annot) from @rhombus(decode), but
-the builder also accepts (and copies) a mutable byte string.
+Mach-O gives names no particular encoding, so they are byte
+strings:
+@itemlist(
+  @item{the names of segments, sections, and symbols; and},
+
+  @item{linker options.})
+
+A visitor receives them from @rhombus(decode) as
+@rhombus(ImmutableBytes, ~annot), exactly as they are in the
+file. Where an annotation says
+@rhombus(Bytes || ReadableString, ~annot), a builder also
+accepts a mutable byte string, which it copies, or a string,
+which it encodes as UTF-8. None of them can contain a NUL
+character.
+
+The contents of sections and commands are byte strings, too.
+They are @rhombus(ImmutableBytes, ~annot) from
+@rhombus(decode), while a builder also accepts a mutable
+byte string, which it copies.
+
+@//=============================================================================
+@section(~tag: "macho-open-enums"){Open-Ended Enumerations}
 
 Many Mach-O fields hold values from an open-ended set of
-constants. Each such field has an enumeration annotation
-(e.g. @rhombus(CpuType, ~annot)) that names common values as
-symbols, but that is also satisfied by any number which fits
-the field. Decoding produces a symbol whenever one is
-defined, and a number otherwise; the builder treats a number
-that has a symbol just like that symbol.
+constants. The enumeration for such a field (e.g.,
+@rhombus(CpuType, ~annot)) names common values as symbols,
+but is also satisfied by any number that fits the field.
+
+Decoding produces a symbol for a value that has one, and a
+number otherwise. A builder treats a number that has a
+symbol just like that symbol.

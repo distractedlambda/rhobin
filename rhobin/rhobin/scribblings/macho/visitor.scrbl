@@ -1,6 +1,7 @@
 #lang rhombus/scribble/manual
 
 @(import:
+    "../table.rhm" open
     meta_label:
       rhobin/macho/builder open
       rhobin/macho/command open
@@ -21,22 +22,9 @@
   class ObjectVisitor():
     nonfinal
 ){
-  A @tech(~key: "Mach-O visitor"){visitor} for an object,
-  whose methods this section describes. Each does nothing
-  and returns @rhombus(#false) by default, except that
-  @rhombus(ObjectVisitor.finish) returns @rhombus(#void).
-
-  The annotations that are shown for the arguments of a
-  method are those that an @rhombus(ObjectBuilder, ~class)
-  requires, and those of the arguments that @rhombus(decode)
-  passes; the methods of @rhombus(ObjectVisitor, ~class) and
-  @rhombus(RelocationVisitor, ~class) themselves accept
-  anything. The annotations @rhombus(Segment, ~annot),
-  @rhombus(Section, ~annot), and @rhombus(Symbol, ~annot)
-  are meant for the builder: they are for the arguments that
-  other methods returned, which another visitor receives in
-  the form that it chose. Similarly, the errors described
-  for a method are those of the builder.
+  A @tech(~key: "Mach-O visitor"){visitor} for an object.
+  @secref("macho-visitors") describes what its methods have
+  in common.
 }
 
 @doc(
@@ -50,40 +38,45 @@
 ){
   Visits the header, before everything else.
 
-  The @rhombus(cls) and @rhombus(byte_order) determine the
-  file's encoding (32-bit or 64-bit, and little-endian or
-  big-endian, respectively), and therefore its magic number.
-  The @rhombus(cpu_type), @rhombus(cpu_subtype), and
-  @rhombus(flags) correspond directly to the Mach-O header's
-  @tt{cputype}, @tt{cpusubtype}, and @tt{flags} fields; the
-  @rhombus(cpu_subtype) is kept as a plain number, since its
-  meaning depends on the @rhombus(cpu_type), and it includes
-  any capability bits in its high byte. Typical objects have
-  the @rhombus(#'subsections_via_symbols) flag, but the
-  builder does @italic{not} add it automatically.
+  @itemlist(
+    @item{The @rhombus(cpu_type) is the CPU type
+    (@tt{cputype}).},
 
-  @margin_note{The ``all'' subtype is @rhombus(0) for most
-  CPU types, but @rhombus(3) for @rhombus(#'x86) and
-  @rhombus(#'x86_64).}
+    @item{The @rhombus(cls) says whether the object is a
+    32-bit or a 64-bit one, and the @rhombus(byte_order)
+    whether it is little-endian or big-endian. Together,
+    they determine the file's encoding and magic number.},
+
+    @item{The @rhombus(cpu_subtype) is a plain number
+    (@tt{cpusubtype}), since its meaning depends on the
+    @rhombus(cpu_type). It includes any capability bits in
+    its high byte. The ``all'' subtype is @rhombus(0) for
+    most CPU types, but @rhombus(3) for @rhombus(#'x86) and
+    @rhombus(#'x86_64).},
+
+    @item{The @rhombus(flags) are the header's flags
+    (@tt{flags}). Typical objects have the
+    @rhombus(#'subsections_via_symbols) flag, but a builder
+    does @italic{not} add it automatically.})
 }
 
 @doc(
   method (v :: ObjectVisitor).finish()
 ){
   Visits the end of the object, after everything else. The
-  builder writes the object when this is called, and returns
-  @rhombus(#void); @rhombus(decode) returns whatever this
-  method does.
+  result is also the result of @rhombus(decode).
+
+  A builder writes the object when this is called, and
+  returns @rhombus(#void).
 }
 
 @//=============================================================================
 @section(~tag: "macho-commands"){Load Commands}
 
 The @deftech{load commands} of an object are visited in the
-order in which they appear in the file. The sections of a
-segment command, which are a part of it, are visited after
-it, and before the next command (see
-@secref("macho-sections")).
+order of the file. The sections of a segment command are a
+part of it, and are visited after it and before the next
+command (see @secref("macho-sections")).
 
 @doc(
   method (v :: ObjectVisitor).segment(
@@ -93,16 +86,18 @@ it, and before the next command (see
     ~flags: flags :: Int.in(0, 0xFFFFFFFF) = 0
   )
 ){
-  Visits a segment (@tt{LC_SEGMENT} or @tt{LC_SEGMENT_64},
-  depending on whether the object is a 32-bit or 64-bit
-  one).
+  Visits a segment command (@tt{LC_SEGMENT} in a 32-bit
+  object, and @tt{LC_SEGMENT_64} in a 64-bit one).
 
   A relocatable object typically has a single segment, whose
-  @rhombus(name) is empty and whose protections are
-  read-write-execute (@rhombus(7)); each section then has
+  @rhombus(name) is empty, and whose protections are
+  read-write-execute (@rhombus(7)). Each section then has
   the name of the segment that it belongs to once linked.
+
+  The @rhombus(name) must fit in 16 bytes.
+
   The segment's address, size, and file range are not
-  visited; the builder computes them to cover the addresses
+  visited. A builder computes them to cover the addresses
   and file contents of the segment's sections.
 }
 
@@ -113,10 +108,8 @@ it, and before the next command (see
   whose symbols are visited later (see
   @secref("macho-symbols")). An object has at most one.
 
-  The builder makes the string table from the names of the
-  symbols. Each distinct name is stored only once, and a
-  name that is a suffix of another shares its storage. It
-  supplies this command if it is needed but missing.
+  A builder supplies this command if it is needed but
+  missing (see @secref("macho-builder-supplied")).
 }
 
 @doc(
@@ -124,28 +117,36 @@ it, and before the next command (see
 ){
   Visits the command for the dynamic symbol table
   (@tt{LC_DYSYMTAB}). An object has at most one. In a
-  relocatable object, this command records two things: the
-  ranges of the symbol table that hold local symbols,
-  defined external symbols, and undefined external symbols,
-  and the indirect symbol table (see
-  @rhombus(ObjectVisitor.set_indirect_symbols)). The builder
-  computes both, and supplies this command if it is needed
-  but missing.
+  relocatable object, this command records two things, which
+  a builder computes:
+  @itemlist(
+    @item{the indirect symbol table (see
+    @rhombus(ObjectVisitor.set_indirect_symbols)); and},
 
-  More specifically, a symbol is @italic{local} if it is a
-  stab or is not external; it is @italic{undefined} if it is
-  external and its section is @rhombus(#'undefined) or
-  @rhombus(#'prebound); and it is @italic{defined}
-  otherwise. When an object has a dynamic symbol table, all
-  local symbols precede all defined symbols, which precede
-  all undefined symbols.
+    @item{the ranges of the symbol table that hold local,
+    defined, and undefined symbols, which must be in that
+    order.})
+
+  The kind of a symbol is one of these:
+  @itemlist(
+    @item{@bold{Local}, if it is a stab or is not
+    external.},
+
+    @item{@bold{Undefined}, if it is external, and its
+    section is @rhombus(#'undefined) or
+    @rhombus(#'prebound).},
+
+    @item{@bold{Defined}, otherwise.})
 
   A symbol whose section is an @rhombus(Alias, ~class) can
   instead count as undefined, whether or not it is external,
-  since it stands for a symbol defined elsewhere. If the
-  symbols are not already in order, the builder puts such a
-  symbol among the undefined ones, as LLVM's assembler does;
-  decoding accepts either choice, since tools differ.
+  since it stands for a symbol defined elsewhere. Tools
+  differ on this, so decoding accepts either choice. If the
+  symbols are not already in order, a builder puts such a
+  symbol among the undefined ones, as LLVM's assembler does.
+
+  A builder supplies this command if it is needed but
+  missing (see @secref("macho-builder-supplied")).
 }
 
 @doc(
@@ -156,11 +157,17 @@ it, and before the next command (see
     ~tools: tools :: List.of(BuildTool) = []
   )
 ){
-  Visits the platform and minimum OS version that the object
-  was built for (@tt{LC_BUILD_VERSION}), along with the SDK
-  version (where @rhombus(Version(0)) means ``not
-  applicable''), and the versions of any @rhombus(tools)
-  that built it.
+  Visits what the object was built for
+  (@tt{LC_BUILD_VERSION}):
+  @itemlist(
+    @item{the @rhombus(platform), and its minimum OS version
+    @rhombus(min_os);},
+
+    @item{the version of the @rhombus(sdk), where
+    @rhombus(Version(0)) means ``not applicable''; and},
+
+    @item{the versions of any @rhombus(tools) that built
+    it.})
 }
 
 @doc(
@@ -173,10 +180,16 @@ it, and before the next command (see
   Visits the older form of
   @rhombus(ObjectVisitor.build_version), which is used for
   OS versions that predate it (such as macOS versions before
-  10.14). The @rhombus(platform) determines the command's
-  type: @tt{LC_VERSION_MIN_MACOSX},
-  @tt{LC_VERSION_MIN_IPHONEOS}, @tt{LC_VERSION_MIN_TVOS}, or
-  @tt{LC_VERSION_MIN_WATCHOS}.
+  10.14).
+
+  The @rhombus(platform) determines the command's type:
+  @table(
+    [@elem{Platform}, @elem{Command}],
+    [@rhombus(#'macos), @tt{LC_VERSION_MIN_MACOSX}],
+    [@rhombus(#'ios), @tt{LC_VERSION_MIN_IPHONEOS}],
+    [@rhombus(#'tvos), @tt{LC_VERSION_MIN_TVOS}],
+    [@rhombus(#'watchos), @tt{LC_VERSION_MIN_WATCHOS}],
+  )
 }
 
 @doc(
@@ -198,19 +211,21 @@ it, and before the next command (see
 ){
   Visits a command that refers to data elsewhere in the file
   (a @tt{linkedit_data_command}), whose @rhombus(content) is
-  raw bytes. In relocatable objects, the typical
-  @rhombus(type)s are @rhombus(#'data_in_code) and
-  @rhombus(#'linker_optimization_hint).
+  raw bytes.
 
   The @rhombus(type) must be one whose command has this
-  layout; that is, one of @rhombus(#'code_signature),
-  @rhombus(#'segment_split_info),
-  @rhombus(#'function_starts), @rhombus(#'data_in_code),
-  @rhombus(#'dylib_code_sign_drs),
-  @rhombus(#'linker_optimization_hint),
-  @rhombus(#'dyld_exports_trie),
-  @rhombus(#'dyld_chained_fixups), or
-  @rhombus(#'atom_info).
+  layout:
+  @itemlist(
+    @item{@rhombus(#'data_in_code) or
+    @rhombus(#'linker_optimization_hint), which are the
+    typical ones in relocatable objects; or},
+
+    @item{@rhombus(#'atom_info), @rhombus(#'code_signature),
+    @rhombus(#'dyld_chained_fixups),
+    @rhombus(#'dyld_exports_trie),
+    @rhombus(#'dylib_code_sign_drs),
+    @rhombus(#'function_starts), or
+    @rhombus(#'segment_split_info).})
 }
 
 @doc(
@@ -220,14 +235,16 @@ it, and before the next command (see
   )
 ){
   Visits any other command, such as one of type
-  @rhombus(#'uuid), whose @rhombus(content) (the bytes that
-  follow its @tt{cmd} and @tt{cmdsize} fields) is raw.
+  @rhombus(#'uuid). The @rhombus(content) is the raw bytes
+  that follow its @tt{cmd} and @tt{cmdsize} fields.
 
-  The @rhombus(type) must not be that of a command that
-  another method visits, and the length of
-  @rhombus(content) must be a multiple of 4 in a 32-bit
-  object, and of 8 in a 64-bit object, since the size of
-  every load command is.
+  @itemlist(
+    @item{The @rhombus(type) must not be that of a command
+    that another method visits.},
+
+    @item{The length of the @rhombus(content) must be a
+    multiple of 4 in a 32-bit object, and of 8 in a 64-bit
+    one, since the size of every load command is.})
 }
 
 @//=============================================================================
@@ -247,34 +264,41 @@ it, and before the next command (see
   )
 ){
   Visits a section whose contents occupy space in the file,
-  and which is part of the @rhombus(segment) command. The
-  @rhombus(content) is kept as raw bytes, and any
-  relocations, which are the adjustments to make to it once
-  linked, are visited later (see
-  @rhombus(ObjectVisitor.relocations)).
+  and which is part of the @rhombus(segment) command.
 
-  The @rhombus(segment_name) and @rhombus(name) are the
-  names of the section's segment and of the section itself
-  (such as @rhombus(#"__TEXT") and @rhombus(#"__text")),
-  each of which must fit in 16 bytes. The @rhombus(type) and
-  @rhombus(attributes) are the low 8 bits and the high 24
-  bits of the section's flags, where the @rhombus(type) must
-  not be a zero-fill type (see
-  @rhombus(ObjectVisitor.zerofill_section)).
+  @itemlist(
+    @item{The @rhombus(segment_name) and @rhombus(name) are
+    the names of the section's segment and of the section
+    itself (such as @rhombus(#"__TEXT") and
+    @rhombus(#"__text")). Each must fit in 16 bytes.},
 
-  The @rhombus(address) is the section's address; unlike in
-  typical ELF objects, sections in typical Mach-O objects
-  have distinct addresses, which relocations against
-  sections rely on. The @rhombus(alignment) is the section's
-  required alignment, and must be a power of two that fits
-  in the object's address size; it applies both when the
-  section is loaded and (up to the size of a pointer) to the
-  placement of the section's contents within the file.
+    @item{The @rhombus(type) and @rhombus(attributes) are
+    the low 8 bits and the high 24 bits of the section's
+    flags. The @rhombus(type) must not be a
+    @tech{zero-fill type} (see
+    @rhombus(ObjectVisitor.zerofill_section)).},
 
-  The @rhombus(reserved2) is the size of each stub in a
-  @rhombus(#'symbol_stubs) section. It is kept as a plain
-  number for sections of every type, although it is
-  @rhombus(0) in typical sections other than stubs.
+    @item{The @rhombus(address) is the section's address.
+    Unlike in typical ELF objects, sections in typical
+    Mach-O objects have distinct addresses, which
+    relocations against sections rely on.},
+
+    @item{The @rhombus(alignment) must be a power of two
+    that fits in the object's address size. It applies when
+    the section is loaded, and also (up to the size of a
+    pointer) to the placement of the section's contents
+    within the file.},
+
+    @item{The @rhombus(reserved2) is the size of each stub
+    in a @rhombus(#'symbol_stubs) section, which must not be
+    @rhombus(0) unless the section is empty. It is a plain
+    number for sections of every type, although it is
+    typically @rhombus(0) in others.},
+
+    @item{The @rhombus(content) is raw bytes. The
+    adjustments to make to it once linked are visited later,
+    as relocations (see
+    @rhombus(ObjectVisitor.relocations)).})
 }
 
 @doc(
@@ -290,19 +314,20 @@ it, and before the next command (see
   )
 ){
   Visits a section that occupies @rhombus(size) bytes of
-  zeros in memory, but no space in the file; @tt{__bss} is
-  the most common example. The @rhombus(type) must be a
-  zero-fill type: @rhombus(#'zerofill),
-  @rhombus(#'gb_zerofill), or
-  @rhombus(#'thread_local_zerofill). The other arguments are
-  as for @rhombus(ObjectVisitor.section).
+  zeros in memory, but no space in the file. The most common
+  example is @tt{__bss}.
+
+  The @rhombus(type) must be a @tech{zero-fill type}. The
+  other arguments are as for
+  @rhombus(ObjectVisitor.section).
 }
 
 @//=============================================================================
 @section(~tag: "macho-symbols"){Symbols}
 
 The entries of the symbol table (@tt{nlist} or
-@tt{nlist_64}) are visited in order.
+@tt{nlist_64}) are visited in order. Each is an ordinary
+symbol or a stab.
 
 @doc(
   method (v :: ObjectVisitor).symbol(
@@ -315,47 +340,56 @@ The entries of the symbol table (@tt{nlist} or
     ~description: description :: Int.in(0, 0xFFFF) = 0
   )
 ){
-  Visits an ordinary symbol, where the @rhombus(section)
-  says where the symbol is defined:
+  Visits an ordinary symbol.
+
+  The @rhombus(section) says where the symbol is defined:
   @itemlist(
     @item{a section, by what a method returned for it
-    (@tt{N_SECT});},
+    (@tt{N_SECT}), which must be one of the first 255
+    sections, since a symbol's section number has only 8
+    bits;},
 
     @item{@rhombus(#'undefined) (@tt{N_UNDF}), for a symbol
-    that is not defined in the object (or is a common
-    symbol);},
+    that is not defined in the object, or is a common
+    symbol;},
 
     @item{@rhombus(#'absolute) (@tt{N_ABS}), for a symbol
     whose value is not relative to any section;},
 
-    @item{@rhombus(#'prebound) (@tt{N_PBUD}), for a
-    prebound undefined symbol; or},
+    @item{@rhombus(#'prebound) (@tt{N_PBUD}), for a prebound
+    undefined symbol; or},
 
     @item{an @rhombus(Alias, ~class) (@tt{N_INDR}), for a
-    symbol that is the same as the symbol named by the
-    alias.})
+    symbol that is the same as the one that the alias
+    names.})
 
-  The symbol is visible to other objects iff
-  @rhombus(external) is @rhombus(#true) (the @tt{N_EXT}
-  bit). The @rhombus(private_external) corresponds to the
-  @tt{N_PEXT} bit, which marks an external symbol as
-  becoming local once linked. A common symbol is an
-  undefined external symbol whose @rhombus(value) (its size)
-  is nonzero.
+  The @rhombus(value) must fit in the object's address size.
+  What it means depends on the symbol:
+  @itemlist(
+    @item{For a symbol that is defined in a section, it is
+    the symbol's address, which includes the section's.},
 
-  The @rhombus(value) must fit in the object's address size,
-  and for a symbol that is defined in a section, it is the
-  symbol's address (which includes the section's). It must
-  be @rhombus(0) for an alias, whose target's name is stored
-  in place of it. The @rhombus(description) is kept as a
-  plain number (the @tt{n_desc} field), since its meaning
-  depends on the kind of symbol; for instance, it holds
-  flags such as @tt{N_WEAK_DEF} (@rhombus(0x80)) and
-  @tt{N_NO_DEAD_STRIP} (@rhombus(0x20)), and the alignment
-  of a common symbol.
+    @item{For an alias, it must be @rhombus(0), since the
+    target's name is stored in place of it.},
 
-  A symbol can be defined only in one of the first 255
-  sections, since a symbol's section number has only 8 bits.
+    @item{For an undefined external symbol, a nonzero value
+    makes it a common symbol of that size.})
+
+  The other arguments are:
+  @itemlist(
+    @item{@rhombus(external) (@tt{N_EXT}), which says
+    whether the symbol is visible to other objects.},
+
+    @item{@rhombus(private_external) (@tt{N_PEXT}), which
+    marks an external symbol as becoming local once
+    linked.},
+
+    @item{@rhombus(description) (@tt{n_desc}), which is a
+    plain number, since its meaning depends on the kind of
+    symbol. For instance, it holds flags such as
+    @tt{N_WEAK_DEF} (@rhombus(0x80)) and
+    @tt{N_NO_DEAD_STRIP} (@rhombus(0x20)), and the alignment
+    of a common symbol.})
 }
 
 @doc(
@@ -369,14 +403,16 @@ The entries of the symbol table (@tt{nlist} or
 ){
   Visits a symbolic debugging entry (``stab''), which
   describes a source file, function, or the like to a
-  debugger; linkers generate these from DWARF, so they
+  debugger. Linkers generate these from DWARF, so they
   rarely appear in relocatable objects.
 
-  The @rhombus(section_number) is kept as a raw number (the
-  @tt{n_sect} field), since its meaning depends on the
-  @rhombus(type); when it refers to a section, it is the
+  The @rhombus(section_number) is a plain number
+  (@tt{n_sect}), since its meaning depends on the
+  @rhombus(type). When it refers to a section, it is the
   section's position among those of all segment commands,
-  starting from @rhombus(1).
+  from @rhombus(1).
+
+  The @rhombus(value) must fit in the object's address size.
 }
 
 @doc(
@@ -386,26 +422,39 @@ The entries of the symbol table (@tt{nlist} or
       Symbol || Any.of(#'local, #'absolute, #'local_absolute))
   )
 ){
-  Visits the indirect symbols of a section whose type is
-  @rhombus(#'non_lazy_symbol_pointers),
-  @rhombus(#'lazy_symbol_pointers),
-  @rhombus(#'lazy_dylib_symbol_pointers),
-  @rhombus(#'thread_local_variable_pointers), or
-  @rhombus(#'symbol_stubs). Such a section consists of
-  entries that each correspond to a symbol, as recorded in
-  the indirect symbol table. Each entry is the size of a
-  pointer, except in a @rhombus(#'symbol_stubs) section,
-  whose @rhombus(reserved2, ~datum) holds the size of each
-  stub. There must be one of the @rhombus(symbols) for each
-  entry. A section without any entries has none, and is not
-  visited.
+  Visits the indirect symbols of a section that consists of
+  symbol pointers or stubs. Each entry of such a section
+  corresponds to a symbol, which the indirect symbol table
+  records.
 
-  Each of the @rhombus(symbols) is what a method returned
-  for the symbol, or else says that the entry is for a local
-  symbol (@tt{INDIRECT_SYMBOL_LOCAL}), an absolute symbol
-  (@tt{INDIRECT_SYMBOL_ABS}), or a local absolute symbol
-  (both), in which case the entry's contents are already
+  The type of the section determines the size of an entry:
+  @table(
+    [@elem{Section type}, @elem{Entry size}],
+    [@rhombus(#'non_lazy_symbol_pointers), @elem{the size of a pointer}],
+    [@rhombus(#'lazy_symbol_pointers), @elem{the size of a pointer}],
+    [@rhombus(#'lazy_dylib_symbol_pointers), @elem{the size of a pointer}],
+    [@rhombus(#'thread_local_variable_pointers), @elem{the size of a pointer}],
+    [@rhombus(#'symbol_stubs), @elem{the section's @rhombus(~reserved2)}],
+  )
+
+  There must be one of the @rhombus(symbols) for each entry.
+  A section without any entries has none, and is not
+  visited. Sections of other types cannot have any.
+
+  Each of the @rhombus(symbols) is one of the following. If
+  it is not a symbol, the entry's contents are already
   final.
+  @itemlist(
+    @item{a symbol, by what a method returned for it;},
+
+    @item{@rhombus(#'local) (@tt{INDIRECT_SYMBOL_LOCAL}),
+    for a local symbol;},
+
+    @item{@rhombus(#'absolute) (@tt{INDIRECT_SYMBOL_ABS}),
+    for an absolute symbol; or},
+
+    @item{@rhombus(#'local_absolute) (both), for a local
+    absolute symbol.})
 }
 
 @//=============================================================================
@@ -415,36 +464,55 @@ The entries of the symbol table (@tt{nlist} or
   method (v :: ObjectVisitor).relocations(section :: Section)
     :: maybe(RelocationVisitor)
 ){
-  Starts to visit the relocations of a section that has any,
-  which must be one with contents. The result is a visitor
-  for them, or @rhombus(#false) to skip them.
+  Starts to visit the relocations of the @rhombus(section),
+  which has at least one when @rhombus(decode) calls this.
+  The result is a visitor for them, or @rhombus(#false) to
+  skip them.
+
+  The @rhombus(section) must not be a zero-fill one, which
+  has no contents to adjust. A builder can be asked for the
+  relocations of the same section several times, and adds to
+  those that it already has.
 }
 
 @doc(
   class RelocationVisitor():
     nonfinal
-  method (rv :: RelocationVisitor).finish()
 ){
   A @tech(~key: "Mach-O visitor"){visitor} for the
-  relocations of a section, in order, whose
-  @rhombus(RelocationVisitor.finish) method is called after
-  the last of them.
+  relocations of a section, in order.
 
   Each relocation is an instruction to adjust the section's
-  contents at its @rhombus(offset, ~datum), in the manner
-  specified by its processor-specific
-  @rhombus(type, ~datum). The @rhombus(length, ~datum) is
-  the base-2 logarithm of the size of the adjusted value (so
-  that @rhombus(2) means 4 bytes, for instance), although
-  some ARM relocations use it specially; the
-  @rhombus(pc_relative, ~datum) determines whether the value
-  is relative to the program counter.
+  contents. The methods that visit one have these arguments
+  in common:
+  @itemlist(
+    @item{@rhombus(offset, ~datum) is where in the section's
+    contents to make the adjustment. It must fit in 31 bits,
+    except where noted otherwise.},
 
-  Some relocations (such as @tt{ARM64_RELOC_ADDEND},
+    @item{@rhombus(type, ~datum) says how to make it, and is
+    specific to the CPU type.},
+
+    @item{@rhombus(length, ~datum) is the base-2 logarithm
+    of the size of the adjusted value, so @rhombus(2) means
+    4 bytes, for instance. Some ARM relocations use it
+    differently.},
+
+    @item{@rhombus(pc_relative, ~datum) says whether the
+    value is relative to the program counter.})
+
+  Some relocations modify the one that follows or precedes
+  them, such as @tt{ARM64_RELOC_ADDEND},
   @tt{X86_64_RELOC_SUBTRACTOR}, and the various @tt{PAIR}
-  types) modify the relocation that follows or precedes
-  them; this library does not interpret such pairing, and
+  types. This library does not interpret such pairing, and
   leaves it to the order of the relocations.
+}
+
+@doc(
+  method (rv :: RelocationVisitor).finish()
+){
+  Visits the end of the section's relocations, after the
+  last of them.
 }
 
 @doc(
@@ -455,6 +523,16 @@ The entries of the symbol table (@tt{nlist} or
     symbol :: Symbol,
     pc_relative :: Boolean = #false
   )
+){
+  Visits a relocation that refers to a @rhombus(symbol) (an
+  ``external'' @tt{relocation_info}).
+
+  If the object's CPU type is @rhombus(#'x86_64), the
+  @rhombus(offset) can use all 32 bits. In others, the
+  highest bit marks a scattered relocation.
+}
+
+@doc(
   method (rv :: RelocationVisitor).section_relocation(
     offset :: Nat,
     type :: Int.in(0, 15),
@@ -462,6 +540,15 @@ The entries of the symbol table (@tt{nlist} or
     section :: Section,
     pc_relative :: Boolean = #false
   )
+){
+  Visits a relocation that refers to a @rhombus(section) (a
+  @tt{relocation_info} that is not ``external'').
+
+  The @rhombus(offset) is as for
+  @rhombus(RelocationVisitor.symbol_relocation).
+}
+
+@doc(
   method (rv :: RelocationVisitor).number_relocation(
     offset :: Nat,
     type :: Int.in(0, 15),
@@ -470,22 +557,26 @@ The entries of the symbol table (@tt{nlist} or
     pc_relative :: Boolean = #false
   )
 ){
-  Visits an ordinary relocation (a @tt{relocation_info}),
-  which refers to a symbol (an ``external'' relocation), to
-  a section, or to neither.
+  Visits a relocation that refers to neither a symbol nor a
+  section, but has a @rhombus(number) in place of one (the
+  @tt{r_symbolnum} of a @tt{relocation_info} that is not
+  ``external''). The @rhombus(number) can be
+  @itemlist(
+    @item{the addend of an @tt{ARM64_RELOC_ADDEND}
+    relocation;},
 
-  In the last case, the @rhombus(number) (the
-  @tt{r_symbolnum} field) can be @rhombus(0) for an absolute
-  relocation, the addend of an @tt{ARM64_RELOC_ADDEND}
-  relocation, or part of a value in a @tt{PAIR} relocation
-  of an older architecture. When decoding, any relocation
-  that is not external, and that is not of one of those
-  types, refers to a section if its number is that of one.
+    @item{part of a value, in a @tt{PAIR} relocation of an
+    older architecture; or},
 
-  The @rhombus(offset) must fit in 31 bits (since the 32nd
-  bit marks a scattered relocation), except in an object
-  whose CPU type is @rhombus(#'x86_64), where it can use all
-  32 bits.
+    @item{@rhombus(0), for an absolute relocation.})
+
+  When decoding, a relocation that is not of one of the
+  first two kinds refers to a section instead (see
+  @rhombus(RelocationVisitor.section_relocation)) if its
+  number is that of one.
+
+  The @rhombus(offset) is as for
+  @rhombus(RelocationVisitor.symbol_relocation).
 }
 
 @doc(
@@ -499,10 +590,13 @@ The entries of the symbol table (@tt{nlist} or
 ){
   Visits a scattered relocation (a
   @tt{scattered_relocation_info}), which refers to an
-  @rhombus(address) rather than to a symbol or section.
-  Scattered relocations appear in objects for 32-bit
-  architectures, such as i386 and ARM; they cannot appear in
-  an object whose CPU type is @rhombus(#'x86_64).
+  @rhombus(address) rather than to a symbol or section. The
+  @rhombus(offset) must fit in 24 bits.
 
-  The @rhombus(offset) must fit in 24 bits.
+  Scattered relocations appear in objects for 32-bit
+  architectures, such as i386 and ARM. In a file, the
+  highest bit of @tt{r_address} marks them, except in an
+  object whose CPU type is @rhombus(#'x86_64), which cannot
+  have any. There, the bit is part of the offset of another
+  relocation.
 }

@@ -11,19 +11,26 @@
 @docmodule(~open, rhobin/macho/header)
 
 These enumerations are for the arguments of
-@rhombus(ObjectVisitor.set_header).
+@rhombus(ObjectVisitor.set_header). See
+@secref("macho-open-enums") for those that also allow
+numbers.
 
 @doc(
   enum Class
   | macho32
   | macho64
+){
+  An object's word size, which determines whether its magic
+  number is @tt{MH_MAGIC} (@rhombus(#'macho32)) or
+  @tt{MH_MAGIC_64} (@rhombus(#'macho64)).
+}
+
+@doc(
   enum ByteOrder
   | little
   | big
 ){
-  An object's word size (determining whether its magic
-  number is @tt{MH_MAGIC} or @tt{MH_MAGIC_64}) and byte
-  order, respectively.
+  An object's byte order.
 }
 
 @doc(
@@ -45,9 +52,10 @@ These enumerations are for the arguments of
   | powerpc64
   | riscv
 ){
-  A CPU type (@tt{cputype}), where each enumerated symbol
-  corresponds to the @tt{CPU_TYPE_} constant of the same
-  name (in uppercase).
+  A CPU type (@tt{cputype}). Each symbol corresponds to the
+  @tt{CPU_TYPE_} constant of the same name, in uppercase
+  (except that Apple writes @tt{CPU_TYPE_MC680x0} with a
+  lowercase @tt{x}).
 }
 
 @doc(
@@ -83,8 +91,7 @@ These enumerations are for the arguments of
   | sim_support
   | dylib_in_cache
 ){
-  A header flag, where each enumerated symbol corresponds to
-  the @tt{MH_} constant of the same name (in uppercase).
-  Other flags are represented as numbers with exactly one
-  bit set.
+  A header flag. Each symbol corresponds to the @tt{MH_}
+  constant of the same name, in uppercase. Any other flag is
+  a number with exactly one bit set.
 }

@@ -10,15 +10,16 @@
 
 @docmodule(~open, rhobin/macho/symbol)
 
-These are for the arguments of the methods that visit
-symbols (see @secref("macho-symbols")).
+This class and enumeration are for the arguments of the
+methods that visit symbols (see @secref("macho-symbols")).
 
 @doc(
   class Alias(name :: Bytes || ReadableString)
 ){
-  In place of the section that defines a symbol, stands for
-  the symbol of the given @rhombus(name), which the symbol
-  is the same as (@tt{N_INDR}).
+  The target of a symbol that is an alias (@tt{N_INDR}): the
+  symbol that has the given @rhombus(name). It takes the
+  place of the section that defines the symbol in a call of
+  @rhombus(ObjectVisitor.symbol).
 }
 
 @doc(
@@ -57,9 +58,11 @@ symbols (see @secref("macho-symbols")).
   | ecoml
   | leng
 ){
-  The type of a stab (its entire @tt{n_type}, which always
-  has one of the @tt{N_STAB} bits set), as visited by
-  @rhombus(ObjectVisitor.stab), where each enumerated symbol
-  corresponds to the @tt{N_} constant of the same name (in
-  uppercase).
+  The type of a stab, for @rhombus(ObjectVisitor.stab). This
+  is its entire @tt{n_type}, which always has one of the
+  @tt{N_STAB} bits set.
+
+  Each symbol corresponds to the @tt{N_} constant of the
+  same name, in uppercase. Any other type is a number (see
+  @secref("macho-open-enums")).
 }

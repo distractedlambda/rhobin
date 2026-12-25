@@ -1,6 +1,7 @@
 #lang rhombus/scribble/manual
 
 @(import:
+    "../table.rhm" open
     meta_label:
       rhobin/macho/section open
       rhobin/macho/visitor open
@@ -11,7 +12,8 @@
 @docmodule(~open, rhobin/macho/section)
 
 These enumerations are for the arguments of the methods that
-visit sections (see @secref("macho-sections")).
+visit sections (see @secref("macho-sections")). Both also
+allow numbers, as @secref("macho-open-enums") describes.
 
 @doc(
   enum SectionType
@@ -40,14 +42,21 @@ visit sections (see @secref("macho-sections")).
   | thread_local_init_function_pointers
   | init_func_offsets
 ){
-  A section type (the low 8 bits of a section's flags),
-  where each enumerated symbol corresponds to the @tt{S_}
-  constant of the same name (in uppercase), with the
-  exceptions of @rhombus(#'four_byte_literals),
-  @rhombus(#'eight_byte_literals), and
-  @rhombus(#'sixteen_byte_literals), which correspond to
-  @tt{S_4BYTE_LITERALS}, @tt{S_8BYTE_LITERALS}, and
-  @tt{S_16BYTE_LITERALS}.
+  A section type (the low 8 bits of a section's flags).
+  Each symbol corresponds to the @tt{S_} constant of the
+  same name, in uppercase, except for these:
+  @table(
+    [@elem{Symbol}, @elem{Constant}],
+    [@rhombus(#'four_byte_literals), @tt{S_4BYTE_LITERALS}],
+    [@rhombus(#'eight_byte_literals), @tt{S_8BYTE_LITERALS}],
+    [@rhombus(#'sixteen_byte_literals), @tt{S_16BYTE_LITERALS}],
+  )
+
+  The types @rhombus(#'zerofill), @rhombus(#'gb_zerofill),
+  and @rhombus(#'thread_local_zerofill) are the
+  @deftech{zero-fill types}, whose sections have no contents
+  in the file (see
+  @rhombus(ObjectVisitor.zerofill_section)).
 }
 
 @doc(
@@ -64,9 +73,9 @@ visit sections (see @secref("macho-sections")).
   | no_toc
   | pure_instructions
 ){
-  A section attribute, where each enumerated symbol
-  corresponds to the @tt{S_ATTR_} constant of the same name
-  (in uppercase). Other attributes are represented as
-  numbers with exactly one bit set, which must be among the
-  high 24 bits of the section's flags.
+  A section attribute. Each symbol corresponds to the
+  @tt{S_ATTR_} constant of the same name, in uppercase. Any
+  other attribute is a number with exactly one bit set,
+  which must be among the high 24 bits of the section's
+  flags.
 }
