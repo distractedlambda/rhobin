@@ -1,6 +1,7 @@
 #lang rhombus/scribble/manual
 
 @(import:
+    "../table.rhm" open
     meta_label:
       rhobin/disasm/decode open
       rhobin/disasm/target open
@@ -11,8 +12,8 @@
 
 @docmodule(~open, rhobin/disasm/target)
 
-These enumerations are for the arguments of
-@rhombus(ListingVisitor.set_target).
+These enumerations describe what is disassembled, as in the
+arguments of @rhombus(ListingVisitor.set_target).
 
 @doc(
   enum Arch
@@ -20,11 +21,14 @@ These enumerations are for the arguments of
   | x86_64
   | x86
 ){
-  An instruction-set architecture: AArch64
-  (@rhombus(#'aarch64)), which
-  @rhombusmodname(rhobin/aarch64) decodes, or x86 in its
-  64-bit (@rhombus(#'x86_64)) or 32-bit (@rhombus(#'x86))
-  mode, which @rhombusmodname(rhobin/x86) decodes.
+  The architecture of code:
+
+  @table(
+    [@elem{Value}, @elem{Architecture}, @elem{Decoder}],
+    [@rhombus(#'aarch64), @elem{AArch64 (arm64)}, @rhombusmodname(rhobin/aarch64)],
+    [@rhombus(#'x86_64), @elem{x86 in its 64-bit mode}, @rhombusmodname(rhobin/x86)],
+    [@rhombus(#'x86), @elem{x86 in its 32-bit mode}, @rhombusmodname(rhobin/x86)],
+  )
 }
 
 @doc(
@@ -33,8 +37,12 @@ These enumerations are for the arguments of
   | macho
   | raw
 ){
-  What is disassembled: an ELF object (@rhombus(#'elf)), a
-  Mach-O object (@rhombus(#'macho)), or raw code
-  (@rhombus(#'raw)), as given to
-  @rhombus(disassemble_raw).
+  The format of what is disassembled:
+
+  @table(
+    [@elem{Value}, @elem{Format}],
+    [@rhombus(#'elf), @elem{an ELF object}],
+    [@rhombus(#'macho), @elem{a Mach-O object}],
+    [@rhombus(#'raw), @elem{raw code, as given to @rhombus(disassemble_raw)}],
+  )
 }

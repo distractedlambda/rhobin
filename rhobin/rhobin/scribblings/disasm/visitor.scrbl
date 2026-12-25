@@ -1,6 +1,7 @@
 #lang rhombus/scribble/manual
 
 @(import:
+    "../table.rhm" open
     meta_label:
       rhobin/aarch64/visitor.Quirk
       rhobin/disasm/assembly open
@@ -10,6 +11,7 @@
       rhobin/disasm/text open
       rhobin/disasm/visitor open
       rhobin/elf/header open
+      rhobin/elf/section open
       rhobin/elf/symbol open
       rhobin/elf/visitor.ObjectVisitor
       rhobin/macho/command open
@@ -25,33 +27,46 @@
     nonfinal
 ){
   A @tech(~key: "disassembly visitor"){visitor} for an
-  object (or raw code), whose methods this section
-  describes. By default, a method that is specific to a
-  format calls the general method that it is documented
-  with, if any, and returns its result. Every other method
-  does nothing and returns @rhombus(#false), except that
-  @rhombus(ListingVisitor.finish) returns @rhombus(#void).
-
-  The annotations that are shown for the arguments of a
-  method are those of the arguments that
-  @rhombus(disassemble) and @rhombus(disassemble_raw) pass,
-  which always include every argument, and that the printers
-  require; the methods of @rhombus(ListingVisitor, ~class)
-  and @rhombus(SectionVisitor, ~class) themselves accept
-  anything. Arguments without annotations are what the
-  visitor returned for a section or symbol.
+  object or raw code. @secref("disasm-visitors") describes
+  what its methods have in common.
 }
+
+@doc(
+  method (lv :: ListingVisitor).finish()
+){
+  Visits the end, after everything else.
+  @rhombus(disassemble) and @rhombus(disassemble_raw) return
+  whatever this method does.
+}
+
+@//=============================================================================
+@section(~tag: "disasm-visiting-targets"){Targets}
 
 @doc(
   method (lv :: ListingVisitor).set_target(
     format :: Format,
     arch :: Arch
   )
+){
+  Visits what is disassembled, before everything else: its
+  format, and the architecture of its code.
+}
+
+@doc(
   method (lv :: ListingVisitor).set_elf_target(
     arch :: Arch,
     ~cls: cls :: Any.of(#'elf32, #'elf64) = #'elf64,
     ~byte_order: byte_order :: Any.of(#'little, #'big) = #'little
   )
+){
+  Visits the target of an ELF object. By default, calls
+  @rhombus(ListingVisitor.set_target) with @rhombus(#'elf).
+
+  The @rhombus(cls) and @rhombus(byte_order) are those of
+  the object's header (see @secref("elf-visitor")).
+}
+
+@doc(
   method (lv :: ListingVisitor).set_macho_target(
     arch :: Arch,
     ~cls: cls :: Any.of(#'macho32, #'macho64) = #'macho64,
@@ -59,15 +74,13 @@
     ~flags: flags :: Set = Set{}
   )
 ){
-  Visits what is disassembled, before everything else. An
-  ELF or Mach-O object is visited with the method for its
-  format, which calls @rhombus(ListingVisitor.set_target) by
-  default, and raw code is visited with
-  @rhombus(ListingVisitor.set_target) itself.
+  Visits the target of a Mach-O object. By default, calls
+  @rhombus(ListingVisitor.set_target) with
+  @rhombus(#'macho).
 
   The @rhombus(cls), @rhombus(byte_order), and
   @rhombus(flags) are those of the object's header (see
-  @secref("elf-visitor") and @secref("macho-object")).
+  @secref("macho-object")).
 }
 
 @doc(
@@ -77,23 +90,24 @@
     ~sdk: sdk :: Version = Version(0),
     ~tools: tools :: List.of(BuildTool) = []
   )
+){
+  Visits a platform that a Mach-O object is for
+  (@tt{LC_BUILD_VERSION}), with the versions of the
+  operating system, the SDK, and the tools, as in
+  @secref("macho-object").
+}
+
+@doc(
   method (lv :: ListingVisitor).macho_version_min(
     platform :: VersionMinPlatform,
     min_os :: Version,
     ~sdk: sdk :: Version = Version(0)
   )
 ){
-  Visits a platform that a Mach-O object is for, with the
-  versions of the operating system and SDK, as in
+  Visits a platform that a Mach-O object is for, in the
+  older form that has a load command for each platform (such
+  as @tt{LC_VERSION_MIN_MACOSX}), as in
   @secref("macho-object").
-}
-
-@doc(
-  method (lv :: ListingVisitor).finish()
-){
-  Visits the end, after everything else.
-  @rhombus(disassemble) and @rhombus(disassemble_raw) return
-  whatever this method does.
 }
 
 @//=============================================================================
@@ -108,19 +122,24 @@
     ~code: code :: Boolean = #false
   )
 ){
-  Visits a section, where @rhombus(name) is its name as
-  tools print it: the segment's name and the section's name
-  with a comma between them (as in @tt{__TEXT,__text}) for
-  Mach-O, and just the section's name otherwise. The result
-  stands for the section.
+  Visits a section. The result stands for the section.
 
-  The @rhombus(index) is that of the section in the object,
-  counting from @rhombus(0). For ELF, it counts all sections
-  but the ``null'' one, including those that are not
-  visited, so it is one less than ELF's own section index.
-  The @rhombus(address) and @rhombus(size) are the
-  section's address and its size in memory, and
-  @rhombus(code) says whether it is a @tech{code section}.
+  @itemlist(
+    @item{The @rhombus(name) is as tools print it. For
+    Mach-O, it is the segment's name and the section's name
+    with a comma between them, as in @tt{__TEXT,__text}.},
+
+    @item{The @rhombus(index) is that of the section in the
+    object, counting from @rhombus(0). For ELF, it counts
+    all sections but the ``null'' one, including those that
+    are not visited, so it is one less than ELF's own
+    section index.},
+
+    @item{The @rhombus(address) and @rhombus(size) are the
+    section's address and its size in memory.},
+
+    @item{The @rhombus(code) argument says whether it is a
+    @tech{code section}.})
 }
 
 @doc(
@@ -135,16 +154,21 @@
     ~entry_size: entry_size :: Nat = 0,
     ~code: code :: Boolean = #false
   )
-  method (lv :: ListingVisitor).set_elf_link(section, link)
 ){
-  Visits a section of an ELF object, and later, the section
-  that it links to, if that is visited, too. The former
-  calls @rhombus(ListingVisitor.section) by default.
+  Visits a section of an ELF object. By default, calls
+  @rhombus(ListingVisitor.section).
 
   The additional arguments are as for
   @rhombus(ObjectVisitor.section), except that the
   @rhombus(type) is @rhombus(#'nobits) for a section without
   contents.
+}
+
+@doc(
+  method (lv :: ListingVisitor).set_elf_link(section, link)
+){
+  Visits the link from one ELF section to another
+  (@tt{sh_link}), if both are visited.
 }
 
 @doc(
@@ -161,9 +185,12 @@
     ~code: code :: Boolean = #false
   )
 ){
-  Visits a section of a Mach-O object, and by default, calls
-  @rhombus(ListingVisitor.section) with its full name. The
-  additional arguments are as in @secref("macho-object").
+  Visits a section of a Mach-O object. By default, calls
+  @rhombus(ListingVisitor.section) with its full name, such
+  as @tt{__TEXT,__text}.
+
+  The additional arguments are as in
+  @secref("macho-object").
 }
 
 @//=============================================================================
@@ -178,11 +205,14 @@
 ){
   Visits a symbol. The result stands for the symbol.
 
-  The @rhombus(location) is where the symbol's label is, or
-  @rhombus(#false) for a symbol without a label (see
-  @secref("disasm-lines")). The @rhombus(address) is the
-  symbol's address, or @rhombus(#false) for one that is not
-  defined in the object, or that has yet to be allocated.
+  @itemlist(
+    @item{The @rhombus(location) is where the symbol's label
+    is, or @rhombus(#false) for a symbol without one (see
+    @secref("disasm-lines")).},
+
+    @item{The @rhombus(address) is the symbol's address, or
+    @rhombus(#false) for a symbol that is not defined in the
+    object, or that has yet to be allocated.})
 }
 
 @doc(
@@ -198,6 +228,18 @@
     ~visibility: visibility :: SymbolVisibility = #'default,
     ~other: other :: Byte = 0
   )
+){
+  Visits a symbol of an ELF object. By default, calls
+  @rhombus(ListingVisitor.symbol).
+
+  The @rhombus(section) that defines the symbol is what this
+  visitor returned for it, or @rhombus(#false) if the
+  section is not visited (such as a string table).
+  Otherwise, it and the additional arguments are as in
+  @secref("elf-visitor").
+}
+
+@doc(
   method (lv :: ListingVisitor).macho_symbol(
     name :: ImmutableBytes,
     ~location: location :: maybe(Location) = #false,
@@ -209,15 +251,14 @@
     ~description: description :: Nat = 0
   )
 ){
-  Visits a symbol of an ELF or Mach-O object, and by
-  default, calls @rhombus(ListingVisitor.symbol).
+  Visits a symbol of a Mach-O object. By default, calls
+  @rhombus(ListingVisitor.symbol).
 
-  The additional arguments are as in
-  @secref("elf-visitor") and @secref("macho-object"), where
-  the @rhombus(section) that defines a symbol is what this
-  visitor returned for it, or @rhombus(#false) if the
-  section is not visited (such as a string table). Debugging
-  symbols (``stabs'') of Mach-O objects are not visited.
+  The @rhombus(section) that defines the symbol is what this
+  visitor returned for it. Otherwise, it and the additional
+  arguments are as in @secref("macho-object").
+
+  Debugging symbols (``stabs'') are not visited.
 }
 
 @doc(
@@ -227,10 +268,13 @@
     ~comdat: comdat :: Boolean = #true
   )
 ){
-  Visits a section group of an ELF object, which is
-  identified by the symbol @rhombus(signature), and has the
-  sections @rhombus(members) (leaving out those that are not
-  visited, such as relocation sections).
+  Visits a section group of an ELF object, which the symbol
+  @rhombus(signature) identifies.
+
+  The @rhombus(members) are its sections, without those that
+  are not visited, such as relocation sections. The
+  @rhombus(comdat) argument says whether it is a COMDAT
+  group.
 }
 
 @doc(
@@ -238,10 +282,12 @@
     symbols :: List
   )
 ){
-  Visits the address-significance table of an ELF object (a
-  section of type @tt{SHT_LLVM_ADDRSIG}, which is also
-  visited as a section), which lists symbols whose addresses
-  matter to the program.
+  Visits the address-significance table of an ELF object,
+  which lists the symbols whose addresses matter to the
+  program.
+
+  The table is a section of type @tt{SHT_LLVM_ADDRSIG},
+  which is also visited as a section.
 }
 
 @doc(
@@ -251,9 +297,11 @@
   )
 ){
   Visits the indirect symbols of a Mach-O section of symbol
-  pointers or stubs, one for each of its entries. Each is a
-  symbol, or @rhombus(#'local), @rhombus(#'absolute), or
-  @rhombus(#'local_absolute) for an entry without one.
+  pointers or stubs, one for each of the section's entries.
+
+  Each is a symbol, or @rhombus(#'local),
+  @rhombus(#'absolute), or @rhombus(#'local_absolute) for an
+  entry without one.
 }
 
 @//=============================================================================
@@ -272,10 +320,12 @@
   class SectionVisitor():
     nonfinal
 ){
-  A visitor for the lines of a section, whose methods do
-  nothing by default, and whose results are ignored. Each
-  method for a line receives the line's @rhombus(offset)
-  from the start of the section, and its @rhombus(address).
+  A @tech(~key: "disassembly visitor"){visitor} for the
+  @tech{lines} of a section.
+
+  Each method for a line receives the line's
+  @rhombus(offset, ~datum) from the start of the section,
+  and its @rhombus(address, ~datum).
 }
 
 @doc(
@@ -285,9 +335,98 @@
     symbol
   )
 ){
-  Visits the label of a symbol, which precedes the
+  Visits the label of a @rhombus(symbol), which precedes the
   instruction or data at the same offset.
 }
+
+@doc(
+  method (sv :: SectionVisitor).data(
+    offset :: Nat,
+    address :: Nat,
+    size :: Nat,
+    bytes :: maybe(ImmutableBytes),
+    relocations :: List.of(Relocation),
+    refs :: List.of(Ref)
+  )
+){
+  Visits @rhombus(size) bytes that are not instructions. The
+  @rhombus(bytes) are @rhombus(#false) in a section without
+  contents.
+
+  In a @tech{code section}, these are the ranges that the
+  object marks as data, and any bytes that do not make up a
+  whole AArch64 word. In any other section, they are all of
+  the section's bytes, split at its labels.
+
+  The @rhombus(relocations) are those that apply to the
+  bytes, in order of offset. The @rhombus(refs) express
+  those that have a symbolic form, such as the pointers of a
+  table.
+}
+
+@doc(
+  method (sv :: SectionVisitor).trailing_relocations(
+    relocations :: List.of(Relocation)
+  )
+){
+  Visits the relocations at the end of the section or past
+  it, which apply to no line, such as an @tt{R_X86_64_NONE}
+  that merely refers to a symbol.
+
+  This method is called after all lines, and only if there
+  are any such relocations.
+}
+
+@doc(
+  method (sv :: SectionVisitor).finish()
+){
+  Visits the end of the section, after everything else in
+  it.
+}
+
+@//=============================================================================
+@section(~tag: "disasm-visiting-instructions"){Instructions}
+
+The methods for instructions have these arguments in common:
+@itemlist(
+  @item{The @rhombus(relocations, ~datum) are those that
+  apply to the instruction's bytes, in order of offset.},
+
+  @item{The @rhombus(refs, ~datum) are the replacements of
+  the instruction's fields, one for each relocation that has
+  a symbolic form. A relocation has none if its type has
+  none in LLVM's syntax (such as
+  @tt{R_AARCH64_TLSDESC_CALL}), or if it does not fit the
+  instruction (such as a branch relocation on an instruction
+  that is not a branch).},
+
+  @item{The @rhombus(target, ~datum) is the location of the
+  instruction's PC-relative target, or @rhombus(#false) if
+  it has none, or if one of the @rhombus(refs, ~datum)
+  replaces it.})
+
+The operands are those that are encoded, @italic{without}
+symbolization. A visitor that needs symbolic operands can
+apply the @rhombus(refs, ~datum) to them itself, as the
+printers do.
+
+An instruction can have a target if it is one of these:
+@itemlist(
+  @item{for AArch64, a branch, an @tt{adr} or @tt{adrp}, or
+  a literal load; or},
+
+  @item{for x86, a branch, or an instruction with a
+  RIP-relative memory operand.})
+
+What the target's location is relative to depends on what is
+disassembled:
+
+@table(
+  [@elem{Format}, @elem{Section of the location}],
+  [@elem{ELF}, @elem{the instruction's own, where an unrelocated target must be, although it can be outside the section's bounds}],
+  [@elem{Mach-O}, @elem{the one that holds the target's address (@rhombus(target, ~datum) is @rhombus(#false) if there is none)}],
+  [@elem{Raw code}, @elem{the code, even if the target is outside it}],
+)
 
 @doc(
   method (sv :: SectionVisitor).aarch64_instruction(
@@ -301,6 +440,14 @@
     refs :: List.of(Ref),
     target :: maybe(Location)
   )
+){
+  Visits an AArch64 instruction. The @rhombus(word),
+  @rhombus(opcode), @rhombus(operands), and @rhombus(quirk)
+  are those that an instruction visitor of
+  @rhombusmodname(rhobin/aarch64/visitor) receives.
+}
+
+@doc(
   method (sv :: SectionVisitor).x86_instruction(
     offset :: Nat,
     address :: Nat,
@@ -313,36 +460,10 @@
     target :: maybe(Location)
   )
 ){
-  Visits an instruction for AArch64 or x86, whose
-  @rhombus(word), @rhombus(opcode), @rhombus(operands), and
-  so on are those that an instruction visitor of
-  @rhombusmodname(rhobin/aarch64/visitor) or
-  @rhombusmodname(rhobin/x86/visitor) receives; in
-  particular, the @rhombus(operands) are those that are
-  encoded, @italic{without} symbolization.
-
-  The @rhombus(relocations) are those that apply to the
-  instruction's bytes, in order of offset, and the
-  @rhombus(refs) are the replacements of its fields, one for
-  each relocation that has a symbolic form. A relocation
-  with no @rhombus(Ref, ~class) is one whose type has no
-  symbolic form in LLVM's syntax (such as
-  @tt{R_AARCH64_TLSDESC_CALL}), or one that does not fit its
-  instruction (such as a branch relocation on an instruction
-  that is not a branch).
-
-  The @rhombus(target) is the location of the instruction's
-  PC-relative target, if it has one that no reference
-  replaces: that of a branch, an @tt{adr} or @tt{adrp}, or a
-  literal load for AArch64, and that of a branch or a
-  RIP-relative memory operand for x86. In an ELF object, the
-  location is always in the instruction's own section (where
-  an unrelocated target must be), but possibly outside its
-  bounds; in a Mach-O object, it is in the section that
-  holds the target's address, and the @rhombus(target) is
-  @rhombus(#false) when no section does; and in raw code, it
-  is relative to the start of the code, even when it is
-  outside the code.
+  Visits an x86 instruction. The @rhombus(bytes),
+  @rhombus(mnemonic), @rhombus(operands), and
+  @rhombus(encoding) are those that an instruction visitor
+  of @rhombusmodname(rhobin/x86/visitor) receives.
 }
 
 @doc(
@@ -356,46 +477,4 @@
   Visits bytes in code that do not encode an instruction
   that the decoder knows. For AArch64, they are a
   little-endian word.
-}
-
-@doc(
-  method (sv :: SectionVisitor).data(
-    offset :: Nat,
-    address :: Nat,
-    size :: Nat,
-    bytes :: maybe(ImmutableBytes),
-    relocations :: List.of(Relocation),
-    refs :: List.of(Ref)
-  )
-){
-  Visits bytes that are not instructions, of which there are
-  @rhombus(size): the @rhombus(bytes) themselves, or
-  @rhombus(#false) in a section without contents. In a
-  @tech{code section}, these are the ranges that the object
-  marks as data, and bytes that do not make up a whole
-  instruction; in any other section, they are all of the
-  section's bytes, split at its labels.
-
-  The @rhombus(relocations) are those that apply to the
-  bytes, in order of offset, and the @rhombus(refs) express
-  those that have a symbolic form, such as the pointers of a
-  table.
-}
-
-@doc(
-  method (sv :: SectionVisitor).trailing_relocations(
-    relocations :: List.of(Relocation)
-  )
-){
-  Visits the relocations at the end of the section or past
-  it, which apply to no line (such as an
-  @tt{R_X86_64_NONE} that merely refers to a symbol), after
-  all lines. This method is called only if there are any.
-}
-
-@doc(
-  method (sv :: SectionVisitor).finish()
-){
-  Visits the end of the section, after everything else in
-  it.
 }
