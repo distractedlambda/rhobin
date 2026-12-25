@@ -100,7 +100,8 @@ call it directly. Follow these rules in a new visitor:
     prints a value (such as `#'trunc`) fail.
   - The llvm tests also check the builders' bitcode against LLVM itself (`opt -passes=verify`
     and `llvm-dis`), and the text printer's IR too (reassembling its text with `llvm-as` and
-    comparing what `llvm-dis` prints), when those tools are on `PATH`, and silently skip
+    comparing what `llvm-dis` prints), and data layouts against `llvm-as` and `opt` (which show
+    the sizes and alignments of random types), when those tools are on `PATH`, and silently skip
     those checks otherwise.
     The LLVM libraries follow the bitcode of one LLVM release (currently 23, whose
     `LLVMBitCodes.h` the `codes.rhm` of `rhobin-llvm-common-lib` mirrors), so use tools of that

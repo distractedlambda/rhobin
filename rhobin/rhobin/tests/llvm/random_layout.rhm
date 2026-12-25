@@ -1,0 +1,136 @@
+#lang rhombus/static
+
+// Random data layouts, as strings, and types, for the tests of data layouts.
+
+import:
+  "random.rhm" open
+  rhobin/llvm
+  rhombus/random open
+
+export:
+  random_layout
+  mutate
+  random_type
+
+fun one_in(rnd :: Random, n :: PosInt) :: Boolean:
+  rnd.random(n) == 0
+
+fun random_list(rnd :: Random, max :: Nat, make :: Function.of_arity(0)) :: List:
+  for List (_ in 0 .. rnd.random(max + 1)): make()
+
+fun random_width(rnd :: Random) :: PosInt:
+  if one_in(rnd, 3)
+  | 1 + rnd.random(300)
+  | pick(rnd, [1, 8, 16, 24, 32, 48, 64, 80, 96, 128, 160, 256, 512])
+
+// The specifications of a layout, separated by `-`. Any that are given again
+// replace the former ones. Unless `p0`, address space 0 is left alone.
+fun random_layout(rnd :: Random, ~p0: p0 :: Boolean = #true) :: String:
+  fun alignments(~max: max :: PosInt = 256) :: String:
+    def abi = pick(rnd, [8, 16, 32, 64, 128, 256].filter(~keep: fun(a :: Int): a <= max))
+    ":" +& abi
+      ++ (if one_in(rnd, 2) | "" | ":" +& abi * pick(rnd, [1, 1, 2, 4, 128]))
+  fun addrspace() :: Nat: pick(rnd, [1, 2, 3, 7, 0xFFFFFF])
+  fun pointer() :: String:
+    def zero = p0 && one_in(rnd, 3)
+    def flags:
+      if zero
+      | pick(rnd, ["", "", "z", "o"])
+      | pick(rnd, ["", "", "", "z", "o", "u", "e", "ue", "eo", "uo", "zeu"])
+    def as = if zero | pick(rnd, ["", "0", "00"]) | to_string(addrspace())
+    // Names are unique unless they clash by chance.
+    def name = if one_in(rnd, 4) | "(n" +& rnd.random(1000) +& ")" | ""
+    def bits = pick(rnd, [16, 20, 32, 64, 128, 160])
+    def index = pick(rnd, [":" +& bits, ":16", ":" +& 1 + rnd.random(bits)])
+    def aligned = alignments()
+    String.append(
+      "p", flags, as, name, ":", to_string(bits), aligned,
+      if aligned.split(":").length() == 2 && one_in(rnd, 2) | index | "")
+  fun spec() :: String:
+    match rnd.random(18)
+    | 0: pick(rnd, ["e", "E"])
+    | 1: "m:" +& pick(rnd, ["e", "l", "o", "m", "w", "x", "a"])
+    | 2 || 3 || 4: pointer()
+    | 5 || 6 || 7:
+        def n = random_width(rnd)
+        "i" +& n ++ alignments(~max: if n == 8 | 8 | 256)
+    | 8 || 9:
+        "f" +& pick(rnd, [16, 32, 64, 80, 128, random_width(rnd)]) ++ alignments()
+    | 10 || 11: "v" +& random_width(rnd) ++ alignments()
+    | 12: "a" +& pick(rnd, [alignments(), ":0", "0:0:64", "0" ++ alignments()])
+    | 13:
+        "n"
+          ++ String.join(
+               [pick(rnd, [8, 256, 300]), random_width(rnd)].map(to_string),
+               ":")
+    | 14: pick(rnd, ["S", "Fi", "Fn"]) +& pick(rnd, ["8", "32", "128", "32768"])
+    | 15: pick(rnd, ["P", "A", "G"]) +& pick(rnd, [0, addrspace()])
+    | 16: "ni:" +& addrspace() ++ (if one_in(rnd, 2) | "" | ":" +& addrspace())
+    | 17: pick(rnd, ["ve", "s:0", "s"])
+  String.join(random_list(rnd, 14, spec), "-")
+
+// `layout` with a few characters changed, which often makes it malformed.
+fun mutate(rnd :: Random, layout :: String) :: String:
+  def chars = "--::00123689aefimnopsuvzAEFGPS()x+ "
+  for values(s :: String = layout) (_ in 0 ..= rnd.random(2)):
+    def i = rnd.random(s.length() + 1)
+    def c = chars.substring(rnd.random(chars.length()) ..).substring(..1)
+    def after = s.substring(i ..)
+    match rnd.random(3)
+    | 0: s.substring(..i) ++ c ++ after
+    | ~else:
+        def rest = if after == "" | "" | after.substring(1 ..)
+        s.substring(..i) ++ (if one_in(rnd, 2) | c | "") ++ rest
+
+def floats:
+  [#'half, #'bfloat, #'float, #'double, #'x86_fp80, #'fp128, #'ppc_fp128]
+
+def target_types :: List.of(llvm.TargetExtType):
+  def scalable = llvm.VectorType(3, llvm.i16, ~scalable: #true)
+  [
+    llvm.TargetExtType("spirv.Event"), llvm.TargetExtType("spirv.Image", [#'float], [1]),
+    llvm.TargetExtType("spirv.Type", [], [1, 7, 16]),
+    llvm.TargetExtType("spirv.Type", [], [1, 0, 16]),
+    llvm.TargetExtType("spirv.Type", [], [1, 0x20000001, 24]),
+    llvm.TargetExtType("spirv.Padding", [], [5]), llvm.TargetExtType("spirv.Literal", [], [5]),
+    llvm.TargetExtType("dx.Padding", [], [3]), llvm.TargetExtType("dx.Texture"),
+    llvm.TargetExtType("aarch64.svcount"),
+    llvm.TargetExtType("riscv.vector.tuple", [scalable], [3]),
+    llvm.TargetExtType(
+      "riscv.vector.tuple", [llvm.VectorType(16, llvm.i8, ~scalable: #true)], [2]),
+    llvm.TargetExtType("amdgcn.named.barrier", [], [1]), llvm.TargetExtType("amdgpu.stridemark"),
+    llvm.TargetExtType("llvm.test.vectorelement"), llvm.TargetExtType("wasm.externref"),
+    llvm.TargetExtType("custom")]
+
+// A type that an array or struct can have as an element, which mostly has a
+// size. Unless `targets`, it has no target extension types.
+fun random_type(
+  rnd :: Random, depth :: Nat = 3,
+  ~targets: targets :: Boolean = #true,
+) :: llvm.Type:
+  fun element() :: llvm.Type: random_type(rnd, depth - 1, ~targets: targets)
+  fun scalar():
+    match rnd.random(6)
+    | 0 || 1: llvm.IntType(random_width(rnd))
+    | 2: llvm.ByteType(random_width(rnd))
+    | 3: llvm.PtrType(pick(rnd, [0, 1, 2, 3, 7, 9]))
+    | ~else: pick(rnd, floats)
+  fun vector() :: llvm.VectorType:
+    def element:
+      if targets && one_in(rnd, 12)
+      | llvm.TargetExtType("llvm.test.vectorelement")
+      | scalar()
+    llvm.VectorType(1 + rnd.random(20), element, ~scalable: one_in(rnd, 4))
+  def packed = one_in(rnd, 4)
+  match rnd.random(if depth == 0 | 5 | 10)
+  | 0 || 1 || 2: scalar()
+  | 3: vector()
+  | 4: (if targets && one_in(rnd, 2) | pick(rnd, target_types) | scalar())
+  | 5 || 6: llvm.ArrayType(rnd.random(6), element())
+  | 7:
+      def v = vector()
+      llvm.StructType(for List (_ in 0 ..= rnd.random(4)): v, ~packed: packed)
+  | ~else:
+      llvm.StructType(
+        random_list(rnd, 6, element),
+        ~packed: packed)

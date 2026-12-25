@@ -19,8 +19,8 @@ def libraries :: Map.of(String, List.of(String)):
     "jitlink": ["elf", "linker", "macho"],
     "llvm":
       [
-        "attribute", "builder", "debug_info", "decode", "dwarf", "function_visitor", "global",
-        "handle", "module_visitor", "operation", "text", "type",
+        "attribute", "builder", "data_layout", "debug_info", "decode", "dwarf", "function_visitor",
+        "global", "handle", "module_visitor", "operation", "text", "type",
       ],
     "macho": ["builder", "command", "decode", "handle", "header", "section", "symbol", "visitor"],
     "x86": ["decode", "encoding", "field", "operand", "register", "text", "visitor"],

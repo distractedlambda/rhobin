@@ -2,6 +2,7 @@
 
 @(import:
     meta_label:
+      rhobin/llvm/data_layout open
       rhobin/llvm/module_visitor open
       rhobin/llvm/type open
       rhombus open)
@@ -195,7 +196,12 @@ does not allow.
   vector; and only @tt{aarch64.svcount} and
   @tt{riscv.vector.tuple} are scalable, as for
   @rhombus(ModuleVisitor.const_gep). A type of any other
-  name has none of these properties.
+  name has none of these properties. LLVM likewise gives the
+  types of some names a size (see
+  @rhombus(DataLayout, ~class)): those above (other than
+  @tt{spirv.IntegralConstant} and @tt{spirv.Literal}), any
+  other whose name starts with @tt{spirv.} or @tt{dx.}, and
+  @tt{amdgcn.named.barrier}.
 
   LLVM also requires the types of some names to have
   particular numbers of parameters: @tt{aarch64.svcount} has

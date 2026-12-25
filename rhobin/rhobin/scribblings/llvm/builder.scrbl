@@ -3,6 +3,7 @@
 @(import:
     meta_label:
       rhobin/llvm/builder open
+      rhobin/llvm/data_layout open
       rhobin/llvm/decode open
       rhobin/llvm/function_visitor open
       rhobin/llvm/handle open
@@ -94,7 +95,7 @@ definition), which LLVM's verifier (e.g., @tt{opt
       out :: Port.Output,
       ~source_filename: source_filename :: Bytes || ReadableString = #"",
       ~triple: triple :: String = "",
-      ~datalayout: datalayout :: String = "")
+      ~datalayout: datalayout :: maybe(DataLayout) = #false)
 ){
   A @tech{module builder}, whose
   @rhombus(ModuleVisitor.finish) method writes the module to

@@ -2,6 +2,7 @@
 
 @(import:
     meta_label:
+      rhobin/llvm/data_layout open
       rhobin/llvm/decode open
       rhobin/llvm/function_visitor open
       rhobin/llvm/module_visitor open
@@ -198,9 +199,9 @@ constant expressions (see @secref("llvm-constants")).
   @rhombus(ModuleVisitor.const_gep)). The bounds are signed
   integers of @rhombus(bits) bits, which should be the index
   width of the address space of the GEP's base (as the
-  module's data layout gives it; that is, 64 unless the data
-  layout says otherwise). The constructor fails with an
-  error unless the @rhombus(start) is less than the
+  module's data layout gives it; see
+  @rhombus(DataLayout.index_width)). The constructor fails
+  with an error unless the @rhombus(start) is less than the
   @rhombus(end) and both fit that width.
 
   @margin_note{LLVM itself represents an @tt{inrange} as a

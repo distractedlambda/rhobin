@@ -4,6 +4,7 @@
     meta_label:
       rhobin/llvm/attribute open
       rhobin/llvm/builder open
+      rhobin/llvm/data_layout open
       rhobin/llvm/debug_info open
       rhobin/llvm/decode open
       rhobin/llvm/function_visitor open
@@ -67,12 +68,17 @@
   )
   method (mv :: ModuleVisitor).set_triple(triple :: String)
   method (mv :: ModuleVisitor).set_datalayout(
-    datalayout :: String
+    datalayout :: DataLayout
   )
 ){
   Visits the module's source file name, target triple, or
   data layout, respectively. A module has none until it is
   set, and @rhombus(decode) does not visit an empty one.
+
+  A data layout is written as
+  @rhombus(DataLayout.to_layout_string) spells it, so that
+  decoding and writing a module can change the text of its
+  data layout, but not what it means.
 
   Since the text of functions and calls depends on the
   program address space that the data layout gives, a

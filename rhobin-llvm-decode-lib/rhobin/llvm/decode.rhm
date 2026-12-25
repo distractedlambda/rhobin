@@ -24,6 +24,7 @@ import:
   lib("racket/base.rkt") as rkt
   rhobin/common/binary open
   rhobin/common/list open
+  rhobin/llvm/data_layout open
   rhobin/llvm/function_visitor open
   rhobin/llvm/module_visitor open
   rhobin/llvm/private/bitstream as bs
@@ -106,16 +107,6 @@ fun address_space(n :~ Int, what :~ String) :~ Int:
   | fail(what +& " address space is too large", val("address space", n))
   n
 
-// The address space that a datalayout string gives with `letter` (`A` for
-// allocas, `P` for programs), or 0.
-fun layout_addrspace(datalayout :~ String, letter :~ Char) :~ Int:
-  for values(as :~ Int = 0) (spec :~ String in datalayout.split("-")):
-    if spec.length() > 1 && spec[0] == letter
-    | match rkt.#{string->number}(spec.substring(1, spec.length()), 10)
-      | n :: Nat: address_space(n, "datalayout")
-      | ~else: as
-    | as
-
 //==============================================================================
 // Decoding state
 
@@ -145,8 +136,7 @@ class St(visitor :~ ModuleVisitor, strtab :~ maybe(Bytes)):
   field version :~ maybe(Int): #false
   field source_filename :~ Bytes: #""
   field triple :~ String: ""
-  field datalayout :~ String: ""
-  field alloca_as :~ maybe(Int): #false
+  field datalayout :~ maybe(DataLayout): #false
   // The module asm, as lists of the text and its properties (a map from
   // names to values), and the properties of the next one.
   field asm :~ Vec: Vec()
@@ -188,13 +178,17 @@ class St(visitor :~ ModuleVisitor, strtab :~ maybe(Bytes)):
     vtys.add(t)
     val_records.add(#false)
 
-// The datalayout's alloca address space, which ALLOCA records may leave out.
+// The address spaces of allocas and functions, which their records may leave
+// out.
 fun alloca_addrspace(st :~ St) :~ Int:
-  st.alloca_as
-    || (block:
-          def as = layout_addrspace(st.datalayout, Char"A")
-          st.alloca_as := as
-          as)
+  match st.datalayout
+  | dl :: DataLayout: dl.alloca_addrspace
+  | ~else: 0
+
+fun program_addrspace(st :~ St) :~ Int:
+  match st.datalayout
+  | dl :: DataLayout: dl.program_addrspace
+  | ~else: 0
 
 fun type_at(st :~ St, id, what :~ String) :~ Type:
   unless id is_a Int && (id :~ Int) < st.types.length()
@@ -311,7 +305,7 @@ fun visit_module(st :~ St) :~ Void:
   | mv.set_source_filename(st.source_filename)
   unless st.triple == ""
   | mv.set_triple(st.triple)
-  unless st.datalayout == ""
+  when st.datalayout
   | mv.set_datalayout(st.datalayout)
   for (i in 0 .. st.asm.count):
     def [text, props :~ Map] = st.asm.get(i)
@@ -354,7 +348,9 @@ fun module_record(st :~ St, r :~ bs.Record) :~ Void:
       | unsupported("bitcode version (only version 2 is supported)", val("version", v))
       st.version := v
   | module_code_triple: st.triple := record_string(r, "triple")
-  | module_code_datalayout: st.datalayout := record_string(r, "datalayout")
+  | module_code_datalayout:
+      def layout = record_string(r, "datalayout")
+      st.datalayout := layout != "" && DataLayout(layout)
   | module_code_source_filename: st.source_filename := record_bytes(r, "source filename")
   | module_code_asm: asm_record(st, r)
   | module_code_asm_property: asm_property_record(st, r)
@@ -551,9 +547,9 @@ fun visit_function(st :~ St, g :~ GlobalRec, r :~ bs.Record):
     | gc_index <= st.gcs.count: st.gcs.get(gc_index - 1)
     | ~else: fail("invalid GC name index", val("index", gc_index))
   def as:
-    address_space(
-      if n > 18 | f[18] | layout_addrspace(st.datalayout, Char"P"),
-      "function")
+    if n > 18
+    | address_space(f[18], "function")
+    | program_addrspace(st)
   def mv = st.visitor
   def handle:
     mv.function(

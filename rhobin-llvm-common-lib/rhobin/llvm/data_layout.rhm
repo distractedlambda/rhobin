@@ -1,0 +1,573 @@
+#lang rhombus/static
+
+// Data layouts, which give types their sizes and alignments. The answers are
+// those of LLVM's `DataLayout`, except where its arithmetic would overflow,
+// which is an error here.
+
+import:
+  lib("racket/base.rkt") as rkt
+  "private/data.rhm" open
+
+export:
+  DataLayout
+  StructLayout
+  ScalableSize
+  Mangling
+  FunctionPtrAlignmentKind
+
+enum Mangling
+| elf
+| goff
+| macho
+| mips
+| win_coff
+| win_coff_x86
+| xcoff
+
+enum FunctionPtrAlignmentKind
+| independent
+| multiple_of_function
+
+// The size (or offset) of something scalable: `min` times `vscale`.
+class ScalableSize(min :: Nat)
+
+class StructLayout(
+  size :: Nat || ScalableSize,
+  alignment :: Alignment,
+  offsets :: List.of(Nat || ScalableSize),
+  has_padding :: Boolean)
+
+//==============================================================================
+// Specifications
+
+// The alignments, in bytes, of the types of a kind that have `bits` bits.
+class Spec(bits :~ PosInt, abi :~ PosInt, pref :~ PosInt)
+
+class PtrSpec(
+  addrspace :~ Nat,
+  bits :~ PosInt,
+  abi :~ PosInt,
+  pref :~ PosInt,
+  index_bits :~ PosInt,
+  ~unstable: unstable :~ Boolean = #false,
+  ~external: external :~ Boolean = #false,
+  ~null_ones: null_ones :~ Boolean = #false,
+  ~name: name :~ String = "")
+
+def default_ints = [Spec(8, 1, 1), Spec(16, 2, 2), Spec(32, 4, 4), Spec(64, 4, 8)]
+def default_floats = [Spec(16, 2, 2), Spec(32, 4, 4), Spec(64, 8, 8), Spec(128, 16, 16)]
+
+// Replaces the element of a list, sorted by the distinct `key`s of its
+// elements, that has the key of `v`, or inserts `v`.
+fun insert_sorted(lst :~ List, v, key :~ Function.of_arity(1)) :~ List:
+  def k :~ Int = key(v)
+  fun before(e): (key(e) :~ Int) < k
+  fun after(e): (key(e) :~ Int) > k
+  lst.filter(~keep: before).add(v) ++ lst.filter(~keep: after)
+
+fun spec_bits(s :~ Spec): s.bits
+fun ptr_spec_addrspace(s :~ PtrSpec): s.addrspace
+
+//==============================================================================
+// Parsing
+
+def who = "llvm.DataLayout"
+
+fun malformed(msg :~ String, spec :~ String):
+  invalid(who, msg, error.val(~label: "specification", spec))
+
+fun malformed_as(form :~ String, spec :~ String):
+  malformed("malformed specification, which must be of the form " ++ form, spec)
+
+// The parts of a specification between colons, which can be empty.
+fun split(s :~ String) :~ List.of(String):
+  if s == "" | [""] | s.split(":", ~trim: #false)
+
+// A decimal number of at most `width` bits, or `#false`.
+fun decimal(s :~ String, width :~ Int) :~ maybe(Nat):
+  def n = rkt.#{regexp-match?}(rkt.regexp("^[0-9]+$"), s) && String.to_int(s)
+  match n
+  | n :: Nat: n < pow2(width) && n
+  | ~else: #false
+
+fun parse_addrspace(s :~ String, spec :~ String) :~ Nat:
+  decimal(s, 24) || malformed("address space is not a 24-bit integer", spec)
+
+fun parse_size(s :~ String, what :~ String, spec :~ String) :~ PosInt:
+  match decimal(s, 24)
+  | n :: PosInt: n
+  | ~else: malformed(what +& " is not a nonzero 24-bit integer", spec)
+
+// An alignment in bytes, from one in bits.
+fun parse_alignment(
+  s :~ String, what :~ String, spec :~ String,
+  ~allow_zero: allow_zero :~ Boolean = #false,
+) :~ PosInt:
+  match decimal(s, 16)
+  | 0 when allow_zero: 1
+  | n :: PosInt when n mod 8 == 0 && (n bits.and (n - 1)) == 0: n div 8
+  | ~else: malformed(what +& " alignment is not a 16-bit power of two that is at least 8", spec)
+
+// The ABI and preferred alignments from the components of a specification that
+// start at `i`.
+fun parse_alignments(
+  parts :~ List.of(String), i :~ Int, spec :~ String,
+  ~allow_zero: allow_zero :~ Boolean = #false,
+) :~ values(PosInt, PosInt):
+  def abi = parse_alignment(parts[i], "ABI", spec, ~allow_zero: allow_zero)
+  def pref:
+    if parts.length() > i + 1
+    | parse_alignment(parts[i + 1], "preferred", spec)
+    | abi
+  when pref < abi
+  | malformed("preferred alignment is less than the ABI alignment", spec)
+  values(abi, pref)
+
+fun parse_primitive(spec :~ String) :~ Spec:
+  def parts = split(spec.substring(1 ..))
+  unless parts.length() == 2 || parts.length() == 3
+  | malformed_as(spec.substring(0, 1) ++ "<size>:<abi>[:<pref>]", spec)
+  def bits = parse_size(parts[0], "size", spec)
+  def values(abi, pref) = parse_alignments(parts, 1, spec)
+  when spec[0] == Char"i" && bits == 8 && abi != 1
+  | malformed("i8 is not 8-bit aligned", spec)
+  Spec(bits, abi, pref)
+
+fun parse_aggregate(spec :~ String) :~ values(PosInt, PosInt):
+  def parts = split(spec.substring(1 ..))
+  unless parts.length() == 2 || parts.length() == 3
+  | malformed_as("a:<abi>[:<pref>]", spec)
+  unless parts[0] == "" || decimal(parts[0], 32) == 0
+  | malformed("size of aggregates is not zero", spec)
+  parse_alignments(parts, 1, spec, ~allow_zero: #true)
+
+fun parse_pointer(spec :~ String) :~ PtrSpec:
+  def parts = split(spec.substring(1 ..))
+  unless parts.length() >= 3 && parts.length() <= 5
+  | malformed_as("p[<flags>][<n>][(<name>)]:<size>:<abi>[:<pref>[:<idx>]]", spec)
+  def values(flags :~ String, digits :~ String, name :~ String):
+    match rkt.#{regexp-match}(
+            rkt.regexp("^([a-zA-Z]*)([0-9]*)(?:[(](.+)[)])?$"), parts[0])
+    | PairList[_, flags, digits, name]:
+        values(to_string(flags), to_string(digits), to_string(name || ""))
+    | ~else: malformed("malformed address space of a pointer", spec)
+  unless rkt.#{regexp-match?}(rkt.regexp("^[eu]*([zo][eu]*)?$"), flags)
+  | malformed("invalid flags of a pointer", spec)
+  def addrspace = if digits == "" | 0 | parse_addrspace(digits, spec)
+  when name in ["P", "G", "A"]
+  | malformed("name of an address space is predefined", spec)
+  def unstable = flags.contains("u")
+  def external = flags.contains("e")
+  when addrspace == 0 && (unstable || external)
+  | malformed("address space 0 is unstable or has external state", spec)
+  def bits = parse_size(parts[1], "pointer size", spec)
+  def values(abi, pref) = parse_alignments(parts, 2, spec)
+  def index_bits = if parts.length() > 4 | parse_size(parts[4], "index size", spec) | bits
+  when index_bits > bits
+  | malformed("index size is larger than the pointer size", spec)
+  PtrSpec(
+    addrspace, bits, abi, pref, index_bits,
+    ~unstable: unstable, ~external: external, ~null_ones: flags.contains("o"), ~name: name)
+
+def manglings :~ Map.of(String, Mangling):
+  {
+    "e": #'elf,
+    "l": #'goff,
+    "o": #'macho,
+    "m": #'mips,
+    "w": #'win_coff,
+    "x": #'win_coff_x86,
+    "a": #'xcoff,
+  }
+
+//==============================================================================
+// Computing sizes. These functions use integers of any size, so a result that
+// fits in 64 bits is what LLVM computes modulo 2^64.
+
+fun align_to(n :~ Nat, alignment :~ PosInt) :~ Nat:
+  ((n + alignment - 1) div alignment) * alignment
+
+// The number of bytes that hold `n` bits.
+fun bytes_for(n :~ Nat) :~ Nat:
+  (n + 7) div 8
+
+fun find_pointer(pointers :~ List.of(PtrSpec), addrspace :~ Nat) :~ PtrSpec:
+  (for any (p in pointers): p.addrspace == addrspace && p) || pointers[0]
+
+// The least power of two that is at least `n`.
+fun pow2_ceil(n :~ PosInt) :~ PosInt:
+  pow2(bits.length(n - 1))
+
+class DataLayout(
+  big_endian :: Boolean,
+  mangling :: maybe(Mangling),
+  // Sorted by address space, starting with address space 0.
+  private pointers :~ List.of(PtrSpec),
+  // Sorted by width.
+  private ints :~ List.of(Spec),
+  private floats :~ List.of(Spec),
+  private vectors :~ List.of(Spec),
+  private aggregate_abi :~ PosInt,
+  private aggregate_pref :~ PosInt,
+  vectors_element_aligned :: Boolean,
+  legal_int_widths :: List.of(Nat),
+  stack_alignment :: maybe(Alignment),
+  function_ptr_alignment :: maybe(Alignment),
+  function_ptr_alignment_kind :: FunctionPtrAlignmentKind,
+  program_addrspace :: AddressSpace,
+  alloca_addrspace :: AddressSpace,
+  global_addrspace :: AddressSpace,
+):
+  private implements Equatable
+  private implements Printable
+
+  constructor (layout :: ReadableString = ""):
+    def mutable big_endian = #false
+    def mutable mangling :~ maybe(Mangling) = #false
+    def mutable pointers :~ List.of(PtrSpec) = [PtrSpec(0, 64, 8, 8, 64)]
+    def mutable ints = default_ints
+    def mutable floats = default_floats
+    def mutable vectors :~ List.of(Spec) = []
+    def mutable aggregate_abi = 1
+    def mutable aggregate_pref = 8
+    def mutable vectors_element_aligned = #false
+    def mutable legal_int_widths :~ List.of(Nat) = []
+    def mutable stack_alignment :~ maybe(PosInt) = #false
+    def mutable function_ptr_alignment :~ maybe(PosInt) = #false
+    def mutable function_ptr_alignment_kind :~ FunctionPtrAlignmentKind = #'independent
+    def mutable program_addrspace = 0
+    def mutable alloca_addrspace = 0
+    def mutable global_addrspace = 0
+    // Non-integral address spaces, and the names of address spaces.
+    def mutable non_integral :~ List.of(Nat) = []
+    def mutable names :~ Set = Set{}
+
+    fun parse(spec :~ String) :~ Void:
+      def rest = spec.substring(1 ..)
+      match spec[0]
+      | Char"n" when rest.starts_with("i"):
+          unless rest.starts_with("i:")
+          | malformed_as("ni:<address space>[:<address space>]...", spec)
+          for (part in split(rest.substring(2 ..))):
+            def as = parse_addrspace(part, spec)
+            when as == 0
+            | malformed("address space 0 is non-integral", spec)
+            non_integral := non_integral.add(as)
+      | Char"v" when rest == "e": vectors_element_aligned := #true
+      | Char"i": ints := insert_sorted(ints, parse_primitive(spec), spec_bits)
+      | Char"f": floats := insert_sorted(floats, parse_primitive(spec), spec_bits)
+      | Char"v": vectors := insert_sorted(vectors, parse_primitive(spec), spec_bits)
+      | Char"a":
+          def values(abi, pref) = parse_aggregate(spec)
+          aggregate_abi := abi
+          aggregate_pref := pref
+      | Char"p":
+          def p = parse_pointer(spec)
+          unless p.name == ""
+          | when p.name in names
+            | malformed("name of an address space is already used", spec)
+            names := names.add(p.name)
+          pointers := insert_sorted(pointers, p, ptr_spec_addrspace)
+      // Ignored, as in LLVM, where it's obsolete.
+      | Char"s": #void
+      | Char"e" when rest == "": big_endian := #false
+      | Char"E" when rest == "": big_endian := #true
+      | Char"n":
+          for (part in split(rest)):
+            // LLVM keeps only the low 8 bits.
+            def width = parse_size(part, "size", spec) bits.and 0xFF
+            legal_int_widths := legal_int_widths.add(width)
+      | Char"S": stack_alignment := parse_alignment(rest, "stack", spec)
+      | Char"F":
+          def kind:
+            cond
+            | rest.starts_with("i"): #'independent
+            | rest.starts_with("n"): #'multiple_of_function
+            | ~else: malformed_as("Fi<abi> or Fn<abi>", spec)
+          function_ptr_alignment_kind := kind
+          function_ptr_alignment := parse_alignment(rest.substring(1 ..), "ABI", spec)
+      | Char"P": program_addrspace := parse_addrspace(rest, spec)
+      | Char"A": alloca_addrspace := parse_addrspace(rest, spec)
+      | Char"G": global_addrspace := parse_addrspace(rest, spec)
+      | Char"m":
+          def m = rest.starts_with(":") && manglings.get(rest.substring(1 ..), #false)
+          mangling := m || malformed("unknown mangling", spec)
+      | ~else: malformed("unknown specification", spec)
+
+    unless layout == ""
+    | for (spec in layout.to_string().split("-", ~trim: #false)):
+        when spec == ""
+        | invalid(who, "empty specification", error.val(~label: "layout", layout))
+        parse(spec)
+    // These come last because they change what other specifications say, in any
+    // order.
+    for (as in non_integral):
+      def p:
+        find_pointer(pointers, as) with (addrspace = as, unstable = #true, external = #false)
+      pointers := insert_sorted(pointers, p, ptr_spec_addrspace)
+    super(
+      big_endian, mangling, pointers, ints, floats, vectors, aggregate_abi, aggregate_pref,
+      vectors_element_aligned, legal_int_widths, stack_alignment, function_ptr_alignment,
+      function_ptr_alignment_kind, program_addrspace, alloca_addrspace, global_addrspace)
+
+  // A class with private fields is opaque, and so would compare by identity.
+  private method contents() :~ List:
+    [
+      big_endian, mangling, pointers, ints, floats, vectors, aggregate_abi, aggregate_pref,
+      vectors_element_aligned, legal_int_widths, stack_alignment, function_ptr_alignment,
+      function_ptr_alignment_kind, program_addrspace, alloca_addrspace, global_addrspace]
+
+  private override equals(other :~ DataLayout, recur):
+    recur(contents(), other.contents())
+
+  private override hash_code(recur):
+    recur(contents())
+
+  private override describe(mode, recur):
+    PrintDesc.concat("DataLayout(", recur(to_layout_string()), ")")
+
+  // Every default is explicit, except for what has no specification. LLVM's
+  // `UpgradeDataLayoutString` recognizes the layouts of older versions by their
+  // text, so the order (and `ni`, and the exception for `i64`) lets it do the same
+  // as for the original string where possible. It must at least accept the
+  // result, and not change the layout of any current target.
+  method to_layout_string() :: String:
+    fun spec(kind :~ String, s :~ Spec) :~ String:
+      // LLVM inserts `-i128:128` right after `-i64:64` for some targets if it's
+      // missing, even if that's in the middle of a specification.
+      def short:
+        kind == "i" && s == Spec(64, 8, 8) && !(for any (i in ints): i.bits == 128)
+      kind +& s.bits +& ":" +& s.abi * 8 ++ (if short | "" | ":" +& s.pref * 8)
+    fun by_ni(p :~ PtrSpec) :~ Boolean: p.unstable && !p.external
+    fun pointer(p :~ PtrSpec) :~ String:
+      String.append(
+        "p",
+        if p.unstable && !by_ni(p) | "u" | "",
+        if p.external | "e" | "",
+        if p.null_ones | "o" | "",
+        to_string(p.addrspace),
+        if p.name == "" | "" | "(" ++ p.name ++ ")",
+        ":" +& p.bits +& ":" +& p.abi * 8 +& ":" +& p.pref * 8 +& ":" +& p.index_bits)
+    // Address spaces have different names, except that one with only an `ni` has
+    // the whole specification of address space 0.
+    fun only_ni(p :~ PtrSpec) :~ Boolean:
+      p.addrspace != 0 && p.name != "" && p.name == pointers[0].name
+    fun colons(ns :~ List.of(Nat)) :~ String:
+      String.join(ns.map(to_string), ":")
+    def mangling_parts:
+      for List ((letter, m) in manglings):
+        skip_when m != mangling
+        "m:" ++ letter
+    def pointer_parts:
+      for List (p in pointers):
+        skip_when only_ni(p)
+        pointer(p)
+    def legal = for List (n in legal_int_widths): if n == 0 | 256 | n
+    def kind = if function_ptr_alignment_kind == #'independent | "Fi" | "Fn"
+    def non_integral:
+      for List (p in pointers):
+        skip_when !by_ni(p)
+        p.addrspace
+    def parts :~ List.of(String):
+      [
+        if big_endian | "E" | "e",
+        & mangling_parts,
+        & pointer_parts,
+        & ints.map(fun(s): spec("i", s)),
+        & floats.map(fun(s): spec("f", s)),
+        & vectors.map(fun(s): spec("v", s)),
+        & if vectors_element_aligned | ["ve"] | [],
+        "a:" +& aggregate_abi * 8 +& ":" +& aggregate_pref * 8,
+        & if legal == [] | [] | ["n" ++ colons(legal)],
+        & if stack_alignment | ["S" +& stack_alignment * 8] | [],
+        & if function_ptr_alignment | [kind +& function_ptr_alignment * 8] | [],
+        "P" +& program_addrspace,
+        "A" +& alloca_addrspace,
+        "G" +& global_addrspace,
+        & if non_integral == [] | [] | ["ni:" ++ colons(non_integral)]]
+    String.join(parts, "-")
+
+  //----------------------------------------------------------------------------
+  // Address spaces and integers
+
+  private method pointer(addrspace :~ Nat) :~ PtrSpec:
+    find_pointer(pointers, addrspace)
+
+  method pointer_width(addrspace :: AddressSpace = 0) :: PosInt:
+    pointer(addrspace).bits
+
+  method index_width(addrspace :: AddressSpace = 0) :: PosInt:
+    pointer(addrspace).index_bits
+
+  method null_pointer_value(addrspace :: AddressSpace = 0) :: Nat:
+    def p = pointer(addrspace)
+    if p.null_ones | pow2(p.bits) - 1 | 0
+
+  method has_unstable_representation(addrspace :: AddressSpace) :: Boolean:
+    pointer(addrspace).unstable
+
+  method has_external_state(addrspace :: AddressSpace) :: Boolean:
+    pointer(addrspace).external
+
+  method is_non_integral(addrspace :: AddressSpace) :: Boolean:
+    def p = pointer(addrspace)
+    p.unstable || p.external || p.bits != p.index_bits
+
+  method addrspace_name(addrspace :: AddressSpace) :: maybe(String):
+    def name = pointer(addrspace).name
+    name != "" && name
+
+  method named_addrspace(name :: ReadableString) :: maybe(AddressSpace):
+    name != "" && (for any (p in pointers): p.name == name.to_string() && p.addrspace)
+
+  method is_legal_int(width :: PosInt) :: Boolean:
+    width in legal_int_widths
+
+  //----------------------------------------------------------------------------
+  // Sizes and alignments of types. The private methods give a scalable type's
+  // size as its minimum, and assume that a type has a size.
+
+  private method min_bits(t :~ Type) :~ Nat:
+    match t
+    | IntType(n): n
+    | ByteType(n): n
+    | PtrType(as): pointer(as).bits
+    | VectorType(n, e): n * min_bits(e)
+    | ArrayType(n, e):
+        def values(size, _) = min_alloc(e)
+        8 * n * size
+    | s :: StructType:
+        def values(size, _, _, _) = min_struct(s)
+        8 * size
+    | tt :: TargetExtType: min_bits(layout_type(tt))
+    | #'x86_amx: 8192
+    | ~else: float_width(t) :~ PosInt
+
+  // The allocation size and ABI alignment, together so that nested structs take
+  // linear time.
+  private method min_alloc(t :~ Type) :~ values(Nat, PosInt):
+    match t
+    | ArrayType(n, e):
+        def values(size, alignment) = min_alloc(e)
+        values(n * size, alignment)
+    | s :: StructType:
+        def values(size, alignment, _, _) = min_struct(s)
+        if s.packed
+        | values(size, 1)
+        | def a = math.max(alignment, aggregate_abi)
+          values(align_to(size, a), a)
+    | tt :: TargetExtType: min_alloc(layout_type(tt))
+    | ~else:
+        def a = scalar_alignment(t, #false)
+        values(align_to(bytes_for(min_bits(t)), a), a)
+
+  // The size of a struct, its alignment (1 if it's packed), the offsets of its
+  // elements, and whether it has padding.
+  private method min_struct(s :~ StructType) :~ values(Nat, PosInt, List.of(Nat), Boolean):
+    // A scalable struct's elements are vectors of the same type, which LLVM
+    // doesn't align.
+    def scalable:
+      match s.elements
+      | [v :: VectorType, & _]: v.scalable
+      | ~else: #false
+    def values(end, alignment, offsets, padded):
+      for values(end = 0, alignment = 1, offsets :~ List = [], padded = #false) (
+        e in s.elements :~ List,
+      ):
+        def values(size, e_alignment) = min_alloc(e)
+        def a = if s.packed | 1 | e_alignment
+        def offset = if scalable | end | align_to(end, a)
+        values(
+          offset + size, math.max(alignment, a), offsets.add(offset), padded || offset != end)
+    def size = if scalable | end | align_to(end, alignment)
+    values(size, alignment, offsets, padded || size != end)
+
+  // The ABI or preferred alignment of a type that isn't an aggregate.
+  private method scalar_alignment(t :~ Type, preferred :~ Boolean) :~ PosInt:
+    fun choose(s :~ Spec) :~ PosInt:
+      if preferred | s.pref | s.abi
+    // The next larger integer's, or else the largest's.
+    fun of_int(n :~ PosInt) :~ PosInt:
+      choose((for any (s in ints): s.bits >= n && s) || ints.last)
+    match t
+    | IntType(n): of_int(n)
+    | ByteType(n): of_int(n)
+    | PtrType(as):
+        def p = pointer(as)
+        if preferred | p.pref | p.abi
+    | tt :: TargetExtType: alignment(layout_type(tt), preferred)
+    | VectorType(_, e):
+        def n = min_bits(t)
+        // LLVM looks up the width modulo 2^32.
+        unless n <= mask32
+        | invalid(
+            who, "width of a vector does not fit in 32 bits, so it has no alignment",
+            error.val(~label: "type", t))
+        match (for any (s in vectors): s.bits == n && s)
+        | s :: Spec: choose(s)
+        | ~else:
+            if vectors_element_aligned
+            | alignment(e, preferred)
+            | pow2_ceil(bytes_for(n) :~ PosInt)
+    | #'x86_amx: 64
+    | ~else:
+        def n = float_width(t) :~ PosInt
+        match (for any (s in floats): s.bits == n && s)
+        | s :: Spec: choose(s)
+        | ~else: pow2_ceil(bytes_for(n) :~ PosInt)
+
+  private method alignment(t :~ Type, preferred :~ Boolean) :~ PosInt:
+    match t
+    | a :: ArrayType: alignment(a.element, preferred)
+    | s :: StructType:
+        if s.packed && !preferred
+        | 1
+        | def values(_, a, _, _) = min_struct(s)
+          math.max(a, if preferred | aggregate_pref | aggregate_abi)
+    | ~else: scalar_alignment(t, preferred)
+
+  // `size` as the size of a type, if `limited` (by default, `size` itself) fits
+  // in 64 bits.
+  private method checked(
+    t :~ Type, size :~ Nat,
+    ~limited: limited :~ Nat = size,
+  ) :~ Nat || ScalableSize:
+    unless limited <= mask64
+    | invalid(who, "size does not fit in 64 bits", error.val(~label: "type", t))
+    if is_scalable(t) | ScalableSize(size) | size
+
+  method size_in_bits(type :: Type) :: Nat || ScalableSize:
+    check_sized(type)
+    checked(type, min_bits(type))
+
+  method store_size(type :: Type) :: Nat || ScalableSize:
+    check_sized(type)
+    // LLVM computes it from the size in bits.
+    def n = min_bits(type)
+    checked(type, bytes_for(n), ~limited: n)
+
+  method alloc_size(type :: Type) :: Nat || ScalableSize:
+    check_sized(type)
+    def values(size, _) = min_alloc(type)
+    checked(type, size)
+
+  method abi_alignment(type :: Type) :: Alignment:
+    check_sized(type)
+    alignment(type, #false)
+
+  method preferred_alignment(type :: Type) :: Alignment:
+    check_sized(type)
+    alignment(type, #true)
+
+  method struct_layout(type :: StructType) :: StructLayout:
+    check_sized(type)
+    def values(size, alignment, offsets :~ List.of(Nat), padded) = min_struct(type)
+    def scalable = is_scalable(type)
+    StructLayout(
+      checked(type, size), alignment,
+      if scalable | offsets.map(ScalableSize) | offsets,
+      padded)
+
+fun check_sized(t :~ Type) :~ Void:
+  unless is_sized(t)
+  | invalid(who, "type has no size", error.val(~label: "type", t))

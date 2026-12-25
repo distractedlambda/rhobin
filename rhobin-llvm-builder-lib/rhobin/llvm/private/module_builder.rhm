@@ -9,6 +9,7 @@ import:
   "tables.rhm" open
   "write.rhm" open
   rhobin/common/bytes_like open
+  rhobin/llvm/data_layout open
   rhobin/llvm/handle open
   rhobin/llvm/module_visitor open
   rhobin/llvm/private/codes open
@@ -52,7 +53,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     out :: Port.Output,
     ~source_filename: source_filename :: bytes_like = #"",
     ~triple: triple :: String = "",
-    ~datalayout: datalayout :: String = "",
+    ~datalayout: datalayout :: maybe(DataLayout) = #false,
   ):
     def ts = Tables()
     ts.source_filename := source_filename
@@ -69,7 +70,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
   override method set_triple(triple :: String) :: Void:
     tables.triple := triple
 
-  override method set_datalayout(datalayout :: String) :: Void:
+  override method set_datalayout(datalayout :: DataLayout) :: Void:
     tables.datalayout := datalayout
 
   // Adds module asm, which is merged with what came before if it's for the

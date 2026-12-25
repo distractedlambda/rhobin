@@ -114,6 +114,7 @@ parts that it uses:
 @include_section("llvm/dwarf.scrbl")
 @include_section("llvm/handle.scrbl")
 @include_section("llvm/type.scrbl")
+@include_section("llvm/data_layout.scrbl")
 @include_section("llvm/attribute.scrbl")
 @include_section("llvm/global.scrbl")
 @include_section("llvm/operation.scrbl")

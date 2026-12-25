@@ -20,6 +20,7 @@
 import:
   "tables.rhm" open
   rhobin/common/list open
+  rhobin/llvm/data_layout open
   rhobin/llvm/private/bitstream as bs
   rhobin/llvm/private/codes open
   rhobin/llvm/private/data open
@@ -584,8 +585,10 @@ fun write_module(ts :~ Tables) :~ Bytes:
   write_attributes(w, ts)
   unless ts.triple == ""
   | w.record(module_code_triple, string_fields(ts.triple))
-  unless ts.datalayout == ""
-  | w.record(module_code_datalayout, string_fields(ts.datalayout))
+  match ts.datalayout
+  | dl :: DataLayout:
+      w.record(module_code_datalayout, string_fields(dl.to_layout_string()))
+  | ~else: #void
   for ([text, cpu, features] in ts.asm):
     // In the order of LLVM's writer, which omits empty properties.
     for ([key, value] in [["target_features", features], ["target_cpu", cpu]]):

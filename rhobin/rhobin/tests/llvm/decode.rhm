@@ -42,7 +42,7 @@ block:
         def g = mb.global_variable("g", i32, ~alignment: 4)
         mb.comdat("c", #'largest)
         mb.set_triple("aarch64-unknown-linux-gnu")
-        mb.set_datalayout("e-P1")
+        mb.set_datalayout(llvm.DataLayout("e-P1"))
         mb.module_asm("nop", ~target_cpu: "generic")
         def a = mb.alias("a", i32)
         mb.set_aliasee(a, g)
@@ -79,7 +79,7 @@ block:
     ~is [
       [#'set_source_filename, #"<stdin>"],
       [#'set_triple, "aarch64-unknown-linux-gnu"],
-      [#'set_datalayout, "e-P1"],
+      [#'set_datalayout, llvm.DataLayout("P1")],
       [#'module_asm, #"nop\n", {#'~target_cpu: "generic"}],
       [#'comdat, #"c", #'largest],
       [#'function, #"f", fn(i32, [i32, ptr]), {#'~linkage: #'internal, #'~dso_local: #true}],
@@ -1032,9 +1032,10 @@ block:
           record_calls(bstr)
           #true
           ~catch e :: Exn:
-            // The constructors of types check them.
+            // The constructors of types and data layouts check them.
             def msg = Exn.message(e)
             for any (who in ["llvm.decode", "llvm.FunctionType", "llvm.StructType",
-                             "llvm.ArrayType", "llvm.VectorType", "llvm.TargetExtType"]):
+                             "llvm.ArrayType", "llvm.VectorType", "llvm.TargetExtType",
+                             "llvm.DataLayout"]):
               msg.starts_with(who ++ ":")
       check ok ~is #true

@@ -22,6 +22,7 @@ import:
   "text.rhm" open
   lib("racket/base.rkt") as rkt
   rhobin/common/bytes_like open
+  rhobin/llvm/data_layout open
   rhobin/llvm/function_visitor open
   rhobin/llvm/handle open
   rhobin/llvm/module_visitor open
@@ -125,19 +126,15 @@ class TGlobal(value_type :~ Type, lines :~ Function):
 //==============================================================================
 // The state of a printer
 
-// The program address space of a data layout, which is the default for
-// functions and calls. (LLVM's parser doesn't take the defaults for global
-// variables and allocas from the data layout; they are always 0.)
-fun program_addrspace(dl :~ String) :~ Int:
-  for values(r = 0) (part :~ String in dl.split("-")):
-    if part.starts_with("P") | String.to_int(part.substring(1, part.length())) || r | r
-
 class State(out :~ Port.Output, demangle :~ maybe(Function)):
   opaque
   field finished :~ Boolean: #false
   field source_filename :~ Bytes: #""
   field triple :~ String: ""
-  field datalayout :~ String: ""
+  field datalayout :~ maybe(DataLayout): #false
+  // The data layout's address space for programs, which is the default for
+  // functions and calls. (LLVM's parser doesn't take the defaults for global
+  // variables and allocas from the data layout; they are always 0.)
   field program_as :~ Int: 0
   // Lines of module asm and comdats.
   field asm :~ Vec: Vec()
@@ -959,9 +956,9 @@ class TextPrinter(private st :~ State):
 
   // The text of calls and functions depends on the program address space, so
   // this should come before them.
-  override method set_datalayout(datalayout :: String):
+  override method set_datalayout(datalayout :: DataLayout):
     st.datalayout := datalayout
-    st.program_as := program_addrspace(datalayout)
+    st.program_as := datalayout.program_addrspace
 
   override method module_asm(
     asm :: bytes_like,
@@ -1395,9 +1392,10 @@ class TextPrinter(private st :~ State):
     // input instead of an empty name.
     def header:
       ["source_filename = " ++ quoted(st.source_filename)]
-        ++ (if st.datalayout == ""
-            | []
-            | ["target datalayout = " ++ quoted_string(st.datalayout)])
+        ++ (match st.datalayout
+            | dl :: DataLayout:
+                ["target datalayout = " ++ quoted_string(dl.to_layout_string())]
+            | ~else: [])
         ++ (if st.triple == "" | [] | ["target triple = " ++ quoted_string(st.triple)])
     def named:
       for List (name in st.md_names):

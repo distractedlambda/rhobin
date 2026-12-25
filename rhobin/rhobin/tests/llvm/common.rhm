@@ -74,14 +74,20 @@ fun find_tool(name :: String) :: maybe(Path):
 
 // Runs an executable with arguments (strings or paths) and `input` as its
 // standard input, and returns its standard output if it exits successfully,
-// or `#false` otherwise. Its standard error is discarded.
-fun run_tool(exe :: Path, args :: List, ~input: input :: Bytes = #"") :: maybe(Bytes):
+// or `#false` otherwise. Its standard error is discarded, unless it's returned
+// instead of the output.
+fun run_tool(
+  exe :: Path, args :: List,
+  ~input: input :: Bytes = #"",
+  ~return_error: return_error :: Boolean = #false,
+) :: maybe(Bytes):
   def out = Port.Output.open_bytes()
+  def discarded = Port.Output.open_bytes()
   def ok:
     parameterize {
       Port.Input.current: Port.Input.open_bytes(input),
-      Port.Output.current: out,
-      Port.Output.current_error: Port.Output.open_bytes(),
+      Port.Output.current: if return_error | discarded | out,
+      Port.Output.current_error: if return_error | out | discarded,
     }:
       system.#{system*}(exe, & args)
   ok && out.get_bytes()
@@ -108,8 +114,8 @@ fun assemble(text :: String, ~verify: verify :: Boolean = #true) :: maybe(Bytes)
 
 // The text that `llvm-dis` disassembles from bitcode, without its comments
 // (which include its input's name, and blocks' predecessors in the order of
-// their uses, which text and bitcode don't keep), or `#false` if it fails or
-// there is no `llvm-dis`.
+// their uses, which text and bitcode don't keep), and with its data layout as
+// `DataLayout` writes it; or `#false` if it fails or there is no `llvm-dis`.
 fun disassemble(bstr :: Bytes) :: maybe(String):
   match llvm_dis && run_tool(llvm_dis, ["-", "-o", "-"], ~input: bstr)
   | out :: Bytes:
@@ -121,7 +127,11 @@ fun disassemble(bstr :: Bytes) :: maybe(String):
             match rkt.#{regexp-match}(#"^([^ ;]+:) +;", l)
             | PairList[_, label]: label
             | ~else: l
-          rkt.#{bytes->string/utf-8}(kept, Char"?"),
+          def text = to_string(rkt.#{bytes->string/utf-8}(kept, Char"?"))
+          match rkt.#{regexp-match}("^target datalayout = \"(.*)\"$", text)
+          | PairList[_, layout]:
+              "target datalayout = \"" ++ llvm.DataLayout(layout).to_layout_string() ++ "\""
+          | ~else: text,
         "\n")
   | ~else: #false
 

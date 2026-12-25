@@ -1,0 +1,395 @@
+#lang rhombus/static
+
+// Data layouts: the parser and what it writes, and the sizes and alignments of
+// types, which are compared with LLVM's (when its tools are on PATH), as
+// `llvm-as` and `opt` show them.
+//
+// A failure of a random trial reports its seed; replay it with
+//   RHOBIN_TEST_SEED=<seed> RHOBIN_TEST_TRIALS=1 raco test <this file>
+// RHOBIN_TEST_TRIALS also sets the number of trials for a longer run.
+
+import:
+  "common.rhm" open
+  "random.rhm" open
+  "random_layout.rhm" open
+  lib("racket/base.rkt") as rkt
+  rhobin/llvm open
+  rhobin/llvm/private/bitstream as bs
+  rhobin/llvm/private/codes open
+  rhobin/llvm/private/data
+
+fun vec(n, t, ~scalable: scalable = #false) :: VectorType:
+  VectorType(n, t, ~scalable: scalable)
+
+fun reparse(dl :: DataLayout) :: DataLayout:
+  DataLayout(dl.to_layout_string())
+
+//==============================================================================
+// Strings
+
+def default_layout = DataLayout()
+
+check:
+  default_layout.to_layout_string()
+  ~is "e-p0:64:64:64:64-i8:8:8-i16:16:16-i32:32:32-i64:32:64-f16:16:16-f32:32:32-f64:64:64"
+        ++ "-f128:128:128-a:8:64-P0-A0-G0"
+check:
+  DataLayout(
+    "E-m:o-p1(near):32:32-peo2:128:128:256:64-ni:3:4-i64:64-f80:128-v64:32-v24:32:64-ve-a:0:32"
+      ++ "-n8:256-S128-Fn32-P1-A2-G3-s:0"
+  ).to_layout_string()
+  ~is "E-m:o-p0:64:64:64:64-p1(near):32:32:32:32-peo2:128:128:256:64-p3:64:64:64:64"
+        ++ "-p4:64:64:64:64-i8:8:8-i16:16:16-i32:32:32-i64:64-f16:16:16-f32:32:32-f64:64:64"
+        ++ "-f80:128:128-f128:128:128-v24:32:64-v64:32:32-ve-a:8:32-n8:256-S128-Fn32-P1-A2-G3"
+        ++ "-ni:3:4"
+// The preferred alignment of `i64` is explicit unless LLVM would mistake it.
+check:
+  DataLayout("i64:64-i128:128").to_layout_string().contains("-i64:64:64-i128:128:128-")
+  ~is #true
+
+// Layouts compare by what they mean.
+check DataLayout("") ~is default_layout
+check DataLayout("e-i64:32:64-a0:0:64-m:e-m:w") ~is DataLayout("m:w-p:64:64")
+check DataLayout("ni:1-p1:32:32") ~is DataLayout("pu1:32:32")
+check DataLayout("p1:64:64-e").to_layout_string() ~is DataLayout("p1:64:64").to_layout_string()
+check Map{DataLayout("e-S64"): 1}.get(DataLayout("S64-e"), 0) ~is 1
+for (s in ["E", "p1:64:64", "i64:64", "i64:32", "f80:128", "v64:64", "ve", "a:64", "n32", "S64",
+           "Fi8", "Fn8", "P1", "A1", "G1", "m:e", "ni:1", "po:64:64", "p(n):64:64",
+           "p:64:64:64:32"]):
+  check DataLayout(s) == default_layout ~is #false
+  check reparse(DataLayout(s)) ~is DataLayout(s)
+check DataLayout("n32:64") == DataLayout("n64:32") ~is #false
+check to_string(DataLayout("E")) ~is "DataLayout(\"" ++ DataLayout("E").to_layout_string() ++ "\")"
+
+// An address space with only an `ni` has the name of address space 0 too, but
+// two can't be specified with the same name.
+block:
+  def dl = DataLayout("po(n):32:32-ni:1")
+  check:
+    [dl.addrspace_name(1), dl.named_addrspace("n"), dl.null_pointer_value(1)]
+    ~is ["n", 0, 0xFFFFFFFF]
+  check reparse(dl) ~is dl
+
+block:
+  def dl:
+    DataLayout(
+      "E-m:x-pz:64:64-pue1(a):128:128:128:64-p2:64:64:64:32-ni:5-n8:256:32-S64-Fn16-P1-A2-G3")
+  check:
+    [dl.big_endian, dl.mangling, dl.stack_alignment, dl.function_ptr_alignment,
+     dl.function_ptr_alignment_kind, dl.vectors_element_aligned]
+    ~is [#true, #'win_coff_x86, 8, 2, #'multiple_of_function, #false]
+  check [dl.program_addrspace, dl.alloca_addrspace, dl.global_addrspace] ~is [1, 2, 3]
+  // LLVM truncates 256 to 8 bits.
+  check dl.legal_int_widths ~is [8, 0, 32]
+  check [8, 16, 32, 256].map(fun(x): dl.is_legal_int(x)) ~is [#true, #false, #true, #false]
+  check [0, 1, 2, 5, 6].map(fun(x): dl.pointer_width(x)) ~is [64, 128, 64, 64, 64]
+  check [0, 1, 2, 5, 6].map(fun(x): dl.index_width(x)) ~is [64, 64, 32, 64, 64]
+  check [0, 1, 2, 5, 6].map(fun(x): dl.is_non_integral(x)) ~is [#false, #true, #true, #true, #false]
+  check [0, 1, 2, 5].map(fun(x): dl.has_external_state(x)) ~is [#false, #true, #false, #false]
+  check:
+    [0, 1, 2, 5].map(fun(x): dl.has_unstable_representation(x))
+    ~is [#false, #true, #false, #true]
+  check [dl.addrspace_name(1), dl.addrspace_name(2)] ~is ["a", #false]
+  check ["a", "b", ""].map(fun(x): dl.named_addrspace(x)) ~is [1, #false, #false]
+block:
+  def dl = default_layout
+  check:
+    [dl.big_endian, dl.mangling, dl.stack_alignment, dl.function_ptr_alignment,
+     dl.function_ptr_alignment_kind, dl.legal_int_widths, dl.pointer_width(), dl.index_width()]
+    ~is [#false, #false, #false, #false, #'independent, [], 64, 64]
+
+// Malformed layouts, which LLVM rejects too.
+
+def llvm_as = find_tool("llvm-as")
+
+fun layout_text(layout :: String) :: String:
+  "target datalayout = \"" ++ layout ++ "\"\n"
+
+fun llvm_accepts(layout :: String) :: Boolean:
+  assemble(layout_text(layout)) && #true
+
+fun is_valid(layout :: String) :: Boolean:
+  try:
+    DataLayout(layout)
+    #true
+    ~catch exn :: Exn.Fail:
+      check exn.message.starts_with("llvm.DataLayout: ") ~is #true
+      #false
+
+def malformed:
+  [
+    "-", "e-", "-e", "e--i64:64", "x", "e1", "ee", "E:", "n", "n0", "n32:", "n16777216", "i64",
+    "i64:", "i:64", "i0:8", "i64:64:32", "i64:0", "i64:12", "i64:24", "i64:65536", "i64:64:64:64",
+    "i8:16", "i+8:8", "f32", "v64:64:0", "a", "a8:8", "a:8:0", "a:64:32", "p", "p:64",
+    "p:64:64:64:128", "p:64:64:64:0", "p:0:64", "p:64:64:64:64:64", "px1:64:64", "pzo1:64:64",
+    "pzz1:64:64", "pu:64:64", "pe0:64:64", "p1u:64:64", "p16777216:64:64", "p1():64:64",
+    "p1(a:64:64", "p1a):64:64", "p1(P):64:64", "p1(a):64:64-p2(a):64:64", "ni", "ni1", "ni:",
+    "ni:0", "ni:1:", "S", "S0", "S12", "F", "Fi", "Fx8", "Fi0", "P", "Px", "A16777216", "G-e", "m",
+    "m:", "m:q", "m:ee", "me"]
+for (s in malformed):
+  check DataLayout(s) ~throws "llvm.DataLayout: "
+check DataLayout("i64:64-i32:33") ~throws values("alignment is not", "\"i32:33\"")
+
+// Running LLVM once for each layout is slow, so it's only a sample of them.
+when llvm_as
+| for (i in 0 .. trials * 8):
+    def seed = trial_seed(i)
+    def rnd = seeded(seed)
+    def layout = mutate(rnd, random_layout(rnd))
+    for (s in [layout, malformed[i mod malformed.length()]]):
+      check [seed, s, is_valid(s)] ~is [seed, s, llvm_accepts(s)]
+
+for (i in 0 .. trials * 50):
+  def seed = trial_seed(i)
+  def dl = DataLayout(random_layout(seeded(seed)))
+  check [seed, reparse(dl)] ~is [seed, dl]
+
+// LLVM reads the layout that is written for a target as it does the original,
+// though it changes those of older versions, which it knows by their text.
+for ([triple, layout] in [
+       ["aarch64-unknown-linux-gnu",
+        "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64"
+          ++ "-S128-Fn32"],
+       ["amdgcn-amd-amdhsa",
+        "e-m:e-p:64:64-p1:64:64-p5:32:32-p7:160:256:256:32-p8:128:128:128:48-p9:192:256:256:32"
+          ++ "-i64:64-v16:16-v24:32-n32:64-S32-A5-G1-ni:7:8:9"],
+       ["s390x-unknown-linux-gnu",
+        "E-S64-m:e-i1:8:16-i8:8:16-i64:64-f128:64-v128:64-a:8:16-n32:64"],
+       ["wasm32-unknown-unknown",
+        "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"],
+       ["i386-pc-windows-msvc",
+        "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32"
+          ++ "-a:0:32-S32"],
+       // Of older versions.
+       ["x86_64-unknown-linux-gnu", "e-m:e-i64:64-f80:128-n8:16:32:64-S128"],
+       ["aarch64-unknown-linux-gnu", "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"],
+       ["riscv64-unknown-linux-gnu", "e-m:e-p:64:64-i64:64-i128:128-n64-S128"],
+       ["sparcv9-unknown-linux-gnu", "E-m:e-i64:64-n32:64-S128"],
+       ["powerpc64-ibm-aix", "E-m:a-i64:64-n32:64-S128-v256:256:256-v512:512:512"]]):
+  fun read(layout :: String):
+    def text = "target triple = \"" ++ triple ++ "\"\n" ++ layout_text(layout)
+    match assemble(text)
+    | bstr :: Bytes: disassemble(bstr)
+    | ~else: #false
+  check read(DataLayout(layout).to_layout_string()) ~is read(layout)
+  check (read(layout) is_a String) == (llvm_as && #true) ~is #true
+
+//==============================================================================
+// Sizes and alignments
+
+fun sizes(dl :: DataLayout, t :: Type) :: List:
+  [dl.size_in_bits(t), dl.store_size(t), dl.alloc_size(t), dl.abi_alignment(t),
+   dl.preferred_alignment(t)]
+
+def x86_64 = DataLayout("e-m:e-i64:64-i128:128-f80:128-n8:16:32:64-S128")
+def i386 = DataLayout("e-m:e-p:32:32-i128:128-f64:32:64-f80:32-n8:16:32-S128")
+
+for ([t, expected] in [
+       [i1, [1, 1, 1, 1, 1]],
+       [IntType(19), [19, 3, 4, 4, 4]],
+       [ByteType(36), [36, 5, 8, 8, 8]],
+       [IntType(100), [100, 13, 16, 16, 16]],
+       [IntType(300), [300, 38, 48, 16, 16]],
+       [ptr, [64, 8, 8, 8, 8]],
+       [#'x86_fp80, [80, 10, 16, 16, 16]],
+       [#'ppc_fp128, [128, 16, 16, 16, 16]],
+       [#'x86_amx, [8192, 1024, 1024, 64, 64]],
+       [vec(3, i32), [96, 12, 16, 16, 16]],
+       [vec(3, i1), [3, 1, 1, 1, 1]],
+       [vec(4, i32, ~scalable: #true),
+        [ScalableSize(128), ScalableSize(16), ScalableSize(16), 16, 16]],
+       [ArrayType(3, IntType(24)), [96, 12, 12, 4, 4]],
+       [ArrayType(0, i64), [0, 0, 0, 8, 8]],
+       [StructType(), [0, 0, 0, 1, 8]],
+       [StructType([i8, i32, i8]), [96, 12, 12, 4, 8]],
+       [StructType([i8, i32, i8], ~packed: #true), [48, 6, 6, 1, 8]],
+       [StructType([i8, i64], ~name: "s"), [128, 16, 16, 8, 8]],
+       [TargetExtType("aarch64.svcount"),
+        [ScalableSize(16), ScalableSize(2), ScalableSize(2), 2, 2]]]):
+  check [t, sizes(x86_64, t)] ~is [t, expected]
+check sizes(i386, #'x86_fp80) ~is [80, 10, 12, 4, 4]
+check sizes(i386, StructType([i32, #'double])) ~is [96, 12, 12, 4, 8]
+check sizes(DataLayout("v96:32:64-ve"), vec(3, i32)) ~is [96, 12, 12, 4, 8]
+check sizes(DataLayout("v96:32:64-ve"), vec(3, i64)) ~is [192, 24, 24, 4, 8]
+// The minimum alignment of aggregates isn't part of a struct's layout.
+check sizes(DataLayout("a:64"), StructType([i8])) ~is [8, 1, 8, 8, 8]
+
+check:
+  x86_64.struct_layout(StructType([i8, #'x86_fp80, StructType([i16, i8]), i8]))
+  ~is StructLayout(48, 16, [0, 16, 32, 36], #true)
+check:
+  DataLayout("a:64").struct_layout(StructType([i8, i8]))
+  ~is StructLayout(2, 1, [0, 1], #false)
+check:
+  x86_64.struct_layout(StructType([i8, i64], ~packed: #true))
+  ~is StructLayout(9, 1, [0, 1], #false)
+block:
+  def v = vec(2, i32, ~scalable: #true)
+  check:
+    x86_64.struct_layout(StructType([v, v]))
+    ~is StructLayout(ScalableSize(16), 8, [ScalableSize(0), ScalableSize(8)], #false)
+
+// Types without sizes.
+for (t in [#'void, #'label, #'token, #'metadata, fn(i32, []), StructType(#false),
+           StructType([i8, vec(2, i8, ~scalable: #true)]), ArrayType(2, StructType(#false)),
+           TargetExtType("custom")]):
+  def dl = x86_64
+  check dl.size_in_bits(t) ~throws "type has no size"
+  check dl.store_size(t) ~throws "type has no size"
+  check dl.alloc_size(t) ~throws "type has no size"
+  check dl.abi_alignment(t) ~throws "type has no size"
+  check dl.preferred_alignment(t) ~throws "type has no size"
+check x86_64.struct_layout(StructType(#false)) ~throws "type has no size"
+
+// Where LLVM's arithmetic would overflow.
+block:
+  def dl = x86_64
+  def big = ArrayType(1 bits.(<<) 61, i8)
+  check dl.alloc_size(big) ~is 1 bits.(<<) 61
+  check dl.size_in_bits(big) ~throws "size does not fit in 64 bits"
+  check dl.store_size(big) ~throws "size does not fit in 64 bits"
+  check dl.abi_alignment(ArrayType(1 bits.(<<) 62, i64)) ~is 8
+  check dl.alloc_size(ArrayType(8, big)) ~throws "size does not fit in 64 bits"
+  check dl.alloc_size(ArrayType(0, ArrayType(8, big))) ~is 0
+  check:
+    dl.struct_layout(StructType([ArrayType(7, big), i8, big]))
+    ~throws "size does not fit in 64 bits"
+  def wide = vec(1 bits.(<<) 26, i64)
+  check dl.size_in_bits(wide) ~is 1 bits.(<<) 32
+  check dl.store_size(wide) ~is 1 bits.(<<) 29
+  check dl.alloc_size(wide) ~throws "width of a vector does not fit in 32 bits"
+  check dl.abi_alignment(wide) ~throws "width of a vector does not fit in 32 bits"
+  check dl.preferred_alignment(wide) ~throws "width of a vector does not fit in 32 bits"
+  check dl.abi_alignment(vec((1 bits.(<<) 26) - 1, i64)) ~is 1 bits.(<<) 29
+
+// A struct in a struct in a struct, and so on, takes linear time.
+check:
+  x86_64.alloc_size(for values(t :: Type = i8) (_ in 0 .. 60): StructType([t, i32]))
+  ~is 244
+
+//==============================================================================
+// Random types, against what `opt` says. A `load` and an `alloca` without
+// alignments get the ABI and preferred ones, a load's alias set has the store
+// size, and constant folding gives a type's allocation size and the offsets of
+// a struct's elements (if they aren't scalable).
+
+def opt = find_tool("opt")
+
+fun type_text(t :: Type, i :: Nat) :: String:
+  def ty = to_text(t)
+  fun offset_of(name :: String, indices :: String) :: String:
+    String.append(
+      "@", name, " = global i64 ptrtoint (ptr getelementptr (", ty, ", ptr null, ", indices,
+      ") to i64)\n")
+  String.append(
+    "define void @f", to_string(i), "(ptr %p) {\n  %v = load volatile ", ty,
+    ", ptr %p\n  %a = alloca ", ty, "\n  ret void\n}\n",
+    if x86_64.alloc_size(t) is_a ScalableSize
+    | ""
+    | offset_of("s" +& i, "i64 1")
+        ++ (match t
+            | StructType(elts :: List):
+                String.join(
+                  for List (k in 0 .. elts.length()):
+                    offset_of("o" +& i +& "." +& k, "i32 0, i32 " +& k),
+                  "")
+            | ~else: ""))
+
+// What LLVM says of each type, as a map from a name for each fact to its value.
+fun llvm_facts(text :: String) :: Map:
+  def mutable facts :: Map = {}
+  def mutable name = ""
+  fun fact(k :: String, v): facts := facts ++ {k: v}
+  fun run(args :: List, ~return_error: return_error = #false) :: PairList:
+    def out:
+      run_tool(
+        opt :: Path, args ++ ["-"],
+        ~input: rkt.#{string->bytes/utf-8}(text), ~return_error: return_error)
+    rkt.#{regexp-split}("\n", rkt.#{bytes->string/utf-8}(out || error("opt fails: " ++ text)))
+  def aliases = run(["-disable-output", "-passes=print<alias-sets>"], ~return_error: #true)
+  for (line in run(["-S", "-passes=globalopt"]) ++ aliases):
+    fun groups(rx :: String) :: List:
+      match rkt.#{regexp-match}(rx, line)
+      | PairList[_, g, ...]: [g && to_string(g), ...]
+      | ~else: []
+    match groups("^@([so][0-9.]+) = .*global i64 (.*)$")
+    | [k, v]: fact(k, String.to_int(v))
+    | ~else: #void
+    match groups("^(?:define .*@|Alias sets for function ')(f[0-9]+)")
+    | [f]: name := f
+    | ~else: #void
+    match groups("^ *%([va]) = (?:load|alloca) .*, align ([0-9]+)$")
+    | [k, v]: fact(k +& name, String.to_int(v))
+    | ~else: #void
+    match groups("ptr %p, LocationSize::precise[(](vscale x )?([0-9]+)[)]")
+    | [scalable, v]:
+        def size = String.to_int(v) :: Nat
+        fact("b" ++ name, if scalable | ScalableSize(size) | size)
+    | ~else: #void
+  facts
+
+fun our_facts(dl :: DataLayout, t :: Type, i :: Nat) :: Map:
+  def size = dl.alloc_size(t)
+  def folded:
+    if size is_a ScalableSize
+    | {}
+    | {"s" +& i: size}
+        ++ (match t
+            | t :: StructType:
+                for Map (k in 0 .., o in dl.struct_layout(t).offsets):
+                  values("o" +& i +& "." +& k, o)
+            | ~else: {})
+  folded ++ {
+    "vf" +& i: dl.abi_alignment(t),
+    "af" +& i: dl.preferred_alignment(t),
+    "bf" +& i: dl.store_size(t),
+  }
+
+when opt
+| for (i in 0 .. trials * 3):
+    def seed = trial_seed(i)
+    def rnd = seeded(seed)
+    // Constants are folded only if address space 0 is ordinary.
+    def layout = random_layout(rnd, ~p0: #false)
+    def dl = DataLayout(layout)
+    def types:
+      for List (_ in 0 .. 40):
+        def t = random_type(rnd, ~targets: #false)
+        skip_when !data.is_sized(t)
+        t
+    def text:
+      layout_text(layout) ++ String.join(for List (t in types, i in 0 ..): type_text(t, i), "")
+    def theirs = llvm_facts(text)
+    def ours = for values(m :: Map = {}) (t in types, i in 0 ..): m ++ our_facts(dl, t, i)
+    def differences:
+      for List ((k, v) in ours):
+        skip_when theirs.get(k, #false) == v
+        def [_, i] = rkt.#{regexp-match}("([0-9]+)", k) :: PairList
+        [k, types[String.to_int(i) :: Nat], v, theirs.get(k, #false)]
+    check [seed, layout, differences] ~is [seed, layout, []]
+    check theirs.length() ~is ours.length()
+
+//==============================================================================
+// Modules
+
+// Decodes a module whose data layout is `layout`, whatever that is.
+fun decoded_layout(layout :: Bytes):
+  def bstr:
+    rewrite(
+      module(fun(mb :: ModuleBuilder): mb.set_datalayout(DataLayout())),
+      fun(r :: bs.Record, _):
+        if r.code == module_code_datalayout | bs.Record(r.code, layout.to_list()) | r)
+  for List (c :: List in record_calls(bstr)):
+    skip_when c[0] != #'set_datalayout
+    c[1]
+
+check decoded_layout(#"e-S128") ~is [DataLayout("S128")]
+check decoded_layout(#"") ~is []
+check decoded_layout(#"e-S") ~throws "llvm.DataLayout: "
+
+check:
+  module(fun(mb :: ModuleBuilder): mb.set_datalayout(DataLayout("E")))
+  ~is (block:
+         def out = Port.Output.open_bytes()
+         ModuleBuilder(out, ~source_filename: "<stdin>", ~datalayout: DataLayout("E")).finish()
+         out.get_bytes().snapshot())

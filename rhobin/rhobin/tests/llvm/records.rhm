@@ -125,7 +125,7 @@ block:
   fun as_module(addrspace) :: Bytes:
     module(
       fun(mb :: llvm.ModuleBuilder):
-        mb.set_datalayout("e-P2-A5")
+        mb.set_datalayout(llvm.DataLayout("e-P2-A5"))
         mb.function("f", fn(#'void, []), ~addrspace: addrspace))
   check:
     old_calls(

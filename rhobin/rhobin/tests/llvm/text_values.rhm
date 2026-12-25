@@ -16,11 +16,10 @@
 
 import:
   "common.rhm" open
-  lib("racket/base.rkt") as rkt
+  "random.rhm" open
   rhobin/llvm
   rhobin/llvm/private/codes open
   rhobin/llvm/private/dwarf open
-  rhombus/envvar
   rhombus/random open
 
 def i8 = llvm.i8
@@ -238,30 +237,7 @@ block:
     ~is #false
 
 //==============================================================================
-// Randomness, as in the other libraries' tests.
-
-def seed_limit = 1 bits.(<<) 31
-
-fun env_nat(name :: String, default :: Nat) :: Nat:
-  match envvar.getenv(name)
-  | s :: String:
-      match String.to_int(s)
-      | n :: Nat: n
-      | ~else:
-          error(~who: "text_values.rhm", "expected a natural number", error.val(~label: name, s))
-  | ~else: default
-
-def base_seed = env_nat("RHOBIN_TEST_SEED", Random().random(seed_limit))
-def trials = env_nat("RHOBIN_TEST_TRIALS", 4)
-
-fun seeded(seed :: Nat) :: Random:
-  def rnd = Random()
-  parameterize { Random.current: rnd }:
-    rkt.#{random-seed}(seed)
-  rnd
-
-fun pick(rnd :: Random, items :: List):
-  items[rnd.random(items.length())]
+// Random trials.
 
 fun random_bits(rnd :: Random, width :: Nat) :: Nat:
   for values(n = 0) (_ in 0 .. (width + 15) div 16):
@@ -271,7 +247,7 @@ fun random_bits(rnd :: Random, width :: Nat) :: Nat:
 // visitor and a source of randomness.
 fun failures(build :: Function.of_arity(2)) :: List:
   for List (i in 0 .. trials):
-    def seed = (base_seed + i) mod seed_limit
+    def seed = trial_seed(i)
     def d = difference(fun(mb): build(mb, seeded(seed)))
     skip_when !d
     ["seed", seed, d]

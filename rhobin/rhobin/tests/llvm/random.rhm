@@ -1,0 +1,43 @@
+#lang rhombus/static
+
+// Randomness for tests, as in the other libraries' tests. Each trial has its own
+// seed, derived from a base seed that is chosen afresh on every run.
+
+import:
+  lib("racket/base.rkt") as rkt
+  rhombus/envvar
+  rhombus/random open
+
+export:
+  seed_limit
+  trials
+  trial_seed
+  seeded
+  pick
+
+def seed_limit = 1 bits.(<<) 31
+
+fun env_nat(name :: String, default :: Nat) :: Nat:
+  match envvar.getenv(name)
+  | s :: String:
+      match String.to_int(s)
+      | n :: Nat: n
+      | ~else:
+          error(~who: "random.rhm", "expected a natural number", error.val(~label: name, s))
+  | ~else: default
+
+def base_seed = env_nat("RHOBIN_TEST_SEED", Random().random(seed_limit))
+def trials = env_nat("RHOBIN_TEST_TRIALS", 4)
+
+// The seed of the `i`th trial.
+fun trial_seed(i :: Nat) :: Nat:
+  (base_seed + i) mod seed_limit
+
+fun seeded(seed :: Nat) :: Random:
+  def rnd = Random()
+  parameterize { Random.current: rnd }:
+    rkt.#{random-seed}(seed)
+  rnd
+
+fun pick(rnd :: Random, items :: List):
+  items[rnd.random(items.length())]

@@ -16,6 +16,7 @@
 
 import:
   rhobin/common/bytes_like open
+  rhobin/llvm/data_layout open
   rhobin/llvm/handle open
   rhobin/llvm/private/bitstream as bs
   rhobin/llvm/private/codes open
@@ -374,7 +375,7 @@ class Tables():
   // CPU, and the target features.
   field source_filename :~ Bytes: #""
   field triple :~ String: ""
-  field datalayout :~ String: ""
+  field datalayout :~ maybe(DataLayout): #false
   field asm :~ List: []
   // Types, by ID; and the IDs of type objects, of the contents of unnamed
   // types, and of named structs.

@@ -13,6 +13,7 @@
 import:
   rhobin/llvm/attribute open
   rhobin/llvm/builder open
+  rhobin/llvm/data_layout open
   rhobin/llvm/debug_info open
   rhobin/llvm/decode open
   rhobin/llvm/dwarf open
@@ -27,6 +28,7 @@ import:
 export:
   all_from(rhobin/llvm/attribute)
   all_from(rhobin/llvm/builder)
+  all_from(rhobin/llvm/data_layout)
   all_from(rhobin/llvm/debug_info)
   all_from(rhobin/llvm/decode)
   all_from(rhobin/llvm/dwarf)

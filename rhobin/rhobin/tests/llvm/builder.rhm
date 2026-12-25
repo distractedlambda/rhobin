@@ -548,7 +548,7 @@ check_ir(
 check_ir(
   module(
     fun(mb :: llvm.ModuleBuilder):
-      mb.set_datalayout("e-m:e-i64:64-n32:64")
+      mb.set_datalayout(llvm.DataLayout("e-m:e-i64:64-n32:64"))
       mb.set_triple("x86_64-unknown-linux-gnu")
       mb.module_asm("a")
       mb.module_asm(#"")

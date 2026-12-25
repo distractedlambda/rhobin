@@ -33,7 +33,7 @@ The code is organized into subdirectories that are each Racket packages:
     - `rhobin-jitlink-elf-lib`: Linking ELF objects (`rhobin/jitlink/elf`).
     - `rhobin-jitlink-macho-lib`: Linking Mach-O objects (`rhobin/jitlink/macho`).
   - `rhobin-llvm-lib`: Reading LLVM bitcode with visitors, and writing it with builders or printing it as textual IR (`rhobin/llvm`).
-    - `rhobin-llvm-common-lib`: The visitor interface, and the types, attributes, and enumerations of LLVM IR (`rhobin/llvm/module_visitor`, `rhobin/llvm/type`, and others).
+    - `rhobin-llvm-common-lib`: The visitor interface; the types, attributes, and enumerations of LLVM IR; and data layouts, which give types their sizes and alignments (`rhobin/llvm/module_visitor`, `rhobin/llvm/type`, `rhobin/llvm/data_layout`, and others).
     - `rhobin-llvm-decode-lib`: Decoding bitcode (`rhobin/llvm/decode`).
     - `rhobin-llvm-builder-lib`: Building modules and writing them as bitcode (`rhobin/llvm/builder`).
     - `rhobin-llvm-text-lib`: Printing textual IR (`rhobin/llvm/text`).
