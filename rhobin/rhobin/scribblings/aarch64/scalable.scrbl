@@ -1,6 +1,7 @@
 #lang rhombus/scribble/manual
 
 @(import:
+    "../table.rhm" open
     meta_label:
       rhobin/aarch64/operand open
       rhobin/aarch64/register open
@@ -15,11 +16,10 @@
 @//=============================================================================
 @section(~tag: "aarch64-sve"){SVE Operands}
 
-In SVE, the element size of a register is optional, since
-some instructions (such as unpredicated loads and stores,
-and the bitwise operations) treat registers as a whole;
-where an operand takes a @rhombus(maybe(ElemSize), ~annot),
-@rhombus(#false) means that no size is printed.
+Some SVE instructions treat registers as a whole, such as
+unpredicated loads and stores, and bitwise operations. The
+element size of a register is therefore optional: where a
+@rhombus(size, ~datum) is @rhombus(#false), none is printed.
 
 @doc(
   class ZReg(
@@ -27,6 +27,11 @@ where an operand takes a @rhombus(maybe(ElemSize), ~annot),
     size :: maybe(ElemSize) = #false,
   ):
     implements Operand
+){
+  A scalable vector register (@tt{z0.s} or @tt{z0}).
+}
+
+@doc(
   class ZElem(
     number :: Int.in(0, 31),
     size :: maybe(ElemSize),
@@ -34,35 +39,8 @@ where an operand takes a @rhombus(maybe(ElemSize), ~annot),
   ):
     implements Operand
 ){
-  A scalable vector register, such as @tt{z0.s} or @tt{z0}
-  (the first form), and an element (or a 128-bit segment) of
-  one, such as @tt{z1.s[2]} or @tt{z0[1]} (the second form).
-}
-
-@doc(
-  class PReg(
-    number :: Int.in(0, 15),
-    size :: maybe(ElemSize) = #false,
-    qualifier :: maybe(PredQualifier) = #false,
-  ):
-    implements Operand
-  class PNReg(
-    number :: Int.in(0, 15),
-    size :: maybe(ElemSize) = #false,
-    qualifier :: maybe(PredQualifier) = #false,
-  ):
-    implements Operand
-  enum PredQualifier
-  | z
-  | m
-){
-  A predicate register (the first form), such as @tt{p0.b}
-  or @tt{p2}, and a predicate-as-counter register (the
-  second form), such as @tt{pn8.b}. As a governing
-  predicate, either can have a @rhombus(qualifier), which
-  says whether the instruction sets its inactive elements to
-  zero (@rhombus(#'z), as in @tt{p1/z}) or leaves them
-  unchanged (@rhombus(#'m), as in @tt{p2/m}).
+  An element of a scalable vector register (@tt{z1.s[2]}),
+  or a 128-bit segment of one (@tt{z0[1]}).
 }
 
 @doc(
@@ -73,6 +51,54 @@ where an operand takes a @rhombus(maybe(ElemSize), ~annot),
     stride :: PosInt = 1,
   ):
     implements Operand
+){
+  A list of @rhombus(count) scalable vector registers
+  (@tt{{z0.s, z1.s}}).
+
+  It starts with @rhombus(first), and each register is
+  @rhombus(stride) after the previous one (modulo 32). SME2
+  has strided lists, such as @tt{{z0.s, z8.s}}, whose
+  @rhombus(stride) is 8.
+}
+
+@doc(
+  enum PredQualifier
+  | z
+  | m
+){
+  What an instruction does with the elements of its result
+  for which a governing predicate is inactive: set them to
+  zero (@rhombus(#'z)), or leave them unchanged
+  (@rhombus(#'m)).
+}
+
+@doc(
+  class PReg(
+    number :: Int.in(0, 15),
+    size :: maybe(ElemSize) = #false,
+    qualifier :: maybe(PredQualifier) = #false,
+  ):
+    implements Operand
+){
+  A predicate register (@tt{p0.b} or @tt{p2}). As a
+  governing predicate, it can have a @rhombus(qualifier)
+  (@tt{p1/z} or @tt{p2/m}).
+}
+
+@doc(
+  class PNReg(
+    number :: Int.in(0, 15),
+    size :: maybe(ElemSize) = #false,
+    qualifier :: maybe(PredQualifier) = #false,
+  ):
+    implements Operand
+){
+  A predicate-as-counter register (@tt{pn8.b}), which can
+  have a @rhombus(qualifier) as a @rhombus(PReg, ~class) can
+  (@tt{pn9/z}).
+}
+
+@doc(
   class PList(
     first :: Int.in(0, 15),
     count :: Int.in(1, 4),
@@ -80,14 +106,9 @@ where an operand takes a @rhombus(maybe(ElemSize), ~annot),
   ):
     implements Operand
 ){
-  A list of @rhombus(count) scalable vector registers (the
-  first form), starting with @rhombus(first) and each
-  @rhombus(stride) registers after the previous one (modulo
-  32), such as @tt{{z0.s, z1.s}} or (with a @rhombus(stride)
-  of @rhombus(8), as in SME2's strided lists) @tt{{z0.s,
-  z8.s}}; and a list of @rhombus(count) consecutive
-  predicate registers (the second form), such as @tt{{p0.b,
-  p1.b}}.
+  A list of @rhombus(count) consecutive predicate registers
+  from @rhombus(first) (@tt{{p0.b, p1.b}}), wrapping around
+  from @tt{p15} to @tt{p0}.
 }
 
 @doc(
@@ -98,9 +119,9 @@ where an operand takes a @rhombus(maybe(ElemSize), ~annot),
   ):
     implements Operand
 ){
-  An element of a predicate register that a general-purpose
-  register and an immediate @rhombus(offset) select, as of
-  @tt{psel}, such as @tt{p2.s[w12, 1]}.
+  The element of a predicate register that a general-purpose
+  register @rhombus(index) and an immediate @rhombus(offset)
+  select, as of @tt{psel} (@tt{p2.s[w12, 1]}).
 }
 
 @doc(
@@ -111,38 +132,52 @@ where an operand takes a @rhombus(maybe(ElemSize), ~annot),
   ):
     implements Operand
 ){
-  An operand with an immediate @rhombus(index), such as
-  @tt{pn8[1]} (of @tt{pext}), @tt{zt0[8]}, or @tt{{z15,
-  z16}[0]}, or if @rhombus(mul_vl) is true, with an index in
-  multiples of the vector length, such as @tt{zt0[2, mul
-  vl]}.
+  An operand with an immediate @rhombus(index): @tt{pn8[1]}
+  (of @tt{pext}), @tt{zt0[8]}, or @tt{{z15, z16}[0]}.
+
+  If @rhombus(mul_vl) is true, the index is in multiples of
+  the vector length (@tt{zt0[2, mul vl]}).
 }
 
 @doc(
   class Pattern(code :: Int.in(0, 31)):
     implements Operand
+){
+  A predicate constraint, as of @tt{ptrue} and the element
+  counts (@tt{cntd} and so on).
+
+  It prints by name if it has one (@tt{vl8}, @tt{mul3}, or
+  @tt{all}), and otherwise as an immediate (@tt{#14}).
+}
+
+@doc(
   class Mul(factor :: PosInt):
     implements Operand
 ){
-  A predicate constraint (the first form), as of @tt{ptrue}
-  and the element counts (@tt{cntd} and so on), which prints
-  by name (such as @tt{vl8}, @tt{mul3}, or @tt{all}) if it
-  has one, and otherwise as an immediate (such as @tt{#14});
-  and the multiplier of an element count (the second form),
-  such as @tt{mul #4}.
+  The multiplier of an element count (@tt{mul #4}).
 }
 
 @doc(
   class SVEPrefetch(op :: Int.in(0, 15)):
     implements Operand
 ){
-  The operation of an SVE prefetch (@tt{prfb} and so on),
-  which prints by name (such as @tt{pldl1keep}) if it has
-  one, and otherwise as an immediate (such as @tt{#6}).
+  The operation of an SVE prefetch (@tt{prfb} and so on).
+
+  It prints by name if it has one (@tt{pldl1keep}), and
+  otherwise as an immediate (@tt{#6}).
 }
 
 @//=============================================================================
 @section(~tag: "aarch64-sme"){SME Operands}
+
+@doc(
+  enum TileDirection
+  | h
+  | v
+){
+  The direction of a slice of a tile: horizontal or
+  vertical.
+}
 
 @doc(
   class ZA(
@@ -151,26 +186,31 @@ where an operand takes a @rhombus(maybe(ElemSize), ~annot),
     direction :: maybe(TileDirection) = #false,
   ):
     implements Operand
-  enum TileDirection
-  | h
-  | v
 ){
-  SME's ZA array as a whole (@tt{za}, or with an element
-  @rhombus(size), @tt{za.s}), one of its tiles (@tt{za1.s}),
-  or the horizontal or vertical slices of a tile
-  (@tt{za1h.s}), as selected by a @rhombus(direction), from
-  which a @rhombus(ZASlice, ~class) selects one or more by
-  index.
+  SME's ZA array, or a part of it, depending on which
+  arguments are given:
 
-  It is an error for a @rhombus(direction) to be given
-  without a @rhombus(tile), for a @rhombus(tile) to be given
-  without a @rhombus(size), or for the @rhombus(tile) to be
-  out of range for the @rhombus(size) (whose tiles are
-  numbered from @rhombus(0) up to @rhombus(0) for
-  @rhombus(#'b), @rhombus(1) for @rhombus(#'h), @rhombus(3)
-  for @rhombus(#'s), @rhombus(7) for @rhombus(#'d), and
-  @rhombus(15) for @rhombus(#'q)), since none of these
-  combinations can be written in assembly.
+  @table(
+    [@elem{Arguments}, @elem{Operand}, @elem{Example}],
+    [@elem{none}, @elem{the whole array}, @tt{za}],
+    [@rhombus(size), @elem{the whole array, with an element size}, @tt{za.s}],
+    [@elem{@rhombus(tile) and @rhombus(size)}, @elem{a tile}, @tt{za1.s}],
+    [@elem{@rhombus(tile), @rhombus(size), and @rhombus(direction)}, @elem{the horizontal or vertical slices of a tile}, @tt{za1h.s}],
+  )
+
+  Any other combination is an error, since it cannot be
+  written in assembly. So is a @rhombus(tile) that is out of
+  range for the @rhombus(size), which determines how many
+  tiles there are:
+
+  @table(
+    [@elem{Size}, @elem{Tiles}],
+    [@rhombus(#'b), @tt{za0}],
+    [@rhombus(#'h), @elem{@tt{za0} and @tt{za1}}],
+    [@rhombus(#'s), @elem{@tt{za0} to @tt{za3}}],
+    [@rhombus(#'d), @elem{@tt{za0} to @tt{za7}}],
+    [@rhombus(#'q), @elem{@tt{za0} to @tt{za15}}],
+  )
 }
 
 @doc(
@@ -183,39 +223,47 @@ where an operand takes a @rhombus(maybe(ElemSize), ~annot),
   ):
     implements Operand
 ){
-  The slices of ZA (or of a tile of it) that a
-  general-purpose register @rhombus(index) and an immediate
-  @rhombus(offset) select, or that @rhombus(count)
-  consecutive offsets from @rhombus(offset) select, in
-  vector groups of @rhombus(vg) (if it is not
-  @rhombus(#false)), such as @tt{za0h.s[w12, 3]},
-  @tt{za.d[w8, 0, vgx2]}, or @tt{za.s[w8, 0:3, vgx4]}.
+  One or more slices of ZA, or of a tile of it
+  (@tt{za0h.s[w12, 3]}).
+
+  @itemlist(
+    @item{A general-purpose register @rhombus(index) and an
+    immediate @rhombus(offset) select the slice.},
+
+    @item{If @rhombus(count) is more than 1, that many
+    consecutive offsets from @rhombus(offset) each select
+    one (the @tt{0:3} of @tt{za.s[w8, 0:3, vgx4]}).},
+
+    @item{If @rhombus(vg) is not @rhombus(#false), the
+    slices are in vector groups of that many (@tt{za.d[w8,
+    0, vgx2]}).})
 }
 
 @doc(
   class TileList(mask :: Int.in(0, 255)):
     implements Operand
 ){
-  The 64-bit tiles of ZA that @rhombus(mask) selects (one
-  per bit, from @tt{za0.d} in the least significant bit to
-  @tt{za7.d} in the most), as of @tt{zero}. It prints as a
-  list of tiles of one size, the largest that makes up the
-  selection exactly, as LLVM prints it: @tt{{za}} for all of
-  them, and otherwise a list such as @tt{{za0.h}},
-  @tt{{za0.s, za2.s}}, or @tt{{za0.d, za3.d}}.
+  A list of 64-bit tiles of ZA, as of @tt{zero}. Each bit of
+  the @rhombus(mask) selects a tile, from @tt{za0.d} for the
+  least significant bit to @tt{za7.d} for the most.
+
+  As in LLVM, it prints as @tt{{za}} if all are selected,
+  and otherwise as tiles of the largest size that makes up
+  the selection exactly (@tt{{za0.h}}, @tt{{za0.s, za2.s}},
+  or @tt{{za0.d, za3.d}}).
 }
 
 @doc(
   class ZTReg(number :: Int.in(0, 0) = 0):
     implements Operand
 ){
-  SME2's lookup-table register, @tt{zt0}.
+  SME2's lookup-table register (@tt{zt0}).
 }
 
 @doc(
   class Braced(operand :: Operand):
     implements Operand
 ){
-  An @rhombus(operand) in braces, as a list of one element,
-  such as @tt{{za0h.b[w12, 0]}} or @tt{{zt0}}.
+  An @rhombus(operand) in braces, as a list of one element
+  (@tt{{za0h.b[w12, 0]}} or @tt{{zt0}}).
 }

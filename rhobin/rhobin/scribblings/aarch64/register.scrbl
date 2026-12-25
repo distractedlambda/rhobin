@@ -1,6 +1,7 @@
 #lang rhombus/scribble/manual
 
 @(import:
+    "../table.rhm" open
     meta_label:
       rhobin/aarch64/operand open
       rhobin/aarch64/register open
@@ -19,13 +20,10 @@
 
 @docmodule(~open, rhobin/aarch64/register)
 
+@//=============================================================================
+@section(~tag: "aarch64-scalar-registers"){General-Purpose and Scalar Registers}
+
 @doc(
-  class Reg(kind :: RegKind, number :: Int.in(0, 31)):
-    implements Operand
-  property (reg :: Reg).is_x :: Boolean
-  property (reg :: Reg).is_gpr :: Boolean
-  property (reg :: Reg).is_zr :: Boolean
-  property (reg :: Reg).is_sp :: Boolean
   enum RegKind
   | x
   | w
@@ -37,25 +35,31 @@
   | d
   | q
 ){
-  A register, which is either a general-purpose register
-  (whose @rhombus(kind) is @rhombus(#'x) or @rhombus(#'w)
-  for its 64-bit or 32-bit view, or @rhombus(#'sp) or
-  @rhombus(#'wsp) for the stack pointer's) or a scalar view
-  of an FP/SIMD register (whose @rhombus(kind) is
-  @rhombus(#'b), @rhombus(#'h), @rhombus(#'s),
-  @rhombus(#'d), or @rhombus(#'q), by its width). A
-  general-purpose register numbered @rhombus(31) is the zero
-  register (@tt{xzr} or @tt{wzr}) when its @rhombus(kind) is
-  @rhombus(#'x) or @rhombus(#'w), and the stack pointer
-  otherwise; it is an error to construct a stack pointer
-  with any other @rhombus(number).
+  A kind of register, or of view of one:
 
-  The @rhombus(Reg.is_x) property reports whether
-  @rhombus(reg) is a 64-bit general-purpose register
-  (including @tt{sp}), @rhombus(Reg.is_gpr) whether it is a
-  general-purpose register at all, @rhombus(Reg.is_zr)
-  whether it is a zero register, and @rhombus(Reg.is_sp)
-  whether it is a stack pointer.
+  @table(
+    [@elem{Kind}, @elem{Registers}],
+    [@rhombus(#'x), @elem{the 64-bit general-purpose registers, including @tt{xzr}}],
+    [@rhombus(#'w), @elem{their 32-bit views, including @tt{wzr}}],
+    [@rhombus(#'sp), @elem{the stack pointer}],
+    [@rhombus(#'wsp), @elem{its 32-bit view}],
+    [@elem{@rhombus(#'b), @rhombus(#'h), @rhombus(#'s), @rhombus(#'d), @rhombus(#'q)}, @elem{the 8-bit, 16-bit, 32-bit, 64-bit, and 128-bit scalar views of the FP/SIMD registers}],
+  )
+}
+
+@doc(
+  class Reg(kind :: RegKind, number :: Int.in(0, 31)):
+    implements Operand
+){
+  A general-purpose register (@tt{x0}, @tt{wzr}, or
+  @tt{sp}), or a scalar view of an FP/SIMD register
+  (@tt{d0}).
+
+  The general-purpose register with @rhombus(number) 31 is
+  the zero register if its @rhombus(kind) is @rhombus(#'x)
+  or @rhombus(#'w), and the stack pointer if it is
+  @rhombus(#'sp) or @rhombus(#'wsp). A stack pointer must
+  have that number.
 
   @examples(
     ~eval: aarch64_eval
@@ -66,13 +70,42 @@
   )
 }
 
+@doc(
+  property (reg :: Reg).is_gpr :: Boolean
+){
+  Whether the register is a general-purpose one, including
+  the zero register and the stack pointer.
+}
+
+@doc(
+  property (reg :: Reg).is_x :: Boolean
+){
+  Whether the register is a 64-bit general-purpose one,
+  including @tt{xzr} and @tt{sp}.
+}
+
+@doc(
+  property (reg :: Reg).is_zr :: Boolean
+){
+  Whether the register is the zero register (@tt{xzr} or
+  @tt{wzr}).
+}
+
+@doc(
+  property (reg :: Reg).is_sp :: Boolean
+){
+  Whether the register is the stack pointer (@tt{sp} or
+  @tt{wsp}).
+}
+
 @//=============================================================================
 @section(~tag: "aarch64-simd"){Vector Registers}
 
 An Advanced SIMD vector register is described by its number,
-the @rhombus(ElemSize, ~annot) of its elements, and (for a
-whole register) the number of elements, which together make
-up its @deftech{arrangement} (such as @tt{16b} or @tt{2d}).
+the size of its elements, and the number of elements. The
+latter two make up its @deftech{arrangement}, such as
+@tt{16b} (16 elements of 8 bits) or @tt{2d}.
+
 The scalar views of the same registers (@tt{b0}, @tt{q1},
 ...) are @rhombus(Reg, ~class)s.
 
@@ -84,8 +117,16 @@ The scalar views of the same registers (@tt{b0}, @tt{q1},
   | d
   | q
 ){
-  The size of a vector element: 8, 16, 32, 64, or 128 bits,
-  respectively. The sizes are shared with SVE and SME.
+  The size of a vector's elements, which SVE and SME share:
+
+  @table(
+    [@elem{Size}, @elem{Bits}],
+    [@rhombus(#'b), "8"],
+    [@rhombus(#'h), "16"],
+    [@rhombus(#'s), "32"],
+    [@rhombus(#'d), "64"],
+    [@rhombus(#'q), "128"],
+  )
 }
 
 @doc(
@@ -96,9 +137,9 @@ The scalar views of the same registers (@tt{b0}, @tt{q1},
   ):
     implements Operand
 ){
-  A vector register with an @tech{arrangement} of
-  @rhombus(lanes) elements of the given @rhombus(size), such
-  as @tt{v0.16b}.
+  A vector register (@tt{v0.16b}), with an
+  @tech{arrangement} of @rhombus(lanes) elements of the
+  @rhombus(size).
 }
 
 @doc(
@@ -110,20 +151,20 @@ The scalar views of the same registers (@tt{b0}, @tt{q1},
   ):
     implements Operand
 ){
-  An element of a vector register, such as @tt{v1.d[1]}, or
-  when @rhombus(lanes) is not @rhombus(#false), the
-  @rhombus(index)th group of @rhombus(lanes) elements, as of
-  the dot-product instructions (such as the @tt{v2.4b[1]} of
-  @tt{sdot v0.4s, v1.16b, v2.4b[1]}).
+  An element of a vector register (@tt{v1.d[1]}).
+
+  If @rhombus(lanes) is not @rhombus(#false), it is instead
+  a group of that many elements, as of the dot-product
+  instructions (the @tt{v2.4b[1]} of @tt{sdot v0.4s, v1.16b,
+  v2.4b[1]}). The @rhombus(index) then counts groups.
 }
 
 @doc(
   class VSegment(number :: Int.in(0, 31), index :: Nat):
     implements Operand
 ){
-  A segment of a vector register that holds the indices of a
-  table lookup (@tt{luti2} or @tt{luti4}), such as
-  @tt{v2[1]}.
+  A segment of a vector register (@tt{v2[1]}), which holds
+  the indices of a table lookup by @tt{luti2} or @tt{luti4}.
 }
 
 @doc(
@@ -134,6 +175,17 @@ The scalar views of the same registers (@tt{b0}, @tt{q1},
     lanes :: PosInt,
   ):
     implements Operand
+){
+  A list of vector registers (@tt{{v0.16b, v1.16b}}), as of
+  the structure loads and stores and the table lookups.
+
+  It has @rhombus(count) consecutive registers from
+  @rhombus(first), wrapping around from @tt{v31} to @tt{v0}.
+  They all have the @tech{arrangement} of @rhombus(lanes)
+  elements of the @rhombus(size).
+}
+
+@doc(
   class VListElem(
     first :: Int.in(0, 31),
     count :: Int.in(1, 4),
@@ -142,13 +194,7 @@ The scalar views of the same registers (@tt{b0}, @tt{q1},
   ):
     implements Operand
 ){
-  A list of @rhombus(count) consecutive vector registers,
-  starting with @rhombus(first) and wrapping around from
-  @tt{v31} to @tt{v0}, as of the structure loads and stores
-  and the table lookups; the registers all have the
-  @tech{arrangement} given by @rhombus(lanes) and
-  @rhombus(size) (the first form, such as @tt{{v0.16b,
-  v1.16b}}), or they all have their @rhombus(index)th
-  element of the given @rhombus(size) selected (the second
-  form, such as @tt{{v0.s, v1.s}[1]}).
+  The element at the @rhombus(index) in each register of a
+  list (@tt{{v0.s, v1.s}[1]}). The registers are as for
+  @rhombus(VList, ~class).
 }

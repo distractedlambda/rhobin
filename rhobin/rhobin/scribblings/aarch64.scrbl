@@ -3,17 +3,10 @@
 @(import:
     meta_label:
       rhobin/aarch64/decode open
+      rhobin/aarch64/symbolize open
       rhobin/aarch64/text open
       rhobin/aarch64/visitor open
       rhombus open)
-
-@(def aarch64_eval = make_rhombus_eval())
-
-@examples(
-  ~eval: aarch64_eval
-  ~hidden:
-    import rhobin/aarch64 open
-)
 
 @title(~style: #'toc, ~tag: "aarch64"){AArch64 Instructions}
 
@@ -21,69 +14,37 @@
 
 The @rhombusmodname(rhobin/aarch64) library decodes and
 prints the instructions of A64, the 64-bit instruction set
-of the Arm architecture. It knows nothing about object files
-or symbols; it maps 32-bit words to instructions, and
-instructions to assembly text, and leaves it to its clients
-(such as a disassembler of whole objects; see
-@secref("disasm")) to decide which words to decode and what
-to call the addresses they refer to.
+of the Arm architecture. It does so without LLVM, whose
+syntax it follows.
 
 The library has no data structure for an instruction.
-Instead, @rhombus(decode) calls a method of an
-@rhombus(InstructionVisitor, ~class) with the parts of the
-instruction that a word encodes, and returns what the method
-does. A @rhombus(TextPrinter, ~class), for instance, is a
-visitor that returns the instruction's text:
-
-@examples(
-  ~eval: aarch64_eval
-  ~repl:
-    decode(0x910003E0, TextPrinter())
-    decode(0x910003E0, TextPrinter(~aliases: #false))
-)
-
-Only operands (@secref("aarch64-operands")) and enumerations
-are plain data, which compare with @rhombus(==).
-
-The decoder covers the whole of A64 as LLVM knows it with
-every feature enabled: the base instruction set and its many
-extensions (atomics, pointer authentication, memory tagging,
-the memory copy and set instructions, and so on), scalar
-floating point, Advanced SIMD and the cryptographic
-instructions, SVE (through SVE2.2), and SME (through
-SME2.2). A word that does not encode an instruction that
-this library knows is visited by a method of its own,
-@rhombus(InstructionVisitor.unknown), and prints as an
-@tt{.inst} directive with the word itself.
-
-The @rhombusmodname(rhobin/aarch64) module reexports
-everything from the modules that the following sections
-document, each of which can also be imported on its own. The
-modules are in several packages, so that a program can
-depend on only the parts that it uses:
+Instead, an instruction is a call to a method of a
+@tech(~key: "AArch64 visitor"){visitor}, with the
+instruction's opcode and operands:
 @itemlist(
-  @item{@tt{rhobin-aarch64-decode-lib} has
-  @rhombusmodname(rhobin/aarch64/decode);},
+  @item{The call comes from @rhombus(decode), for the
+  instruction that a 32-bit word encodes, or from
+  @rhombus(decode_all), for each word of a byte string.},
 
-  @item{@tt{rhobin-aarch64-text-lib} has
-  @rhombusmodname(rhobin/aarch64/text);},
+  @item{The visitor is a @rhombus(TextPrinter, ~class),
+  which returns the instruction as assembly text, or a
+  program's own subclass of
+  @rhombus(InstructionVisitor, ~class), which returns
+  whatever the program needs.})
 
-  @item{@tt{rhobin-aarch64-common-lib}, on which those two
-  depend, has the others; and},
+The decoder covers all of A64 as LLVM 23 knows it, including
+Advanced SIMD, SVE, and SME (see
+@secref("aarch64-coverage")). The library has these limits:
+@itemlist(
+  @item{It knows nothing of object files or symbols. Its
+  client chooses which words to decode, and can show
+  addresses as symbols with @rhombus(symbolize). The library
+  of @secref("disasm") does both for whole objects.},
 
-  @item{@tt{rhobin-aarch64-lib} has
-  @rhombusmodname(rhobin/aarch64) itself, and depends on all
-  of them.})
+  @item{It does not assemble instructions, or parse their
+  text.})
 
-@local_table_of_contents()
+@local_table_of_contents(~style: #'#{immediate-only})
 
-@include_section("aarch64/overview.scrbl")
-@include_section("aarch64/decode.scrbl")
-@include_section("aarch64/text.scrbl")
-@include_section("aarch64/visitor.scrbl")
-@include_section("aarch64/symbolize.scrbl")
-@include_section("aarch64/operand.scrbl")
-@include_section("aarch64/register.scrbl")
-@include_section("aarch64/memory.scrbl")
-@include_section("aarch64/scalable.scrbl")
-@include_section("aarch64/system.scrbl")
+@include_section("aarch64/guide.scrbl")
+@include_section("aarch64/reference.scrbl")
