@@ -57,6 +57,7 @@ export:
   scalar_type
   valid_element
   has_zero
+  layout_type
   is_scalable
   is_sized
   is_fp_math_type
@@ -241,9 +242,8 @@ class TargetExtType(
 
 // Whether a target extension type has a property that LLVM 23 gives the
 // types of its name (in `getTargetTypeInfo`): `#'zeroinit` (`HasZeroInit`,
-// i.e., it has a `zeroinitializer`), `#'vector_element`
-// (`CanBeVectorElement`), or `#'scalable` (its layout type is a scalable
-// vector).
+// i.e., it has a `zeroinitializer`) or `#'vector_element`
+// (`CanBeVectorElement`).
 fun target_property(t :~ TargetExtType, prop :~ Symbol) :~ Boolean:
   def name = t.name
   match prop
@@ -255,7 +255,42 @@ fun target_property(t :~ TargetExtType, prop :~ Symbol) :~ Boolean:
           #false
       | ~else: name.starts_with("spirv.")
   | #'vector_element: name == "llvm.test.vectorelement"
-  | #'scalable: name == "aarch64.svcount" || name == "riscv.vector.tuple"
+
+// The type that gives a target extension type its size and alignment, as LLVM
+// 23's `getTargetTypeInfo` says: `#'void` if it has none. That's also the
+// answer for parameters that LLVM doesn't expect (which it only asserts).
+fun layout_type(t :~ TargetExtType) :~ Type:
+  def name = t.name
+  fun padding() :~ Type:
+    match t.ints
+    | [n, & _]: ArrayType(n, i8)
+    | ~else: #'void
+  match name
+  | "spirv.Type":
+      match t.ints
+      | [_, size :~ Int, align :~ Int]:
+          cond
+          | size == 0 || align == 0: i32
+          | align <= max_int_bits:
+              // LLVM multiplies 32-bit numbers.
+              ArrayType(((size * 8) bits.and mask32) div align, IntType(align))
+          | ~else: #'void
+      | ~else: #'void
+  | "spirv.IntegralConstant" || "spirv.Literal": #'void
+  | "spirv.Padding" || "dx.Padding": padding()
+  | "aarch64.svcount": VectorType(16, i1, ~scalable: #true)
+  | "riscv.vector.tuple":
+      match t.types
+      | [v :: VectorType] when v.scalable:
+          // LLVM multiplies 32-bit numbers. (8 is `RVVBytesPerBlock`.)
+          def n = (math.max(v.length, 8) * t.ints[0]) bits.and mask32
+          if n == 0 | #'void | VectorType(n, i8, ~scalable: #true)
+      | ~else: #'void
+  | "amdgcn.named.barrier": VectorType(4, i32)
+  | "llvm.test.vectorelement": i32
+  | "wasm.funcref" || "wasm.externref": ptr
+  | ~else:
+      if name.starts_with("spirv.") || name.starts_with("dx.") | ptr | #'void
 
 class VectorType(
   length :: Int.in(1, 0xFFFFFFFF),
@@ -343,17 +378,17 @@ fun has_zero(t :~ Type) :~ Boolean:
 fun is_scalable(t :~ Type) :~ Boolean:
   match t
   | v :: VectorType: v.scalable
-  | tt :: TargetExtType: target_property(tt, #'scalable)
+  | tt :: TargetExtType: is_scalable(layout_type(tt))
   | a :: ArrayType: is_scalable(a.element)
   | StructType(elts :: List): for any (e in elts): is_scalable(e)
   | ~else: #false
 
-// Whether a type has a size, as LLVM's `Type::isSized` says (except of
-// target extension types).
+// Whether a type has a size, as LLVM's `Type::isSized` says.
 fun is_sized(t :~ Type) :~ Boolean:
   match t
   | #'void || #'label || #'metadata || #'token || (_ :: FunctionType): #false
   | a :: ArrayType: is_sized(a.element)
+  | tt :: TargetExtType: is_sized(layout_type(tt))
   | StructType([e :: VectorType, & rest]) when e.scalable && (for all (r in rest): r == e): #true
   | StructType(elts :: List): for all (e in elts): !is_scalable(e) && is_sized(e)
   | _ :: StructType: #false

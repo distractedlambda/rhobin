@@ -518,6 +518,9 @@ block:
       for (t in unsized):
         check fb.alloca(t) ~throws "alloca of a type without a size"
       check fb.load(opaque, p) ~throws "load of a type without a size"
+      check:
+        fb.load(llvm.TargetExtType("custom"), p)
+        ~throws "load of a type without a size"
       check fb.store(mb.undef(opaque), p) ~throws "store of a type without a size")
   // LLVM's reader accepts these, though not all of them satisfy its verifier.
   check:

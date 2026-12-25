@@ -85,6 +85,30 @@ check:
   vec(2, llvm.TargetExtType("spirv.Event"))
   ~throws "target extension type cannot be a vector element"
 
+// The sizes of target extension types, which are those of their layout types.
+def svcount = llvm.TargetExtType("aarch64.svcount")
+def tuple = llvm.TargetExtType("riscv.vector.tuple", [vec(4, i8, ~scalable: #true)], [3])
+check:
+  for List (t in [svcount, tuple, llvm.TargetExtType("riscv.vector.tuple", [vec(4, i8)], [3]),
+                  llvm.TargetExtType("spirv.Type", [], [1, 6, 16]),
+                  llvm.TargetExtType("spirv.Type", [], [1, 0, 16]),
+                  llvm.TargetExtType("spirv.Type"), llvm.TargetExtType("spirv.Literal"),
+                  llvm.TargetExtType("spirv.Event"), llvm.TargetExtType("dx.Padding", [], [5]),
+                  llvm.TargetExtType("dx.Layout"), llvm.TargetExtType("custom")]):
+    data.layout_type(t)
+  ~is [vec(16, i1, ~scalable: #true), vec(24, i8, ~scalable: #true), #'void,
+       llvm.ArrayType(3, i16), i32, #'void, #'void, ptr, llvm.ArrayType(5, i8), ptr, #'void]
+check:
+  for List (t in [i32, svcount, llvm.ArrayType(2, svcount), llvm.StructType([svcount]),
+                  llvm.StructType([tuple, tuple]), llvm.TargetExtType("wasm.funcref"),
+                  llvm.TargetExtType("amdgpu.stridemark"),
+                  llvm.StructType([llvm.TargetExtType("custom")]),
+                  llvm.StructType([vec(2, i8, ~scalable: #true), vec(2, i8, ~scalable: #true)]),
+                  llvm.StructType([vec(2, i8, ~scalable: #true), i8])]):
+    [data.is_sized(t), data.is_scalable(t)]
+  ~is [[#true, #false], [#true, #true], [#true, #true], [#false, #true], [#false, #true],
+       [#true, #false], [#false, #false], [#false, #false], [#true, #true], [#false, #true]]
+
 // Types that have a zero.
 check:
   for all (t in [i32, #'double, llvm.ByteType(8), ptr, llvm.StructType([i32]), vec(4, i32),
