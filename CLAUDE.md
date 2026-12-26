@@ -77,8 +77,9 @@ call it directly. Follow these rules in a new visitor:
 - `finish` comes last. For an object or module, the decoder returns its result; for one
   instruction, `decode` returns what the visitor's method did.
 - Enumerations and leaf data (types, operands, versions) stay plain, immutable data.
-- Decoding with a builder must reproduce everything that's visited. Editing is a subclass of a
-  builder that overrides methods, so builders are `nonfinal`.
+- Decoding with a builder must reproduce everything that's visited.
+- The `ObjectBuilder`s of `elf` and `macho` are `nonfinal`, since editing an object is a subclass of
+  one that overrides methods. LLVM's `ModuleBuilder` and `TextPrinter` are final.
 
 ### Adding a library
 
