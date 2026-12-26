@@ -20,13 +20,21 @@
 @docmodule(~open, rhobin/llvm/function_visitor)
 
 @doc(
-  class FunctionVisitor():
+  class FunctionVisitor(module :: ModuleVisitor):
     nonfinal
 ){
   A @tech{visitor} for the body of a function, which
   @rhombus(ModuleVisitor.define) returns.
   @secref("llvm-visitors") describes what its methods have
   in common with those of @rhombus(ModuleVisitor, ~class).
+
+  The @rhombus(module, ~datum) is the visitor of the module
+  that the function belongs to. The caller of a function
+  visitor can use it to add to the module whatever turns out
+  to be needed during the body, such as a constant or the
+  declaration of another function. For a
+  @rhombus(FunctionBuilder, ~class), it is a
+  @rhombus(ModuleBuilder, ~class), also statically.
 }
 
 @doc(

@@ -9,11 +9,13 @@ import:
   rhobin/common/bytes_like open
   rhobin/llvm/function_visitor open
   rhobin/llvm/handle open
+  rhobin/llvm/module_visitor open
   rhobin/llvm/private/codes open
   rhobin/llvm/private/data open
 
 export:
   FunctionBuilder
+  ModuleBuilderForward
   new_function_builder
   check_finished
 
@@ -255,10 +257,18 @@ fun debug_value(who :~ String, body :~ Body, v) :~ EMetadata || EValue:
 
 //==============================================================================
 
+// `ModuleBuilder`, whose module imports this one and completes it.
+annot.delayed_declare ModuleBuilderForward
+
 class FunctionBuilder(private body :~ Body):
   extends FunctionVisitor
   internal _FunctionBuilder
   constructor ~error
+
+  // The `module` is always a `ModuleBuilder`.
+  static_info:
+    statinfo_meta.unpack(
+      annot_meta.parse_to_packed_statinfo('FunctionVisitor.of(ModuleBuilderForward)'))
 
   private property tables :~ Tables:
     body.tables
@@ -1130,9 +1140,9 @@ fun check_finished(body :~ Body) :~ Void:
   unless body.pending == []
   | fail(who, "debug records do not precede an instruction", name)
 
-// Starts the body of a function.
+// Starts the body of a function of the module that `mb` builds.
 fun new_function_builder(
-  who :~ String, fn :~ Global, param_names :~ maybe(List),
+  who :~ String, mb :~ ModuleVisitor, fn :~ Global, param_names :~ maybe(List),
 ) :~ FunctionBuilder:
   def t :~ Type.Function = fn.value_type
   def n = t.params.length()
@@ -1147,4 +1157,4 @@ fun new_function_builder(
       Local(fn.tables, p, type_id(who, fn.tables, p), body, fresh_local(who, body, name))
   body.params := params
   fn.body := body
-  _FunctionBuilder()(body)
+  _FunctionBuilder(mb)(body)

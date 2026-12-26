@@ -1,0 +1,316 @@
+#lang rhombus/static/and_meta
+
+// The visitor interface for the body of a function; see `module_visitor.rhm`.
+
+import:
+  "../attribute.rhm" open
+
+export:
+  FunctionVisitor
+  ModuleVisitorForward
+
+// `ModuleVisitor`, whose module imports this one and completes it.
+annot.delayed_declare ModuleVisitorForward
+
+// The `module` is the visitor of the module that the function belongs to,
+// through which anything can be added to the module during the body.
+class FunctionVisitor(module :: ModuleVisitorForward):
+  nonfinal
+
+  method param(index): #false
+
+  // A new block, after the function's others.
+  method block(name = #false): #false
+
+  // Moves to the end of a block, where the instructions that are visited next
+  // belong.
+  method position_at_end(block): #false
+
+  // A stand-in for a local value of a type that is visited later, and its
+  // replacement by that value.
+  method forward(type): #false
+  method resolve(forward, value): #false
+
+  //----------------------------------------------------------------------------
+  // Metadata and debug information
+
+  // Metadata as an operand (of a call or operand bundle).
+  method metadata_value(metadata): #false
+
+  // A list of values as metadata, for the location of a debug record.
+  method di_arg_list(args): #false
+
+  // The debug location of the instructions that are visited next.
+  method set_debug_loc(
+    line,
+    column,
+    scope,
+    ~inlined_at: inlined_at = #false,
+    ~implicit_code: implicit_code = #false,
+    ~atom_group: atom_group = 0,
+    ~atom_rank: atom_rank = 0,
+  ):
+    #false
+  method clear_debug_loc(): #false
+
+  // Debug records, which belong to the next instruction. The `value` and
+  // `address` are values or metadata, and the others are nodes.
+  method dbg_value(value, variable, expression, location): #false
+  method dbg_declare(value, variable, expression, location): #false
+  method dbg_declare_value(value, variable, expression, location): #false
+  method dbg_assign(
+    value, variable, expression, assign_id, address, address_expression, location,
+  ):
+    #false
+  method dbg_label(label, location): #false
+
+  //----------------------------------------------------------------------------
+  // Terminators. The `metadata` of an instruction maps kinds to nodes.
+
+  method ret(value, ~metadata: metadata = {}): #false
+  method ret_void(~metadata: metadata = {}): #false
+  method br(dest, ~metadata: metadata = {}): #false
+  method cond_br(cond, then, else, ~metadata: metadata = {}): #false
+
+  // Each of the `cases` is a list of a constant and a block.
+  method switch(value, default, cases = [], ~metadata: metadata = {}): #false
+  method indirect_br(address, dests, ~metadata: metadata = {}): #false
+
+  method invoke(
+    type,
+    callee,
+    args,
+    normal,
+    unwind,
+    ~cc: cc = #'ccc,
+    ~attributes: attributes = AttributeList(),
+    ~bundles: bundles = [],
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method call_br(
+    type,
+    callee,
+    args,
+    default,
+    indirect = [],
+    ~cc: cc = #'ccc,
+    ~attributes: attributes = AttributeList(),
+    ~bundles: bundles = [],
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method resume(value, ~metadata: metadata = {}): #false
+  method unreachable(~metadata: metadata = {}): #false
+
+  // An `unwind` of `#false` unwinds to the caller.
+  method catch_switch(
+    parent,
+    handlers,
+    ~unwind: unwind = #false,
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+  method catch_ret(pad, dest, ~metadata: metadata = {}): #false
+  method cleanup_ret(pad, ~unwind: unwind = #false, ~metadata: metadata = {}): #false
+
+  //----------------------------------------------------------------------------
+  // Other instructions
+
+  method binary(
+    op,
+    lhs,
+    rhs,
+    ~flags: flags = Set{},
+    ~fast_math: fast_math = Set{},
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method fneg(
+    value,
+    ~fast_math: fast_math = Set{},
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method cast(
+    op,
+    value,
+    type,
+    ~flags: flags = Set{},
+    ~fast_math: fast_math = Set{},
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method icmp(
+    pred,
+    lhs,
+    rhs,
+    ~samesign: samesign = #false,
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method fcmp(
+    pred,
+    lhs,
+    rhs,
+    ~fast_math: fast_math = Set{},
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method select(
+    cond,
+    then,
+    else,
+    ~fast_math: fast_math = Set{},
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  // Each of the `incoming` is a list of a value and a block.
+  method phi(
+    type,
+    incoming = [],
+    ~fast_math: fast_math = Set{},
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  // A `count` of `#false` is an `i32` 1.
+  method alloca(
+    type,
+    ~count: count = #false,
+    ~align: align = #false,
+    ~addrspace: addrspace = 0,
+    ~inalloca: inalloca = #false,
+    ~swifterror: swifterror = #false,
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  // A `syncscope` of `""` is the system scope.
+  method load(
+    type,
+    ptr,
+    ~align: align = #false,
+    ~volatile: volatile = #false,
+    ~ordering: ordering = #'not_atomic,
+    ~syncscope: syncscope = "",
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method store(
+    value,
+    ptr,
+    ~align: align = #false,
+    ~volatile: volatile = #false,
+    ~ordering: ordering = #'not_atomic,
+    ~syncscope: syncscope = "",
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method fence(ordering, ~syncscope: syncscope = "", ~metadata: metadata = {}): #false
+
+  method cmpxchg(
+    ptr,
+    cmp,
+    new,
+    success,
+    failure,
+    ~weak: weak = #false,
+    ~volatile: volatile = #false,
+    ~syncscope: syncscope = "",
+    ~align: align = #false,
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method atomic_rmw(
+    op,
+    ptr,
+    value,
+    ordering,
+    ~volatile: volatile = #false,
+    ~syncscope: syncscope = "",
+    ~align: align = #false,
+    ~elementwise: elementwise = #false,
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method gep(
+    source_type,
+    base,
+    indices,
+    ~flags: flags = Set{},
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  // Each of the `bundles` is a list of a tag and a list of inputs.
+  method call(
+    type,
+    callee,
+    args,
+    ~cc: cc = #'ccc,
+    ~attributes: attributes = AttributeList(),
+    ~tail: tail = #'none,
+    ~fast_math: fast_math = Set{},
+    ~bundles: bundles = [],
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  // Each of the `clauses` is a list of `#'catch` or `#'filter` and a constant.
+  method landing_pad(
+    type,
+    clauses = [],
+    ~cleanup: cleanup = #false,
+    ~name: name = #false,
+    ~metadata: metadata = {},
+  ):
+    #false
+
+  method catch_pad(parent, args = [], ~name: name = #false, ~metadata: metadata = {}): #false
+  method cleanup_pad(parent, args = [], ~name: name = #false, ~metadata: metadata = {}): #false
+
+  method extract_value(agg, indices, ~name: name = #false, ~metadata: metadata = {}): #false
+  method insert_value(agg, value, indices, ~name: name = #false, ~metadata: metadata = {}): #false
+
+  method extract_element(vec, index, ~name: name = #false, ~metadata: metadata = {}): #false
+  method insert_element(vec, value, index, ~name: name = #false, ~metadata: metadata = {}): #false
+
+  // A `#false` element of the `mask` is `poison`.
+  method shuffle_vector(v1, v2, mask, ~name: name = #false, ~metadata: metadata = {}): #false
+
+  method va_arg(type, list, ~name: name = #false, ~metadata: metadata = {}): #false
+  method freeze(value, ~name: name = #false, ~metadata: metadata = {}): #false
+
+  //----------------------------------------------------------------------------
+
+  // Called after the function's last instruction.
+  method finish(): #void

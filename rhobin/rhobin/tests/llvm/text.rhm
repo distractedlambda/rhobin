@@ -77,6 +77,24 @@ fun node(make :: Function.of_arity(1)) :: String:
 //==============================================================================
 // Modules
 
+// Declarations can be added during a body, by way of its module.
+check_text(
+  fun(mv :: llvm.ModuleVisitor):
+    def fv = mv.define(mv.function("f", void_fn)) :: llvm.FunctionVisitor
+    check fv.module ~is mv
+    fv.position_at_end(fv.block("entry"))
+    fv.call(void_fn, fv.module.function("g", void_fn), [])
+    fv.ret_void(),
+  "source_filename = \"\"",
+  "",
+  "define void @f() {",
+  "entry:",
+  "  call void @g()",
+  "  ret void",
+  "}",
+  "",
+  "declare void @g()")
+
 // Unnamed things are numbered in order: global values, and then within each
 // function its parameters, blocks, and instructions with results. Attributes of
 // functions are in groups.

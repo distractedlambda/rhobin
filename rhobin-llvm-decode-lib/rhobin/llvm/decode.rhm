@@ -2518,7 +2518,7 @@ fun visit_debug_loc(st :~ St, fv :~ FunctionVisitor, r :~ bs.Record) :~ Void:
 
 // The type of an instruction's result, without visiting it.
 fun result_type(cx :~ Cx, r :~ bs.Record) :~ Type:
-  def probe = Cx(cx.st, FunctionVisitor(), cx.blocks)
+  def probe = Cx(cx.st, FunctionVisitor(cx.st.visitor), cx.blocks)
   probe.reset(r)
   visit_instruction(probe, r, #false, {}, [])
   probe.result

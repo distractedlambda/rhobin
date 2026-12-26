@@ -282,7 +282,7 @@ class Recorder():
 
   override method define(function, ~param_names: param_names = #false):
     if bodies
-    | def frec = FunctionRecorder(rec)
+    | def frec = FunctionRecorder(this, rec)
       def names = for List (n in (param_names || []) :~ List): frec.locals.name("%", n)
       frec.params := names
       rec.add("define", [function, names], {})

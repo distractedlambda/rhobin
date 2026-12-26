@@ -71,6 +71,9 @@ call it directly. Follow these rules in a new visitor:
   as sections can, visit all of them first, and what they refer to by other methods, later.
 - A part with many parts of its own (such as a function, or a section's relocations) gets a visitor
   of its own, which a method returns, or `#false` to skip it.
+  - A `FunctionVisitor` takes the `ModuleVisitor` that it belongs to, as its `module`, so that its
+    caller can add declarations to the module during a body. A builder refines the property's static
+    information to its own class, with a `static_info` clause.
 - `finish` comes last. For an object or module, the decoder returns its result; for one
   instruction, `decode` returns what the visitor's method did.
 - Enumerations and leaf data (types, operands, versions) stay plain, immutable data.

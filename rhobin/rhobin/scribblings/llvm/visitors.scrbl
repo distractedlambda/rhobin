@@ -20,7 +20,8 @@ A @deftech{visitor} is an instance of
 @rhombus(ModuleVisitor, ~class), whose methods visit the
 parts of a module. The body of each function is visited by a
 @rhombus(FunctionVisitor, ~class), which
-@rhombus(ModuleVisitor.define) returns.
+@rhombus(ModuleVisitor.define) returns, and whose
+@rhombus(module, ~datum) property is the module's visitor.
 
 This section describes what all of their methods have in
 common.

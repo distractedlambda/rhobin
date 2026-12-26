@@ -117,7 +117,7 @@ block:
 class Bodies():
   extends llvm.ModuleVisitor
   override method define(function, ~param_names: param_names = #false):
-    llvm.FunctionVisitor()
+    llvm.FunctionVisitor(this)
   override method finish(): "finished"
 
 for (name in fixture_names):

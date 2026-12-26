@@ -137,7 +137,7 @@ it is a function.
         name
       override method define(function, ~param_names: names = #false):
         callees[function] := []
-        CallGraphBody(callees, function)
+        CallGraphBody(this, callees, function)
       override method finish():
         callees.snapshot()
 )

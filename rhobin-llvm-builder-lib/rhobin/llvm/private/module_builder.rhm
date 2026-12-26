@@ -330,7 +330,7 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     def g = as_global(who, tables, function, module_code_function, "a function")
     when g.body
     | fail(who, "function is already defined", val("name", g.nm))
-    new_function_builder(who, g, param_names)
+    new_function_builder(who, this, g, param_names)
 
   // A private constant for a string, which is shared with equal ones unless it
   // has a name of its own.
@@ -753,3 +753,5 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     tables.finished := #true
     out.write_bytes(write_module(tables))
     out.flush()
+
+annot.delayed_complete ModuleBuilderForward: ModuleBuilder

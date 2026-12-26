@@ -1170,7 +1170,7 @@ class TextPrinter(private st :~ State):
         "wrong number of parameter names",
         val("parameter names", names.length()), val("parameters", params.length()))
     def body = TBody([])
-    def fp = TextFunctionPrinter(st, function, body)
+    def fp = TextFunctionPrinter(this, st, function, body)
     body.params := (for List (name in names, t in params): fp.add_param(name, t))
     function.body := body
     fp
