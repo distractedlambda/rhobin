@@ -20,6 +20,7 @@ import:
   rhobin/llvm/function_visitor open
   rhobin/llvm/global open
   rhobin/llvm/handle open
+  rhobin/llvm/intrinsic open
   rhobin/llvm/module_visitor open
   rhobin/llvm/operation open
   rhobin/llvm/text open
@@ -35,6 +36,7 @@ export:
   all_from(rhobin/llvm/function_visitor)
   all_from(rhobin/llvm/global)
   all_from(rhobin/llvm/handle)
+  all_from(rhobin/llvm/intrinsic)
   all_from(rhobin/llvm/module_visitor)
   all_from(rhobin/llvm/operation)
   all_from(rhobin/llvm/text)

@@ -1,0 +1,58 @@
+#lang rhombus/static
+
+// The names of LLVM's intrinsics.
+
+import:
+  "private/data.rhm" open
+  rhobin/common/bytes_like open
+
+export:
+  intrinsic_name
+
+def who = "llvm.intrinsic_name"
+
+fun ascii(s :~ String) :~ Bytes:
+  to_bytes_like(s)
+
+fun suffixes(types :~ List.of(Type), sep :~ Bytes) :~ Bytes:
+  for values(b :~ Bytes = #"") (t in types): b ++ sep ++ type_suffix(t)
+
+// What stands for a type in the name of an intrinsic, as in LLVM's
+// `getMangledTypeStr`. The ends of structs, functions, and target extension
+// types are marked, so that nested ones are unambiguous.
+fun type_suffix(t :~ Type) :~ Bytes:
+  match t
+  | #'void: #"isVoid"
+  | #'metadata: #"Metadata"
+  | #'half: #"f16"
+  | #'bfloat: #"bf16"
+  | #'float: #"f32"
+  | #'double: #"f64"
+  | #'x86_fp80: #"f80"
+  | #'fp128: #"f128"
+  | #'ppc_fp128: #"ppcf128"
+  | #'x86_amx: #"x86amx"
+  | it :: Type.Int: ascii("i" +& it.bits)
+  | bt :: Type.Byte: ascii("b" +& bt.bits)
+  | p :: Type.Ptr: ascii("p" +& p.addrspace)
+  | a :: Type.Array: ascii("a" +& a.length) ++ type_suffix(a.element)
+  | v :: Type.Vector:
+      ascii((if v.scalable | "nxv" | "v") +& v.length) ++ type_suffix(v.element)
+  | Type.Struct(_, ~name: name :: Bytes): #"s_" ++ name ++ #"s"
+  | Type.Struct(elts :: List): #"sl_" ++ suffixes(elts, #"") ++ #"s"
+  | f :: Type.Function:
+      #"f_" ++ type_suffix(f.ret) ++ suffixes(f.params, #"")
+        ++ (if f.vararg | #"vararg" | #"") ++ #"f"
+  | tt :: Type.TargetExt:
+      def ints = for values(s :~ String = "") (n in tt.ints): s ++ "_" +& n
+      #"t" ++ ascii(tt.name) ++ suffixes(tt.types, #"_") ++ ascii(ints) ++ #"t"
+  | ~else:
+      // An opaque struct without a name, `label`, or `token`. LLVM numbers the
+      // names with the former, to tell such structs apart.
+      invalid(
+        who, "type cannot be part of the name of an intrinsic", error.val(~label: "type", t))
+
+// The name of an intrinsic that is overloaded for `types`, each of which adds
+// a suffix to the `base`.
+fun intrinsic_name(base :: bytes_like, types :: List.of(Type) = []) :: ImmutableBytes:
+  to_bytes_like(base ++ suffixes(types, #"."))

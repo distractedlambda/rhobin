@@ -13,6 +13,7 @@
       rhobin/llvm/function_visitor
       rhobin/llvm/global
       rhobin/llvm/handle
+      rhobin/llvm/intrinsic
       rhobin/llvm/module_visitor
       rhobin/llvm/operation
       rhobin/llvm/text
@@ -46,6 +47,7 @@ depend on only the packages that it uses.
   [@rhombusmodname(rhobin/llvm/data_layout), @secref("llvm-data-layouts"), @tt{rhobin-llvm-common-lib}],
   [@rhombusmodname(rhobin/llvm/global), @secref("llvm-global-properties"), @tt{rhobin-llvm-common-lib}],
   [@rhombusmodname(rhobin/llvm/attribute), @secref("llvm-attributes"), @tt{rhobin-llvm-common-lib}],
+  [@rhombusmodname(rhobin/llvm/intrinsic), @secref("llvm-intrinsics"), @tt{rhobin-llvm-common-lib}],
   [@rhombusmodname(rhobin/llvm/operation), @secref("llvm-instruction-enums"), @tt{rhobin-llvm-common-lib}],
   [@rhombusmodname(rhobin/llvm/dwarf), @secref("llvm-dwarf"), @tt{rhobin-llvm-common-lib}],
 )
@@ -64,5 +66,6 @@ depend on only the packages that it uses.
 @include_section("data_layout.scrbl")
 @include_section("global.scrbl")
 @include_section("attribute.scrbl")
+@include_section("intrinsic.scrbl")
 @include_section("operation.scrbl")
 @include_section("dwarf.scrbl")

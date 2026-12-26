@@ -1,0 +1,55 @@
+#lang rhombus/static
+
+// The names of intrinsics, which LLVM corrects when it reads a declaration
+// whose name doesn't match its type.
+
+import:
+  "common.rhm" open
+  rhobin/llvm
+
+def i8 = llvm.i8
+def i32 = llvm.i32
+def i64 = llvm.i64
+def ptr = llvm.Type.Ptr()
+
+check llvm.intrinsic_name("llvm.trap") ~is #"llvm.trap"
+check llvm.intrinsic_name("llvm.umax", [i32]) ~is #"llvm.umax.i32"
+check llvm.intrinsic_name(#"llvm.memcpy", [ptr, ptr, i64]) ~is #"llvm.memcpy.p0.p0.i64"
+
+// Types, each with its suffix, that `llvm.is.constant` can take.
+def types :: List:
+  [
+    [llvm.Type.Int(7), "i7"],
+    [llvm.Type.Byte(8), "b8"],
+    [#'half, "f16"], [#'bfloat, "bf16"], [#'float, "f32"], [#'double, "f64"],
+    [#'x86_fp80, "f80"], [#'fp128, "f128"], [#'ppc_fp128, "ppcf128"],
+    [llvm.Type.Ptr(3), "p3"],
+    [llvm.Type.Array(2, llvm.Type.Array(3, i8)), "a2a3i8"],
+    [llvm.Type.Vector(4, i32), "v4i32"],
+    [llvm.Type.Vector(4, ptr, ~scalable: #true), "nxv4p0"],
+    [llvm.Type.Struct([]), "sl_s"],
+    [llvm.Type.Struct([i8, llvm.Type.Struct([i32])], ~packed: #true), "sl_i8sl_i32ss"],
+    [llvm.Type.Struct([i8], ~name: "a.b"), "s_a.bs"],
+    [llvm.Type.TargetExt("aarch64.svcount"), "taarch64.svcountt"],
+    [llvm.Type.TargetExt("spirv.Image", [#'float], [1, 0, 2]), "tspirv.Image_f32_1_0_2t"],
+  ]
+
+for ([t, suffix] in types):
+  def name = llvm.intrinsic_name("llvm.is.constant", [t])
+  check name.utf8_string() ~is "llvm.is.constant." +& suffix
+  def bstr = module(fun(mb :: llvm.ModuleBuilder): mb.function(name, fn(llvm.i1, [t])))
+  check verifies(bstr) ~is #true
+  match disassemble(bstr)
+  | text :: String: check [name, text.contains("@" ++ name.utf8_string() ++ "(")] ~is [name, #true]
+  | ~else: check find_tool("llvm-dis") ~is #false
+
+// The remaining types, which no intrinsic takes in this way.
+check:
+  llvm.intrinsic_name("x", [#'void, #'metadata, #'x86_amx])
+  ~is #"x.isVoid.Metadata.x86amx"
+check llvm.intrinsic_name("x", [fn(#'void, [i8, ptr], ~vararg: #true)]) ~is #"x.f_isVoidi8p0varargf"
+
+for (t in [#'label, #'token, llvm.Type.Struct(#false), llvm.Type.Struct([llvm.Type.Struct(#false)])]):
+  check:
+    llvm.intrinsic_name("x", [t])
+    ~throws values("llvm.intrinsic_name", "type cannot be part of the name of an intrinsic")
