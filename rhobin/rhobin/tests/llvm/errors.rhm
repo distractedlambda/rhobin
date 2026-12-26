@@ -78,6 +78,97 @@ with_module(
     // The name is still free.
     check mb.named_global("x") ~is #false)
 
+// What a caller expects of a function that already exists. The message has the
+// name of the argument, what's expected, and what there is.
+def expectations_module = module(
+  fun(mb :: llvm.ModuleBuilder):
+    def int_fn = fn(i32, [ptr, i32])
+    mb.comdat("f")
+    def f:
+      mb.function(
+        "f", int_fn,
+        ~linkage: #'linkonce_odr, ~visibility: #'hidden, ~cc: #'fastcc, ~comdat: "f",
+        ~attributes:
+          llvm.AttributeList(
+            ~function: {#'nounwind},
+            ~ret: {#'signext},
+            ~params: [{llvm.TypeAttr(#'byval, i64), llvm.IntAttr(#'align, 8)}, {#'noundef}]))
+    fun expect(
+      ~type: type = int_fn,
+      ~cc: cc = #'fastcc,
+      ~function: function = Set{},
+      ~ret: ret = {#'signext},
+      ~param: param = {llvm.TypeAttr(#'byval, i64), llvm.IntAttr(#'align, 8)},
+      ~param1: param1 = Set{},
+      ~& others,
+    ):
+      mb.declare_function(
+        "f", type,
+        ~cc: cc,
+        ~attributes: llvm.AttributeList(~function: function, ~ret: ret, ~params: [param, param1]),
+        ~& others)
+    check expect() ~is f
+    check:
+      expect(~type: fn(i32, [ptr, i64]))
+      ~throws values(
+        "llvm.ModuleBuilder.declare_function", "existing global value has an incompatible type",
+        "expected", "existing")
+    check expect(~type: fn(i32, [ptr, i32], ~vararg: #true)) ~throws "an incompatible type"
+    check expect(~addrspace: 1) ~throws "an incompatible addrspace"
+    check expect(~cc: #'ccc) ~throws "an incompatible cc"
+    // Even if there are none, attributes that affect the ABI must agree.
+    check expect(~ret: Set{}) ~throws "an incompatible set of result attributes"
+    check expect(~ret: {#'zeroext}) ~throws "an incompatible set of result attributes"
+    check:
+      expect(~param: {llvm.TypeAttr(#'byval, i64)})
+      ~throws "an incompatible set of attributes of parameter 0"
+    check expect(~param: Set{}) ~throws "an incompatible set of attributes of parameter 0"
+    check expect(~param1: {#'inreg}) ~throws "an incompatible set of attributes of parameter 1"
+    // Others must be there if they're expected.
+    check expect(~function: {#'nounwind}, ~param1: {#'noundef}) ~is f
+    check expect(~function: {#'noreturn}) ~throws "an incompatible set of function attributes"
+    check expect(~param1: {#'nonnull}) ~throws "an incompatible set of attributes of parameter 1"
+    check expect(~linkage: #'external) ~throws "an incompatible linkage"
+    check expect(~visibility: #'default) ~throws "an incompatible visibility"
+    check expect(~dll_storage: #'dllexport) ~throws "an incompatible dll_storage"
+    check expect(~alignment: 4) ~throws "an incompatible alignment"
+    check expect(~preferred_alignment: 4) ~throws "an incompatible preferred_alignment"
+    check expect(~section: "s") ~throws "an incompatible section"
+    check expect(~gc: "statepoint-example") ~throws "an incompatible gc"
+    check expect(~unnamed_addr: #'global) ~throws "an incompatible unnamed_addr"
+    check expect(~comdat: #false) ~throws "an incompatible comdat"
+    check expect(~dso_local: #true) ~throws "an incompatible dso_local"
+    check expect(~partition: "p") ~throws "an incompatible partition"
+    check:
+      expect(
+        ~linkage: #'linkonce_odr, ~visibility: #'hidden, ~dll_storage: #'default,
+        ~alignment: #false, ~preferred_alignment: #false, ~section: #false, ~gc: #false,
+        ~unnamed_addr: #'none, ~comdat: "f", ~dso_local: #false, ~partition: "")
+      ~is f
+    check expect(~linkage: #'bogus) ~throws "does not satisfy annotation"
+    def fb = mb.define(f)
+    fb.position_at_end(fb.block())
+    fb.unreachable()
+    mb.global_variable("g", i32)
+    check mb.declare_function("g", void_fn) ~throws "existing global value is a variable"
+    def a = mb.alias("a", int_fn)
+    mb.set_aliasee(a, f)
+    check mb.declare_function("a", void_fn) ~throws "an incompatible type"
+    check:
+      mb.declare_function("a", int_fn, ~linkage: #'internal)
+      ~throws "an incompatible linkage"
+    check:
+      mb.declare_function("a", int_fn, ~cc: #'fastcc)
+      ~throws "existing global value is an alias or ifunc, which has no cc"
+    check:
+      mb.declare_function("a", int_fn, ~section: "s")
+      ~throws "existing global value is an alias or ifunc, which has no section"
+    check:
+      mb.declare_function(
+        "a", int_fn, ~attributes: llvm.AttributeList(~function: {#'nounwind}))
+      ~throws "existing global value is an alias or ifunc, which has no attributes")
+check verifies(expectations_module) ~is #true
+
 def globals_module = module(
   fun(mb :: llvm.ModuleBuilder):
     def g = mb.global_variable("g", i32)

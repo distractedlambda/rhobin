@@ -5,6 +5,7 @@
 // its types.
 
 import:
+  "expectations.rhm" open
   "function_builder.rhm" open
   "tables.rhm" open
   "write.rhm" open
@@ -112,11 +113,12 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     name :~ maybe(ImmutableBytes),
     t :~ Type,
     addrspace :~ Int,
+    properties :~ Function,
     record :~ Function,
   ) :~ Global:
     def nm = name != #"" && name
     def pt = Type.Ptr(addrspace)
-    def g = Global(tables, pt, type_id(who, tables, pt), code, nm, t, record)
+    def g = Global(tables, pt, type_id(who, tables, pt), code, nm, t, properties, record)
     match nm
     | b :: Bytes:
         when tables.global_names.get(b) is_a Global
@@ -170,6 +172,8 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     def g :~ Global:
       add_global(
         who, module_code_globalvar, name, type, addrspace,
+        // Nothing asks for a variable's.
+        fun(): {},
         fun():
           [
             tid, (addrspace bits.(<<) 2) + 2 + bit(constant), OptionalID(g.value),
@@ -210,6 +214,14 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
       add_global(
         who, module_code_function, name, type, addrspace,
         fun():
+          {
+            "linkage": linkage, "visibility": visibility, "dll_storage": dll_storage,
+            "cc": cc, "attributes": attributes, "alignment": alignment,
+            "preferred_alignment": preferred_alignment, "section": section, "gc": gc,
+            "unnamed_addr": unnamed_addr, "comdat": comdat, "dso_local": dso_local,
+            "partition": partition,
+          },
+        fun():
           [
             tid, encode_calling_conv(cc), bit(!g.body), encode_linkage(linkage), attrs,
             encode_alignment(alignment), section_n, encode_visibility(visibility), gc_n,
@@ -219,6 +231,56 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
             encode_alignment(preferred_alignment),
           ])
     g
+
+  // The function of a name, which is declared if there's no global value of
+  // that name. Otherwise, the arguments are what the caller expects of it, where
+  // `#'unspecified` expects nothing.
+  method declare_function(
+    name :: bytes_like,
+    type :: Type.Function,
+    ~linkage: linkage :: optional(Linkage) = #'unspecified,
+    ~visibility: visibility :: optional(Visibility) = #'unspecified,
+    ~dll_storage: dll_storage :: optional(DllStorage) = #'unspecified,
+    ~cc: cc :: CallingConv = #'ccc,
+    ~attributes: attributes :: AttributeList = AttributeList(),
+    ~alignment: alignment :: optional(maybe(Alignment)) = #'unspecified,
+    ~preferred_alignment: preferred_alignment :: optional(maybe(Alignment)) = #'unspecified,
+    ~section: section :: optional(maybe(bytes_like)) = #'unspecified,
+    ~gc: gc :: optional(maybe(String)) = #'unspecified,
+    ~unnamed_addr: unnamed_addr :: optional(UnnamedAddr) = #'unspecified,
+    ~comdat: comdat :: optional(maybe(bytes_like)) = #'unspecified,
+    ~dso_local: dso_local :: optional(Boolean) = #'unspecified,
+    ~addrspace: addrspace :: AddressSpace = 0,
+    ~partition: partition :: optional(bytes_like) = #'unspecified,
+  ) :: Value:
+    match tables.global_names.get(name)
+    | g :: Global:
+        check_expectations(
+          "llvm.ModuleBuilder.declare_function", g, type, addrspace, cc, attributes,
+          [
+            ["linkage", linkage], ["visibility", visibility], ["dll_storage", dll_storage],
+            ["alignment", alignment], ["preferred_alignment", preferred_alignment],
+            ["section", section], ["gc", gc], ["unnamed_addr", unnamed_addr],
+            ["comdat", comdat], ["dso_local", dso_local], ["partition", partition],
+          ])
+        g
+    | ~else:
+        function(
+          name, type,
+          ~linkage: specified(linkage, #'external),
+          ~visibility: specified(visibility, #'default),
+          ~dll_storage: specified(dll_storage, #'default),
+          ~cc: cc,
+          ~attributes: attributes,
+          ~alignment: specified(alignment, #false),
+          ~preferred_alignment: specified(preferred_alignment, #false),
+          ~section: specified(section, #false),
+          ~gc: specified(gc, #false),
+          ~unnamed_addr: specified(unnamed_addr, #'none),
+          ~comdat: specified(comdat, #false),
+          ~dso_local: specified(dso_local, #false),
+          ~addrspace: addrspace,
+          ~partition: specified(partition, #""))
 
   override method alias(
     name :: maybe(bytes_like),
@@ -238,6 +300,11 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     def g :~ Global:
       add_global(
         who, module_code_alias, name, type, addrspace,
+        fun():
+          {
+            "linkage": linkage, "visibility": visibility, "dll_storage": dll_storage,
+            "unnamed_addr": unnamed_addr, "dso_local": dso_local, "partition": partition,
+          },
         fun():
           [
             tid, addrspace, Abs(g.value), encode_linkage(linkage),
@@ -262,6 +329,11 @@ class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
     def g :~ Global:
       add_global(
         who, module_code_ifunc, name, type, addrspace,
+        fun():
+          {
+            "linkage": linkage, "visibility": visibility, "dso_local": dso_local,
+            "partition": partition,
+          },
         fun():
           [
             tid, addrspace, Abs(g.value), encode_linkage(linkage),

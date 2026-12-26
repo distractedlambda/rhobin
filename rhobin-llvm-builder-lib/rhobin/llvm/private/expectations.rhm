@@ -1,0 +1,100 @@
+#lang rhombus/static/and_meta
+
+// Comparing what a caller expects of a function with the global value that
+// already has its name.
+
+import:
+  "tables.rhm" open
+  rhobin/llvm/private/codes open
+  rhobin/llvm/private/data open
+
+export:
+  optional
+  specified
+  check_expectations
+
+// An argument that needn't be specified.
+annot.macro 'optional($(ann :: annot_meta.Parsed))':
+  'matching(#'unspecified) || $ann'
+
+fun specified(v, default):
+  if v == #'unspecified | default | v
+
+// Those attributes of a parameter or result that decide how it's passed, so
+// that a call must agree on them with the function: as in the LLVM verifier's
+// `getParameterABIAttributes`, plus those for extension and `nest`.
+fun abi_attributes(set :~ Set) :~ Set:
+  def kinds = for Set (a in set): attribute_kind(a)
+  def in_memory = #'byval in kinds || #'byref in kinds
+  for Set (a in set):
+    keep_when (
+      match attribute_kind(a)
+      | #'sret || #'byval || #'byref || #'inalloca || #'preallocated || #'inreg || #'alignstack
+          || #'swiftself || #'swifterror || #'swiftasync || #'nest
+          || #'signext || #'zeroext || #'noext:
+          #true
+      | #'align: in_memory
+      | ~else: #false)
+    a
+
+fun attribute_kind(a):
+  match a
+  | a :: IntAttr: a.kind
+  | a :: TypeAttr: a.kind
+  | a :: RangeAttr: a.kind
+  | a :: RangeListAttr: a.kind
+  | _ :: StringAttr: #false
+  | kind: kind
+
+// Checks that a global value can serve as a function with the given type and
+// properties. The `others` are lists of an argument's name and its value.
+fun check_expectations(
+  who :~ String,
+  g :~ Global,
+  type :~ Type.Function,
+  addrspace :~ Int,
+  cc :~ CallingConv,
+  attributes :~ AttributeList,
+  others :~ List.of([String, Any]),
+) :~ Void:
+  fun incompatible(what :~ String, expected, actual):
+    fail(
+      who, "existing global value has an incompatible " +& what,
+      val("name", g.nm), val("expected", expected), val("existing", actual))
+  when g.code == module_code_globalvar
+  | fail(who, "existing global value is a variable", val("name", g.nm))
+  unless g.value_type == type
+  | incompatible("type", type, g.value_type)
+  unless g.ty == Type.Ptr(addrspace)
+  | incompatible("addrspace", addrspace, (g.ty :~ Type.Ptr).addrspace)
+  def properties :~ Map = g.properties()
+  // Aliases and ifuncs lack some of the properties.
+  fun check(what :~ String, expected) :~ Void:
+    unless properties.has_key(what)
+    | fail(
+        who, "existing global value is an alias or ifunc, which has no " +& what,
+        val("name", g.nm), val("expected", expected))
+    unless properties[what] == expected
+    | incompatible(what, expected, properties[what])
+  unless cc == #'ccc && !properties.has_key("cc")
+  | check("cc", cc)
+  match properties.get("attributes", #false)
+  | actual :: AttributeList:
+      fun check_set(what :~ String, expected :~ Set, actual :~ Set, abi :~ Boolean) :~ Void:
+        unless all(
+          for all (a in expected): a in actual,
+          !abi || abi_attributes(expected) == abi_attributes(actual))
+        | incompatible(what, expected, actual)
+      check_set("set of function attributes", attributes.function, actual.function, #false)
+      check_set("set of result attributes", attributes.ret, actual.ret, #true)
+      fun param(al :~ AttributeList, i :~ Int) :~ Set:
+        if i < al.params.length() | al.params[i] | Set{}
+      for (i in 0 .. math.max(attributes.params.length(), actual.params.length())):
+        check_set(
+          "set of attributes of parameter " +& i, param(attributes, i), param(actual, i), #true)
+  | ~else:
+      unless attributes.is_empty
+      | check("attributes", attributes)
+  for ([what, expected] in others):
+    unless expected == #'unspecified
+    | check(what, expected)

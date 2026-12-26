@@ -2,6 +2,7 @@
 
 @(import:
     meta_label:
+      rhobin/llvm/builder open
       rhobin/llvm/intrinsic open
       rhobin/llvm/module_visitor open
       rhobin/llvm/type open
@@ -20,7 +21,8 @@
 @docmodule(~open, rhobin/llvm/intrinsic)
 
 An intrinsic is declared like any other function, by
-@rhombus(ModuleVisitor.function), with a name that
+@rhombus(ModuleVisitor.function) or
+@rhombus(ModuleBuilder.declare_function), with a name that
 starts with @tt{llvm.}. It needs no attributes, since LLVM
 gives it the right ones when it reads the module.
 

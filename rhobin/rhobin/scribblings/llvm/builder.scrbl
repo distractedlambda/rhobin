@@ -2,9 +2,11 @@
 
 @(import:
     meta_label:
+      rhobin/llvm/attribute open
       rhobin/llvm/builder open
       rhobin/llvm/data_layout open
       rhobin/llvm/function_visitor open
+      rhobin/llvm/global open
       rhobin/llvm/handle open
       rhobin/llvm/module_visitor open
       rhobin/llvm/type open
@@ -23,8 +25,9 @@ the things that they add to the module. This section
 describes the methods and properties that only builders
 have, which help with generating code.
 
-See @secref("llvm-guide-writing") and
-@secref("llvm-guide-control-flow") for examples.
+See @secref("llvm-guide-writing"),
+@secref("llvm-guide-control-flow"), and
+@secref("llvm-guide-declaring") for examples.
 
 @//=============================================================================
 @section(~tag: "llvm-builder-checks"){Checks}
@@ -86,8 +89,66 @@ definition.
 ){
   Returns the global value that has the given
   @rhombus(name), or @rhombus(#false) if the module has
-  none. A compiler can use this to declare a function only
-  when it is first used, for instance.
+  none.
+}
+
+@doc(
+  method (mb :: ModuleBuilder).declare_function(
+    name :: Bytes || ReadableString,
+    type :: Type.Function,
+    ~cc: cc :: CallingConv = #'ccc,
+    ~attributes: attributes :: AttributeList = AttributeList(),
+    ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
+    ~linkage: linkage = #'unspecified,
+    ~visibility: visibility = #'unspecified,
+    ~dll_storage: dll_storage = #'unspecified,
+    ~alignment: alignment = #'unspecified,
+    ~preferred_alignment: preferred_alignment = #'unspecified,
+    ~section: section = #'unspecified,
+    ~gc: gc = #'unspecified,
+    ~unnamed_addr: unnamed_addr = #'unspecified,
+    ~comdat: comdat = #'unspecified,
+    ~dso_local: dso_local = #'unspecified,
+    ~partition: partition = #'unspecified
+  ) :: Value
+){
+  Returns the function that has the given @rhombus(name),
+  and first declares it if the module has no global value of
+  that name. A compiler can use this wherever it refers to a
+  function, instead of declaring all functions in advance.
+  See @secref("llvm-guide-declaring") for an example.
+
+  The arguments are the same as for
+  @rhombus(ModuleVisitor.function), except that some can
+  also be @rhombus(#'unspecified), which stands for that
+  method's default in a new declaration.
+
+  If there already is a global value of that name, whether
+  declared or defined, then the arguments are what the
+  caller expects of it, and it is an error if it differs:
+  @itemlist(
+    @item{The @rhombus(type), @rhombus(cc), and
+    @rhombus(addrspace) must be equal.},
+
+    @item{The @rhombus(attributes) must all be among those
+    of the global value, which can have more. However,
+    attributes of a parameter or result that affect how it
+    is passed must be the same on both sides. These are
+    @tt{signext}, @tt{zeroext}, @tt{noext}, @tt{inreg},
+    @tt{byval}, @tt{byref}, @tt{sret}, @tt{inalloca},
+    @tt{preallocated}, @tt{alignstack}, @tt{nest},
+    @tt{swiftself}, @tt{swifterror}, and @tt{swiftasync},
+    and also @tt{align} together with @tt{byval} or
+    @tt{byref}.},
+
+    @item{Any other argument must be equal, unless it is
+    @rhombus(#'unspecified).})
+
+  The global value can be an alias or ifunc of the
+  @rhombus(type), but then no argument can specify something
+  that those do not have (such as attributes, a section, or
+  a @rhombus(cc) other than @rhombus(#'ccc)). It is an error
+  if it is a global variable.
 }
 
 @doc(
@@ -145,6 +206,12 @@ definition.
   @rhombus(ModuleVisitor.define) method of a
   @rhombus(ModuleBuilder, ~class) returns for the body of a
   function. It starts with no blocks and no insertion point.
+
+  Its @rhombus(module, ~datum) property (see
+  @rhombus(FunctionVisitor, ~class)) is that
+  @rhombus(ModuleBuilder, ~class), so methods such as
+  @rhombus(ModuleBuilder.declare_function) are available
+  through it.
 
   Names of parameters, blocks, and results of instructions
   are made unique within the function, as in LLVM: one that

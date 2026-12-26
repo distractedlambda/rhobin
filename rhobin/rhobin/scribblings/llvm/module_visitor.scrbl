@@ -234,6 +234,9 @@ storage class @rhombus(#'default).
 ){
   Visits a function, which is a declaration unless its body
   is visited, too (see @rhombus(ModuleVisitor.define)).
+  It can be visited at any time, even during the body of
+  another function. See also
+  @rhombus(ModuleBuilder.declare_function).
 
   @itemlist(
     @item{The @rhombus(cc) is the calling convention.},

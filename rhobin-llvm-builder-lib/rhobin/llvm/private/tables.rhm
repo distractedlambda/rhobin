@@ -222,8 +222,16 @@ class Loc(
 
 class.together:
   // A global variable, function, alias, or ifunc, according to the `code` of its
-  // record, of which `record` gives the fields after the name when writing.
-  class Global(code :~ Int, nm :~ maybe(ImmutableBytes), value_type :~ Type, record :~ Function):
+  // record, of which `record` gives the fields after the name when writing. The
+  // `properties` give a map from the names of the arguments that it was made with
+  // to their values, except those that have a field here.
+  class Global(
+    code :~ Int,
+    nm :~ maybe(ImmutableBytes),
+    value_type :~ Type,
+    properties :~ Function,
+    record :~ Function,
+  ):
     opaque
     extends EValue
     override property name: nm

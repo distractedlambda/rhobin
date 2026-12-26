@@ -5,10 +5,13 @@
       rhobin/llvm/builder open
       rhobin/llvm/decode open
       rhobin/llvm/function_visitor open
+      rhobin/llvm/handle open
+      rhobin/llvm/intrinsic open
       rhobin/llvm/module_visitor open
       rhobin/llvm/text open
       rhobin/llvm/type open
-      rhombus open)
+      rhombus open:
+        except: Block)
 
 @(def llvm_eval = make_rhombus_eval())
 
@@ -104,6 +107,51 @@ function that adds up the numbers below a positive @tt{n}:
     mb.finish()
     decode(out.get_bytes(), TextPrinter(Port.Output.current()))
 )
+
+@//=============================================================================
+@section(~tag: "llvm-guide-declaring"){Declaring Functions on Demand}
+
+A compiler often finds out which functions it needs only
+while it generates the body of another, above all for the
+runtime functions and intrinsics that implement an
+operation. A @rhombus(FunctionBuilder, ~class) therefore
+gives access to its @rhombus(module, ~datum), where
+@rhombus(ModuleBuilder.declare_function) finds a function by
+its name, or else declares it. The following generates a
+call of an intrinsic, given only the function builder:
+
+@examples(
+  ~eval: llvm_eval
+  ~defn:
+    fun umax(fb :: FunctionBuilder, x :: Value, y :: Value):
+      def type = Type.Function(x.type, [x.type, x.type])
+      def name = intrinsic_name("llvm.umax", [x.type])
+      fb.call(type, fb.module.declare_function(name, type), [x, y])
+)
+
+Its first call for a type declares the intrinsic, and later
+ones, in this function or another, use that declaration:
+
+@examples(
+  ~eval: llvm_eval
+  ~defn:
+    fun define_umax3(mb):
+      def f = mb.function("umax3", Type.Function(i32, [i32, i32, i32]))
+      def fb = mb.define(f, ~param_names: ["x", "y", "z"])
+      def [x, y, z] = fb.params
+      fb.position_at_end(fb.block("entry"))
+      fb.ret(umax(fb, umax(fb, x, y), z))
+      #void
+  ~repl:
+    def out = Port.Output.open_bytes()
+    def mb = ModuleBuilder(out)
+    define_umax3(mb)
+    mb.finish()
+    decode(out.get_bytes(), TextPrinter(Port.Output.current()))
+)
+
+If a function of that name already exists but does not have
+the given type, for instance, that is an error.
 
 @//=============================================================================
 @section(~tag: "llvm-guide-reading"){Extracting Information from a Module}

@@ -122,6 +122,106 @@ check_ir(
   }|)
 
 //==============================================================================
+// Functions that are declared when a body first uses them, by way of the
+// function builder's module
+
+block:
+  def umax_type = fn(i32, [i32, i32])
+  def log_type = fn(#'void, [i32])
+  fun umax(fb :: llvm.FunctionBuilder, x, y) :: llvm.Value:
+    def f = fb.module.declare_function(llvm.intrinsic_name("llvm.umax", [i32]), umax_type)
+    fb.call(umax_type, f, [x, y])
+  fun log(fb :: llvm.FunctionBuilder, x):
+    def f:
+      fb.module.declare_function(
+        "log", log_type,
+        ~cc: #'fastcc, ~attributes: llvm.AttributeList(~params: [{#'signext}]))
+    fb.call(log_type, f, [x], ~cc: #'fastcc)
+  check_ir(
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        def f = mb.function("f", fn(i32, [i32]), ~linkage: #'internal)
+        def g = mb.function("g", fn(i32, [i32]))
+        def fb = mb.define(f)
+        def gb = mb.define(g)
+        check fb.module ~is mb
+        for (b in [fb, gb]):
+          b.position_at_end(b.block())
+          log(b, b.params[0])
+        fb.ret(umax(fb, fb.params[0], mb.int(i32, 1)))
+        // A function can be found without knowing whether it's local.
+        check gb.module.declare_function("f", fn(i32, [i32])) ~is f
+        gb.ret(umax(gb, gb.call(fn(i32, [i32]), f, gb.params), mb.int(i32, 2)))),
+    @str|{
+      define internal i32 @f(i32 %0) {
+        call fastcc void @log(i32 %0)
+        %2 = call i32 @llvm.umax.i32(i32 %0, i32 1)
+        ret i32 %2
+      }
+      define i32 @g(i32 %0) {
+        call fastcc void @log(i32 %0)
+        %2 = call i32 @f(i32 %0)
+        %3 = call i32 @llvm.umax.i32(i32 %2, i32 2)
+        ret i32 %3
+      }
+      declare fastcc void @log(i32 signext)
+      declare i32 @llvm.umax.i32(i32, i32)
+    }|)
+
+// A new declaration has all of the properties that are specified, and the
+// function that has them meets the same expectations, as well as weaker ones.
+check_ir(
+  module(
+    fun(mb :: llvm.ModuleBuilder):
+      fun declare():
+        mb.declare_function(
+          "f", fn(ptr, [ptr, i32]),
+          ~linkage: #'extern_weak, ~visibility: #'hidden, ~cc: #'fastcc,
+          ~attributes:
+            llvm.AttributeList(
+              ~function: {#'nounwind, llvm.StringAttr("a", "b")},
+              ~ret: {#'noundef, #'inreg},
+              ~params: [
+                {llvm.TypeAttr(#'byval, i64), llvm.IntAttr(#'align, 8), #'nonnull},
+                {#'noundef},
+              ]),
+          ~alignment: 16, ~preferred_alignment: 32, ~section: "s", ~gc: "statepoint-example",
+          ~unnamed_addr: #'global, ~dso_local: #true, ~addrspace: 1, ~partition: "p")
+      def f = declare()
+      check declare() ~is f
+      check:
+        mb.declare_function(
+          #"f", fn(ptr, [ptr, i32]),
+          ~cc: #'fastcc, ~addrspace: 1,
+          ~attributes:
+            llvm.AttributeList(
+              ~ret: {#'inreg},
+              ~params: [{llvm.TypeAttr(#'byval, i64), llvm.IntAttr(#'align, 8)}]))
+        ~is f
+      // A reserved name isn't taken.
+      def name = mb.fresh_name("f")
+      check mb.named_global(name) ~is #false
+      def f1 = mb.declare_function(name, fn(#'void, []), ~dll_storage: #'dllimport)
+      check mb.named_global("f.1") ~is f1
+      // An alias or ifunc can serve as a function, too.
+      def a = mb.alias("a", fn(#'void, []), ~visibility: #'hidden)
+      def g = mb.function("g", fn(#'void, []))
+      def gb = mb.define(g)
+      gb.position_at_end(gb.block())
+      gb.ret_void()
+      mb.set_aliasee(a, g)
+      check mb.declare_function("a", fn(#'void, []), ~visibility: #'hidden) ~is a),
+  @str|{
+    declare extern_weak dso_local hidden fastcc inreg noundef ptr @f(ptr nonnull byval(i64) align 8, i32 noundef) unnamed_addr addrspace(1) #0 section "s" partition "p" align 16 prefalign(32) gc "statepoint-example"
+    declare dllimport void @f.1()
+    define void @g() {
+      ret void
+    }
+    @a = hidden alias void (), ptr @g
+    attributes #0 = { nounwind "a"="b" }
+  }|)
+
+//==============================================================================
 // Blocks, names, and insertion points
 
 // Parameters, blocks, and instructions share a namespace, and an empty name is
