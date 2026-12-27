@@ -111,6 +111,9 @@ All the libraries' sections follow these conventions; `llvm.scrbl` and `llvm/` a
   use short paragraphs, a list for requirements on several arguments, and a `@table` (from
   `scribblings/table.rhm`) for what maps one thing to another. Say what's common to many entries
   once, in the section's introduction.
+- Show every entry's signature in full, with all of its arguments and their annotations and
+  defaults, however many entries share them. A section's introduction can explain what shared
+  arguments mean, but never stands in for showing them, unless the user says so for a specific case.
 - Write a command-line flag as `@tt{-@""-flag}`: a plain `--` is rendered as an en dash, and
   `@literal` inside `@tt` loses the monospace font.
 - Avoid `@margin_note`, which floats into the next entry or heading, and don't rely on comments in
