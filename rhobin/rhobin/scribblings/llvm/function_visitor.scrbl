@@ -55,19 +55,17 @@ none. An instruction has no result if its type would be
 @rhombus(#'void), as for a store or for a call of a function
 that returns @rhombus(#'void).
 
-Every such method accepts these arguments, besides those
-that are shown for it:
+These arguments mean the same for all of the methods that
+have them:
 @itemlist(
-  @item{@rhombus(~name) is the name of the result (a byte
-  string or string), or @rhombus(#false) by default. Only an
-  instruction that can have a result accepts it, and one
-  that turns out to have none must not have a name.},
+  @item{The @rhombus(~name) is the name of the instruction's
+  result. An instruction that turns out to have no result
+  must not have a name.},
 
-  @item{@rhombus(~metadata) is a map from the kinds of the
-  instruction's metadata attachments (as for
-  @rhombus(ModuleVisitor.attach_metadata)) to nodes,
-  @rhombus({}) by default. An instruction has at most one
-  attachment of each kind.})
+  @item{The @rhombus(~metadata) is a map from the kinds of
+  the instruction's metadata attachments (as for
+  @rhombus(ModuleVisitor.attach_metadata)) to nodes. An
+  instruction has at most one attachment of each kind.})
 
 The debug location of an instruction is not an attachment in
 bitcode. LLVM's reader accepts a @rhombus("dbg") attachment
@@ -138,8 +136,13 @@ section, the terminators are:
   @rhombus(FunctionVisitor.cleanup_ret).})
 
 @doc(
-  method (fv :: FunctionVisitor).ret(value :: Value)
-  method (fv :: FunctionVisitor).ret_void()
+  method (fv :: FunctionVisitor).ret(
+    value :: Value,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
+  )
+  method (fv :: FunctionVisitor).ret_void(
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
+  )
 ){
   Visits a return from the function, with the
   @rhombus(value) as its result (@tt{ret}) or without one
@@ -147,7 +150,10 @@ section, the terminators are:
 }
 
 @doc(
-  method (fv :: FunctionVisitor).br(dest :: Block)
+  method (fv :: FunctionVisitor).br(
+    dest :: Block,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
+  )
 ){
   Visits an unconditional branch to the block @rhombus(dest)
   (@tt{br}).
@@ -157,7 +163,8 @@ section, the terminators are:
   method (fv :: FunctionVisitor).cond_br(
     cond :: Value,
     then :: Block,
-    else :: Block
+    else :: Block,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a conditional branch (@tt{br}) to @rhombus(then) if
@@ -169,7 +176,8 @@ section, the terminators are:
   method (fv :: FunctionVisitor).switch(
     value :: Value,
     default :: Block,
-    cases :: List.of([Value, Block]) = []
+    cases :: List.of([Value, Block]) = [],
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a multiway branch (@tt{switch}). Each of the
@@ -185,7 +193,8 @@ section, the terminators are:
 @doc(
   method (fv :: FunctionVisitor).indirect_br(
     address :: Value,
-    dests :: List.of(Block)
+    dests :: List.of(Block),
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits an indirect branch (@tt{indirectbr}) to the block
@@ -195,7 +204,9 @@ section, the terminators are:
 }
 
 @doc(
-  method (fv :: FunctionVisitor).unreachable()
+  method (fv :: FunctionVisitor).unreachable(
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
+  )
 ){
   Visits a marker of a point that execution never reaches
   (@tt{unreachable}).
@@ -210,7 +221,9 @@ section, the terminators are:
     lhs :: Value,
     rhs :: Value,
     ~flags: flags :: Set.of(BinaryFlag) = Set{},
-    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{}
+    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{},
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a binary operation. The operands must have the same
@@ -237,7 +250,9 @@ section, the terminators are:
 @doc(
   method (fv :: FunctionVisitor).fneg(
     value :: Value,
-    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{}
+    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{},
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a floating-point negation. The @rhombus(value) must
@@ -251,7 +266,9 @@ section, the terminators are:
     value :: Value,
     type :: Type,
     ~flags: flags :: Set.of(CastFlag) = Set{},
-    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{}
+    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{},
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a conversion of the @rhombus(value) to the
@@ -277,7 +294,9 @@ section, the terminators are:
     pred :: ICmpPredicate,
     lhs :: Value,
     rhs :: Value,
-    ~samesign: samesign :: Boolean = #false
+    ~samesign: samesign :: Boolean = #false,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a comparison of integers or pointers by the
@@ -293,7 +312,9 @@ section, the terminators are:
     pred :: FCmpPredicate,
     lhs :: Value,
     rhs :: Value,
-    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{}
+    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{},
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a comparison of floating-point numbers by the
@@ -308,7 +329,9 @@ section, the terminators are:
     cond :: Value,
     then :: Value,
     else :: Value,
-    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{}
+    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{},
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a choice between the values @rhombus(then) and
@@ -335,7 +358,9 @@ section, the terminators are:
   method (fv :: FunctionVisitor).phi(
     type :: Type,
     incoming :: List.of([Value, Block]) = [],
-    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{}
+    ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{},
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a choice among the @rhombus(incoming) values by
@@ -352,7 +377,11 @@ section, the terminators are:
 }
 
 @doc(
-  method (fv :: FunctionVisitor).freeze(value :: Value)
+  method (fv :: FunctionVisitor).freeze(
+    value :: Value,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
+  )
 ){
   Visits a use of the @rhombus(value), or of an arbitrary
   but fixed value of its type if the @rhombus(value) is
@@ -365,12 +394,16 @@ section, the terminators are:
 @doc(
   method (fv :: FunctionVisitor).extract_value(
     agg :: Value,
-    indices :: List.of(Nat)
+    indices :: List.of(Nat),
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
   method (fv :: FunctionVisitor).insert_value(
     agg :: Value,
     value :: Value,
-    indices :: List.of(Nat)
+    indices :: List.of(Nat),
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits an extraction of an element of the struct or array
@@ -386,12 +419,16 @@ section, the terminators are:
 @doc(
   method (fv :: FunctionVisitor).extract_element(
     vec :: Value,
-    index :: Value
+    index :: Value,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
   method (fv :: FunctionVisitor).insert_element(
     vec :: Value,
     value :: Value,
-    index :: Value
+    index :: Value,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits an extraction of an element of the vector
@@ -406,7 +443,9 @@ section, the terminators are:
   method (fv :: FunctionVisitor).shuffle_vector(
     v1 :: Value,
     v2 :: Value,
-    mask :: List.of(maybe(Nat))
+    mask :: List.of(maybe(Nat)),
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a vector of elements of the vectors @rhombus(v1)
@@ -437,7 +476,9 @@ section, the terminators are:
     ~align: align :: maybe(Alignment) = #false,
     ~addrspace: addrspace :: Int.in(0, 0xFFFFFF) = 0,
     ~inalloca: inalloca :: Boolean = #false,
-    ~swifterror: swifterror :: Boolean = #false
+    ~swifterror: swifterror :: Boolean = #false,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits an allocation of stack space for @rhombus(count)
@@ -458,7 +499,9 @@ section, the terminators are:
     ~align: align :: maybe(Alignment) = #false,
     ~volatile: volatile :: Boolean = #false,
     ~ordering: ordering :: Ordering = #'not_atomic,
-    ~syncscope: syncscope :: String = ""
+    ~syncscope: syncscope :: String = "",
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
   method (fv :: FunctionVisitor).store(
     value :: Value,
@@ -466,7 +509,8 @@ section, the terminators are:
     ~align: align :: maybe(Alignment) = #false,
     ~volatile: volatile :: Boolean = #false,
     ~ordering: ordering :: Ordering = #'not_atomic,
-    ~syncscope: syncscope :: String = ""
+    ~syncscope: syncscope :: String = "",
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a load of a value of the @rhombus(type) from the
@@ -503,7 +547,9 @@ section, the terminators are:
     source_type :: Type,
     base :: Value,
     indices :: List.of(Value),
-    ~flags: flags :: Set.of(GepFlag) = Set{}
+    ~flags: flags :: Set.of(GepFlag) = Set{},
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits an address computation (@tt{getelementptr}) from
@@ -538,7 +584,9 @@ which describe the @rhombus(~syncscope).
     ~weak: weak :: Boolean = #false,
     ~volatile: volatile :: Boolean = #false,
     ~syncscope: syncscope :: String = "",
-    ~align: align :: maybe(Alignment) = #false
+    ~align: align :: maybe(Alignment) = #false,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits an atomic compare-and-exchange, which compares the
@@ -568,7 +616,9 @@ which describe the @rhombus(~syncscope).
     ~volatile: volatile :: Boolean = #false,
     ~syncscope: syncscope :: String = "",
     ~align: align :: maybe(Alignment) = #false,
-    ~elementwise: elementwise :: Boolean = #false
+    ~elementwise: elementwise :: Boolean = #false,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits an atomic read-modify-write (@tt{atomicrmw}), which
@@ -587,7 +637,8 @@ which describe the @rhombus(~syncscope).
 @doc(
   method (fv :: FunctionVisitor).fence(
     ordering :: Ordering,
-    ~syncscope: syncscope :: String = ""
+    ~syncscope: syncscope :: String = "",
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a memory fence, whose @rhombus(ordering) must be
@@ -607,7 +658,9 @@ which describe the @rhombus(~syncscope).
     ~attributes: attributes :: AttributeList = AttributeList(),
     ~tail: tail :: TailKind = #'none,
     ~fast_math: fast_math :: Set.of(FastMathFlag) = Set{},
-    ~bundles: bundles :: List.of([Bytes || ReadableString, List.of(Value)]) = []
+    ~bundles: bundles :: List.of([Bytes || ReadableString, List.of(Value)]) = [],
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a call of the @rhombus(callee) as a function of the
@@ -666,7 +719,9 @@ which describe the @rhombus(~syncscope).
 @doc(
   method (fv :: FunctionVisitor).va_arg(
     type :: Type,
-    list :: Value
+    list :: Value,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a retrieval of the next variadic argument, of the
@@ -683,7 +738,9 @@ which describe the @rhombus(~syncscope).
     indirect :: List.of(Block) = [],
     ~cc: cc :: CallingConv = #'ccc,
     ~attributes: attributes :: AttributeList = AttributeList(),
-    ~bundles: bundles :: List.of([Bytes || ReadableString, List.of(Value)]) = []
+    ~bundles: bundles :: List.of([Bytes || ReadableString, List.of(Value)]) = [],
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a @tech{terminator} that is a call (as for
@@ -710,7 +767,9 @@ which describe the @rhombus(~syncscope).
     unwind :: Block,
     ~cc: cc :: CallingConv = #'ccc,
     ~attributes: attributes :: AttributeList = AttributeList(),
-    ~bundles: bundles :: List.of([Bytes || ReadableString, List.of(Value)]) = []
+    ~bundles: bundles :: List.of([Bytes || ReadableString, List.of(Value)]) = [],
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a @tech{terminator} that is a call that can unwind.
@@ -728,7 +787,9 @@ which describe the @rhombus(~syncscope).
   method (fv :: FunctionVisitor).landing_pad(
     type :: Type,
     clauses :: List.of([matching(#'catch || #'filter), Value]) = [],
-    ~cleanup: cleanup :: Boolean = #false
+    ~cleanup: cleanup :: Boolean = #false,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits the landing pad at the start of a block to which a
@@ -742,7 +803,10 @@ which describe the @rhombus(~syncscope).
 }
 
 @doc(
-  method (fv :: FunctionVisitor).resume(value :: Value)
+  method (fv :: FunctionVisitor).resume(
+    value :: Value,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
+  )
 ){
   Visits a @tech{terminator} that resumes the propagation of
   the exception that the @rhombus(value) describes, as
@@ -789,7 +853,9 @@ These conventions apply to all methods in this section:
   method (fv :: FunctionVisitor).catch_switch(
     parent :: Value,
     handlers :: List.of(Block),
-    ~unwind: unwind :: maybe(Block) = #false
+    ~unwind: unwind :: maybe(Block) = #false,
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a @tech{terminator} that dispatches an exception to
@@ -806,7 +872,9 @@ These conventions apply to all methods in this section:
 @doc(
   method (fv :: FunctionVisitor).catch_pad(
     parent :: Value,
-    args :: List.of(Value) = []
+    args :: List.of(Value) = [],
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits the pad at the start of a handler's funclet, whose
@@ -821,7 +889,9 @@ These conventions apply to all methods in this section:
 @doc(
   method (fv :: FunctionVisitor).cleanup_pad(
     parent :: Value,
-    args :: List.of(Value) = []
+    args :: List.of(Value) = [],
+    ~name: name :: maybe(Bytes || ReadableString) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits the pad at the start of a cleanup's funclet, whose
@@ -832,7 +902,8 @@ These conventions apply to all methods in this section:
 @doc(
   method (fv :: FunctionVisitor).catch_ret(
     pad :: Value,
-    dest :: Block
+    dest :: Block,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a @tech{terminator} that leaves the funclet of a
@@ -844,7 +915,8 @@ These conventions apply to all methods in this section:
 @doc(
   method (fv :: FunctionVisitor).cleanup_ret(
     pad :: Value,
-    ~unwind: unwind :: maybe(Block) = #false
+    ~unwind: unwind :: maybe(Block) = #false,
+    ~metadata: metadata :: Map.of(String, Metadata) = {}
   )
 ){
   Visits a @tech{terminator} that leaves the funclet of a
