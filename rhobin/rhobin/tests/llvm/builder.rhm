@@ -276,6 +276,45 @@ check_ir(
     }
   }|)
 
+// The entry block is the first one, wherever the insertion point is.
+check_ir(
+  module(
+    fun(mb :: llvm.ModuleBuilder):
+      def fb = mb.define(mb.function("f", fn(#'void, [])))
+      check fb.entry_block ~is #false
+      def last = fb.block("last")
+      check fb.entry_block ~is last
+      def entry = fb.block("entry")
+      def body = fb.block("body")
+      check fb.entry_block ~is last
+      fb.move_block_to_end(last)
+      check fb.entry_block ~is entry
+      check fb.entry_block!!.name ~is #"entry"
+      check fb.insertion_block ~is #false
+      fb.position_at_end(entry)
+      fb.br(body)
+      fb.position_at_end(body)
+      check fb.entry_block ~is entry
+      fb.position_at_start(fb.entry_block!!)
+      def slot = fb.alloca(i32, ~name: "slot")
+      fb.position_at_end(body)
+      fb.store(mb.int(i32, 1), slot)
+      fb.br(last)
+      fb.position_at_end(last)
+      fb.ret_void()),
+  @str|{
+    define void @f() {
+    entry:
+      %slot = alloca i32, align 4
+      br label %body
+    body:
+      store i32 1, ptr %slot, align 4
+      br label %last
+    last:
+      ret void
+    }
+  }|)
+
 // Operands can come from later instructions, through forward references.
 check_function(
   i32, [i32],

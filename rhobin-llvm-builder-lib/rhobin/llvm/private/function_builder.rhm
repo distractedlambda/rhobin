@@ -301,6 +301,12 @@ class FunctionBuilder(private body :~ Body):
     body.blocks := body.blocks.add(b)
     b
 
+  // The first block, if there's one.
+  property entry_block :: maybe(Block):
+    match body.blocks
+    | []: #false
+    | ~else: body.blocks[0]
+
   // The block with the insertion point, if there's one.
   property insertion_block :: maybe(Block):
     body.block

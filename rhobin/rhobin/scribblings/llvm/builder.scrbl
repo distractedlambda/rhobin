@@ -10,6 +10,7 @@
       rhobin/llvm/global open
       rhobin/llvm/handle open
       rhobin/llvm/module_visitor open
+      rhobin/llvm/text open
       rhobin/llvm/type open
       rhombus open:
         except: Block)
@@ -294,6 +295,52 @@ definition.
 }
 
 @doc(
+  property (fb :: FunctionBuilder).entry_block
+    :: maybe(Block)
+){
+  The function's entry block, or @rhombus(#false) if the
+  function has no blocks yet. This is the first block in the
+  order in which blocks are listed, so it changes if
+  @rhombus(FunctionBuilder.move_block_to_end) moves that
+  block.
+
+  Code that has only a function builder can use this to add
+  an alloca to the entry block, for instance, while it
+  generates another block. The following function does so,
+  and then moves the insertion point back to the end of its
+  block. It must therefore be called with the insertion
+  point at the end of a block, and not in the middle of one.
+
+  @examples(
+    ~eval: llvm_eval
+    ~defn:
+      fun entry_alloca(fb :: FunctionBuilder, type :: Type) :: Value:
+        def block = fb.insertion_block!!
+        fb.position_at_start(fb.entry_block!!)
+        def slot = fb.alloca(type)
+        fb.position_at_end(block)
+        slot
+      fun define_f(mb :: ModuleBuilder):
+        def f = mb.function("f", Type.Function(#'void, []))
+        def fb = mb.define(f)
+        def entry = fb.block("entry")
+        def exit = fb.block("exit")
+        fb.position_at_end(entry)
+        fb.br(exit)
+        fb.position_at_end(exit)
+        fb.store(mb.int(i32, 1), entry_alloca(fb, i32))
+        fb.ret_void()
+        #void
+    ~repl:
+      def out = Port.Output.open_bytes()
+      def mb = ModuleBuilder(out)
+      define_f(mb)
+      mb.finish()
+      decode(out.get_bytes(), TextPrinter(Port.Output.current()))
+  )
+}
+
+@doc(
   method (fb :: FunctionBuilder).position_at_start(
     block :: Block
   ) :: Void
@@ -306,7 +353,8 @@ definition.
   block already had, but stay in the order in which they are
   inserted. This suits the allocas of an entry block, for
   instance, which a compiler may generate after the entry
-  block is otherwise complete.
+  block is otherwise complete. See
+  @rhombus(FunctionBuilder.entry_block) for an example.
 }
 
 @doc(
