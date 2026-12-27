@@ -37,8 +37,9 @@ fun check_text(build :: Function.of_arity(1), & ls):
       def bstr:
         module(
           fun(mb :: llvm.ModuleBuilder):
-            mb.set_source_filename("")
-            build(mb))
+            build(mb)
+            unless mb.source_filename
+            | mb.set_source_filename(""))
       check disassemble(assembled) ~is disassemble(bstr)
   | ~else: check find_tool("llvm-as") ~is #false
 

@@ -5,6 +5,7 @@
       rhobin/llvm/attribute open
       rhobin/llvm/builder open
       rhobin/llvm/data_layout open
+      rhobin/llvm/decode open
       rhobin/llvm/function_visitor open
       rhobin/llvm/global open
       rhobin/llvm/handle open
@@ -12,6 +13,14 @@
       rhobin/llvm/type open
       rhombus open:
         except: Block)
+
+@(def llvm_eval = make_rhombus_eval())
+
+@examples(
+  ~eval: llvm_eval
+  ~hidden:
+    import rhobin/llvm open
+)
 
 @title(~tag: "llvm-builders"){Builders}
 
@@ -51,11 +60,7 @@ definition.
 @doc(
   class ModuleBuilder():
     extends ModuleVisitor
-    constructor (
-      out :: Port.Output,
-      ~source_filename: source_filename :: Bytes || ReadableString = #"",
-      ~triple: triple :: String = "",
-      ~datalayout: datalayout :: maybe(DataLayout) = #false)
+    constructor (out :: Port.Output)
 ){
   A @tech{module builder}, whose
   @rhombus(ModuleVisitor.finish) method writes the module to
@@ -63,11 +68,6 @@ definition.
   written before then, since a bitcode file starts with
   things (such as its table of types) that depend on
   everything else.
-
-  The other arguments are the same as calling
-  @rhombus(ModuleVisitor.set_source_filename),
-  @rhombus(ModuleVisitor.set_triple), and
-  @rhombus(ModuleVisitor.set_datalayout).
 
   Finishing fails with an error if
   @itemlist(
@@ -80,6 +80,59 @@ definition.
     @rhombus(FunctionBuilder, ~class); or},
 
     @item{the module has already been finished.})
+}
+
+@doc(
+  property (mb :: ModuleBuilder).source_filename
+    :: maybe(Bytes)
+){
+  The name of the module's source file, or @rhombus(#false)
+  if @rhombus(ModuleVisitor.set_source_filename) has not set
+  it. An unset name is written as an empty one.
+
+  That method fails with an error if the name is already
+  set, even to an equal or empty one. This also applies to
+  @rhombus(decode), which sets the name if the module that
+  it reads has one that is not empty.
+}
+
+@doc(
+  property (mb :: ModuleBuilder).triple :: maybe(String)
+){
+  The module's target triple, or @rhombus(#false) if
+  @rhombus(ModuleVisitor.set_triple) has not set it. It can
+  be set only once, like
+  @rhombus(ModuleBuilder.source_filename).
+}
+
+@doc(
+  property (mb :: ModuleBuilder).datalayout
+    :: maybe(DataLayout)
+){
+  The module's data layout, or @rhombus(#false) if
+  @rhombus(ModuleVisitor.set_datalayout) has not set it. It
+  can be set only once, like
+  @rhombus(ModuleBuilder.source_filename).
+
+  LLVM treats a module without a data layout as having its
+  default one, @rhombus(DataLayout()).
+
+  Code that has only a function builder can use this for the
+  sizes and alignments of types, by way of the
+  @rhombus(module, ~datum) property:
+
+  @examples(
+    ~eval: llvm_eval
+    ~defn:
+      fun alloc_size(fb :: FunctionBuilder, type :: Type):
+        fb.module.datalayout!!.alloc_size(type)
+    ~repl:
+      def mb = ModuleBuilder(Port.Output.open_bytes())
+      mb.datalayout
+      mb.set_datalayout(DataLayout("e-i64:64"))
+      def f = mb.function("f", Type.Function(#'void, []))
+      alloc_size(mb.define(f), Type.Struct([i8, i64]))
+  )
 }
 
 @doc(

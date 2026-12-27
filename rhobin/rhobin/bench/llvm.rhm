@@ -54,8 +54,9 @@ def ptr = llvm.Type.Ptr()
 // per function, chained, and listed in named metadata.
 fun synthetic_module(count :: Nat, blocks :: Nat) :: Bytes:
   def out = Port.Output.open_bytes()
-  def mb = llvm.ModuleBuilder(
-    out, ~source_filename: "synthetic.c", ~triple: "aarch64-unknown-linux-gnu")
+  def mb = llvm.ModuleBuilder(out)
+  mb.set_source_filename("synthetic.c")
+  mb.set_triple("aarch64-unknown-linux-gnu")
   def pair = llvm.Type.Struct([i32, ptr], ~name: "pair")
   def data_type = llvm.Type.Array(16, i32)
   def fn_type = llvm.Type.Function(i32, [i32, ptr])

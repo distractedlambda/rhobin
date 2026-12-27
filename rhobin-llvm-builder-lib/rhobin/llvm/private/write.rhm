@@ -583,8 +583,9 @@ fun write_module(ts :~ Tables) :~ Bytes:
   w.record(module_code_version, [2])
   write_types(w, ts)
   write_attributes(w, ts)
-  unless ts.triple == ""
-  | w.record(module_code_triple, string_fields(ts.triple))
+  match ts.triple
+  | "" || #false: #void
+  | triple :: String: w.record(module_code_triple, string_fields(triple))
   match ts.datalayout
   | dl :: DataLayout:
       w.record(module_code_datalayout, string_fields(dl.to_layout_string()))
@@ -616,7 +617,7 @@ fun write_module(ts :~ Tables) :~ Bytes:
       | Abs(v): f.add(v.id)
       | OptionalID(v): f.add(match v | v :: EValue: v.id + 1 | ~else: 0)
     w.record(g.code, f.take())
-  w.record(module_code_source_filename, string_fields(ts.source_filename))
+  w.record(module_code_source_filename, string_fields(ts.source_filename || #""))
   write_constants(w, consts)
   write_metadata_kinds(w, ts)
   write_metadata(w, ts, nmetadata)

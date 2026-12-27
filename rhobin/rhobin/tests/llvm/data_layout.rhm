@@ -391,5 +391,8 @@ check:
   module(fun(mb :: ModuleBuilder): mb.set_datalayout(DataLayout("E")))
   ~is (block:
          def out = Port.Output.open_bytes()
-         ModuleBuilder(out, ~source_filename: "<stdin>", ~datalayout: DataLayout("E")).finish()
+         def mb = ModuleBuilder(out)
+         mb.set_source_filename("<stdin>")
+         mb.set_datalayout(DataLayout("E"))
+         mb.finish()
          out.get_bytes().snapshot())

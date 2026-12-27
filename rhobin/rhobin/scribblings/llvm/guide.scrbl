@@ -40,7 +40,8 @@ function that adds 1 to its argument:
   ~defn:
     def inc_bytes:
       def out = Port.Output.open_bytes()
-      def mb = ModuleBuilder(out, ~source_filename: "inc.c")
+      def mb = ModuleBuilder(out)
+      mb.set_source_filename("inc.c")
       def f = mb.function("inc", Type.Function(i32, [i32]))
       def fb = mb.define(f, ~param_names: ["x"])
       def [x] = fb.params
@@ -102,7 +103,8 @@ function that adds up the numbers below a positive @tt{n}:
       #void
   ~repl:
     def out = Port.Output.open_bytes()
-    def mb = ModuleBuilder(out, ~triple: "aarch64-unknown-linux-gnu")
+    def mb = ModuleBuilder(out)
+    mb.set_triple("aarch64-unknown-linux-gnu")
     define_sum(mb)
     mb.finish()
     decode(out.get_bytes(), TextPrinter(Port.Output.current()))

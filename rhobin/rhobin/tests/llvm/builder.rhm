@@ -643,6 +643,53 @@ check_ir(
   }|)
 
 //==============================================================================
+// Properties of the module
+
+block:
+  def bstr:
+    module(
+      fun(mb :: llvm.ModuleBuilder):
+        check mb.source_filename ~is #false
+        check mb.triple ~is #false
+        check mb.datalayout ~is #false
+        def fb = mb.define(mb.function("f", fn(#'void, [])))
+        mb.set_source_filename("a.c")
+        mb.set_triple("x86_64-unknown-linux-gnu")
+        mb.set_datalayout(llvm.DataLayout("e-i64:64"))
+        check mb.source_filename ~is #"a.c"
+        check mb.triple ~is "x86_64-unknown-linux-gnu"
+        check mb.datalayout ~is llvm.DataLayout("e-i64:64")
+        // These are statically known through a function builder, too.
+        check fb.module.source_filename!!.length() ~is 3
+        check fb.module.triple!!.starts_with("x86_64") ~is #true
+        check fb.module.datalayout!!.alloc_size(llvm.Type.Struct([i8, i64])) ~is 16
+        fb.position_at_end(fb.block())
+        fb.ret_void())
+  check calls_of(bstr, #'set_source_filename) ~is [[#'set_source_filename, #"a.c"]]
+  check calls_of(bstr, #'set_triple) ~is [[#'set_triple, "x86_64-unknown-linux-gnu"]]
+  check:
+    calls_of(bstr, #'set_datalayout)
+    ~is [[#'set_datalayout, llvm.DataLayout("e-i64:64")]]
+
+// Properties that aren't set are the same as empty ones in the bitcode.
+block:
+  fun bitcode(build :: Function.of_arity(1)) :: Bytes:
+    def out = Port.Output.open_bytes()
+    def mb = llvm.ModuleBuilder(out)
+    build(mb)
+    mb.finish()
+    out.get_bytes().snapshot()
+  def unset = bitcode(fun(mb): #void)
+  check record_calls(unset) ~is []
+  check verifies(unset) ~is #true
+  check:
+    bitcode(
+      fun(mb :: llvm.ModuleBuilder):
+        mb.set_source_filename("")
+        mb.set_triple(""))
+    ~is unset
+
+//==============================================================================
 // Global values
 
 check_ir(

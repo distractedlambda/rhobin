@@ -45,33 +45,42 @@ fun constant_int(c :~ EValue) :~ maybe(Int):
   | c :: Const: c.int
   | ~else: #false
 
+// Checks that a property of the module, whose current value is given, isn't set.
+fun check_unset(who :~ String, what :~ String, current) :~ Void:
+  when current
+  | fail(who, what +& " is already set", val(what, current))
+
 class ModuleBuilder(private out :~ Port.Output, private tables :~ Tables):
   extends ModuleVisitor
   internal _ModuleBuilder
 
   // The bitcode is written to `out` by `finish`.
-  constructor (
-    out :: Port.Output,
-    ~source_filename: source_filename :: bytes_like = #"",
-    ~triple: triple :: String = "",
-    ~datalayout: datalayout :: maybe(DataLayout) = #false,
-  ):
-    def ts = Tables()
-    ts.source_filename := source_filename
-    ts.triple := triple
-    ts.datalayout := datalayout
-    super()(out, ts)
+  constructor (out :: Port.Output):
+    super()(out, Tables())
 
   //----------------------------------------------------------------------------
-  // Properties of the module
+  // Properties of the module, the first three of which can be set only once
+
+  property source_filename :: maybe(Bytes):
+    tables.source_filename
 
   override method set_source_filename(name :: bytes_like) :: Void:
+    check_unset(
+      "llvm.ModuleBuilder.set_source_filename", "source file name", tables.source_filename)
     tables.source_filename := name
 
+  property triple :: maybe(String):
+    tables.triple
+
   override method set_triple(triple :: String) :: Void:
+    check_unset("llvm.ModuleBuilder.set_triple", "triple", tables.triple)
     tables.triple := triple
 
+  property datalayout :: maybe(DataLayout):
+    tables.datalayout
+
   override method set_datalayout(datalayout :: DataLayout) :: Void:
+    check_unset("llvm.ModuleBuilder.set_datalayout", "data layout", tables.datalayout)
     tables.datalayout := datalayout
 
   // Adds module asm, which is merged with what came before if it's for the

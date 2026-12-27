@@ -379,10 +379,10 @@ class Numbered(start :~ Int, ids :~ MutableMap, items :~ Vec):
 class Tables():
   opaque
   field finished :~ Boolean: #false
-  // Properties of the module; `asm` is a list of lists of the text, the target
-  // CPU, and the target features.
-  field source_filename :~ Bytes: #""
-  field triple :~ String: ""
+  // Properties of the module (`#false` until they're set); `asm` is a list of
+  // lists of the text, the target CPU, and the target features.
+  field source_filename :~ maybe(ImmutableBytes): #false
+  field triple :~ maybe(String): #false
   field datalayout :~ maybe(DataLayout): #false
   field asm :~ List: []
   // Types, by ID; and the IDs of type objects, of the contents of unnamed

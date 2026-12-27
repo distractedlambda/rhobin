@@ -248,6 +248,40 @@ with_function(
     check mb.set_initializer(mb.named_global("f"), fb.params[0]) ~throws "not a global variable"
     check mb.const_cast(#'inttoptr, fb.params[0], ptr) ~throws "not a constant")
 
+// The properties of a module can only be set once, even to the same value, or
+// if the first is empty.
+block:
+  def who = "llvm.ModuleBuilder."
+  def mb = llvm.ModuleBuilder(Port.Output.open_bytes())
+  mb.set_source_filename("")
+  mb.set_triple("")
+  mb.set_datalayout(llvm.DataLayout())
+  for (name in ["", "a.c"]):
+    check:
+      mb.set_source_filename(name)
+      ~throws values(who ++ "set_source_filename", "source file name is already set")
+  for (triple in ["", "x86_64-unknown-linux-gnu"]):
+    check mb.set_triple(triple) ~throws values(who ++ "set_triple", "triple is already set")
+  for (layout in ["", "E"]):
+    check:
+      mb.set_datalayout(llvm.DataLayout(layout))
+      ~throws values(who ++ "set_datalayout", "data layout is already set")
+  check mb.source_filename ~is #""
+  check mb.triple ~is ""
+  check mb.datalayout ~is llvm.DataLayout()
+
+// The same goes for decoding a module that has a property.
+block:
+  def bstr = module(fun(mb :: llvm.ModuleBuilder): mb.set_triple("x86_64-unknown-linux-gnu"))
+  def mb = llvm.ModuleBuilder(Port.Output.open_bytes())
+  mb.set_triple("aarch64-unknown-linux-gnu")
+  check llvm.decode(bstr, mb) ~throws "triple is already set"
+  def mb2 = llvm.ModuleBuilder(Port.Output.open_bytes())
+  mb2.set_datalayout(llvm.DataLayout("E"))
+  llvm.decode(bstr, mb2)
+  check mb2.triple ~is "x86_64-unknown-linux-gnu"
+  check mb2.datalayout ~is llvm.DataLayout("E")
+
 // A module can only be finished once.
 block:
   def mb = llvm.ModuleBuilder(Port.Output.open_bytes())

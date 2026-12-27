@@ -60,6 +60,10 @@ and @rhombus(decode) does not visit an empty one.
 ){
   Visits the name of the module's source file
   (@tt{source_filename = "@italic{name}"}).
+
+  A @rhombus(ModuleBuilder, ~class) allows only one call,
+  and gives the name as
+  @rhombus(ModuleBuilder.source_filename).
 }
 
 @doc(
@@ -67,6 +71,9 @@ and @rhombus(decode) does not visit an empty one.
 ){
   Visits the module's target triple (@tt{target triple =
   "@italic{triple}"}).
+
+  A @rhombus(ModuleBuilder, ~class) allows only one call,
+  and gives the triple as @rhombus(ModuleBuilder.triple).
 }
 
 @doc(
@@ -85,6 +92,10 @@ and @rhombus(decode) does not visit an empty one.
   A @rhombus(TextPrinter, ~class) needs the data layout
   before any function or call, whose text depends on the
   program address space that it gives.
+
+  A @rhombus(ModuleBuilder, ~class) allows only one call,
+  and gives the data layout as
+  @rhombus(ModuleBuilder.datalayout).
 }
 
 @doc(

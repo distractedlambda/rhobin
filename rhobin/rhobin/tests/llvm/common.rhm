@@ -141,11 +141,14 @@ fun disassemble(bstr :: Bytes) :: maybe(String):
 fun fn(ret, params, ~vararg: vararg = #false) :: llvm.Type.Function:
   llvm.Type.Function(ret, params, ~vararg: vararg)
 
-// The bitcode of the module that `build` makes with a builder.
+// The bitcode of the module that `build` makes with a builder. The source file
+// name is `<stdin>` unless `build` sets it, which can be done only once.
 fun module(build :: Function.of_arity(1)) :: Bytes:
   def out = Port.Output.open_bytes()
-  def mb = llvm.ModuleBuilder(out, ~source_filename: "<stdin>")
+  def mb = llvm.ModuleBuilder(out)
   build(mb)
+  unless mb.source_filename
+  | mb.set_source_filename("<stdin>")
   mb.finish()
   out.get_bytes().snapshot()
 
